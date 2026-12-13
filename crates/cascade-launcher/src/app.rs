@@ -10,6 +10,7 @@ use std::path::PathBuf;
 pub enum Tab {
     Overview,
     Prepare,
+    Verify,
     Patches,
     Settings,
 }
@@ -132,9 +133,43 @@ impl CascadeApp {
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                if crate::worker::is_cancelled(h) {
+                    self.state.push_log("Prepare cancelled");
+                }
                 self.state.busy = false;
                 self.worker = None;
             }
+        }
+    }
+
+    /// Switch tabs with keys 1-5 / cancel with Escape, via the shared
+    /// a11y shortcut table (suppressed while text is focused or Ctrl held).
+    fn handle_tab_shortcuts(&mut self, ctx: &egui::Context) {
+        let text_focused = ctx.memory(|m| m.focused().is_some());
+        let action = ctx.input(|input| {
+            let ctrl = input.modifiers.ctrl;
+            for (key, name) in [
+                (egui::Key::Num1, "1"),
+                (egui::Key::Num2, "2"),
+                (egui::Key::Num3, "3"),
+                (egui::Key::Num4, "4"),
+                (egui::Key::Num5, "5"),
+                (egui::Key::Escape, "Escape"),
+            ] {
+                if input.key_pressed(key) {
+                    return crate::a11y::action_for_key(name, ctrl, text_focused);
+                }
+            }
+            crate::a11y::UiAction::None
+        });
+        match action {
+            crate::a11y::UiAction::TabOverview => self.tab = Tab::Overview,
+            crate::a11y::UiAction::TabPrepare => self.tab = Tab::Prepare,
+            crate::a11y::UiAction::TabVerify => self.tab = Tab::Verify,
+            crate::a11y::UiAction::TabPatches => self.tab = Tab::Patches,
+            crate::a11y::UiAction::TabSettings => self.tab = Tab::Settings,
+            crate::a11y::UiAction::Cancel => self.cancel_worker(),
+            crate::a11y::UiAction::None => {}
         }
     }
 }
@@ -142,50 +177,112 @@ impl CascadeApp {
 impl eframe::App for CascadeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_worker();
+        self.handle_tab_shortcuts(ctx);
+
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("Cascade");
-                ui.label(egui::RichText::new("Launcher").color(theme::MUTED));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    for (tab, label) in [
-                        (Tab::Overview, "Overview"),
-                        (Tab::Prepare, "Prepare assets"),
-                        (Tab::Patches, "Patches"),
-                        (Tab::Settings, "Settings"),
-                    ] {
-                        let selected = self.tab == tab;
-                        let text = if selected {
-                            egui::RichText::new(label).strong().color(theme::ACCENT)
-                        } else {
-                            egui::RichText::new(label).color(theme::INK)
-                        };
-                        if ui.button(text).clicked() {
-                            self.tab = tab;
-                        }
+                ui.label(
+                    egui::RichText::new(format!("{} skeleton", env!("CARGO_PKG_VERSION")))
+                        .color(theme::MUTED),
+                );
+                ui.separator();
+                for (tab, label) in [
+                    (Tab::Overview, "Overview"),
+                    (Tab::Prepare, "Prepare assets"),
+                    (Tab::Verify, "Verify"),
+                    (Tab::Patches, "Patches"),
+                    (Tab::Settings, "Settings"),
+                ] {
+                    let selected = self.tab == tab;
+                    let text = if selected {
+                        egui::RichText::new(label).strong().color(theme::ACCENT)
+                    } else {
+                        egui::RichText::new(label).color(theme::INK)
+                    };
+                    let response = ui.button(text);
+                    if selected {
+                        // Flat accent underline along the inside bottom
+                        // edge of the selected tab button.
+                        let rect = response.rect;
+                        let y = rect.bottom() - 2.0;
+                        ui.painter().line_segment(
+                            [
+                                egui::pos2(rect.left() + 2.0, y),
+                                egui::pos2(rect.right() - 2.0, y),
+                            ],
+                            egui::Stroke::new(2.0_f32, theme::ACCENT),
+                        );
                     }
-                });
-            });
-        });
-        egui::TopBottomPanel::bottom("statusbar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                let status = if self.state.busy {
-                    &self.state.progress_text
-                } else if let Some(inst) = self.state.selected_installation() {
-                    // leak-free enough for a label: format into owned text below
-                    let _ = inst;
-                    "Ready"
-                } else {
-                    "No installation found"
-                };
-                ui.label(status);
-                if self.state.busy {
-                    ui.add(egui::ProgressBar::new(self.state.progress).desired_width(220.0));
+                    if response.clicked() {
+                        self.tab = tab;
+                    }
                 }
             });
         });
+
+        // Snapshot the status-bar values up front; a Cancel click is
+        // applied via `cancel_requested` after the panel closes so the
+        // panel closure never needs `&mut self`.
+        let busy = self.state.busy;
+        let has_selected = self.state.selected_installation().is_some();
+        let found_count = self.state.installations.len();
+        let progress = self.state.progress.clamp(0.0, 1.0);
+        let progress_text = self.state.progress_text.clone();
+        let report_summary = self.state.report.as_ref().map(|report| {
+            format!(
+                "Prepared assets: {} files, {} bytes",
+                report.files_copied, report.total_bytes
+            )
+        });
+        let mut cancel_requested = false;
+
+        egui::TopBottomPanel::bottom("statusbar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let (status, status_color) = if busy {
+                    ("Installing", theme::ACCENT)
+                } else if has_selected {
+                    ("Ready", theme::OK)
+                } else {
+                    ("No installation found", theme::DANGER)
+                };
+                ui.label(egui::RichText::new(status).strong().color(status_color));
+                if found_count > 0 {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} installation{} found",
+                            found_count,
+                            if found_count == 1 { "" } else { "s" }
+                        ))
+                        .color(theme::MUTED),
+                    );
+                }
+                if busy {
+                    ui.add(egui::ProgressBar::new(progress).desired_width(220.0));
+                    if !progress_text.is_empty() {
+                        ui.label(progress_text.as_str());
+                    }
+                    if ui
+                        .button(egui::RichText::new("Cancel").color(theme::DANGER))
+                        .clicked()
+                    {
+                        cancel_requested = true;
+                    }
+                }
+                if let Some(summary) = &report_summary {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(egui::RichText::new(summary.as_str()).color(theme::MUTED));
+                    });
+                }
+            });
+        });
+        if cancel_requested {
+            self.cancel_worker();
+        }
         egui::CentralPanel::default().show(ctx, |ui| match self.tab {
             Tab::Overview => crate::screens::overview::draw(ui, &mut self.state),
             Tab::Prepare => crate::screens::prepare::draw(ui, self),
+            Tab::Verify => crate::screens::verify::draw(ui, &mut self.state),
             Tab::Patches => crate::screens::patches::draw(ui, &mut self.state),
             Tab::Settings => crate::screens::settings::draw(ui, &mut self.state),
         });

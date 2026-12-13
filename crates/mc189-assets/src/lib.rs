@@ -1,4 +1,3 @@
-#![allow(dead_code)] // skeleton API surface; implemented by launcher agents
 //! Local asset preparation for Cascade.
 //!
 //! Legal model: this crate copies files from an installation the user
@@ -133,3 +132,5 @@ pub fn prepare_assets(
 ) -> Result<PrepareReport, AssetError> {
     prepare::prepare_assets(install, opts, progress)
 }
+
+pub use prepare::verify_prepared;

@@ -1,0 +1,62 @@
+name: Launcher Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build launcher package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Guard public tree (no Mojang assets in history)
+        run: python3 tools/check_public_tree.py --history
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+      - name: Build cascade-launcher
+        run: cargo build --release --locked -p cascade-launcher
+      - name: Package launcher (tar.gz + SHA256SUMS)
+        run: ./scripts/build-launcher.sh
+      - name: Guard tarball contents
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          tarballs=(dist/cascade-launcher-*-linux-x86_64.tar.gz)
+          if [[ ${#tarballs[@]} -ne 1 ]]; then
+            echo "::error::Expected exactly one launcher tarball in dist/, found ${#tarballs[@]}"
+            exit 1
+          fi
+          tarball="${tarballs[0]}"
+          echo "Checking ${tarball}"
+          if tar tzf "$tarball" | grep -Eq '\.jar$|\.mca$|local-assets/'; then
+            echo "::error::Forbidden game artifact (.jar/.mca/local-assets) found in ${tarball}"
+            tar tzf "$tarball"
+            exit 1
+          fi
+          echo "OK: ${tarball} contains no .jar, .mca, or local-assets entries"
+      - name: Upload launcher package
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cascade-launcher-linux-x86_64
+          path: |
+            dist/cascade-launcher-*-linux-x86_64.tar.gz
+            dist/SHA256SUMS
+          if-no-files-found: warn
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/cascade-launcher-*-linux-x86_64.tar.gz
+            dist/SHA256SUMS
+          generate_release_notes: true

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Cascade Launcher
+Comment=Launch Cascade using your own local Minecraft 1.8.9 assets; ships no Mojang assets
+Exec=cascade-launcher %u
+Icon=cascade-launcher
+Terminal=false
+Categories=Game;Utility;

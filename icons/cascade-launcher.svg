@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-labelledby="title">
+  <title id="title">Cascade Launcher</title>
+  <rect x="18" y="24" width="92" height="20" rx="10" fill="#0F766E"/>
+  <rect x="30" y="54" width="80" height="20" rx="10" fill="#334155"/>
+  <rect x="42" y="84" width="68" height="20" rx="10" fill="#0F766E"/>
+</svg>
