@@ -21,7 +21,7 @@ implementation. Chief architect owns changes to shared interfaces.
 | `mc189-anvil` | Region files (.mca), chunk NBT, `level.dat`, gzip/zlib | Not started (Agent 31 inspecting real saves) |
 | `mc189-assets` | Asset index (`1.8.json` legacy) + objects, client JAR, resource packs, atlas stitching | Not started (Agent 2/12/13) |
 | `mc189-registry` | Block/item/entity/recipe/sound 1.8.9 registries (ID+meta era) | Not started |
-| `mc189-world` | Chunk storage (16×16×256, sections), block/light arrays, biome bytes | Not started |
+| `mc189-world` | Chunk storage (16×16×256, sparse sections), block/light arrays, biome bytes, WorldAccess/ChunkStore | **Implemented + tested** (packing order candidate, golden self-test pending) |
 | `mc189-worldgen` | Terrain, biomes, decoration, caves/ravines/ores/trees/structures, loot RNG order | Not started (Agent 10 researching exact algorithm) |
 | `mc189-protocol47` | Protocol 47 client: framing, login, play packets, chunk/entity sync | Not started (Agent 25) |
 | `mc189-render` | OpenGL renderer (glow vs wgpu decision pending Agent 5/6), chunk meshing, entities, sky/weather/particles | Not started |
