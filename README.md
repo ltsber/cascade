@@ -15,7 +15,7 @@ Cascade ships **no Minecraft files** — no Mojang code, textures, sounds, or
 worlds in this repository (enforced by `tools/check_public_tree.py` in CI).
 
 To run Cascade you need **your own copy of Minecraft Java Edition 1.8.9**
-(installed however you already have it). Cascade Launcher then builds the
+(e.g. installed via Prism launcher, Official Minecraft launcher, MultiMC or any other launcher you already use). Cascade Launcher then builds the
 local game files on *your* machine from *your* installation.
 
 ## Launcher
