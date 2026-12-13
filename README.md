@@ -9,7 +9,7 @@ progress: foundations + research; see `TODO.md` for the full tracker.)
 > code and assets belong to Mojang and Microsoft under the
 > [Minecraft EULA](https://www.minecraft.net/en-us/eula).
 
-## Assets, legally (the external-project model)
+## Assets, legally
 
 Cascade ships **no Minecraft files** — no Mojang code, textures, sounds, or
 worlds in this repository (enforced by `tools/check_public_tree.py` in CI).
@@ -26,18 +26,13 @@ python3 tools/extract_assets.py            # merges client JAR assets +
 python3 tools/extract_assets.py --dry-run  # preview counts/hashes only
 ```
 
-This is the same legal pattern as [external-project](https://github.com/external-project-rust/external-project)
-(Minecraft 26.3 in Rust): *"external-project ships no Minecraft files. It builds them
-from the game you bought"* — their `external-project-prepare` verifies pinned
-checksums, imports your jar/assets into a git-ignored `.local/` folder,
-copies sounds from your asset store SHA-1-checked against the index, and a
-CI check (`tools/check_public_tree.py`, theirs and ours) rejects game
-artifacts even in git history. Differences for Cascade: target is the older
-**1.8.9** (legacy asset index `1.8.json`: textures/models/blockstates live
-in the client JAR, sounds/other languages in the object store — the script
-merges both), and our prepare step is a pure file copy that **never executes
-Mojang code/Java** (external-project additionally runs JDK data-generator exporters
-against your jar for 26.3 data tables).
+The script verifies asset-object SHA-1 hashes against the index, writes a
+manifest with the source JAR/index hashes, and `tools/check_public_tree.py`
+(in CI) rejects game artifacts in the tree and in git history. For **1.8.9**
+the legacy asset index `1.8.json` splits the game files in two: textures,
+models, and blockstates live in the client JAR, while sounds and other
+languages live in the object store — the script merges both. The prepare
+step is a pure file copy that **never executes Mojang code/Java**.
 
 Extracted files in `local-assets/` are yours, for your machine only.
 Never commit or redistribute them.

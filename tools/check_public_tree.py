@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reject Mojang game artifacts in the git tree (inspired by external-project's guard).
+"""Reject Mojang game artifacts in the git tree (public-tree guard).
 
 Cascade ships no Minecraft files: extracted assets live only in the
 git-ignored local-assets/. This check fails if any tracked path looks like

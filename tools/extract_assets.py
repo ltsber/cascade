@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Prepare Cascade's local 1.8.9 assets from YOUR OWN Minecraft installation.
 
-Model (same legal pattern as external-project): this repository ships no Mojang
+Legal model: this repository ships no Mojang
 files. This script reads the client JAR + asset index/objects from an
 installation you already own (e.g. ElyPrismLauncher/PineconeMC Flatpak or
 native) and merges the two disjoint stores into a git-ignored local folder:
