@@ -54,6 +54,32 @@ semantics) listed in the agent report — semantic diffing is the criterion.
   CI assertions (198 blocks, disjoint ranges, meta ≤15, every blockstate
   filename accounted for). Registry generation needs per-table provenance.
 
+## Agent 25 — Protocol 47 (received)
+
+Behavioral spec complete: framing/compression/VarInt goldens, AES-CFB8
+online flow (deferred) + fully-specified offline path, Slot/metadata/Pos/
+chunk layouts, complete MUST-handle packet tables both directions,
+movement semantics. Corrections to gai: KeepAlive = VarInt-i32,
+chunk 0x21 AND 0x26 both exist, Pos pack x26|y12|z26, SpawnPlayer UUID
+16-byte. CAP list (capture vs local offline server before trusting):
+KeepAlive width, 0x21 bitmask-0 unload, bulk biome presence, nibble order,
+placement cursor scale, SteerVehicle trailing byte, UpdateAttributes width.
+Details frozen in PROTOCOL.md.
+
+## Agents 5/6 — rendering/GUI (received)
+
+1.8.9 = LWJGL2 immediate-mode-style GL, 4 sorted section layers
+(solid/cutout-mipped/cutout/translucent), 16×16 lightmap texture (no chunk
+rebuild for time/weather), JSON models variants-only (multipart is 1.9+),
+single stitched atlas; GUI sheets separate. Pass order sky→solid→cutout→
+entities→translucent→particles→clouds/weather (adjacency medium conf.)→
+hand→HUD. Fast/Fancy changes layer assignment (leaves solid in Fast).
+Decision: glow+glutin GL3.3 core, one shader (alpha-test/fog/lightmap).
+Screenshot harness: frozen scenes at 854×480, per-category thresholds
+(terrain ≥99.5% within ±2), lightmap/phase masking. Open measurements:
+fog fractions, cloud/particle adjacency, first-person depth, entity
+combined brightness, translucent resort threshold, PRIME context choice.
+
 ## Established locally without agents
 
 - `java.util.Random` exact stream verified vs Java oracle (`mc189-java-math`).

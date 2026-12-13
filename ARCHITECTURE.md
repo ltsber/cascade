@@ -32,8 +32,13 @@ implementation. Chief architect owns changes to shared interfaces.
 
 ## Key decisions pending (evidence first)
 
-1. Render stack: `glow` (direct OpenGL, closest to original LWJGL2 pipeline)
-   vs `wgpu` — Agent 5/6 comparison on HD 5500/930M.
+1. Render stack: **DECIDED — `glow` + winit/glutin, target OpenGL 3.3 core**
+   (Agents 5/6: HD 5500 wgpu Vulkan/HasVK is weak, GL backend secondary;
+   glow gives direct state control, no shader-compile startup on HDD).
+   One small shader: texture × vcolor × lightmap sample, alpha-test discard,
+   manual fog. Vertex: 32B interleaved (pos f32×3, RGBA8, UV u16×2,
+   lightmap 2×0-15, normal i8×3+pad), u32 indices, translucent CPU quad list
+   kept for resort. 1.8.9 = variants-only blockstates (NO multipart, 1.9+).
 2. Mod ABI: WebAssembly guest vs native dylib vs data-driven-first — Agents 28–30.
 3. Worldgen constants: every unverified constant stays flagged until
    differential tests against original-generated chunks confirm it.

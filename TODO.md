@@ -296,7 +296,8 @@ data, structures, features, loot-relevant RNG consumption. Not “similar”.**
 
 ## Phase 13 — Agents, coordination, integration
 
-- [ ] Launch staged agent batches (target 30–50 total across the project,
+- [ ] Launch staged agent batches (40 launched 2026-12-13: Batch1 8 + Batch2 32;
+  4 reports received: Agents 5/6, 12/13, 25, 31; rest researching)
   not simultaneously on this 4 GB HDD). Batch 1 = read-only research/
   inspection per domain below; later batches = implementation per frozen
   interfaces. Workers: Muse Ember 1.1 MAX where available; stronger
