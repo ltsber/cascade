@@ -604,6 +604,31 @@ rolls L-M. Decorator defaults field values M (flowers2 grass1 mushrooms1
 reeds10 lilypads10) x multipliers L. Ice Spikes ID140 CONFIRMED (not 160+).
 Populate stage order candidate: lakes->dungeons->minables/ores->decorations.
 
+## Agent 20 — audio (received, final Batch-2 report: 40/40)
+
+sounds.json EXISTS in 1.8.9 (asset index, 37,731B, 246 events, 578 ogg
+106.5MB; JAR has 0 sounds). Format: {event:{category,sounds[]}} entries
+string|{name,volume,pitch,weight,stream}|{type:event} recursive (creative
+music expands music.game). Vanilla: NO pitch/weight/subtitle keys in
+entries (support pitch/weight for packs, ignore subtitle — subtitles are
+1.9+ ABSENT in 1.8.9, do not implement). Categories 9: master(only
+gui.button.press)/music/record/weather/block/hostile/neutral/player/
+ambient — NO gui category (later). Quirks: step.* are NEUTRAL category,
+swim.splash is BLOCK. Master=0 skips every play (bytecode).
+No place.* events: place reuses dig.<material>; metal = stone sounds at
+pitch 1.5 (no metal event); step vol=StepSound.vol*0.15, dig/place vol=
+(StepSound.vol+1)/2 pitch*0.8, NO pitch RNG at those sites (gai 0.8+rand
+claim rejected for 1.8.9). Mob pitch triangular base+(r1-r2)*0.2; baby
+base1.5 CAP. Cave ambience vol.7 pitch .8+rand*.2 delay 6000+nextInt(12000)t.
+Music ticker table (menu/game/creative/nether/end/endboss/credits delays)
++ 12 records (2256-2267 MED order). Attenuation TWO layers (HIGH):
+MC maxDist = vol<=1 ? 16 : 16*vol (floor 16 — NOT modern 16*vol for quiet
+sounds), Paulscode LINEAR gain = 1-dist/maxDist; pitch clamp [.5,2].
+Rust rec: mc189-audio = symphonia(ogg,vorbis only) + cpal 0.16 (cached
+locally! rodio/symphonia/lewton NOT cached) + own voice mixer (64 voices,
+stream:true entries never whole-decoded). First-dep fetch triggers Agent38
+D38-1 MSRV/lockfile decision deliberately.
+
 ## Established locally without agents
 
 - `java.util.Random` exact stream verified vs Java oracle (`mc189-java-math`).
