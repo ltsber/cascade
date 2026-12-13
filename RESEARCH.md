@@ -562,6 +562,48 @@ system (door/villager population, empty in samples). Salt-fitting NEGATIVE
 result: remembered generic cell-seed formula does NOT reproduce either
 empirical start — per-type salts/multipliers unknown P0, do not hardcode.
 
+## Agent 17 — mob AI (received)
+
+Architecture: goal+target task lists, lower priority first, mutex bits;
+ground A* (integer node values in 1.8.9, named enum is later), fly/swim/
+slime custom helpers bypass pathfinding. followRange: zombie40, most16,
+enderman64, ghast/blaze100. Per-mob lists recorded (passive swim/panic/
+mate/tempt/followParent/wander; skeleton ArrowAttack 40t/20t Hard fires
+<=15 blocks, strafe/backoff<4 + sun flee; creeper swell 3blk/30t/power3
+charged6; spider daylight-neutral unless provoked + wall climb, cave
+spider always hostile+poison Normal+; enderman stare-aggro <=64 no pumpkin
++ teleport; blaze 3s charge volley3; ghast ~3s shots; slime hop cycle
+split 4->4x2->4x1; bat hang/wake; villager door-based breeding
+pop<floor(.35*doors), cooldown6000t; golem defends village, dmg 7-21).
+Pathing: step1, planned fall <=3, fences/closed iron always blocked,
+closed wood door navigator-flag dependent, water blocked for land mobs.
+Spawning H: caps monster70/creature10/water5/ambient15, effective
+floor(base*eligible/289), sphere 24..128 blocks from player, monster
+light<=7, creature light>=9, bat y<=63 light<=3, squid y46-62 water,
+slime chunks y<40. Despawn instant >128, 1/800/tick 32-128 (idle-timer
+gating L), never <=32; named/tamed/passenger/item-holder persistent;
+passives/villagers/golems never distance-despawn. Difficulty: HP/speed
+do NOT scale; zombie door-break Hard only. Local difficulty = base +
+inhabited-time (cap~1.5) + days (from day3 cap~2.25 day63) + moon(0-.25)
+scales equipment/effects only (exact weights L). Breeding love600t/
+cooldown6000t/growth24000t (-10%/feed); leash snaps >10 blocks.
+
+## Agent 41 — terrain features deep-dive (received)
+
+Ore table H (coal20/size17/Y<128, iron20/9/<64, gold2/9/<32 — mesa gold bonus
+is 1.10+ ABSENT in 1.8.9, redstone8/8/<16, diamond1/8/<16, lapis1/7 triangular
+center16 (roll composition L), emerald 3-8x size1 Y~4-31 extreme-hills biomes
+only formula L). Caves: worm carvers (not noise), 15 attempts/origin with
+nextInt(7) skip gate candidate M-L (~2.1 systems), startY candidate
+nextInt(nextInt(120)+8) L, room/branch params L — golden-fit P0. Ravines:
+probability candidate nextInt(50)==0 L, width~5 depth~40 L-M. Trees: shapes
+per generator M (oak 4-6, fancy oak 5-16, birch 5-7, mega jungle 10-29,
+acacia angled...), treesPerChunk per-biome mostly L (default 10 candidate,
+jungle ~50?, savanna ~1, disabled biomes sentinel). Lakes water~1/4 lava~1/8
+rolls L-M. Decorator defaults field values M (flowers2 grass1 mushrooms1
+reeds10 lilypads10) x multipliers L. Ice Spikes ID140 CONFIRMED (not 160+).
+Populate stage order candidate: lakes->dungeons->minables/ores->decorations.
+
 ## Established locally without agents
 
 - `java.util.Random` exact stream verified vs Java oracle (`mc189-java-math`).
