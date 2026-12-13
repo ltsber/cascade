@@ -1,5 +1,10 @@
 # Compatibility Matrix
 
+Evidence rules (Agent 39): one status word per cell; Verified rows link an
+EV packet (commit + harness + oracle JAR hash + auditor != author);
+dead link / open KD>=S1 in scope => row is invalid, demote to Incomplete.
+`[x]` in TODO only at Tested+. Gaussian values scoped Incomplete (S3).
+
 Rule: `Verified against original` requires a differential test vs. the
 installed 1.8.9 (see TESTING.md). Anything else is a claim without evidence.
 

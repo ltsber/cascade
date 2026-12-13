@@ -30,6 +30,26 @@ implementation. Chief architect owns changes to shared interfaces.
 | `mc189-mods` | Native mod loader + API (WASM vs dylib decision pending Agents 28–30); Forge-Java feasibility documented separately | Not started |
 | `mc189-game` | Binary: wires everything, singleplayer (integrated server = same world/rules code) | Not started |
 
+## Frozen boundary decisions (Agent 1 chief architect, adopted)
+
+Freeze signatures/invariants only — no constants/tables/pipelines yet.
+Dependency DAG (no cycles): leaves `mc189-java-math`, `mc189-nbt`,
+**`mc189-core`** (value types) -> `mc189-registry` (pure const tables,
+no I/O), `mc189-assets` (**raw resolution only**; atlas stitching lives
+in render) -> `mc189-world` (Chunk/ChunkStore, light arrays; lighting
+propagation is a pure fn invoked by glue) -> `mc189-anvil` (->world),
+`mc189-worldgen` (->core,math,registry,world; **noise lives here**),
+`mc189-protocol47` (**wire-pure**, ->core+nbt only), **`mc189-sim`**
+(player/entities/inventory/physics/redstone/tile-entities) -> `mc189-render`
+(->core,registry,world,assets-raw), `mc189-audio`, `mc189-gui`
+(->assets,registry,render-trait) -> mods deferred (future `mc189-mod-api`
+leaf, create neither mods crate until ABI decision) -> `mc189-game` top.
+Threading v1: single-owner `&mut ChunkStore`, `&Chunk` snapshots, sync
+protocol poll (no tokio), per-crate error enums. Dimension v1: overworld
+gen only; Nether/End chunks round-trip opaquely, gen returns
+Err(UnsupportedDimension) — never fake terrain. Registry = static
+vanilla tables; Forge runtime registries are opaque overlay in glue.
+
 ## Key decisions pending (evidence first)
 
 1. Render stack: **DECIDED — `glow` + winit/glutin, target OpenGL 3.3 core**

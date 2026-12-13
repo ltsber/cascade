@@ -80,6 +80,143 @@ Screenshot harness: frozen scenes at 854×480, per-category thresholds
 fog fractions, cloud/particle adjacency, first-person depth, entity
 combined brightness, translucent resort threshold, PRIME context choice.
 
+## Agent 2 — installation deep diff (received)
+
+- Assets are a perfect partition: JAR holds textures/models/blockstates/
+  shaders/lang-en_US (3,085 entries); 1.8.json index holds 734 objects
+  (578 sounds, 74 lang, realms, icons) — zero overlap. Loader MUST merge
+  both stores. Index: objects-only, no virtual/map_to_resources for 1.8.
+  Object path objects/<hash[0..2]>/<hash>, SHA-1 verified.
+- NAT missing meta/1.8.9.json: Prism component files fetched on demand;
+  index.json in both installs hashes to FLAT files. Loader must not
+  require NAT file; resolve relative to install root (FLAT JavaPath has
+  bogus /home/zenitsu sandbox prefix — never trust literal).
+- FLAT only: options.txt selects LT NITRO.zip (resourcePacks), patches/
+  org.lwjgl.json (functionally redundant, ignore), crash-reports,
+  CustomSkinLoader/MoreCosmetics data. Mods: 11 byte-identical common,
+  FLAT-only CustomSkinLoader+MoreCosmetics, NAT-only CraftPresence+UniLib.
+- Asset search order adopted: selected packs (options.txt resourcePacks,
+  reverse/list-priority UNCERTAIN) -> mod jars (vanilla engine: skip) ->
+  asset objects -> client JAR (last two disjoint for vanilla 1.8.9).
+
+## Agents 28-30 — mods/JVM (received) -> MODDING.md decision
+
+Data-driven mods first, Wasm (Wasmtime) primary code ABI second, native
+dynlib only as trusted first-party escape hatch (never public ABI, Rust
+ABI unstable). Registry freeze at world load; IDs tombstoned forever;
+hot-unload only for passive no-content mods. Forge/Java mods: honest
+estimate 3-7 person-years to boot vanilla-faithful Forge + one simple mod
+(JVM + java.* + ASM/coremods + LWJGL shim + thousands of mirrored
+Minecraft/Forge API signatures — mirror surface dominates). Installed
+jars are client cheats/cosmetics/coremods/perf — none add content, poor
+API test corpus. Promise capability, never jar compatibility.
+
+## Agent 36 — integration slices (received) -> ROADMAP.md
+
+M0 foundation (world chunk model + string-ID registry + noise + harness)
+inside M1 entry -> M1 headless exact gen -> M2a Anvil read (write at M5)
+-> M3 glow static chunk -> M4a headless physics -> M4b first-person
+break/place -> M5a world backend -> M5b menus -> M6 survival -> M7
+protocol (codec spike pulled to ~M3) -> M8 mods data-driven subset only.
+String-ID registry layer must start at M1 (Forge saves use string IDs,
+e.g. testdummy:Dummy=4096).
+
+## Agents 14/15 — physics (received)
+
+Constants HIGH: gravity 0.08, vy drag 0.98, jump 0.42 (+0.1/boost lvl),
+terminal -3.92/tick asymptote, jump height 1.252 (gravity POST-move —
+tick1 dy must be 0.42), walk 0.2159/tick, sprint x1.3, sneak input x0.3,
+AABB 0.6x1.8 eye 1.62 (sneak 1.27), step 0.6, reach surv 4.5/creative 5.0.
+Axis order Y->X->Z, client-authoritative movement (server setback only),
+no teleport-confirm/is 1.9+. Ground accel decomposition disputed
+(0.098 effective reproduces steady speed; 0.1*(0.6/S)^3 code-form gives
+0.2203 — resolve by first-tick traces). UNKNOWN: creative fly vertical,
+water/ladder exact caps, stair corner boxes, fall rounding ceil/floor.
+Hunger: exhaustion drains 4.0 -> saturation/food, sprint locked <=6 food.
+Differential scenarios 1-16 designed (copied worlds, dev mod traces).
+
+## Agent 32 — testing harness (received) -> TESTING.md
+
+Hashes committed, data local; semantic vs storage chunk hashes; seeds.txt
+registry (user + synthetic edge incl i64min/max, 2^53+1); one golden file
+per seed+dim; tiers L0-L5 (real-assets ignored/env-gated, never CI);
+mc189-testutil with hand-rolled SHA256 (NIST vectors) streaming 8KiB;
+packet goldens (<=512B hex, larger hash+structural), CAPTURE frames not
+exact zlib bytes; screenshot tool isolated crate, tolerant mode max<=2.
+User saves are Anvil-parse goldens only, NOT worldgen oracles (modified).
+
+## Agent 39 — audit method (received) -> COMPATIBILITY/TESTING/KD rules
+
+Status evidence packets per level; Verified requires differential EV
+packet (commit, harness cmd, oracle JAR hash, inputs, tolerance
+pre-registered, auditor != author). [x] only at Tested+. KD severities
+S0 blocker/S1 major/S2 minor/S3 trivial-conditional (gaussian = S3 with
+auto-escalation when a consumer is affected) + mandatory entry template
+(repro, impact dimensions, tolerance class, lifecycle). Constants registry
++ 90-day/2-release Verified expiry; golden changes only via fresh oracle.
+
+## Agent 1 — chief architect review (received) -> ARCHITECTURE.md DAG
+
+Freeze boundaries/signatures/invariants now; freeze NO constants/tables/
+pipelines yet. New DAG levels: leaf mc189-core (NEW: BlockPos/ChunkPos/
+BlockState/ItemId/BiomeId/DimId) + java-math + nbt; registry+assets(raw)
+on core; world on core+registry; anvil->world, worldgen->core/math/
+registry/world, protocol47 wire-pure ->core+nbt only, sim (NEW: player/
+entities/inventory/physics/redstone) ->world/registry/math; render->
+core/registry/world/assets(raw); gui->assets/registry/render-trait;
+mods deferred behind future mc189-mod-api leaf; game top, nothing
+depends on it. Splits adopted: assets=raw bytes only (atlas in render);
+world owns light arrays + pure propagate fn in glue (no world<->worldgen
+cycle, worldgen never computes final lighting); registry pure const
+tables no I/O (blockstate path mapping is assets/render glue); protocol
+wire-pure (WireSlot/raw chunk sections, conversion in game glue);
+java-math frozen to Random+wrapping(+sin table only on evidence) —
+**ImprovedNoise moved to mc189-worldgen** per D13; threading v1
+single-owner &mut ChunkStore + &Chunk snapshots, sync protocol polling
+(no tokio), errors per-crate enums no anyhow in libs. D1 glow ADR
+ratified in ARCHITECTURE (see below). P0 decisions before dependent
+impl: D1,D2(core),D3(sim),D6(threading),D7(wire-pure),D10(populate guard
+in server glue initially). Frozen v1 signatures: AssetResolver(read/
+list_prefix/source_of, pack order injected not frozen), WorldAccess/
+WorldAccessMut/ChunkStore semantics (unloaded != air distinguished),
+WorldGen {generate_base, populate} determinism obligations, Registry
+lookup shape (unknown/Forge IDs preserved raw, lookup None), FrameCodec/
+Connection sync transport, Renderer trait (no glow types in signatures,
+meshing headless-testable with neighbours explicit).
+
+## Agent 9 — world storage/queue (received, partially adopted)
+
+Adopted invariants: 3 phases (Base generate-or-load -> Populate needs
+3x3 BASE neighbours only -> Light), populate-exactly-once via persisted
+TerrainPopulated, singleflight, tickets (Player/Spawn16x16/Forced/
+Transient), ticking = spawn|forced|watched&LitReady, save-before-evict,
+single-writer tick thread + immutable snapshots for render, per-player
+packet order chunk->changes->unload, bounded queues/memory caps, spawn
+chunks 256 pinned. REJECTED/DEFERRED vs chief D6: async worker pool +
+SplitMix decoration RNG (must be Java population Random stream per
+Agent 10 — SplitMix would break exact parity), distance-priority async
+dispatch is v-later optimization; v1 = single-threaded &mut store,
+blocking provide semantics, snapshots as interfaces. New-extent Anvil
+writes (write temp sectors, flip header) adopted as hardening deviation
+to evaluate at M5 (format identical).
+
+## Agent 38 — CI/build automation (received) -> decisions recorded
+
+D38-1 BLOCKING before first external dep: pick exact pinned stable
+toolchain (verify on runners; local 1.99.1 future-dated vs MSRV 1.74),
+rust-toolchain.toml minimal+fmt/clippy; MSRV 1.74 job advisory until
+green; first dep (glow/winit/clap) likely forces deliberate MSRV raise
++ lockfile v3/v4 decision — decide BEFORE dep PR. D38-2: committed
+jobs=2 stays; CI overrides CARGO_BUILD_JOBS=4 via env only. CI jobs:
+fmt/clippy(-D warnings)/test(--locked)/advisory msrv/asset-guard
+(git ls-files grep jar/mca/level.dat/assets = fail). Cache rust-cache
+save-if main only. Release (tag): reproducible flags SOURCE_DATE_EPOCH,
+remap-path-prefix, debuginfo=0 build-id=none, deterministic tar, guard
+tar listing for assets, SHA256SUMS. Binary ships bare: runtime contract
+`--game-dir` > MC189_GAME_DIR env > documented defaults (Flatpak
+primary, native secondary), never downloads/copies assets. No remote
+repo exists yet — implement when created (scripts/ci-local.sh parity).
+
 ## Established locally without agents
 
 - `java.util.Random` exact stream verified vs Java oracle (`mc189-java-math`).

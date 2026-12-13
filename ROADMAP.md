@@ -14,4 +14,15 @@ Canonical order + statuses live in TODO.md (Phases 0–15). Summary:
    continuous differential verification.
 8. **Phase 15**: acceptance audit — no status without evidence.
 
+## Vertical slices (Agent 36)
+
+M0 (in M1 entry): chunk model + string-ID registry + exact noise + diff
+harness skeleton -> M1 headless exact chunk gen (corpus: user seeds +
+fresh oracle chunks + edge seeds; structures = M1b) -> M2a Anvil read
+(write = M5) -> M3 glow static chunk vs screenshot -> M4a headless physics
+traces -> M4b first-person break/place -> M5a world create/save backend
+(original loads Rust worlds) -> M5b menus -> M6 survival basics -> M7
+protocol47 (codec/golden spike pulled forward to ~M3) -> M8 data-driven
+mods subset (NOT full ABI; vanilla corpus must pass mods-off).
+
 No deadline. Correctness over speed at every phase gate.

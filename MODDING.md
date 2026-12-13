@@ -1,6 +1,27 @@
 # Modding
 
-Status: `Researching` (Agents 28–30). This file becomes the mod contract.
+Status: `Researching` — Agents 28–30 decision received (see below).
+
+## Decision (Agents 28-30)
+
+- **Phase 1: data-driven mods** (JSON content w/ host behaviour presets) —
+  zero toolchain, cannot crash host, forces registry/save design first.
+- **Phase 2: Wasm code mods on Wasmtime** — primary code ABI. Flat host
+  functions (register content, typed events, world queries by ID), pinned
+  host/guest versions; Component Model only where it buys checkability.
+- Native dynlibs: trusted first-party escape hatch ONLY (extern "C",
+  repr(C), explicit ABI version). Never the public ABI — Rust ABI is
+  unstable across rustc versions and dlclose is unsafe with live callbacks.
+- Lifecycle: discover -> validate deps (topological, fail fast) ->
+  register -> **registry freeze** -> world load -> events/tick.
+  Content IDs are namespaced strings allocated by host, persisted in save;
+  removed mods tombstone IDs forever. Hot-unload safe ONLY for passive
+  no-registered-content observer mods between frames.
+- Capabilities denied by default (network/fs per-manifest opt-in).
+- Forge/Java bytecode without a JVM = building a JVM + mirroring
+  thousands of vanilla/Forge Java API signatures + ASM/coremod/Mixin +
+  LWJGL shims: estimated 3-7 person-years to boot faithful Forge with one
+  simple mod. Documented in RESEARCH.md; do not promise it.
 
 ## Requirements (non-negotiable)
 

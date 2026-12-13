@@ -9,3 +9,10 @@ version = "0.1.0"
 [[package]]
 name = "mc189-nbt"
 version = "0.1.0"
+
+[[package]]
+name = "mc189-worldgen"
+version = "0.1.0"
+dependencies = [
+ "mc189-java-math",
+]
