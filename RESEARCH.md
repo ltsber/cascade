@@ -217,6 +217,50 @@ tar listing for assets, SHA256SUMS. Binary ships bare: runtime contract
 primary, native secondary), never downloads/copies assets. No remote
 repo exists yet — implement when created (scripts/ci-local.sh parity).
 
+## Agent 4 — compatibility census (received) -> COMPATIBILITY.md 57 rows
+
+en_US.lang census (2,553 keys): item 870 (banner-inflated), commands 363,
+tile 342, options 138, potion 85, createWorld 74, achievement 72, stat 68,
+entity 66, selectWorld 49, stream 48, death 43, key 41, enchantment 35,
+container 23, menu 19, demo 19. Every namespace mapped to a COMPATIBILITY
+row (57 systems): screens incl. Twitch streaming (19: 1.8.9 last version
+with Twitch — must not silently drop/modernise; service behaviour Low),
+snooper, demo mode, command groups (scoreboard 78 keys largest, worldborder,
+fill/clone/setblock, execute/trigger/stats...), achievements(34 classic,
+NO advancements), stats list, death causes (23), gamerule roster (Med —
+names not in lang), Realms stub only. Details in COMPATIBILITY.md.
+
+## Agent 33 — oracle extraction (received) -> TESTING.md tiers
+
+CRITICAL: primary instance is a **FORGE oracle, never vanilla** (OptiFine/
+BetterFps/EntityCulling invalidate render; ToggleSprint/SafeWalk/
+HitDelayFix/Aimbot invalidate physics timing; LT NITRO pack active).
+Vanilla claims require clean clone (Tier1: new instance, 1.8.9 component
+only, no Forge/mods/packs) operated by human on COPIES; Tier2 headless
+server is best automation but NO 1.8.9 server JAR exists locally (needs
+one-time user-consent download to /tmp only, never redistributed).
+Protocol: Tier0 offline parse today; Tier2 loopback capture resolves CAPs;
+never capture online sessions/PikaNetwork. Safety: hash originals
+before/after every run, cp -a to /tmp/opencode/oracle-work/<run-id>, edits
+only to copy spawn/metadata to preset deterministic state, printed human
+script (no xdotool required), manifests per run, worlds/PNGs/pcaps stay
+local (repo gets parsed JSON/synthetic goldens only).
+
+## Agent 35 — memory budgets (received)
+
+Exact: section = 10,240 B (Blocks4096+Data2048+BlockLight2048+SkyLight2048);
+dense chunk 161.25 KiB, typical 5-section plains chunk 51.25 KiB; storage
+is CHEAP (1369 chunks Chebyshev-18 hysteresis worst 215.6 MiB). Mesh is the
+unbounded term: non-indexed 128 B/quad proposed (vs indexed 152 B/quad in
+Agents 5/6 32B-vertex plan — renderer must decide; faces share few verts).
+Atlas default 1024 (5.33 MiB w/ mips), 4096 opt-in only (85 MiB, shares RAM
+on HD5500). Caps: RSS soft 2 GiB (protect HDD page cache — page-cache
+starvation precedes swap, swap on HDD catastrophic), mesh 640 MiB,
+storage 320 MiB, decoded assets 64 MiB (never cache decoded audio; stream
+OGG). Two-tier eviction: mesh circular-RD first, storage Chebyshev>18 last
+after save ack; never evict player/spawn/forced. CPU mesh mirrors forbidden
+(perfect double cost); atlas CPU copy freed after upload.
+
 ## Established locally without agents
 
 - `java.util.Random` exact stream verified vs Java oracle (`mc189-java-math`).

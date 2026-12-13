@@ -23,6 +23,18 @@ Golden seeds from the user's real saves (Agent 31): `New World`
 -3369461037977538742 — regenerate/compare their chunks in differential tests
 (copies only; never mutate originals).
 
+## Oracle tiers & safety (Agent 33) — FORGE ≠ vanilla
+
+Primary Pinecone instance (Forge+13 mods+LT NITRO) is a FORGE-ORACLE only.
+Vanilla differential claims require a clean clone instance (1.8.9 only:
+no Forge, empty mods, resourcePacks []) on copied worlds; Tier-2 headless
+server preferred for sweeps but no server JAR exists locally yet (one-time
+user-consent download to /tmp only). Every run: hash originals before/after
+(SHA256SUMS.orig must match), work in /tmp/opencode/oracle-work/<run-id>/,
+edits only to copy spawn/metadata/options, printed human script as actuator
+(no GUI automation needed), manifest + parsed endpoint diffs (playerdata/
+.mca NBT), worlds/PNGs/pcaps NEVER committed.
+
 ## Current tests
 
 - `mc189-java-math`: oracle vectors (66 checks: scramble, nextInt,

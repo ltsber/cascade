@@ -50,6 +50,16 @@ gen only; Nether/End chunks round-trip opaquely, gen returns
 Err(UnsupportedDimension) — never fake terrain. Registry = static
 vanilla tables; Forge runtime registries are opaque overlay in glue.
 
+## Memory budgets (Agent 35, adopted targets)
+
+Section storage 10,240 B; dense chunk 161.25 KiB, typical ~51 KiB.
+RSS soft cap 2 GiB (HDD page-cache protection); mesh cap 640 MiB, storage
+320 MiB, decoded-asset caches 64 MiB, atlas default 1024². Eviction:
+mesh (circular RD) before storage (Chebyshev 18 + saved). Open renderer
+decision: non-indexed 128 B/quad (Agent 35) vs indexed u32 152 B/quad
+(Agents 5/6 32 B vertex) — faces share few vertices, benchmark at M3.
+CPU mesh mirrors forbidden; atlas CPU copy freed after GPU upload.
+
 ## Key decisions pending (evidence first)
 
 1. Render stack: **DECIDED — `glow` + winit/glutin, target OpenGL 3.3 core**
