@@ -454,6 +454,95 @@ Block: grass BLOCK drops dirt (never seeds); tall grass each attempt
 nextInt(2F+1) rolls of 1/8; 2-tall lower-grass 1 attempt Fortune ignored;
 leaves sapling/apple denominators shrink with Fortune (floor10/40).
 
+## Agent 16 — entity registry (received)
+
+THREE namespaces never merge: registry/internalId, SpawnMob(0x0F) type u8
+(=internalId for mobs), SpawnObject(0x0E) type i8 (DIFFERENT: Item obj2/
+int1, Boat obj1/int41, PrimedTnt obj50/int20, EnderCrystal obj51/int200,
+FallingSand obj70/int21 — file's duplicate obj74 suspect, minecart
+10/11/12 file duplicates untrusted). Mobs 48-68,90-101,120 with 1.8 sizes
+file-direct (Skeleton .6x1.95, Enderman .6x2.9, Guardian .85...). Player/
+XPOrb/Painting/Lightning bypass type byte via own packets. Save `id` =
+registry NAME (Horse not EntityHorse, Ocelot not Ozelot). Metadata indices
+absolute per class: base0-4, living5-9 (6 health float), ageable12, NoAI15,
+player skin flags at WIRE 10 (server registers 16 — classic trap), species
+16+ overlays (creeper fuse/powered/ignited, item slot10, minecart17-22,
+boat17-19...). Eye heights weakest data (only Player1.62/Enderman2.55 solid).
+
+## Agent 22 — GUI widgets/font/chat (received)
+
+GUI scale: auto = largest sf keeping >=320x240 (examples H), scaled coords
+ everywhere, mouse = floor(raw*scaled/fb). Buttons 200x20 widgets.png
+rects (disabled y46/normal66/hover86, centers measured locally), click on
+mouse-DOWN, cycle buttons rebuild label from enum. Slider travel 8px:
+value=clamp((mx-(x+4))/(w-8)). TextField max32 default, word=space-run
+only, blink counter/6%2, no drag-select in 1.8.9 [U]. ScrollList content=
+header+n*slotH+4, wheel px/notch UNRESOLVED. Font measured locally:
+advance=inkWidth+1 (space=4), glyph_sizes.bin HIGH nibble first-ink /
+LOW nibble last-ink per 16px cell; §-codes full table (color clears styles),
+shadow (c&FCFCFC)>>2 offset+1+1, bold = +1 pass AND +1 advance.
+Chat: 100-line caps, wrap=floor(widthPx/scale), fade 180->200 ticks closed,
+input max100. Creative search: lowercase substring on localized display
+name only, empty=all. Unknowns §11 (thumb sprite, button >200 split, CJK
+advance 16vs17, wheel scaling, chat slider polynomials) = differential list.
+
+## Agent 45 — time/weather/border/gamerules (received)
+
+Noon/midnight PRESETS and /time query day ABSENT in 1.8.9 (day=1000,
+night=13000 only). Time vs DayTime separate i64s, DayTime NOT moduloed in
+storage. Celestial formula + checkpoints recorded. Sleep: brightness
+isDaytime (I<4 blocks), fully-asleep >=100t, all non-spectators in dim,
+skip resets weather timers (not clearWeatherTime). Weather tick EXACT
+order thunder-then-rain with toggle/reroll SPLIT-TICK quirk and clear-timer
+forcing timers to 1/2 (post-clear = thunderstorm in ~2t after expiry!);
+strength ramp +-0.01/t (100t to full); /weather optional seconds (default
+300+nextInt(600) fresh Random, clamp 1..1e6). Border lerp WALL-CLOCK ms
+(saved remaining, load restarts), damage players-only beyond safezone,
+warningBlocks/Time serialized Double but int internally. GameRules = the
+15 observed stringly-typed rules (sorted map, unknown preserved ANY type).
+Difficulty: hardcore forces Hard every tick; damage scaling only for
+difficulty-flagged sources; starve floors Easy10/Normal1/Hard0 HP.
+CORRECTION vs Agent42 regen: slow regen at food>=18 every 80t exhaust+3
+(Agent42 said +6.0/HP — flag discrepancy: Agent45 bytecode-level says
+exhaustion+=3 at heal tick in FoodStats; resolve by trace before coding.)
+
+## Agent 27 — multiplayer sync (received)
+
+Tracking: EntityTrackerEntry per entity; ranges vanilla (NOT 128):
+player 512 (usually chunk-gated in practice), creatures 80, items/arrows
+64, fireballs/TNT 160, xp32 [L-M per-type table needs T-E4 measurement].
+Chunks SQUARE Chebyshev vd (default10), no unload packet in 47 (client
+discards by own RD). Teleport correction: S08 flags=0 absolute in vanilla,
+NO confirm packet, "moved wrongly" re-send loop, stale-packet race;
+thresholds L (T-M3/T-M4 binary search). Inventory: H1 OPEN — vanilla S32
+accepted may ALWAYS be false after clicks (client resyncs via S2F/S30)
+vs generic true-on-valid; T-I1 capture discriminates BEFORE coding client
+rollback. KeepAlive ~1s cadence/30s timeout [CAP measure]. Respawn/dim:
+S07 forces client world teardown even same-dim; login sequence §6.1.
+
+## Agent 7 — chunk mesher behavioral spec (received)
+
+Bake buckets: face quads keyed by DECLARED cullface (not geometric normal);
+no-cullface = general quads always drawn. Cull rule via bounds-inset +
+neighbour opaque-cube test; glass/ice same-material, leaves Fancy-only.
+Shade down.5/up1/NS.8/EW.6. AO path iff smooth && blocklight==0 &&
+ambientocclusion; AO values .2 cube/1.0 else, vertex = mean4 (1/.8/.6/.4
+practical), lightmap = mean4 with zero-samples replaced by center FIRST,
+corner gating quirk (diagonal only consulted under conditions — known
+off-by-one, replicate bug-compatibly after T2), partial side quads bilinear,
+NO quad flipping in 1.8.9 (Agent8 flip claim rejected for 1.8). Tints:
+3x3 XZ average first; grass (1-temp,1-rain*temp) colormap texel, spruce
+#619961, birch #80A755, swamp grass #5C694E/foliage #496137 (note Agent41/
+11 swamp values differ slightly by source — verify by pixel), water
+#3F76E4 x3x3. Grass block = dirt element + overlay element sides-only
+cutout-mipped tintindex0. Fluids: corner heights over 2x2 footprint,
+deficit (lvl+1)/9 weight x10 at lvl0/>=8, top -0.001, sides NO 0.125 drop
+in 1.8.9 (raw corner heights, inset .001, double-sided 8 verts, lower-half
+V), underside top copy condition. Dirty: expand +-1 all axes then section
+floor-div (corner edit = 8 sections), 18^3 snapshot, unloaded neighbour =>
+EMPTY mesh. Translucent resort: >1.0 distSq moved, first 15 sections in
+visibility order, stable far->near centroid sort. Tests T1-T10 designed.
+
 ## Established locally without agents
 
 - `java.util.Random` exact stream verified vs Java oracle (`mc189-java-math`).
