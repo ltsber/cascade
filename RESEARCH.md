@@ -543,6 +543,25 @@ floor-div (corner edit = 8 sections), 18^3 snapshot, unloaded neighbour =>
 EMPTY mesh. Translucent resort: >1.0 distSq moved, first 15 sections in
 visibility order, stable far->near centroid sort. Tests T1-T10 designed.
 
+## Agent 40 — structures deep research (received)
+
+Empirical from user's saves: Village.dat [17,-19] (fps test world) BB 75x22x43,
+23 children catalogued (ViStart well 6x15x6, roads, houses, church, smith,
+shop w/ chest, lamp; stored child fields Terrace/C/T/Chest/crop CA-CD/Length/
+GD/O/Desert must be replayed not re-rolled); Mineshaft.dat [-8,30] (fps test
+cr) 106 children GD<=9 (corridors len 5/10/15/20 h3, crossings, stairs rise8);
+Monument.dat [-15,9] BB 58x23x58 single OMB child, Processed=16 chunks.
+Corrections: ONE scattered generator (desert/jungle/witch by candidate biome,
+no per-type salts in 1.8), dungeon spawner = zombie/skeleton/spider ONLY,
+End City confirmed absent (1.9+). Mineshaft: per-chunk nextInt(80)<max(|x|,|z|)
+gate THEN nextDouble()<0.004 [M]. Stronghold 3 total (not 128 rings).
+Monument: deep-ocean centre 32-grid, 3 elder guardians, gold core room.
+data/*.dat schema frozen evidenced: Features{"[cx,cz]": id,ChunkX/Z,BB[6],
+Children{...}, Valid/Processed} — villages.dat (lowercase) is a DIFFERENT
+system (door/villager population, empty in samples). Salt-fitting NEGATIVE
+result: remembered generic cell-seed formula does NOT reproduce either
+empirical start — per-type salts/multipliers unknown P0, do not hardcode.
+
 ## Established locally without agents
 
 - `java.util.Random` exact stream verified vs Java oracle (`mc189-java-math`).
