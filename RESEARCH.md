@@ -302,6 +302,158 @@ Unknowns D1-D25 (button/plate exact gt, daylight curve/night plateau,
 scheduled-tick tie-break/priorities, piston event timing, QC matrix,
 per-item dispenser table) — listed in agent report, TESTING backlog.
 
+## Agents 21+23 — input & options (received)
+
+Input defaults are VANILLA, not the user's file (user sprint=19/R is a
+remap + ToggleSprint mod; vanilla sprint=29/LCtrl — never clone user
+options.txt as defaults). 33 bindings: WASD 17/30/31/32, jump57, sneak42,
+attack/use/pick = mouse -100/-99/-98, hotbar 2-10, chat20, playerlist15,
+command53, screenshot60/F2, perspective63/F5, fullscreen87/F11, stream
+F6/F7. Hardcoded: Esc1, F1 59 hideGUI, F3 61 debug. F3 verified by
+bytecode inspection (behavioral): F3+F INCREASES render distance
+(Shift decreases), crash = hold Ctrl+F3 6000ms (no F3+C in 1.8.9),
+F3+A reload/B hitboxes/D clear-chat/H tooltips/P pause/S,T refresh.
+LWJGL codes are positional scancodes -> map to winit PhysicalKey by NAME
+never numerically; extended keys (0x80+scancode) need explicit variants;
+text via IME commit channel (mirrors getEventKey/getEventCharacter split);
+unPressAllKeys on GUI open/focus loss; wheel = sign-per-event only.
+Options.txt vanilla = 108 lines (59 scalar + 33 keys + 9 soundCategory +
+7 modelPart); user file 113 = +5 mod keys. Save ORDER fixed as in agent
+table; FOV stored normalized (internal = file*40+70); renderDistance
+default 12 (32 iff 64-bit && maxMem>=1e9); NO clamping on load, per-line
+skip on parse error, duplicates last-wins, unknown keys ignored.
+Save triggers only on nav/Done/rebind/sound-drag (slider drags alone,
+Controls Done/Reset, and F11 do NOT save — quirks to replicate or at
+least document). No resolution picker in vanilla GUI; window drag-resize
+never persisted (startup = CLI 854x480 or overrideWidth/Height both>0).
+
+## Agents 24+26 — resource packs & networking transport (received)
+
+Packs: pack_format=1, default-first then selected (top of Selected wins),
+server pack above selected; incompatible = soft warning recorded in
+incompatibleResourcePacks, still loadable. F3+T reload = restack + atlas
+rebuild + lang/sound reload + chunk remesh + font rebuild. LT NITRO.zip
+(801 entries) is MCPatcher/OptiFine-oriented: vanilla ignores
+assets/minecraft/mcpatcher/ (76 entries) entirely. Zip-slip hardening:
+reject .., absolute, backslash, symlinks, duplicates, encrypted; caps.
+Transport DECISION (Agent 26, supersedes simple per-frame poll):
+blocking std::net reader+writer THREADS with bounded mpsc channels
+(game loop polls channel — no tokio, no mio dep). Compression per-packet
+fresh zlib (flate2 default pure-Rust backend, level6), never stream.
+Caps: frame <=2MiB-1, decompressed <=8MiB pre-validated. Encryption
+designed-in but dep-gated to online phase later: aes 0.8.4 + cfb-mode
+0.8.2 as a PAIR (cfb8 0.9-rc pairs cipher 0.5/MSRV churn — avoid),
+rsa 0.9 deferred behind online-auth feature. TCP_NODELAY on, connect
+10s, read 30s login/60-90s play (CAP vs real server cadence).
+
+## Agent 34 — performance budgets (received)
+
+Nothing measured yet; gates to validate: gen p50 8-12ms/chunk i3-5005U
+(p95 <16.7ms), meshing <=1ms plains, tick p50 <=25ms (MSPT ceiling 50).
+Frame gates @768p HD5500: RD8 p50<=16.7ms (default), RD12 <=25ms opt-in,
+RD16 <=33ms floor — RD16 hard cap. Noise = priority #1 (40-60% of gen);
+NO output-altering optimizations (no greedy meshing/f32/FMA/RNG changes).
+Bench harness: mc189-bench modes gen/mesh/io/tick/frame, fixed scenes,
+p50/p95/p99 (never mean alone), EVERY run hash-gated (mismatch = invalid
+run). Tools: in-process timers first, samply/perf later (not installed).
+
+## Agent 18 — inventory/crafting/containers (received)
+
+Player window 45 slots (result0, grid1-4, armor5-8 head..feet, main9-35,
+hotbar36-44), NO offhand. Container type strings + own-slot tables in
+agent report (chest27/54, furnace3, dispenser/dropper9, brewing4 NO fuel
+slot, enchanting2, beacon1, anvil3, hopper5, villager3, horse EntityHorse
+string CAP). Click modes 0 pickup,1 shift,2 number-swap,3 clone(creative),
+4 throw,5 drag,6 double-click [CAP mode byte]. Crafting: first-match,
+horizontal mirror only, damage wildcard 32767 (Forge OreDictionary layer;
+pure vanilla recipes are per-meta exact — mixed planks fail vanilla).
+Furnace 200t/item, fuel table (lava20000...stick100), XP only on manual
+take. Enchanting: per-slot Random(xpSeed) TWO draws recomputed each time,
+shelves cap 15 (air gap required), modified level + lapis slot+1.
+Anvil penalty seq 0,1,3,7,15,31 (2^c-1), Too Expensive >=40.
+Brewing 400t, ingredient consumed on completion.
+
+## Agent 11 — biomes corrected table (received, supersedes Agent 10 table)
+
+61 biomes: IDs 0-39 base + mutants 129-134,140,149,151,155-158,160-167
+(parent+128); unused ranges noted; unregistered byte falls back Ocean(0).
+Agent 10's ID list for 23-49 was WRONG — corrected: 23 JungleEdge,24 Deep
+Ocean,25 Stone Beach,26 Cold Beach,27 Birch Forest,28 Birch Birch Hills,
+29 Roofed Forest,30 Cold Taiga,31 Cold Taiga Hills,32 Mega Taiga,
+33 Mega Taiga Hills,34 Extreme Hills+,35 Savanna,36 Savanna Plateau,
+37 Mesa,38 Mesa Plateau F,39 Mesa Plateau; 129 Sunflower,130 Desert M,
+131 Gravelly Mts,132 Flower Forest,133 Taiga M,134 Swamp M,140 Ice Spikes.
+Villages ONLY exact Plains(1)/Desert(2)/Savanna(35) in 1.8.9 (not hills/
+plateau/taiga/snow). Snow-y phys: 10,11,12,13,26,30,31,140,158. Spawn caps
+Monster70/Creature10/Ambient15/Water5; desert/snow/ocean creature lists
+CLEARED; mushroom island keeps bat ambient. Jungle T=0.95 (gai 1.2 wrong).
+Colour overrides: swamp grass noise-based + water #e0ffae (only non-white
+water), mesa constants, roofed-forest darkened grass. ID161 temp md-vs-
+source discrepancy (0.3 src vs 0.25 md) unresolved. (Agent derived facts
+incl. decompiled-source consultation — Cascade implementation stays
+behavioral/independent; only these factual tables are carried forward.)
+
+## Agent 8 — lighting (received, modern contamination filtered)
+
+Usable 1.8.9 core: section SkyLight/BlockLight 2048B nibbles, max15 decay1,
+6-neighbour BFS, sun column 15 through non-filter transparents, emission
+table (glowstone/lava15, torch14, redstone torch7, enchant table7,
+brewing1...), ambient OW0/Nether0.1/End0.25, face factors top1/Z0.8/X0.6/
+bottom0.5, entity brightness L/(60-3L) formula. LOW/CAP: filter-block sky
+decrement (leaves/water/ice: 1 vs 2 vs 3 — gai self-contradicted, settle by
+stored-array scans on copies), lightmap curve/flicker/gamma fits, AO step
+factors. IGNORE modern rows (tinted glass, copper, shroomlights, 1.18+
+heights/face-join occlusion — not 1.8.9). STORAGE vs WIRE nibble order
+flag: Anvil section spec even-idx LOW nibble here vs Protocol Agent25
+even-index HIGH nibble [CAP] for chunk-data wire — verify per-context
+before coding either; do not unify blindly.
+
+## Agent 42 — combat/survival (received)
+
+Pipeline order HIP: immunity gate (20t, >lastDamage bypass) -> sword block
+x0.5 -> armor x(1-min(pts,25)/25; vanilla max 20pts=80%) -> Resistance
+x(1-0.2*lvl) -> EPF -> absorption. EPF roll uniform int [floor(total/2),
+total] capped 20; per-level Prot1/Fire2/Blast2/Proj2/Feather3. Fall =
+fallDistance-3-jumpBoostLvl (source fall: EPF+Resistance apply, armor not).
+Rates landed: inFire 1HP/10t, lava 4HP/10t (+burn 300t), onFire 1HP/20t,
+starve 1HP/80t floors Easy10/Normal1/Hard0 HP. Hunger: exhaustion>=4 drains
+saturation else food; sprint needs food>6 both start+continue; exhaustion
+jump.05/sprintjump.2/sprint.1/m/swim.01/m/break.005/attack.1(M, alt .3)/dmg.1.
+XP cost L<16:2L+7, <31:5L-38, else 9L-158; orb denominations greedy;
+death drop min(100,7*lvl). Knockback 2-stage (generic .4 + player extras
+by attacker YAW .5 sprint / .5*lvl KB enchant, motionY cap .4 stage1).
+
+## Agent 43 — enchantments/potions/brewing/anvil (received)
+
+Enchant legacy IDs are NON-contiguous: 0 Prot,1 FireP,2 Feather,3 Blast,
+4 Proj,7 Thorns,5 Resp,8 DepthStrider(1.8),6 Aqua,16 Sharp,17 Smite,
+18 Bane,19 KB,20 FireAsp,21 Loot,32 Eff,33 Silk,34 Unbreak,35 Fortune,
+48 Power,49 Punch,50 Flame,51 Infinity,61 LuckSea,62 Lure (25 total).
+NO treasure enchants in 1.8.9 (1.9+). Effects ONLY 1-23 (24+ are 1.9+).
+Brewing 400t, NO blaze fuel (1.9+), Thick=Water+Glowstone, splash keeps
+FULL duration in Java. Potion DV bitfield (CORRECTS Agent18 swap):
+bits0-3 effect offset, bit5(32)=LevelII, bit6(64)=Extended, 8192 drinkable,
+16384 splash; e.g. Regen 8193/8257ext/8225II. Anvil: penalty 2^c-1,
+new=max*2+1, unit repair floor(maxDmg/4) 25%, combine +12% bonus,
+Too Expensive >=40 (creative bypass), rename-only cap39 (M).
+
+## Agent 44 — loot/fishing/drops (received)
+
+Chest rolls order load-bearing: [pre-rolled enchanted book at table-build]
+-> count roll (e.g. 2+nextInt(5)) -> per roll item,nextInt(total) ->
+size (nextInt ALWAYS consumed even min=max) -> slot nextInt(27) OVERWRITE.
+Tables (weights): dungeon 8 fixed rolls total108; desert/jungle temples
+identical 2-6 rolls total73 (gunpowder etc are 1.9 — absent); blacksmith
+3+nextInt(6) total94 no book; bonus chest 10 fixed total64 meta0 only;
+mineshaft 80, stronghold corridor99/library44(book wt2!)/crossing62,
+nether bridge73. Fishing NOT weighted categories: single nextFloat vs
+junkP=.10-.025*LotS-.01*Lure, treasureP=.05+.010*LotS-.01*Lure, then item
+->damage(2 rolls, junk.9/treasure.25)->enchant->XP nextInt(6)+1.
+Mob drops rare 2.5%+1%/Loot only if recentlyHit; equipment .085+.01L.
+Block: grass BLOCK drops dirt (never seeds); tall grass each attempt
+nextInt(2F+1) rolls of 1/8; 2-tall lower-grass 1 attempt Fortune ignored;
+leaves sapling/apple denominators shrink with Fortune (floor10/40).
+
 ## Established locally without agents
 
 - `java.util.Random` exact stream verified vs Java oracle (`mc189-java-math`).

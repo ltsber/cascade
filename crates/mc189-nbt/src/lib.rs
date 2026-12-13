@@ -21,7 +21,10 @@ pub enum Tag {
     ByteArray(Vec<i8>),
     /// Modified UTF-8 on the wire (Java flavor); decoded to Rust String.
     Str(String),
-    List { elem_type: u8, items: Vec<Tag> },
+    List {
+        elem_type: u8,
+        items: Vec<Tag>,
+    },
     Compound(Vec<(String, Tag)>),
     IntArray(Vec<i32>),
     LongArray(Vec<i64>),
@@ -96,7 +99,8 @@ impl Tag {
 
     /// Convenience: collect a compound into a name -> tag map (references).
     pub fn as_map(&self) -> Option<HashMap<&str, &Tag>> {
-        self.as_compound().map(|m| m.iter().map(|(k, v)| (k.as_str(), v)).collect())
+        self.as_compound()
+            .map(|m| m.iter().map(|(k, v)| (k.as_str(), v)).collect())
     }
 }
 
@@ -136,7 +140,11 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
-        if self.pos.checked_add(n).map_or(true, |end| end > self.buf.len()) {
+        if self
+            .pos
+            .checked_add(n)
+            .map_or(true, |end| end > self.buf.len())
+        {
             return Err(Error::Truncated);
         }
         let s = &self.buf[self.pos..self.pos + n];
@@ -159,7 +167,9 @@ impl<'a> Reader<'a> {
     }
     fn i64(&mut self) -> Result<i64, Error> {
         let b = self.take(8)?;
-        Ok(i64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+        Ok(i64::from_be_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
     }
     fn f32(&mut self) -> Result<f32, Error> {
         let b = self.take(4)?;
@@ -167,7 +177,9 @@ impl<'a> Reader<'a> {
     }
     fn f64(&mut self) -> Result<f64, Error> {
         let b = self.take(8)?;
-        Ok(f64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+        Ok(f64::from_be_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
     }
     fn len(&mut self) -> Result<usize, Error> {
         let n = self.i32()?;
@@ -210,7 +222,10 @@ impl<'a> Reader<'a> {
                 let elem = self.u8()?;
                 let n = self.len()?;
                 if n == 0 {
-                    Tag::List { elem_type: elem, items: Vec::new() }
+                    Tag::List {
+                        elem_type: elem,
+                        items: Vec::new(),
+                    }
                 } else {
                     if elem == 0 || elem > 12 {
                         return Err(Error::InvalidTagId(elem));
@@ -219,7 +234,10 @@ impl<'a> Reader<'a> {
                     for _ in 0..n {
                         items.push(self.payload(elem, depth + 1)?);
                     }
-                    Tag::List { elem_type: elem, items }
+                    Tag::List {
+                        elem_type: elem,
+                        items,
+                    }
                 }
             }
             10 => {
@@ -420,17 +438,14 @@ mod tests {
                     items: vec![Tag::Int(7), Tag::Int(8)],
                 },
             ),
-            (
-                "ia".into(),
-                Tag::IntArray(vec![-1, 0, 1]),
-            ),
-            (
-                "la".into(),
-                Tag::LongArray(vec![5, -6]),
-            ),
+            ("ia".into(), Tag::IntArray(vec![-1, 0, 1])),
+            ("la".into(), Tag::LongArray(vec![5, -6])),
             (
                 "empty_list".into(),
-                Tag::List { elem_type: 0, items: vec![] },
+                Tag::List {
+                    elem_type: 0,
+                    items: vec![],
+                },
             ),
             (
                 "nested".into(),
@@ -446,7 +461,10 @@ mod tests {
     #[test]
     fn truncated_and_bad_inputs_error() {
         assert_eq!(parse_root(&[0x0A, 0x00]), Err(Error::Truncated));
-        assert_eq!(parse_root(&[0x63, 0x00, 0x00]), Err(Error::InvalidTagId(0x63)));
+        assert_eq!(
+            parse_root(&[0x63, 0x00, 0x00]),
+            Err(Error::InvalidTagId(0x63))
+        );
         assert_eq!(parse_root(&[0x00]), Err(Error::InvalidTagId(0)));
         // trailing
         let mut v = write_root("r", &Tag::Compound(vec![])).unwrap();

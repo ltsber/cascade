@@ -137,7 +137,11 @@ impl BlockPos {
 
     /// Local coordinate within its chunk, 0..=15 per axis.
     pub fn local(self) -> (u8, u8, u8) {
-        ((self.x & 15) as u8, (self.y & 15) as u8, (self.z & 15) as u8)
+        (
+            (self.x & 15) as u8,
+            (self.y & 15) as u8,
+            (self.z & 15) as u8,
+        )
     }
 
     pub fn section_y(self) -> i32 {
@@ -245,8 +249,14 @@ mod tests {
         assert_eq!(BlockPos::new(15, 0, 15).chunk_pos(), ChunkPos::new(0, 0));
         assert_eq!(BlockPos::new(16, 0, 16).chunk_pos(), ChunkPos::new(1, 1));
         assert_eq!(BlockPos::new(-1, 0, -1).chunk_pos(), ChunkPos::new(-1, -1));
-        assert_eq!(BlockPos::new(-16, 0, -16).chunk_pos(), ChunkPos::new(-1, -1));
-        assert_eq!(BlockPos::new(-17, 0, -17).chunk_pos(), ChunkPos::new(-2, -2));
+        assert_eq!(
+            BlockPos::new(-16, 0, -16).chunk_pos(),
+            ChunkPos::new(-1, -1)
+        );
+        assert_eq!(
+            BlockPos::new(-17, 0, -17).chunk_pos(),
+            ChunkPos::new(-2, -2)
+        );
         assert_eq!(BlockPos::new(-1, 64, -1).local(), (15, 0, 15));
         assert_eq!(BlockPos::new(31, 17, 33).local(), (15, 1, 1));
         assert_eq!(BlockPos::new(0, 255, 0).section_y(), 15);

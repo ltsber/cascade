@@ -13,7 +13,10 @@ fn seq(seed: i64) -> JavaRandom {
 fn seed_scramble_matches_java() {
     // (0 ^ 0x5DEECE66D) & (2^48-1) == 0x5DEECE66D
     assert_eq!(seq(0).raw_seed(), 0x5_DEECE66D);
-    assert_eq!(seq(42).raw_seed(), (42u64 ^ 0x5_DEECE66D) & ((1u64 << 48) - 1));
+    assert_eq!(
+        seq(42).raw_seed(),
+        (42u64 ^ 0x5_DEECE66D) & ((1u64 << 48) - 1)
+    );
 }
 
 #[test]
@@ -21,7 +24,13 @@ fn next_int_oracle() {
     let mut r = seq(0);
     assert_eq!(
         (0..5).map(|_| r.next_int()).collect::<Vec<_>>(),
-        [-1155484576, -723955400, 1033096058, -1690734402, -1557280266]
+        [
+            -1155484576,
+            -723955400,
+            1033096058,
+            -1690734402,
+            -1557280266
+        ]
     );
     let mut r = seq(42);
     assert_eq!(
@@ -71,12 +80,20 @@ fn next_long_oracle() {
     let mut r = seq(0);
     assert_eq!(
         (0..3).map(|_| r.next_long()).collect::<Vec<_>>(),
-        [-4962768465676381896, 4437113781045784766, -6688467811848818630]
+        [
+            -4962768465676381896,
+            4437113781045784766,
+            -6688467811848818630
+        ]
     );
     let mut r = seq(42);
     assert_eq!(
         (0..3).map(|_| r.next_long()).collect::<Vec<_>>(),
-        [-5025562857975149833, -5843495416241995736, 5694868678511409995]
+        [
+            -5025562857975149833,
+            -5843495416241995736,
+            5694868678511409995
+        ]
     );
 }
 

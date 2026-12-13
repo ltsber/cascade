@@ -75,10 +75,8 @@ impl ImprovedNoise {
             p.swap(i, j);
         }
         let mut permutation = [0u8; 512];
-        for i in 0..256 {
-            permutation[i] = p[i];
-            permutation[i + 256] = p[i];
-        }
+        permutation[..256].copy_from_slice(&p);
+        permutation[256..].copy_from_slice(&p);
         // Offsets drawn after the shuffle (order UNVERIFIED, P0).
         let x_offset = rand.next_double() * 256.0;
         let y_offset = rand.next_double() * 256.0;
@@ -127,11 +125,7 @@ impl ImprovedNoise {
         // Trilinear interpolation tree (candidate form, Agent 10 P0):
         //   lerp(w, lerp(v, lerp(u, gAA, gBA), lerp(u, gAB, gBB)),
         //           lerp(v, lerp(u, gAA1, gBA1), lerp(u, gAB1, gBB1)))
-        let a1 = lerp(
-            u,
-            grad(p[aa], xf, yf, zf),
-            grad(p[ba], xf - 1.0, yf, zf),
-        );
+        let a1 = lerp(u, grad(p[aa], xf, yf, zf), grad(p[ba], xf - 1.0, yf, zf));
         let a2 = lerp(
             u,
             grad(p[ab], xf, yf - 1.0, zf),
@@ -231,7 +225,12 @@ mod tests {
     #[test]
     fn sample_is_finite_deterministic_bounded() {
         let n = ImprovedNoise::with_seed(7, ShuffleVariant::ForwardRemaining);
-        for (x, y, z) in [(0.0, 0.0, 0.0), (1.5, -2.25, 3.75), (100.3, 64.0, -50.7), (-999.9, 0.1, 888.8)] {
+        for (x, y, z) in [
+            (0.0, 0.0, 0.0),
+            (1.5, -2.25, 3.75),
+            (100.3, 64.0, -50.7),
+            (-999.9, 0.1, 888.8),
+        ] {
             let v1 = n.sample(x, y, z);
             let v2 = n.sample(x, y, z);
             assert_eq!(v1, v2);
@@ -256,23 +255,26 @@ mod tests {
         ];
         for ((x, y, z), expected) in cases {
             let v = n.sample(x, y, z);
-            assert!((v - expected).abs() < 1e-12, "sample({x},{y},{z}) = {v}, expected {expected}");
+            assert!(
+                (v - expected).abs() < 1e-12,
+                "sample({x},{y},{z}) = {v}, expected {expected}"
+            );
         }
         // Lattice-point invariant: sampling exactly at (-offset) hits a
         // lattice corner whose gradient dot (0,0,0) is 0.
-        assert_eq!(
-            n.sample(-n.x_offset, -n.y_offset, -n.z_offset),
-            0.0
-        );
+        assert_eq!(n.sample(-n.x_offset, -n.y_offset, -n.z_offset), 0.0);
     }
 
     #[test]
     fn octaves_single_equals_base_and_sums() {
         let one = NoiseOctaves::with_seed(99, 1, ShuffleVariant::ForwardRemaining);
-        let base = ImprovedNoise::with_seed({
-            let mut r = JavaRandom::new(99);
-            r.next_long()
-        }, ShuffleVariant::ForwardRemaining);
+        let base = ImprovedNoise::with_seed(
+            {
+                let mut r = JavaRandom::new(99);
+                r.next_long()
+            },
+            ShuffleVariant::ForwardRemaining,
+        );
         assert!((one.sample(3.3, 1.1, -2.2) - base.sample(3.3, 1.1, -2.2)).abs() < 1e-12);
 
         let many = NoiseOctaves::with_seed(99, 4, ShuffleVariant::ForwardRemaining);
