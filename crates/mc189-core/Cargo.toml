@@ -1,0 +1,9 @@
+[package]
+name = "mc189-core"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Leaf value types for Minecraft 1.8.9 reimplementation (positions, block/item/biome/dimension IDs). Std-only, no I/O."
+
+[dependencies]

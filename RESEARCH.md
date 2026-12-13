@@ -261,6 +261,47 @@ OGG). Two-tier eviction: mesh circular-RD first, storage Chebyshev>18 last
 after save ack; never evict player/spawn/forced. CPU mesh mirrors forbidden
 (perfect double cost); atlas CPU copy freed after upload.
 
+## Agent 3 — asset resolver modes (received)
+
+Two caller modes (never sniff the string): Mode A direct file verbatim
+(textures/gui/widgets.png, font/glyph_sizes.bin, blockstates/*.json);
+Mode B atlas sprite id -> "textures/"+id+".png" BLINDLY (already-prefixed
+ids double-prefix and miss in vanilla — replicate, don't smart-strip).
+Pack chain: selected user packs -> server pack -> default JAR last;
+every pack probed at assets/<domain>/<path>. NO blocks<->items fallback
+in vanilla 1.8.9, no terrain.png legacy remap (pack_format=1 gate drops
+incompatible packs). Model texture vars (#all) merged child-over-parent,
+unresolvable/cycle -> "missingno". **missingno is procedural** (code
+checkerboard sprite, no PNG exists anywhere) — synthesize in Rust;
+missing model -> builtin/missing cube all faces missingno. Font:
+glyph_sizes.bin = 65536 bytes, 1/UTF-16 code unit (no surrogate combining
+in 1.8.9); pages textures/font/unicode_page_%02x.png lazy, 34 pages absent
+(08, d8-f8) -> blank glyph advancing by glyph width, cached failure.
+Sounds: index key minecraft/sounds.json (1 key) maps events to
+minecraft/sounds/<name>.ogg objects (578). JAR textures: blocks382,
+items229, font224 (222 unicode pages + ascii/sga), entity142, gui43,
+colormap{grass,foliage}, environment{sun,moon,clouds,end_sky,rain,snow}.
+
+## Agent 19 — redstone behavioral spec (received)
+
+Core HIGH: strength 0-15; weak power activates but never relays, strong
+power (repeater/comparator pointing in, torch/lever/button configs)
+relays; dust decay -1/step, first cell free (15 cells from 15-source),
+vertical up-1/down-corner rules, immediate 0-gt recursive flood (direction
+order down/up/N/S/W/E, locational stuck-dust quirks possible).
+Repeater: delay 2/4/6/8 gt, output hard 15, side-lock freezes.
+Comparator: 1 gt delay, compare/subtract modes, container formula
+floor(1+14*sum(count/maxStack)/Nslots) over ALL slots. Torch 1 gt,
+burnout >8 toggles/60gt (no self-relight). Pistons: 12-block limit,
+immovable incl. tile entities, sticky pulls exactly 1 (no slime neighbor
+follow pre-1.12), quasi-connectivity (own+above cell, update-gated stuck
+states — D14 matrix is differential-heaviest area). Dispenser random
+non-empty slot; note block pitch 0-24, 5 instruments by block below.
+Version guards: no observers, no manual dust dots, no pushable TEs.
+Unknowns D1-D25 (button/plate exact gt, daylight curve/night plateau,
+scheduled-tick tie-break/priorities, piston event timing, QC matrix,
+per-item dispenser table) — listed in agent report, TESTING backlog.
+
 ## Established locally without agents
 
 - `java.util.Random` exact stream verified vs Java oracle (`mc189-java-math`).

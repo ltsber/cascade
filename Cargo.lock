@@ -3,6 +3,10 @@
 version = 3
 
 [[package]]
+name = "mc189-core"
+version = "0.1.0"
+
+[[package]]
 name = "mc189-java-math"
 version = "0.1.0"
 

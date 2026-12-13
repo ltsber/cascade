@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/mc189-core",
     "crates/mc189-java-math",
     "crates/mc189-nbt",
     "crates/mc189-worldgen",
