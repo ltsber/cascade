@@ -5,3 +5,6 @@
 level.dat
 *.dat
 assets/
+# Local-only copies of the user's own legally obtained 1.8.9 assets.
+# Never commit, never redistribute.
+/local-assets/
