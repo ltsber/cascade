@@ -6,6 +6,8 @@ members = [
     "crates/mc189-nbt",
     "crates/mc189-worldgen",
     "crates/mc189-world",
+    "crates/mc189-assets",
+    "crates/cascade-launcher",
 ]
 
 [workspace.package]

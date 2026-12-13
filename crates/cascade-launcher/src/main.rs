@@ -1,0 +1,28 @@
+#![allow(dead_code)] // skeleton modules are wired up by launcher agents
+
+mod app;
+mod platform;
+mod screens;
+mod settings;
+mod theme;
+mod worker;
+
+use eframe::egui;
+
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([980.0, 640.0])
+            .with_min_inner_size([760.0, 480.0])
+            .with_title("Cascade Launcher"),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Cascade Launcher",
+        options,
+        Box::new(|cc| {
+            theme::apply_clean_theme(&cc.egui_ctx);
+            Ok(Box::new(app::CascadeApp::new(cc.egui_ctx.clone())))
+        }),
+    )
+}

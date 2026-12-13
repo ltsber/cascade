@@ -1,0 +1,17 @@
+[package]
+name = "cascade-launcher"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Cascade Launcher: prepares local 1.8.9 assets from your own installation and delivers Cascade patches. Ships no Mojang assets."
+
+[[bin]]
+name = "cascade-launcher"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.29.1", default-features = false, features = ["glow", "wayland", "x11", "default_fonts"] }
+mc189-assets = { path = "../mc189-assets" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
