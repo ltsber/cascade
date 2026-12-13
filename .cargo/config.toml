@@ -1,0 +1,3 @@
+[build]
+# Target machine: i3-5005U + 4 GB RAM + HDD. Never parallel-build aggressively.
+jobs = 2

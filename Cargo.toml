@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mc189-java-math",
+    "crates/mc189-nbt",
+]
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.74"
+
+[profile.dev]
+# Keep HDD/4GB builds manageable: limited debuginfo.
+debug = 1

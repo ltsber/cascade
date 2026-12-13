@@ -1,0 +1,7 @@
+/target
+# NEVER commit Mojang assets, game JARs, worlds, or extracted resources.
+*.jar
+*.mca
+level.dat
+*.dat
+assets/

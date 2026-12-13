@@ -1,0 +1,465 @@
+//! NBT (Named Binary Tag) reading/writing for Minecraft 1.8.9 save formats
+//! (Anvil chunk data, `level.dat`, playerdata).
+//!
+//! Independent implementation of the public NBT wire format: big-endian,
+//! type-prefixed named tags. Compression (gzip/zlib) is handled by callers
+//! (this crate works on the decompressed byte stream). 1.8.9-era files use
+//! tag ids 0..=12, including `LongArray` (12).
+
+use std::collections::HashMap;
+use std::fmt;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Tag {
+    End,
+    Byte(i8),
+    Short(i16),
+    Int(i32),
+    Long(i64),
+    Float(f32),
+    Double(f64),
+    ByteArray(Vec<i8>),
+    /// Modified UTF-8 on the wire (Java flavor); decoded to Rust String.
+    Str(String),
+    List { elem_type: u8, items: Vec<Tag> },
+    Compound(Vec<(String, Tag)>),
+    IntArray(Vec<i32>),
+    LongArray(Vec<i64>),
+}
+
+impl Tag {
+    pub fn type_id(&self) -> u8 {
+        match self {
+            Tag::End => 0,
+            Tag::Byte(_) => 1,
+            Tag::Short(_) => 2,
+            Tag::Int(_) => 3,
+            Tag::Long(_) => 4,
+            Tag::Float(_) => 5,
+            Tag::Double(_) => 6,
+            Tag::ByteArray(_) => 7,
+            Tag::Str(_) => 8,
+            Tag::List { .. } => 9,
+            Tag::Compound(_) => 10,
+            Tag::IntArray(_) => 11,
+            Tag::LongArray(_) => 12,
+        }
+    }
+
+    pub fn as_compound(&self) -> Option<&[(String, Tag)]> {
+        match self {
+            Tag::Compound(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    /// First value for `key` in a compound tag.
+    pub fn get<'a>(&'a self, key: &str) -> Option<&'a Tag> {
+        match self {
+            Tag::Compound(m) => m.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    pub fn as_i32(&self) -> Option<i32> {
+        match self {
+            Tag::Byte(v) => Some(*v as i32),
+            Tag::Short(v) => Some(*v as i32),
+            Tag::Int(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Tag::Byte(v) => Some(*v as i64),
+            Tag::Short(v) => Some(*v as i64),
+            Tag::Int(v) => Some(*v as i64),
+            Tag::Long(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Tag::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn as_list(&self) -> Option<&[Tag]> {
+        match self {
+            Tag::List { items, .. } => Some(items),
+            _ => None,
+        }
+    }
+
+    /// Convenience: collect a compound into a name -> tag map (references).
+    pub fn as_map(&self) -> Option<HashMap<&str, &Tag>> {
+        self.as_compound().map(|m| m.iter().map(|(k, v)| (k.as_str(), v)).collect())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    Truncated,
+    InvalidTagId(u8),
+    InvalidLength(i32),
+    InvalidUtf8,
+    TrailingBytes(usize),
+    /// Nesting deeper than the save format ever legitimately goes (corrupt input guard).
+    TooDeep,
+    Io(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Truncated => write!(f, "unexpected end of NBT data"),
+            Error::InvalidTagId(id) => write!(f, "invalid NBT tag id {id}"),
+            Error::InvalidLength(n) => write!(f, "invalid NBT length {n}"),
+            Error::InvalidUtf8 => write!(f, "invalid modified UTF-8 in NBT string"),
+            Error::TrailingBytes(n) => write!(f, "{n} trailing bytes after NBT root"),
+            Error::TooDeep => write!(f, "NBT nesting too deep"),
+            Error::Io(m) => write!(f, "NBT io error: {m}"),
+        }
+    }
+}
+impl std::error::Error for Error {}
+
+const MAX_DEPTH: usize = 512;
+
+struct Reader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
+        if self.pos.checked_add(n).map_or(true, |end| end > self.buf.len()) {
+            return Err(Error::Truncated);
+        }
+        let s = &self.buf[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(s)
+    }
+    fn u8(&mut self) -> Result<u8, Error> {
+        Ok(self.take(1)?[0])
+    }
+    fn i8(&mut self) -> Result<i8, Error> {
+        Ok(self.u8()? as i8)
+    }
+    fn i16(&mut self) -> Result<i16, Error> {
+        let b = self.take(2)?;
+        Ok(i16::from_be_bytes([b[0], b[1]]))
+    }
+    fn i32(&mut self) -> Result<i32, Error> {
+        let b = self.take(4)?;
+        Ok(i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn i64(&mut self) -> Result<i64, Error> {
+        let b = self.take(8)?;
+        Ok(i64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+    }
+    fn f32(&mut self) -> Result<f32, Error> {
+        let b = self.take(4)?;
+        Ok(f32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn f64(&mut self) -> Result<f64, Error> {
+        let b = self.take(8)?;
+        Ok(f64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+    }
+    fn len(&mut self) -> Result<usize, Error> {
+        let n = self.i32()?;
+        if n < 0 {
+            return Err(Error::InvalidLength(n));
+        }
+        Ok(n as usize)
+    }
+    fn string(&mut self) -> Result<String, Error> {
+        let n = i16::from_be_bytes({
+            let b = self.take(2)?;
+            [b[0], b[1]]
+        });
+        if n < 0 {
+            return Err(Error::InvalidLength(n as i32));
+        }
+        let raw = self.take(n as usize)?;
+        decode_modified_utf8(raw)
+    }
+
+    fn payload(&mut self, type_id: u8, depth: usize) -> Result<Tag, Error> {
+        if depth > MAX_DEPTH {
+            return Err(Error::TooDeep);
+        }
+        Ok(match type_id {
+            0 => Tag::End,
+            1 => Tag::Byte(self.i8()?),
+            2 => Tag::Short(self.i16()?),
+            3 => Tag::Int(self.i32()?),
+            4 => Tag::Long(self.i64()?),
+            5 => Tag::Float(self.f32()?),
+            6 => Tag::Double(self.f64()?),
+            7 => {
+                let n = self.len()?;
+                let b = self.take(n)?;
+                Tag::ByteArray(b.iter().map(|x| *x as i8).collect())
+            }
+            8 => Tag::Str(self.string()?),
+            9 => {
+                let elem = self.u8()?;
+                let n = self.len()?;
+                if n == 0 {
+                    Tag::List { elem_type: elem, items: Vec::new() }
+                } else {
+                    if elem == 0 || elem > 12 {
+                        return Err(Error::InvalidTagId(elem));
+                    }
+                    let mut items = Vec::with_capacity(n.min(1 << 20));
+                    for _ in 0..n {
+                        items.push(self.payload(elem, depth + 1)?);
+                    }
+                    Tag::List { elem_type: elem, items }
+                }
+            }
+            10 => {
+                let mut entries = Vec::new();
+                loop {
+                    let t = self.u8()?;
+                    if t == 0 {
+                        break;
+                    }
+                    let name = self.string()?;
+                    let val = self.payload(t, depth + 1)?;
+                    entries.push((name, val));
+                }
+                Tag::Compound(entries)
+            }
+            11 => {
+                let n = self.len()?;
+                let mut v = Vec::with_capacity(n.min(1 << 20));
+                for _ in 0..n {
+                    v.push(self.i32()?);
+                }
+                Tag::IntArray(v)
+            }
+            12 => {
+                let n = self.len()?;
+                let mut v = Vec::with_capacity(n.min(1 << 20));
+                for _ in 0..n {
+                    v.push(self.i64()?);
+                }
+                Tag::LongArray(v)
+            }
+            other => return Err(Error::InvalidTagId(other)),
+        })
+    }
+}
+
+/// Decode Java modified UTF-8 (as used by NBT strings): standard UTF-8
+/// except NUL is encoded as 0xC0 0x80 and supplementary characters arrive
+/// as surrogate pairs. The NUL special case is handled; surrogate pairs
+/// are passed through the standard decoder best-effort (1.8.9 save names
+/// are overwhelmingly ASCII).
+fn decode_modified_utf8(raw: &[u8]) -> Result<String, Error> {
+    if !raw.contains(&0) && !raw.windows(2).any(|w| w == [0xC0, 0x80]) {
+        return String::from_utf8(raw.to_vec()).map_err(|_| Error::InvalidUtf8);
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        let b = raw[i];
+        if b == 0xC0 && i + 1 < raw.len() && raw[i + 1] == 0x80 {
+            out.push('\0');
+            i += 2;
+        } else if b < 0x80 {
+            out.push(b as char);
+            i += 1;
+        } else {
+            // Fall back: decode one UTF-8 char starting here.
+            let s = std::str::from_utf8(&raw[i..]).map_err(|_| Error::InvalidUtf8)?;
+            let ch = s.chars().next().ok_or(Error::InvalidUtf8)?;
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    Ok(out)
+}
+
+fn encode_modified_utf8(s: &str, out: &mut Vec<u8>) -> Result<(), Error> {
+    if s.len() > u16::MAX as usize {
+        return Err(Error::InvalidLength(s.len() as i32));
+    }
+    // NUL must be encoded as C0 80; everything else is plain UTF-8 for BMP text.
+    let bytes = s.as_bytes();
+    let mut buf = Vec::with_capacity(bytes.len() + 4);
+    for &b in bytes {
+        if b == 0 {
+            buf.extend_from_slice(&[0xC0, 0x80]);
+        } else {
+            buf.push(b);
+        }
+    }
+    out.extend_from_slice(&(buf.len() as u16).to_be_bytes());
+    out.extend_from_slice(&buf);
+    Ok(())
+}
+
+/// Parse a root named tag. Returns (root_name, tag, bytes_consumed).
+/// Errors if trailing bytes remain (use `parse_root_allow_trailing` for
+/// streams where NBT is embedded, e.g. inside a larger record).
+pub fn parse_root(data: &[u8]) -> Result<(String, Tag, usize), Error> {
+    let (name, tag, consumed) = parse_root_allow_trailing(data)?;
+    if consumed != data.len() {
+        return Err(Error::TrailingBytes(data.len() - consumed));
+    }
+    Ok((name, tag, consumed))
+}
+
+pub fn parse_root_allow_trailing(data: &[u8]) -> Result<(String, Tag, usize), Error> {
+    let mut r = Reader { buf: data, pos: 0 };
+    let type_id = r.u8()?;
+    if type_id == 0 {
+        return Err(Error::InvalidTagId(0));
+    }
+    if type_id > 12 {
+        return Err(Error::InvalidTagId(type_id));
+    }
+    let name = r.string()?;
+    let tag = r.payload(type_id, 0)?;
+    Ok((name, tag, r.pos))
+}
+
+fn write_payload(tag: &Tag, out: &mut Vec<u8>) -> Result<(), Error> {
+    match tag {
+        Tag::End => {}
+        Tag::Byte(v) => out.push(*v as u8),
+        Tag::Short(v) => out.extend_from_slice(&v.to_be_bytes()),
+        Tag::Int(v) => out.extend_from_slice(&v.to_be_bytes()),
+        Tag::Long(v) => out.extend_from_slice(&v.to_be_bytes()),
+        Tag::Float(v) => out.extend_from_slice(&v.to_bits().to_be_bytes()),
+        Tag::Double(v) => out.extend_from_slice(&v.to_bits().to_be_bytes()),
+        Tag::ByteArray(v) => {
+            out.extend_from_slice(&(v.len() as i32).to_be_bytes());
+            out.extend(v.iter().map(|x| *x as u8));
+        }
+        Tag::Str(s) => encode_modified_utf8(s, out)?,
+        Tag::List { elem_type, items } => {
+            out.push(*elem_type);
+            out.extend_from_slice(&(items.len() as i32).to_be_bytes());
+            for it in items {
+                write_payload(it, out)?;
+            }
+        }
+        Tag::Compound(entries) => {
+            for (name, val) in entries {
+                out.push(val.type_id());
+                encode_modified_utf8(name, out)?;
+                write_payload(val, out)?;
+            }
+            out.push(0);
+        }
+        Tag::IntArray(v) => {
+            out.extend_from_slice(&(v.len() as i32).to_be_bytes());
+            for x in v {
+                out.extend_from_slice(&x.to_be_bytes());
+            }
+        }
+        Tag::LongArray(v) => {
+            out.extend_from_slice(&(v.len() as i32).to_be_bytes());
+            for x in v {
+                out.extend_from_slice(&x.to_be_bytes());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Serialize a root named tag.
+pub fn write_root(name: &str, tag: &Tag) -> Result<Vec<u8>, Error> {
+    let mut out = Vec::new();
+    out.push(tag.type_id());
+    encode_modified_utf8(name, &mut out)?;
+    write_payload(tag, &mut out)?;
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_hand_built_root() {
+        // 0A "root" { 03 "x" = 42 } 00
+        let bytes: &[u8] = &[
+            0x0A, 0x00, 0x04, b'r', b'o', b'o', b't', // compound "root"
+            0x03, 0x00, 0x01, b'x', 0x00, 0x00, 0x00, 0x2A, // int x = 42
+            0x00, // end
+        ];
+        let (name, tag, n) = parse_root(bytes).unwrap();
+        assert_eq!(name, "root");
+        assert_eq!(n, bytes.len());
+        assert_eq!(tag.get("x").and_then(|t| t.as_i32()), Some(42));
+    }
+
+    #[test]
+    fn roundtrip_all_tag_kinds() {
+        let root = Tag::Compound(vec![
+            ("b".into(), Tag::Byte(-5)),
+            ("s".into(), Tag::Short(-300)),
+            ("i".into(), Tag::Int(123456)),
+            ("l".into(), Tag::Long(-9876543210)),
+            ("f".into(), Tag::Float(1.5)),
+            ("d".into(), Tag::Double(-2.25)),
+            ("ba".into(), Tag::ByteArray(vec![1, -2, 3])),
+            ("str".into(), Tag::Str("hello".into())),
+            (
+                "list".into(),
+                Tag::List {
+                    elem_type: 3,
+                    items: vec![Tag::Int(7), Tag::Int(8)],
+                },
+            ),
+            (
+                "ia".into(),
+                Tag::IntArray(vec![-1, 0, 1]),
+            ),
+            (
+                "la".into(),
+                Tag::LongArray(vec![5, -6]),
+            ),
+            (
+                "empty_list".into(),
+                Tag::List { elem_type: 0, items: vec![] },
+            ),
+            (
+                "nested".into(),
+                Tag::Compound(vec![("deep".into(), Tag::Str("v".into()))]),
+            ),
+        ]);
+        let bytes = write_root("", &root).unwrap();
+        let (name, back, _) = parse_root(&bytes).unwrap();
+        assert_eq!(name, "");
+        assert_eq!(back, root);
+    }
+
+    #[test]
+    fn truncated_and_bad_inputs_error() {
+        assert_eq!(parse_root(&[0x0A, 0x00]), Err(Error::Truncated));
+        assert_eq!(parse_root(&[0x63, 0x00, 0x00]), Err(Error::InvalidTagId(0x63)));
+        assert_eq!(parse_root(&[0x00]), Err(Error::InvalidTagId(0)));
+        // trailing
+        let mut v = write_root("r", &Tag::Compound(vec![])).unwrap();
+        v.push(0xFF);
+        assert!(matches!(parse_root(&v), Err(Error::TrailingBytes(1))));
+    }
+
+    #[test]
+    fn negative_length_rejected() {
+        // compound "r" { ByteArray "b" len=-1 }
+        let bytes: &[u8] = &[
+            0x0A, 0x00, 0x01, b'r', 0x07, 0x00, 0x01, b'b', 0xFF, 0xFF, 0xFF, 0xFF,
+        ];
+        assert_eq!(parse_root(bytes), Err(Error::InvalidLength(-1)));
+    }
+}
