@@ -434,6 +434,22 @@ fn grab_cursor(ctx: &Context) {
     ctx.send_viewport_cmd(ViewportCommand::CursorVisible(false));
 }
 
+/// Pointer motion (egui `pointer.motion()`, in raw device counts) to
+/// yaw/pitch radians. Nominal sensitivity is 0.0023 rad per raw count
+/// on both backends. On X11, winit selects `XI_RawMotion` on the root
+/// window for `ALL_MASTER_DEVICES`, and this host's X server delivers
+/// the slave-device RawMotion copy AND its master-device copy (same
+/// raw valuators, same timestamp) to that selection, so egui sums each
+/// physical motion twice: measured delivered motion was exactly
+/// 2.000x the sent counts for both XTest-injected and evdev (uinput)
+/// relative moves, warp on or off (Wave 3 I3, `/tmp/opencode/w3mouse/`
+/// logs summarised in the wave report). Halve on X11 so one raw count
+/// turns 0.0023 rad net. Wayland has no such pair: unchanged.
+fn look_delta(motion_x: f32, motion_y: f32, wayland: bool) -> (f32, f32) {
+    let scale = if wayland { 0.0023 } else { 0.0023 * 0.5 };
+    (motion_x * scale, motion_y * scale)
+}
+
 // ---------------------------------------------------------------------------
 // App
 // ---------------------------------------------------------------------------
@@ -910,8 +926,9 @@ impl eframe::App for PlayApp {
         }
         if was_captured && self.captured {
             if let Some(m) = motion {
-                self.player.yaw += m.x * 0.0023;
-                self.player.pitch = (self.player.pitch + m.y * 0.0023).clamp(-1.55, 1.55);
+                let (dyaw, dpitch) = look_delta(m.x, m.y, self.wayland);
+                self.player.yaw += dyaw;
+                self.player.pitch = (self.player.pitch + dpitch).clamp(-1.55, 1.55);
             }
         }
 
@@ -1044,6 +1061,37 @@ impl eframe::App for PlayApp {
                 self.probe_jobs_total,
                 self.probe_stream_ms_total,
             );
+            // Wave 3 I5 per-chunk vertex dump (env-gated, default off;
+            // inert when unset): one additive line per desired chunk
+            // at settle so a legacy-vs-budgeted diff names the culprit
+            // chunk/layer. Unmeshed desired chunks emit zero counts.
+            if std::env::var("CASCADE_STREAM_DEBUG_VERTS").is_ok_and(|v| v == "1") {
+                for pos in desired_chunks(self.stream_center) {
+                    let (solid, cutout_mipped, cutout, translucent) =
+                        match self.renderer.chunk_meshes(pos) {
+                            Some(m) => (
+                                m.solid.vertices.len(),
+                                m.cutout_mipped.vertices.len(),
+                                m.cutout.vertices.len(),
+                                m.translucent.vertices.len(),
+                            ),
+                            None => (0, 0, 0, 0),
+                        };
+                    eprintln!(
+                        "cascade-stream-verts: center=({},{}) at_frame={} chunk=({},{}) solid={} cutout_mipped={} cutout={} translucent={} total={}",
+                        self.stream_center.x,
+                        self.stream_center.z,
+                        self.frame_count,
+                        pos.x,
+                        pos.z,
+                        solid,
+                        cutout_mipped,
+                        cutout,
+                        translucent,
+                        solid + cutout_mipped + cutout + translucent,
+                    );
+                }
+            }
         }
         self.stream_was_pending = pending_now;
 
@@ -1364,5 +1412,39 @@ mod tests {
         assert_eq!(walk_target_y(255), 257.0);
         assert_eq!(walk_teleport_pos(cp(6, 3), 0), [104.5, 74.0, 56.5]);
         assert_eq!(walk_teleport_pos(cp(1, 0), 63), [24.5, 65.0, 8.5]);
+    }
+
+    #[test]
+    fn look_delta_x11_halves_duplicated_motion() {
+        // Wave 3 I3: X11 delivered motion is 2.000x the raw counts
+        // (slave+master RawMotion copies), so 200 delivered units
+        // (100 raw counts) must turn the nominal 100 * 0.0023 rad.
+        let (dx, dy) = look_delta(200.0, -200.0, false);
+        assert!((dx - 0.23).abs() < 1e-6);
+        assert!((dy + 0.23).abs() < 1e-6);
+        let (dx, dy) = look_delta(2.0, 0.0, false);
+        assert!((dx - 0.0023).abs() < 1e-9);
+        assert_eq!(dy, 0.0);
+    }
+
+    #[test]
+    fn look_delta_wayland_unchanged() {
+        let (dx, dy) = look_delta(200.0, -200.0, true);
+        assert!((dx - 0.46).abs() < 1e-6);
+        assert!((dy + 0.46).abs() < 1e-6);
+        let (dx, dy) = look_delta(1.0, 1.0, true);
+        assert!((dx - 0.0023).abs() < 1e-9);
+        assert!((dy - 0.0023).abs() < 1e-9);
+    }
+
+    #[test]
+    fn look_delta_zero_and_unclamped() {
+        // Zero motion stays zero on both backends; the helper does not
+        // clamp (pitch clamp ±1.55 lives at the call site, unchanged).
+        assert_eq!(look_delta(0.0, 0.0, false), (0.0, 0.0));
+        assert_eq!(look_delta(0.0, 0.0, true), (0.0, 0.0));
+        let (dx, dy) = look_delta(0.0, 100_000.0, false);
+        assert_eq!(dx, 0.0);
+        assert!((dy - 115.0).abs() < 1e-3);
     }
 }

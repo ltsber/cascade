@@ -899,11 +899,15 @@ impl Renderer for GlowRenderer {
             if self.width > 0 && self.height > 0 {
                 gl.viewport(0, 0, self.width as i32, self.height as i32);
             }
+            // Depth mask must be restored BEFORE the clear: the previous
+            // frame may have ended with a Translucent draw (mask off), and
+            // a masked clear would leave stale depth for this frame's
+            // depth tests (fog-colored holes while the camera moves).
+            gl.depth_mask(true);
             gl.clear_color(env.fog_color[0], env.fog_color[1], env.fog_color[2], 1.0);
             gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
             gl.enable(glow::DEPTH_TEST);
             gl.depth_func(glow::LEQUAL);
-            gl.depth_mask(true);
             gl.disable(glow::BLEND);
             gl.disable(glow::CULL_FACE);
             gl.use_program(self.program);

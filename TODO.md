@@ -171,14 +171,12 @@ Wave 1 as gate-green until V1 records exit 0.
 ## Wave 2 (Foundation hardening cont.) — 2026-12-14
 
 Evidence: `docs/waves/wave-02-spec.md` (W2-S1), `docs/waves/wave-02-log.md`
-(D1), `docs/waves/wave-02-perf1.md` (PERF1), `KNOWN_DIFFERENCES.md`. At
-write time Wave 2 is **uncommitted working-tree state** (HEAD still the
-Wave-1 commit `5e31f3f`); items below that resolve a KD say "fixed in
-Wave 2 working tree" where a resolution commit is pending.
-**Wave-2 exit gate: PENDING** — T1 PASS (491 tests) is agent-reported,
-but T2 / PERF2 / Safety / Verifier were still pending at write time, so
-the full `gate.sh` exit gate is **not** signed and Wave 2 must not be
-cited as gate-green.
+(D1), `docs/waves/wave-02-perf1.md` (PERF1), `KNOWN_DIFFERENCES.md`.
+**Wave 2 is CLOSED — PASS-WITH-WAIVER (`a045cfc`, 2026-12-14)**; see the
+gate bullet below (KD#12 host-jitter waiver; the historical FAIL-stated
+PERF2 verdict under the superseded bound is retained, not rewritten).
+Items below that resolve a KD say "fixed in Wave 2 working tree" where a
+resolution commit was pending at Wave-2 write time.
 
 - [x] Streaming budget in `play.rs` — DONE: three deduped nearest-first
   queues (`pending_gen` / `pending_prepare` / `pending_reprepare`), pump
@@ -232,17 +230,79 @@ cited as gate-green.
   test-code clippy allows remain (owner fix pending). Binary exit proof
   (`-h`/`-V` -> 0, `--bogus` -> 2) is T2's — pending, see gate bullet.
   — `Implemented`
-- [ ] Wave-2 exit gate — PENDING at write time (do not cite as green):
-  T1 full-matrix PASS reported (491 tests run = 470 Wave-1 + 21 new,
-  zero lost; fmt / test / clippy / build / golden / smokes). Still
-  pending at write time: T2 (streaming/parity/adversarial, 255
-  debug+release, `-h`/`-V` binary proof, capture-twice/corruption
-  checks, manual click-test, bare wake check), PERF2 (independent
-  clean-window repeat; PERF1 bounds verdicts are
-  INCONCLUSIVE-contended), Safety (`check_public_tree.py --history`
-  re-run + diff scan), Verifier (full `scripts/gate.sh` exit 0 on the
-  settled tree). The gate is unsigned until the Verifier run lands
-  in-tree — **PENDING**, not green.
+- [x] Wave-2 exit gate — **CLOSED (PASS-WITH-WAIVER, `a045cfc`,
+  2026-12-14)**: T1 full-matrix PASS (491 tests run = 470 Wave-1 + 21
+  new, zero lost; fmt / test / clippy / build / golden / smokes). The
+  strict Wave-2 bound (`max≤60ms`, `hitches==0`) was **waived** by the
+  integrator for the measured host jitter floor (zero-work idle frames
+  59.5–61.8ms; KD#12) — PERF2's FAIL-stated verdict under the superseded
+  bound is retained historically, not rewritten. For Waves 3+ the bound
+  is restated in `docs/waves/wave-03-spec.md` §5 (see Wave 3 section
+  below). — `Implemented` (gate closed with waiver)
+
+## Wave 3 (Foundation cont.) — 2026-12-14
+
+Evidence: `docs/waves/wave-03-spec.md` (S1), `docs/waves/wave-03-log.md`
+(D1; banner IN PROGRESS at log time), `docs/waves/wave-03-r1.md` …
+`wave-03-r4.md` (R1–R4), `KNOWN_DIFFERENCES.md` #12 annotation + #13–#19.
+At write time Wave 3 is **uncommitted working-tree state** and the exit
+gate is **NOT met** (T1/T2/PERF/Safety/Verifier pending, log §§1–2/§5);
+items below marked done are reviewer-verified at R-level only, not
+gate-certified.
+
+- [x] Spec — DONE: `docs/waves/wave-03-spec.md` (S1; restated bound §5,
+  frozen FNV/ChunkGolden invariants, per-agent ownership/evidence-in-tree
+  rule). — `Implemented`
+- [x] Runbook bound restatement — DONE: runbook §8.2 == spec §5 (I1,
+  R1 PASS in `wave-03-r1.md`); KD#12 annotated in `KNOWN_DIFFERENCES.md`
+  (restated bound budgets the jitter floor via spec §5 +
+  `tools/stream_classify.py`, waiver history retained). — `Implemented`
+- [x] Stream-bound classifier — DONE: `tools/stream_classify.py` (I7,
+  R4 PASS; `--self-test` 20/20, encodes G1–G3/D1–D2 + load rules).
+  — `Implemented`
+- [x] FPS harness — DONE: `tools/fps_harness.py` (I8, R4 PASS with
+  notes; threaded-reader method, activation == runbook §4.2).
+  — `Implemented`
+- [x] Bare-wake tool — DONE: `tools/bare_wake_check.py` (I6, R3 PASS
+  labelled; live run PASS with competitor present,
+  `certifying_clean_desktop=false` — certifying rerun still owed below).
+  — `Implemented`
+- [x] Border click-test tool — DONE (harness); border effect **LIMIT**
+  (LIMIT-REACH): `tools/border_click_test.py` (I2, R2 PASS as a harness;
+  all six live runs contaminated, effect not proven — quiet rerun owed
+  below). — `Implemented`
+- [x] Golden baselines 11/11 — DONE: 8 new candidate files + 3 committed
+  (`*_dim0.golden.txt`, I4; R3 independent recapture byte-identical
+  11/11, `GENERATOR_LABEL` frozen; candidate vs vanilla unchanged,
+  KD#2b). — `Implemented`
+- [x] Mouse sensitivity fix — DONE: `look_delta` X11 half-scale
+  (`play.rs:437-451`; I3, R2 PASS; 2.000x delivered → net 1.000x,
+  Wayland unchanged). KD#13 Fixed (Wave 3, working tree). — `Implemented`
+- [x] Legacy +32 verts — CLOSED-attributed: external block-break on the
+  shared desktop (single Wave-2 sample; Wave-3 clean A/B identical
+  245/245 per-chunk, live +16 repro in chunk (0,0); pump exonerated,
+  H1/H2/H3 rejected; I5/R1 PASS, no pump fix). KD#14 Closed-attributed
+  (not a code difference); `CASCADE_STREAM_DEBUG_VERTS` probe retained.
+  — `Implemented`
+- [x] Depth-mask fix landed — reorder in working tree
+  (`glow_renderer.rs:906` `depth_mask(true)` before the :908 clear);
+  **live A/B verification by GLITCHINV pending** at write time, so this
+  is not yet Verified/Fixed. KD#15: Fix landed, verification pending.
+  — `Implemented` (fix landed; verification pending)
+- [ ] T1/T2/PERF/Safety/Verifier — PENDING: no in-tree verdicts
+  (`wave-03-t1.md`/`wave-03-t2.md`/`wave-03-perf1.md`/`wave-03-perf2.md`/
+  `wave-03-safety.md`/`wave-03-verifier.md`) at log time; restated-bound
+  certification, workspace 494 reconciliation, and dual `gate.sh` runs
+  are all still owed.
+- [ ] Border quiet rerun — owed by T2: single Cascade, load-labelled,
+  current harness with post-I3 binary (`--mouse-factor 1.0`),
+  HUD-confirm `pos x ∈ [15,16)` before transcribing any tool PASS;
+  else honest LIMIT-REACH transcription.
+- [ ] Bare certifying rerun — owed: clean-desktop bare launch
+  (≥5 `cascade-fps` windows/40 s, `certifying_clean_desktop=true`), or
+  clean FAIL + integrator-signed exception, or labelled
+  BLOCKED-WINDOW-STATE rollover to Wave 4 (gate item 7). The existing
+  labelled competitor-present PASS certifies nothing.
 
 ## Phase 1 — Inspect the actual 1.8.9 installation (complete inventory)
 

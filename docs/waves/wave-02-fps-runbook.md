@@ -4,8 +4,9 @@
   measurement was taken by I8 and no code was edited.
 - **Purpose:** a self-contained, execute-as-written procedure for measuring
   (a) idle FPS of the `cascade` playable slice (debug + release),
-  (b) startup timing, (c) worldgen per-chunk timing, and (d) — once I1 lands —
-  streaming hitches / settle behaviour. A perf auditor with only this file and
+  (b) startup timing, (c) worldgen per-chunk timing, and (d) streaming
+  hitches / settle behaviour (landed in Wave 2; bound restated in §8.2 per
+  `docs/waves/wave-03-spec.md` §5). A perf auditor with only this file and
   the repo must be able to reproduce PERF1/PERF2-grade numbers. Wave 1 closed
   its gate *without* this runbook (gap **G2**, `docs/waves/wave-01-log.md`
   §2/§5.7: PERF1 was briefed from a runbook that never existed on disk), and its
@@ -20,16 +21,15 @@
   §§1-5 + Appendices, `docs/waves/wave-01-log.md`, `scripts/gate.sh` smokes.
   Host at verify time: `asus`, 4 cores (`nproc=4`), X11 (`XDG_SESSION_TYPE=x11`,
   `DISPLAY=:0.0`; runs force `DISPLAY=:0`), HEAD `5e31f3f`.
-- **PENDING-I1 warning (load-bearing):** the streaming-budget probe/walk env
-  vars **`CASCADE_STREAM_JOBS`, `CASCADE_STREAM_BUDGET`, `CASCADE_STREAM_WALK`
-  do not exist in code at verify time** — `grep CASCADE_STREAM crates/` hits
-  only docs (`wave-01-perf2.md` §5.6, `wave-02-spec.md` §I1). They are being
-  implemented by I1 concurrently. §3/§8 document them **per-spec** (PERF2 §5.6
-  + Wave-2 spec §I1/C2–C5) and mark every such item `PENDING-I1`. Before using
-  §8, re-verify:
+- **Streaming vars landed (formerly pending, Wave 2):** the streaming-budget
+  probe/walk env vars **`CASCADE_STREAM_JOBS`, `CASCADE_STREAM_BUDGET`,
+  `CASCADE_STREAM_WALK` exist in code** — read at `play.rs:555-557` (parse
+  helper `parse_stream_jobs` at `play.rs:327-339`). At the original verify
+  time they did not exist and §§3/8 were written per-spec; Wave-2 code has
+  since landed, and the tags/line refs in the sections touched by this
+  restatement have been refreshed to it. Before using §8, re-verify:
   `grep -n 'CASCADE_STREAM\|cascade-stream' crates/mc189-game/src/play.rs`
-  If I1 has landed, update the `PENDING-I1` tags to the real line numbers;
-  if a format below differs from the landed code, **the code wins** and the
+  If a format below differs from the code, **the code wins** and the
   runbook is the defect (fix it via the wave log, never silently).
 
 ---
@@ -120,18 +120,19 @@ contract (§5.4).
 
 ---
 
-## 3. Environment-variable table (verified vs PENDING-I1)
+## 3. Environment-variable table (verified in code)
 
 Re-verify before trusting any row:
 `grep -rn 'CASCADE_' crates/mc189-game/src/play.rs crates/cascade-launcher/src/main.rs`
 
 | Var | Status | Semantics (verified) |
 |---|---|---|
-| `CASCADE_FPS_LOG` | **IN CODE** `play.rs:510` | Exact `"1"` only (`is_ok_and(|v| v == "1")`): `"0"`, `"true"`, `""`, unset ⇒ probe inert. Emits one `cascade-fps:` line per 120 `update()` calls (§5.1). |
-| `CASCADE_ASSETS` | **IN CODE** `play.rs:263` | Game-only: non-empty dir is tried first as the atlas tree. Normally **unset** (repo-root relative candidates win). Set per-run only to test asset-path variants, and record it — it changes startup I/O. ⚠️ Not `CASCADE_ASSETS_DIR` — that is the *launcher's* var (`cascade-launcher/src/settings.rs:46`); setting it does nothing for the game. |
-| `CASCADE_STREAM_JOBS` | **PENDING-I1** (spec: Wave-2 §C2/I1) | Per-update streaming job budget, parsed once. `None`/empty/non-numeric (incl. `"abc"`,`"-1"`) → **1**; `"0"` → **legacy-unlimited** (drain queues in one update — the A/B baseline, not a user mode); `1..=8` as-is; `>8` → 8 (`"9"`,`"999"`→8). Garbage must never panic (T2 tests `abc/-1/999` per spec). |
-| `CASCADE_STREAM_BUDGET` | **PENDING-I1** (spec: PERF2 §5.6) | Exact `"1"` (like `CASCADE_FPS_LOG`, assumed — verify at landing). Enables the per-window `cascade-stream:` line + `cascade-stream-settled:` transitions (§8.1). Independent of `CASCADE_STREAM_JOBS`. |
-| `CASCADE_STREAM_WALK` | **PENDING-I1** (spec: PERF2 §5.6.2, Wave-2 C4) | Exact `"1"` (assumed). Scripted teleports at frames 180/420/660/900 → chunk centres `(1,0)→(2,0)→(3,3)→(6,3)`, `fly=true`, `vel=0`, height per C4 (`height_at>0 → h+2.0`, `==0 → 74.0`; ungenerated target intended). Probe-only: never exits the process (§8.2). |
+| `CASCADE_FPS_LOG` | **IN CODE** `play.rs:577` | Exact `"1"` only (`is_ok_and(|v| v == "1")`): `"0"`, `"true"`, `""`, unset ⇒ probe inert. Emits one `cascade-fps:` line per 120 `update()` calls (§5.1). |
+| `CASCADE_ASSETS` | **IN CODE** `play.rs:189-193` | Game-only: non-empty dir is tried first as the atlas tree (repo-root relative candidates follow at `play.rs:194-202`). Normally **unset**. Set per-run only to test asset-path variants, and record it — it changes startup I/O. ⚠️ Not `CASCADE_ASSETS_DIR` — that is the *launcher's* var (`cascade-launcher/src/settings.rs:46`); setting it does nothing for the game. |
+| `CASCADE_STREAM_JOBS` | **IN CODE** `play.rs:327-339` (parse), read `:555` | Per-update streaming job budget, parsed once. `None`/empty/non-numeric (incl. `"abc"`,`"-1"`) → **1**; `"0"` → **0 = legacy-unlimited** (drain queues in one update — the A/B baseline, not a user mode); `1..=8` as-is; `>8` → 8 (`"9"`,`"999"`→8). Garbage must never panic (T2 tests `abc/-1/999` per spec). |
+| `CASCADE_STREAM_BUDGET` | **IN CODE** `play.rs:556` | Exact `"1"` (`is_ok_and(|v| v == "1")`, like `CASCADE_FPS_LOG`). Enables the per-window `cascade-stream:` line (`play.rs:842-855`) + `cascade-stream-settled:` transitions (`play.rs:1037-1047`, §8.1). Independent of `CASCADE_STREAM_JOBS`. |
+| `CASCADE_STREAM_WALK` | **IN CODE** `play.rs:557` | Exact `"1"` (`is_ok_and(|v| v == "1")`). Scripted teleports at frames 180/420/660/900 (`play.rs:362-370`) → chunk centres `(1,0)→(2,0)→(3,3)→(6,3)` (`play.rs:31-38`), `fly=true`, `vel=0` before the player tick (`play.rs:935-950`), height per C4 (`play.rs:341-350`: `height_at>0 → h+2.0`, `==0 → 74.0`; ungenerated target intended). Probe-only: never exits the process (§8.2). |
+| `CASCADE_STREAM_DEBUG_VERTS` | **IN CODE** `play.rs:1068` | Exact `"1"` only (`is_ok_and(|v| v == "1")`); inert when unset. Requires `CASCADE_STREAM_BUDGET=1` (inherits the settled block's `stream_log` gate, `play.rs:1054`). Emits one `cascade-stream-verts:` line per desired chunk at settle (`play.rs:1069-1093`, inside the settled block `play.rs:1054-1095`) for legacy-vs-budgeted per-chunk diffs. |
 | `CASCADE_LAUNCHER_SMOKE` | **IN CODE** (`cascade-launcher/src/main.rs:15`) | Launcher smoke only (§2). (Legacy misspelled alias `CASCADE_LAUTCHER_SMOKE` also accepted there; use the correct spelling as gate.sh does.) Not a game/perf var. |
 | `DISPLAY`, `TMPDIR`, `CARGO_BUILD_JOBS` | standard | See §1. `WAYLAND_DISPLAY`/`WAYLAND_SOCKET` only steer winit's backend inside the game (`play.rs:419-422`); this machine is X11 — leave unset for baseline runs. |
 
@@ -226,40 +227,50 @@ beyond the one activation click): release ≈60.0, debug ≈58.6 medians
 (§5.5). Manual walking is **not** a baseline condition in Wave 1 code —
 there is no scripted input, and crossing a chunk border freezes
 synchronously (§8.3 estimates); a hand-walked run measures the walker, not
-the game. Walking/teleport comparability arrives only with PENDING-I1's
-`CASCADE_STREAM_WALK` (§8.2). If a human walk is ever recorded, label it
+the game. Walking/teleport comparability comes from the landed
+`CASCADE_STREAM_WALK` scripted teleports (§8.2; `play.rs:935-950`). If a human walk is ever recorded, label it
 `manual-walk`, note the route, and never mix it into idle medians.
 
 ---
 
 ## 5. Parsing `cascade-fps` windows
 
-### 5.1 Line format and semantics (verified, `play.rs:602-632`)
+### 5.1 Line format and semantics (verified, `play.rs:831-841`)
 
 ```
 cascade-fps: frames=120 avg_ms=16.69 fps=59.9 loaded_chunks=49 prepared_chunks=49 vertices~369012
 ```
 
 Emitted every 120 `update()` calls when `CASCADE_FPS_LOG=1` (exact `"1"`,
-`play.rs:510`). Per window, over the summed **raw** (unclamped — note
-`dt` for physics is clamped to 0.25 s at `play.rs:597`, the probe sum is
-not) frame seconds `Σ` since the last report:
+`play.rs:577`; emission `play.rs:831-841`). Per window, over the summed
+**raw** (unclamped — note `dt` for physics is clamped to 0.25 s at
+`play.rs:796`, the probe sum is not) frame seconds `Σ` since the last report:
 
 - `frames=` — always `120` in practice (counter increments by 1 per update).
 - `avg_ms = Σ×1000/120`; `fps = 120/Σ` (guarded by `max(EPSILON)`).
 - `loaded_chunks = store.len()` — chunks in the store. **No eviction exists**:
-  monotonic over a session (pre-I1 and post-I1 alike).
-- `prepared_chunks = prepared.len()`. Pre-I1: pushed at generation inside
-  the same synchronous `ensure_chunks` call (`play.rs:351-353`), so
-  loaded==prepared whenever settled. **PENDING-I1:** pushed on first
-  successful mesh, so during streaming fill `prepared < loaded` transiently
-  and `prepared` means "drawable now" (spec §I1). In a settled idle run
-  both readings give 49/49.
+  monotonic over a session.
+- `prepared_chunks = prepared.len()`. Pushed on first successful mesh
+  (`prepare_chunk_now`, `play.rs:600-608`), so during streaming fill
+  `prepared < loaded` transiently and `prepared` means "drawable now".
+  When settled (all queues empty) `loaded == prepared` over the desired
+  square; in a settled idle run both readings give 49/49.
 - `vertices~` — Σ over **all** `prepared` chunks of CPU mesh vertex counts
   across the 4 layers (solid + cutout-mipped + cutout + translucent;
-  `play.rs:609-619`). Post-exploration this exceeds the 7×7 figure because
-  `prepared` never shrinks. The comparable-in-walk figure is PENDING-I1's
-  `vertices_desired` (§8.1), summed over the current 7×7 only.
+  `play.rs:820-830`). Post-exploration this exceeds the 7×7 figure because
+  `prepared` never shrinks. The comparable-in-walk figure is
+  `vertices_desired` (§8.1; `play.rs:708-722`), summed over the current 7×7 only.
+
+The `cascade-fps:` line carries **no** streaming fields. The per-window
+`jobs`/`stream_ms` classification fields live on the following
+`cascade-stream:` line, emitted on the same 120-frame cadence only when
+`CASCADE_STREAM_BUDGET=1` (`play.rs:556`, `:842-855`; §8.1): `jobs` = streaming
+jobs executed in the window and `stream_ms` = Σ time inside the pump
+(accumulated `play.rs:973-981`; per-frame `max_ms`/`hitches>50ms` accounting
+at `play.rs:801-812`). Classification for the §8.2 bound (Wave-3 spec §5):
+a window is *streaming* iff `jobs>0` and *idle* iff `jobs=0` — classify on
+the `cascade-stream:` line's `jobs`, never on `loaded`/`prepared` deltas.
+Window 1 is excluded and post-teleport means w2+ (§5/§8.2).
 
 The HUD's on-screen `fps:` (`play.rs:816`, an EMA) is **not** the probe —
 never transcribe it. Probe lines go to **stderr** (`eprintln!`); keep
@@ -334,7 +345,7 @@ sufficient, since the terms are ≥0.19 s): spawn the game, timestamp each
 stderr line monotonically from spawn, record `t_atlas` (first
 `cascade play: atlas built from …`, `play.rs:281`) and `t_first` (first
 `cascade-fps:` line). If `/tmp/perf_audit2/harness.py` survives, it does
-exactly this + §4.2 activation (`CASCADE_BIN` selects the binary);
+exactly this + §4.2 activation;
 otherwise replicate with a reader thread — **not** `select()`+buffered
 `readline()` (PERF2 discarded that wrapper: it missed buffered pipe data
 and fabricated a "no atlas" result).
@@ -355,14 +366,16 @@ residual  = t_first − t_atlas − 120 × (first-window avg_ms)/1000
   after the atlas print): measured **1.18–1.27 s release / 7.92 s debug**
   (PERF1 ts-runs agree: ~1.0–1.6 s / ~7.9 s). Player-visible first frame ≈
   `t_atlas + residual` ≈ 1.4 s release / 8.6 s debug clean.
-- **PENDING-I1:** startup becomes centre-chunk-only synchronous
-  (~9 ms release / ~45 ms debug gen) with progressive fill (§8.3). Then the
-  residual formula no longer isolates a synchronous burst — the first
-  120-frame window *contains* budgeted fill jobs. Post-I1, report instead:
-  `t_atlas`, `t_first`, first-window `avg_ms`, and the first
-  `cascade-stream-settled:` line (§8.1) as the fill-complete evidence.
-  Expected collapse per spec §7/PERF2: ~1.22 s/~7.92 s → centre-only plus
-  fill stream time. Do not compare a pre-I1 residual to a post-I1 one.
+- **Landed (Wave 2):** startup is centre-chunk-only synchronous
+  (generate + light only the centre chunk; the other 48 desired chunks
+  stream in through the per-frame budget, `play.rs:523-539`; with
+  `CASCADE_STREAM_JOBS=0` the first update drains the queues
+  synchronously instead, `play.rs:526-528`). The residual formula no
+  longer isolates a synchronous burst — the first 120-frame window
+  *contains* budgeted fill jobs. Report instead: `t_atlas`, `t_first`,
+  first-window `avg_ms`, and the first `cascade-stream-settled:` line
+  (§8.1) as the fill-complete evidence. Do not compare a pre-streaming
+  residual to a post-streaming one.
 
 ---
 
@@ -417,17 +430,20 @@ are contention bait on this HDD (§10.5). `--csv` gives
 
 ---
 
-## 8. Streaming hitch measurement — PENDING-I1 (per-spec until I1 lands)
+## 8. Streaming hitch measurement (landed Wave 2; bound restated Wave 3)
 
-Everything in §8 is specified by `wave-01-perf2.md` §5.6 + `wave-02-spec.md`
-§I1/C2–C5. **None of it exists in code at verify time** (§3). Do not run §8
-until the §3 re-verification grep shows the vars in `play.rs`; then confirm
-line formats against the landed code and update this section's tags.
+Everything in §8 was specified by `wave-01-perf2.md` §5.6 + `wave-02-spec.md`
+§I1/C2–C5 and **landed in Wave-2 code** (§3: vars read at `play.rs:555-557`).
+The probe/walk formats below are verified against that code; re-run the §3
+grep before use and, if a format differs, the code wins. **Pass criteria are
+the restated bound in §8.2** (Wave-3 spec §5) — for Waves 3+ it replaces the
+Wave-2 spec §9.3 wording; historical texts are not rewritten.
 
-### 8.1 Probe lines (expected formats)
+### 8.1 Probe lines (verified formats)
 
-Every 120 frames, after that window's `cascade-fps:` line, gated on
-`CASCADE_STREAM_BUDGET=1`:
+Every 120 frames, after that window's `cascade-fps:` line (when
+`CASCADE_FPS_LOG=1`), gated on `CASCADE_STREAM_BUDGET=1` (`play.rs:556`,
+emission `play.rs:842-855`, counters reset `play.rs:857-862`):
 
 ```
 cascade-stream: frames=120 max_ms=41.2 hitches>50ms=0 jobs=118 stream_ms=2103.4 pending_gen=0 pending_prep=3 pending_reprep=5 loaded=56 prepared=54
@@ -447,17 +463,20 @@ cascade-stream-settled: at_frame=N loaded=.. prepared=.. vertices_desired=369012
 ```
 
 `vertices_desired` sums mesh vertices over the **current 7×7 square only**
-(PERF2 §5.6.1) — at spawn-settle it is 369012, matching §5.4; after walks
-it is the only `vertices~`-comparable figure. `at_frame` needs the spec's
-monotonic frame counter (the fps probe's `probe_frames` resets — I8 verified
-it cannot be reused for scripting).
+(PERF2 §5.6.1; `desired_vertices`, `play.rs:708-722`) — at spawn-settle it
+is 369012, matching §5.4; after walks it is the only `vertices~`-comparable
+figure. `at_frame` is the monotonic `frame_count` (`play.rs:478`, emitted
+`play.rs:1037-1047` on the queues-empty transition, `queues_pending`
+`play.rs:290-292`); the fps probe's `probe_frames` resets each window and
+cannot be reused for scripting.
 
 ### 8.2 Scripted walk + A/B legacy comparison (the acceptance matrix)
 
 With `CASCADE_STREAM_WALK=1` the client teleports itself (before the player
 tick) at frames 180/420/660/900: `(1,0)→(2,0)→(3,3)→(6,3)`
 (straight, straight, diagonal-ish, multi-chunk), `fly=true`, `vel=0`,
-height per C4 (§3). The process never self-exits — `timeout` bounds it.
+height per C4 (§3; targets `play.rs:31-38`, frame map `play.rs:362-370`,
+teleport block `play.rs:935-950`). The process never self-exits — `timeout` bounds it.
 
 ```sh
 # legacy baseline (unlimited jobs), then budgeted default, then =2; ×2 profiles
@@ -471,35 +490,74 @@ DISPLAY=:0 CASCADE_STREAM_JOBS=2 CASCADE_STREAM_BUDGET=1 CASCADE_STREAM_WALK=1 C
 ```
 
 Activation: §4.2 applies (click on atlas line); the first teleport at
-frame 180 is safely after it. **Exclude all windows before the first
-teleport** from max/hitch verdicts (startup/fill burst lives there — in
-legacy mode the whole initial fill is one synchronous drain, §8.3).
-Probe-before-activation reads as a stall, not a hitch (§4.1).
+frame 180 is safely after it. Labelling rules unchanged: every run is
+**`bare`** or **`activated`** (§4.1/§4.3), never averaged, and a
+bare run with zero windows is a stall observation, never "0 FPS".
+**w1 excluded; post-teleport = w2+** (§5 below) — verdict windows are
+w2+ only (startup/fill burst lives in w1; in legacy mode the whole
+initial fill is one synchronous drain, §8.3). Sample load1 before and
+during the run per §1.2/§5. Probe-before-activation reads as a stall,
+not a hitch (§4.1).
 
-**Pass criteria** (PERF2 §5.6.4 / Wave-2 spec §I1 — gate, not guidance):
+> **Waiver history (KD#12) — pointer, not criteria:** the Wave-2 bound
+> this section formerly stated was **not met as written** (PERF2
+> FAIL-stated verdict retained in `docs/waves/wave-02-perf2.md`) and was
+> **waived by the integrator for host jitter** (verifier-recommended
+> PASS-WITH-WAIVER; see `KNOWN_DIFFERENCES.md` #12). Historical texts
+> are not rewritten; the restated bound below supersedes that wording
+> for Waves 3+. Do not re-judge the Wave-2 runs as PASS under the new
+> bound — classify them with their raw numbers shown (§5).
 
-| Check | Budgeted release | Budgeted debug | Legacy (probe validation) |
-|---|---|---|---|
-| Post-teleport `max_ms` (windows w/ streaming work) | ≤ 60 | ≤ 250, no frame ≥ 500 ms | reproduces ≥200 ms (rel) / ≥1.5 s (dbg) single-window hitch on straight crosses |
-| `hitches>50ms` post-teleport | = 0 | (bounded by max_ms) | — |
-| Settle correctness | budgeted & legacy **equal `vertices_desired`** at final centre (6,3), equal `loaded`/`prepared`; then 2 consecutive idle windows with `jobs=0` | same | same |
-| Edit immediacy (manual spot-check in-session) | after settle, break + place (incl. one on a chunk border): visible same frame; next `cascade-stream` line shows edited chunk in no pending queue | same | n/a |
+**Pass criteria — restated bound (Wave-3 spec §5 verbatim; replaces
+wave-02-spec §9.3 wording for Waves 3+):**
 
-A legacy run *without* the predicted hitch invalidates the probe, not the
-design — investigate the probe before believing budgeted numbers. A
-jobs=1 release settle >30 frames for a straight cross is a finding to
-explain, never a knob to silently turn (PERF2 §5.6.5).
+Historical texts are **not** rewritten; runbook §8.2 + KD#12 annotation carry
+the new text with a pointer back. Window = one `cascade-stream:` line (120
+frames, `play.rs:844`); **w1 excluded**; post-teleport = w2+; *streaming* =
+`jobs>0`, *idle* = `jobs=0`. Certifying run: load1 <2.0 before, <3.0 at every
+sample during, no competitor cascade/cargo; otherwise **INCONCLUSIVE-contended**
+(never PASS/FAIL). Rationale: measured zero-work floor 59.5–61.8 ms (one frame
+in 3/99 idle windows, ≈+43–45 ms over the 16.7 ms vsync frame); nominal
+streaming frame ≈16.7 + ~14.4 (`stream_ms`/job at w6) ≈31 ms; worst-case stack
+≈62+14 ≈76 ms → cap 75 (observed worst stack 71.6, PERF2 walk2 w6). The cap
+stays ~4× below legacy straight-cross frames (329–370 ms), so regression
+detection is retained. If a future idle control measures floor >65 ms the
+integrator re-derives the cap — no silent stretching.
 
-### 8.3 Why: current synchronous costs (pre-I1 arithmetic, PERF2 §5.2–5.3)
+- **Release, budgeted (default jobs=1):** G1 every post-teleport streaming
+  window `max_ms ≤ 75`. G2 total streaming-window `hitches>50ms ≤ 2` per run.
+  G3 idle windows excluded from G1/G2 but reported (count, worst, hitches);
+  idle worst >90 ms at load <3 = HOST-ANOMALY flag (not a streaming FAIL).
+  G4 settle oracle unchanged (`vertices_desired`/`at_frame`/`jobs_total`
+  sequence; legacy-vs-budgeted equality at final centre — intermediates per
+  I5 disposition). G5 legacy validation unchanged (straight crosses ≥200 ms).
+  G6 (auditor rule, plan gate #4): `stream_ms_total` to final settle within
+  ±5% of the Wave-2 band (5076–5255 ms) or explained.
+- **Debug, budgeted:** D1 every streaming window `max_ms ≤ 250`; **no frame
+  ≥500 ms in any post-teleport window incl. idle**. D2 settle oracle identical
+  to release. (Debug `hitches>50` unbounded — ~116 ms/prepare is expected.)
+
+`tools/stream_classify.py` (I7) encodes G1–G3/D1–D2 exactly; PERF/T2 run it
+and hand-check one window per run against the raw line.
+
+A legacy run *without* the predicted hitch (G5) invalidates the probe, not
+the design — investigate the probe before believing budgeted numbers.
+
+| Check | Procedure |
+|---|---|
+| Edit immediacy | After settle, break + place incl. one on a chunk border via `tools/border_click_test.py` (Wave-3 border click-test harness); judge by that tool's probe-observed evidence/screenshots (a `LIMIT` verdict is a valid reported outcome, harness retained for manual reuse). Game-side immediacy path: `reprepare_block` (`play.rs:724-746`). |
+
+### 8.3 Why: synchronous costs (legacy arithmetic, PERF2 §5.2–5.3)
 
 Per-chunk: generate ≈8.5 ms release / ≈45 ms debug (§7, generation+hash);
 light+mesh+upload ≈16 ms / ≈116 ms (residual method, medium-high
 confidence). One straight border cross = 7 gen + 14 prepare ≈ **284 ms
 release / 1.94 s debug** in a single frame; diagonal ≈526 ms / 3.6 s;
-teleport-to-fresh = the §6.2 startup burst. §8.2 exists to *measure* these
-in-game for the first time (no teleport input existed pre-I1) and to verify
-the budgeted bound (worst added frame ≈ 1 prepare job: ~16–18 ms release /
-~116 ms debug) plus settle convergence (`vertices_desired` equality).
+teleport-to-fresh = the §6.2 startup burst (now: legacy `JOBS=0` first-update
+drain, `play.rs:526-528`). §8.2 exists to *measure* these in-game via the
+scripted walk and to verify the restated budgeted bound (§5 above; worst
+added frame ≈ 1 prepare job: ~16–18 ms release / ~116 ms debug) plus settle
+convergence (`vertices_desired` equality, G4).
 
 ---
 
@@ -533,14 +591,16 @@ Worldgen table (§7):
 |---|---|---|---|---|---|---|---|
 | debug | 42/r2 (25) | … | … | …–… | … | … | empty = identical |
 
-Streaming matrix (§8, PENDING-I1 — fill only after I1):
+Streaming matrix (§8.2 restated bound — classify windows by `jobs`:
+streaming `jobs>0`, idle `jobs=0`, w1 excluded, post-teleport w2+; report
+idle telemetry and load samples with every row):
 
-| Profile | JOBS mode | worst post-teleport max_ms | hitches>50 total (post-tp) | jobs_total to final settle | settle frame/time | final vertices_desired | final loaded/prepared | idle jobs=0 ×2? | verdict vs §8.2 |
-|---|---|---|---|---|---|---|---|---|---|
-| release | 0 (legacy) | … | … | … | … | … | … | … | … |
-| release | default(1) | … | … | … | … | … | … | … | … |
-| release | 2 | … | … | … | … | … | … | … | … |
-| debug | 0 / default / 2 | … | … | … | … | … | … | … | … |
+| Profile | JOBS mode | worst streaming max_ms (jobs>0, w2+) | streaming hitches>50 total | idle windows n / worst / hitches (jobs=0) | jobs_total to final settle | settle frame/time | final vertices_desired | final loaded/prepared | load1 before/during | verdict vs §8.2 (G/D; HOST-ANOMALY / INCONCLUSIVE-contended where §5 applies) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| release | 0 (legacy) | … | … | … | … | … | … | … | … | … |
+| release | default(1) | … | … | … | … | … | … | … | … | … |
+| release | 2 | … | … | … | … | … | … | … | … | … |
+| debug | 0 / default / 2 | … | … | … | … | … | … | … | … | … |
 
 Rules: numbers only (no adjectives standing in for data); every number
 carries its load label; bare and activated runs in separate rows, never
@@ -570,12 +630,14 @@ binary? code?) or reverted (Wave-1 spec §7 rule, carried into Wave 2 §7).
 5. **`golden_hash` cap + stream mixing.** >250,000 chunks/run or radius
    >256 ⇒ exit 2 (§7.3). Mixing stderr timings into the stdout hash file
    breaks the bit-identical diff — always `>out 2>err` (§7.1).
-6. **First-window contamination.** Always exclude window 1 (§5.2); always
-   exclude pre-first-teleport windows in §8.2.
+6. **First-window contamination.** Always exclude window 1 (§5.2); in §8.2
+   verdict windows are post-teleport w2+ only (§5), w1 excluded.
 7. **Env-var exactness.** `CASCADE_FPS_LOG=1` means the string `"1"`
    (§3); `=0`/`=true` silently disable the probe and produce a convincing
-   zero-window log. Same assumed for PENDING-I1 vars — verify at landing.
-   And `CASCADE_ASSETS` (game) ≠ `CASCADE_ASSETS_DIR` (launcher).
+   zero-window log. Same for `CASCADE_STREAM_BUDGET`/`CASCADE_STREAM_WALK`
+   (exact `"1"`, `play.rs:556-557`); `CASCADE_STREAM_JOBS` garbage falls
+   back to 1 (§3) — re-grep §3 before use. And `CASCADE_ASSETS` (game)
+   ≠ `CASCADE_ASSETS_DIR` (launcher).
 8. **Wrong-cwd procedural fallback.** Outside repo root the atlas line
    reads `no usable asset tree; using procedural tiles` (`play.rs:290`) —
    FPS/vertices then describe a different scene (§5.4).
@@ -605,13 +667,13 @@ them (§2) before a perf session; if `gate.sh` itself is red, fix that first
 | Claim | Source |
 |---|---|
 | FPS probe emission, fields, 120-frame cadence | `play.rs:463-467,602-632` (format string :621) |
-| `CASCADE_FPS_LOG` exact-`"1"` gate | `play.rs:510` |
-| `CASCADE_ASSETS` candidates + atlas/stderr lines | `play.rs:261-292` (line :281) |
+| `CASCADE_FPS_LOG` exact-`"1"` gate | `play.rs:577` |
+| `CASCADE_ASSETS` candidates + atlas/stderr lines | `play.rs:187-218` (atlas line :207) |
 | `LOAD_RADIUS=3` ⇒ 49 chunks; sync `ensure_chunks` + call site | `play.rs:26`, `:328-375`, `:481-487`, `:722-728` |
 | Default seed; no-args launch; `--play --seed` | `main.rs:296,298-351` |
 | Window title/size; activation-click HUD text; `can_act` | `play.rs:25`, `:873-876`, `:848`, `:732` |
 | `golden_hash` stderr timings; caps 256 / 250,000; stdout formats | `golden_hash.rs:51-64,142-144,516-518,733-768` |
 | Activation stall + recipe; contention timeline; startup decomposition | `wave-01-perf2.md` §1.1–1.2, §3 (harness replicated from `/tmp/perf_audit2/harness.py` as read by I8) |
 | PERF1/PERF2 FPS + worldgen reference numbers | `wave-01-perf2.md` §2, §4, Apps. A–B; `wave-01-log.md` §2 (G2/G3) |
-| Streaming probe/walk formats + pass criteria (PENDING-I1) | `wave-01-perf2.md` §5.6; `wave-02-spec.md` §I1, §C2–C5 |
+| Streaming probe/walk formats (landed Wave 2); pass criteria | `play.rs:327-339,555-557,801-855,935-950,1037-1047`; formats specified in `wave-01-perf2.md` §5.6 + `wave-02-spec.md` §I1/C2–C5; **bound restated in `wave-03-spec.md` §5** (runbook §8.2), waiver history `KNOWN_DIFFERENCES.md` #12 |
 | Gate smokes; jobs/TMPDIR/offline discipline | `scripts/gate.sh:19-55,386-480`; `.cargo/config.toml` |

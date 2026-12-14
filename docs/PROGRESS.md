@@ -1,7 +1,7 @@
 # Cascade — 100-Wave Program Progress
 
 Plan: `docs/PLAN_100_WAVES.md` (approved by user). Pre-plan agents excluded from counts.
-Plan agents launched: **48 / 2100** (+50 final test agents after Wave 100). Wave 1 committed locally `5e31f3f` (not pushed).
+Plan agents launched: **64 / 2100** (+50 final test agents after Wave 100). Wave 1 `5e31f3f`, Wave 2 `a045cfc` committed locally (not pushed). GLITCHHUNT: Critical depth_mask/clear-order bug (fix landed in tree, A/B verification running); Important ticketed: atlas filter flip-flop/no-gutter, translucent insertion-order, unbounded retention. Mouse sensitivity fixed (X11 2× RawMotion duplication -> half scale, net 1.000×).
 Effort instruction to all agents: maximum (xhigh).
 
 ## Pre-plan summary (not counted)
