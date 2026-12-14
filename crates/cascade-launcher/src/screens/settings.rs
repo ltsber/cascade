@@ -2,9 +2,77 @@
 use crate::app::LauncherState;
 use crate::theme;
 use eframe::egui;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// Whether `text` already equals the lossy form of `path` (`""` for `None`).
+///
+/// For valid-UTF-8 paths `to_string_lossy` borrows, so this comparison
+/// allocates nothing; it is the guard that lets the jar/root fields below
+/// edit their persistent buffers in place instead of rebuilding an owned
+/// `String` from the `PathBuf` every frame.
+fn text_matches_path(text: &str, path: Option<&Path>) -> bool {
+    match path {
+        Some(path) => {
+            let lossy = path.to_string_lossy();
+            text == &*lossy
+        }
+        None => text.is_empty(),
+    }
+}
+
+/// Owned lossy text for `path` (`""` for `None`); the original per-frame
+/// rebuild, now only used when a buffer has diverged (see `path_text_edit`).
+fn path_to_lossy_string(path: Option<&Path>) -> String {
+    path.map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Trimmed field text -> `Some(PathBuf)`, blank text -> `None`.
+///
+/// Builds the `PathBuf` straight from the trimmed slice, without the
+/// intermediate owned `String` the original `trim().to_owned()` made.
+fn trimmed_non_empty_path(text: &str) -> Option<PathBuf> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(trimmed))
+    }
+}
+
+/// Single-line editor for an optional-path setting backed by a persistent
+/// text buffer (`manual_jar_text` / `manual_root_text`).
+///
+/// Fast path: when the buffer already equals the setting's lossy path --
+/// the steady state, and the state after every keystroke whose text needs
+/// no trimming -- edit the buffer in place: no per-frame allocation, and
+/// egui's cursor state (keyed by widget id, unchanged) applies to the
+/// same string it was editing last frame.
+///
+/// Divergent path: when the buffer differs -- text typed on the Prepare
+/// screen but not yet applied, or untrimmed text whose trimmed form was
+/// stored -- rebuild an owned string from the setting exactly as the
+/// original code did every frame, so the settings path stays
+/// authoritative and the buffer is only overwritten on an actual edit
+/// here (assigning the edited text, whitespace included).
+fn path_text_edit(ui: &mut egui::Ui, buffer: &mut String, setting: &mut Option<PathBuf>) {
+    if text_matches_path(buffer, setting.as_deref()) {
+        if ui.text_edit_singleline(buffer).changed() {
+            *setting = trimmed_non_empty_path(buffer);
+        }
+    } else {
+        let mut text = path_to_lossy_string(setting.as_deref());
+        if ui.text_edit_singleline(&mut text).changed() {
+            *setting = trimmed_non_empty_path(&text);
+            *buffer = text;
+        }
+    }
+}
 
 pub fn draw(ui: &mut egui::Ui, state: &mut LauncherState) {
+    // Computed once per frame (was once at the bottom plus once more
+    // inside each click handler below).
+    let settings_path = crate::settings::settings_path();
     ui.heading("Settings");
     ui.add_space(6.0);
     ui.label(
@@ -16,21 +84,11 @@ pub fn draw(ui: &mut egui::Ui, state: &mut LauncherState) {
     ui.add_space(12.0);
 
     ui.label(egui::RichText::new("Manual Minecraft JAR path").strong());
-    let mut jar_text = state
-        .settings
-        .jar_override
-        .as_ref()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    if ui.text_edit_singleline(&mut jar_text).changed() {
-        let trimmed = jar_text.trim().to_owned();
-        state.settings.jar_override = if trimmed.is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(trimmed))
-        };
-        state.manual_jar_text = jar_text;
-    }
+    path_text_edit(
+        ui,
+        &mut state.manual_jar_text,
+        &mut state.settings.jar_override,
+    );
     ui.label(
         egui::RichText::new("Auto-detected when empty. Takes precedence over install folder.")
             .color(theme::MUTED),
@@ -38,21 +96,11 @@ pub fn draw(ui: &mut egui::Ui, state: &mut LauncherState) {
     ui.add_space(8.0);
 
     ui.label(egui::RichText::new("Install folder override").strong());
-    let mut root_text = state
-        .settings
-        .install_override
-        .as_ref()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    if ui.text_edit_singleline(&mut root_text).changed() {
-        let trimmed = root_text.trim().to_owned();
-        state.settings.install_override = if trimmed.is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(trimmed))
-        };
-        state.manual_root_text = root_text;
-    }
+    path_text_edit(
+        ui,
+        &mut state.manual_root_text,
+        &mut state.settings.install_override,
+    );
     ui.label(egui::RichText::new("Auto-detected when empty.").color(theme::MUTED));
     ui.add_space(8.0);
 
@@ -76,12 +124,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut LauncherState) {
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
     if ui.text_edit_singleline(&mut patch_text).changed() {
-        let trimmed = patch_text.trim().to_owned();
-        let value = if trimmed.is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(trimmed))
-        };
+        let value = trimmed_non_empty_path(&patch_text);
         state.settings.patch_source = value.clone();
         state.patch_dir = value;
     }
@@ -93,10 +136,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut LauncherState) {
     ui.horizontal(|ui| {
         if ui.button("Save settings").clicked() {
             match crate::settings::save_settings(&state.settings) {
-                Ok(()) => state.push_log(format!(
-                    "Settings saved to {}",
-                    crate::settings::settings_path().display()
-                )),
+                Ok(()) => state.push_log(format!("Settings saved to {}", settings_path.display())),
                 Err(e) => state.push_log(format!("Failed to save settings: {e}")),
             }
         }
@@ -117,7 +157,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut LauncherState) {
             state.settings = loaded;
             state.push_log(format!(
                 "Settings reloaded from {}",
-                crate::settings::settings_path().display()
+                settings_path.display()
             ));
         }
         if ui.button("Reset manual overrides").clicked() {
@@ -132,7 +172,6 @@ pub fn draw(ui: &mut egui::Ui, state: &mut LauncherState) {
     });
     ui.add_space(12.0);
 
-    let settings_path = crate::settings::settings_path();
     ui.label(
         egui::RichText::new(format!("Settings file: {}", settings_path.display()))
             .color(theme::MUTED),
@@ -147,5 +186,36 @@ pub fn draw(ui: &mut egui::Ui, state: &mut LauncherState) {
             }
             None => state.push_log("Settings file has no parent folder."),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_matches_path_compares_lossy_form() {
+        let path = Path::new("/a/b");
+        assert!(text_matches_path("/a/b", Some(path)));
+        assert!(!text_matches_path("/a/b ", Some(path)));
+        assert!(!text_matches_path("", Some(path)));
+        assert!(text_matches_path("", None));
+        assert!(!text_matches_path("x", None));
+    }
+
+    #[test]
+    fn trimmed_non_empty_path_trims_and_empties_to_none() {
+        assert_eq!(
+            trimmed_non_empty_path("  /a/b  "),
+            Some(PathBuf::from("/a/b"))
+        );
+        assert_eq!(trimmed_non_empty_path(""), None);
+        assert_eq!(trimmed_non_empty_path("   "), None);
+    }
+
+    #[test]
+    fn path_to_lossy_string_handles_none_and_some() {
+        assert_eq!(path_to_lossy_string(None), "");
+        assert_eq!(path_to_lossy_string(Some(Path::new("/a"))), "/a");
     }
 }

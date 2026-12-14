@@ -99,8 +99,11 @@ impl Tag {
 
     /// Convenience: collect a compound into a name -> tag map (references).
     pub fn as_map(&self) -> Option<HashMap<&str, &Tag>> {
-        self.as_compound()
-            .map(|m| m.iter().map(|(k, v)| (k.as_str(), v)).collect())
+        self.as_compound().map(|m| {
+            let mut map = HashMap::with_capacity(m.len());
+            map.extend(m.iter().map(|(k, v)| (k.as_str(), v)));
+            map
+        })
     }
 }
 
@@ -139,48 +142,55 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
+    #[inline(always)]
     fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
-        if self
-            .pos
-            .checked_add(n)
-            .map_or(true, |end| end > self.buf.len())
-        {
+        // `pos <= buf.len()` is an invariant (only `take` advances it), so
+        // the subtraction cannot underflow and avoids an overflowing add.
+        if n > self.buf.len() - self.pos {
             return Err(Error::Truncated);
         }
         let s = &self.buf[self.pos..self.pos + n];
         self.pos += n;
         Ok(s)
     }
+    #[inline(always)]
     fn u8(&mut self) -> Result<u8, Error> {
         Ok(self.take(1)?[0])
     }
+    #[inline(always)]
     fn i8(&mut self) -> Result<i8, Error> {
         Ok(self.u8()? as i8)
     }
+    #[inline(always)]
     fn i16(&mut self) -> Result<i16, Error> {
         let b = self.take(2)?;
         Ok(i16::from_be_bytes([b[0], b[1]]))
     }
+    #[inline(always)]
     fn i32(&mut self) -> Result<i32, Error> {
         let b = self.take(4)?;
         Ok(i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
     }
+    #[inline(always)]
     fn i64(&mut self) -> Result<i64, Error> {
         let b = self.take(8)?;
         Ok(i64::from_be_bytes([
             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
         ]))
     }
+    #[inline(always)]
     fn f32(&mut self) -> Result<f32, Error> {
         let b = self.take(4)?;
         Ok(f32::from_be_bytes([b[0], b[1], b[2], b[3]]))
     }
+    #[inline(always)]
     fn f64(&mut self) -> Result<f64, Error> {
         let b = self.take(8)?;
         Ok(f64::from_be_bytes([
             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
         ]))
     }
+    #[inline(always)]
     fn len(&mut self) -> Result<usize, Error> {
         let n = self.i32()?;
         if n < 0 {
@@ -188,11 +198,9 @@ impl<'a> Reader<'a> {
         }
         Ok(n as usize)
     }
+    #[inline]
     fn string(&mut self) -> Result<String, Error> {
-        let n = i16::from_be_bytes({
-            let b = self.take(2)?;
-            [b[0], b[1]]
-        });
+        let n = self.i16()?;
         if n < 0 {
             return Err(Error::InvalidLength(n as i32));
         }
@@ -214,8 +222,12 @@ impl<'a> Reader<'a> {
             6 => Tag::Double(self.f64()?),
             7 => {
                 let n = self.len()?;
+                // `take` has already validated `n` against the buffer, so
+                // reserving exactly `n` cannot over-allocate past the input.
                 let b = self.take(n)?;
-                Tag::ByteArray(b.iter().map(|x| *x as i8).collect())
+                let mut v = Vec::with_capacity(n);
+                v.extend(b.iter().map(|x| *x as i8));
+                Tag::ByteArray(v)
             }
             8 => Tag::Str(self.string()?),
             9 => {
@@ -241,7 +253,12 @@ impl<'a> Reader<'a> {
                 }
             }
             10 => {
-                let mut entries = Vec::new();
+                // Compounds carry no length prefix, so bound the reserve by
+                // the bytes left (each entry needs at least ~4 bytes on the
+                // wire) and cap it small: tiny compounds stay cheap while
+                // large ones skip the first few vector growth steps.
+                let cap = ((self.buf.len() - self.pos) / 8).min(16);
+                let mut entries = Vec::with_capacity(cap);
                 loop {
                     let t = self.u8()?;
                     if t == 0 {
@@ -280,8 +297,14 @@ impl<'a> Reader<'a> {
 /// are passed through the standard decoder best-effort (1.8.9 save names
 /// are overwhelmingly ASCII).
 fn decode_modified_utf8(raw: &[u8]) -> Result<String, Error> {
-    if !raw.contains(&0) && !raw.windows(2).any(|w| w == [0xC0, 0x80]) {
-        return String::from_utf8(raw.to_vec()).map_err(|_| Error::InvalidUtf8);
+    // Fast path: valid UTF-8 goes straight to an owned `String` — no
+    // intermediate `Vec<u8>`, no scan for the modified-NUL pair. The pair
+    // `[0xC0, 0x80]` is invalid standard UTF-8, so it can never appear in
+    // the `Ok` branch; a raw NUL byte is valid UTF-8 and decodes to the
+    // same `'\0'` char the slow path below would produce. Anything invalid
+    // falls through to the slow path unchanged (same accept/reject result).
+    if let Ok(s) = std::str::from_utf8(raw) {
+        return Ok(s.to_owned());
     }
     let mut out = String::with_capacity(raw.len());
     let mut i = 0;
@@ -309,7 +332,14 @@ fn encode_modified_utf8(s: &str, out: &mut Vec<u8>) -> Result<(), Error> {
         return Err(Error::InvalidLength(s.len() as i32));
     }
     // NUL must be encoded as C0 80; everything else is plain UTF-8 for BMP text.
+    // A NUL byte only occurs as the encoding of `'\0'` itself, so strings
+    // without one encode verbatim — straight into `out`, no scratch buffer.
     let bytes = s.as_bytes();
+    if !bytes.contains(&0) {
+        out.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+        out.extend_from_slice(bytes);
+        return Ok(());
+    }
     let mut buf = Vec::with_capacity(bytes.len() + 4);
     for &b in bytes {
         if b == 0 {
@@ -358,6 +388,9 @@ fn write_payload(tag: &Tag, out: &mut Vec<u8>) -> Result<(), Error> {
         Tag::Float(v) => out.extend_from_slice(&v.to_bits().to_be_bytes()),
         Tag::Double(v) => out.extend_from_slice(&v.to_bits().to_be_bytes()),
         Tag::ByteArray(v) => {
+            // One reserve for the whole array instead of growing `out`
+            // incrementally / checking capacity per element.
+            out.reserve(v.len().saturating_add(4));
             out.extend_from_slice(&(v.len() as i32).to_be_bytes());
             out.extend(v.iter().map(|x| *x as u8));
         }
@@ -378,12 +411,14 @@ fn write_payload(tag: &Tag, out: &mut Vec<u8>) -> Result<(), Error> {
             out.push(0);
         }
         Tag::IntArray(v) => {
+            out.reserve(v.len().saturating_mul(4).saturating_add(4));
             out.extend_from_slice(&(v.len() as i32).to_be_bytes());
             for x in v {
                 out.extend_from_slice(&x.to_be_bytes());
             }
         }
         Tag::LongArray(v) => {
+            out.reserve(v.len().saturating_mul(8).saturating_add(4));
             out.extend_from_slice(&(v.len() as i32).to_be_bytes());
             for x in v {
                 out.extend_from_slice(&x.to_be_bytes());

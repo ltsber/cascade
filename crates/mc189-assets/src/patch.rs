@@ -119,37 +119,82 @@ fn validate_version(version: &str) -> Result<PathBuf, AssetError> {
 }
 
 fn validate_manifest(manifest: &PatchManifest) -> Result<(), AssetError> {
+    validate_manifest_paths(manifest).map(|_| ())
+}
+
+/// Like [`validate_manifest`], but also returns the validated relative
+/// paths (in manifest order) so callers do not re-validate/rebuild them.
+fn validate_manifest_paths(manifest: &PatchManifest) -> Result<Vec<PathBuf>, AssetError> {
     validate_version(&manifest.version)?;
+    let mut rel_paths = Vec::with_capacity(manifest.files.len());
     for file in &manifest.files {
-        validate_rel_path(&file.path)?;
+        rel_paths.push(validate_rel_path(&file.path)?);
         validate_sha256(&file.path, &file.sha256)?;
     }
-    Ok(())
+    Ok(rel_paths)
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.push_str(&format!("{b:02x}"));
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
 }
 
-fn hash_file(path: &Path) -> Result<String, AssetError> {
+/// Size of the single streaming buffer reused across every hash in one
+/// plan/apply call (never materializes a whole file in memory).
+const HASH_BUF_SIZE: usize = 64 * 1024;
+
+/// Stream-hash `path` with SHA-256 into `buf` (reused across files),
+/// returning the raw digest. Bytes are hashed as they pass through and
+/// discarded; nothing is stored.
+fn hash_file(path: &Path, buf: &mut [u8]) -> Result<[u8; 32], AssetError> {
+    debug_assert!(!buf.is_empty(), "hash buffer must be non-empty");
     let mut file = std::fs::File::open(path)
         .map_err(|e| AssetError::Io(format!("cannot open {}: {e}", path.display())))?;
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
     loop {
         let n = file
-            .read(&mut buf)
+            .read(buf)
             .map_err(|e| AssetError::Io(format!("cannot read {}: {e}", path.display())))?;
         if n == 0 {
             break;
         }
         hasher.update(&buf[..n]);
     }
-    Ok(hex_lower(&hasher.finalize()))
+    let mut digest = [0u8; 32];
+    digest.copy_from_slice(&hasher.finalize());
+    Ok(digest)
+}
+
+/// Compare a raw digest against a lowercase hex string without allocating
+/// (in particular, no hex `String` is built on the matching path).
+/// Malformed expected values simply never match, exactly as a string
+/// comparison against the canonical hex form would behave.
+fn digest_matches_hex(digest: &[u8; 32], expected: &str) -> bool {
+    fn nibble(c: u8) -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            _ => None,
+        }
+    }
+    let exp = expected.as_bytes();
+    if exp.len() != digest.len() * 2 {
+        return false;
+    }
+    for (i, &byte) in digest.iter().enumerate() {
+        let (Some(hi), Some(lo)) = (nibble(exp[i * 2]), nibble(exp[i * 2 + 1])) else {
+            return false;
+        };
+        if (hi << 4) | lo != byte {
+            return false;
+        }
+    }
+    true
 }
 
 /// Canonicalize `dir` and require it to stay inside `canonical_root`
@@ -165,6 +210,88 @@ fn ensure_dir_inside(canonical_root: &Path, dir: &Path) -> Result<(), AssetError
         )));
     }
     Ok(())
+}
+
+/// Split `path` at its longest existing prefix (walking ancestors from
+/// `path` itself upward; `symlink_metadata` also sees dangling links),
+/// returning `(canonical_prefix, remaining_components)`. The remainder
+/// is non-existent by construction, so it cannot contain symlinks; any
+/// symlinks in the existing chain are resolved by canonicalization.
+fn existing_prefix(path: &Path) -> Result<(PathBuf, PathBuf), AssetError> {
+    for ancestor in path.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            // Relative path with no existing named ancestor: the cwd is
+            // the existing prefix.
+            let cwd = std::env::current_dir()
+                .map_err(|e| AssetError::Io(format!("cannot get current directory: {e}")))?;
+            let canon = cwd.canonicalize().map_err(|e| {
+                AssetError::Io(format!("cannot canonicalize {}: {e}", cwd.display()))
+            })?;
+            let remainder = path.strip_prefix(ancestor).unwrap_or(path);
+            return Ok((canon, remainder.to_path_buf()));
+        }
+        if std::fs::symlink_metadata(ancestor).is_ok() {
+            let canon = ancestor.canonicalize().map_err(|e| {
+                AssetError::Io(format!("cannot canonicalize {}: {e}", ancestor.display()))
+            })?;
+            let remainder = path.strip_prefix(ancestor).unwrap_or(path);
+            return Ok((canon, remainder.to_path_buf()));
+        }
+    }
+    Err(AssetError::Io(format!(
+        "cannot resolve path: {}",
+        path.display()
+    )))
+}
+
+/// Canonical form of `path` even if it (or its parent chain) does not
+/// exist yet: canonical existing prefix plus the remaining components.
+/// Used for the dest root before dest is created.
+fn canonical_logical_path(path: &Path) -> Result<PathBuf, AssetError> {
+    let (canon_prefix, remainder) = existing_prefix(path)?;
+    Ok(canon_prefix.join(remainder))
+}
+
+/// Validate that `dest.join(rel)` stays inside `dest`, whether or not
+/// dest (or the file's parent dirs) exist yet, and return the
+/// canonical-ish destination path: canonical existing prefix of the
+/// parent plus the remaining components plus the file name.
+///
+/// The canonical dest root is computed without creating dest
+/// ([`canonical_logical_path`]). The parent chain is split at its
+/// longest existing prefix (`existing_prefix`): that prefix is
+/// canonicalized (resolving any symlinks in it, so a symlinked parent
+/// escaping dest is detected even when the target subdir does not
+/// exist yet), and the remainder is non-existent by construction, so
+/// it contains no symlink components. The resulting logical parent
+/// must start with the canonical dest root.
+fn validate_dest_path(dest: &Path, rel: &Path) -> Result<PathBuf, AssetError> {
+    let dest_root_canonical = canonical_logical_path(dest)?;
+    let dest_path = dest.join(rel);
+    let parent = dest_path.parent().unwrap_or(dest_path.as_path());
+    let (canon_prefix, remainder) = existing_prefix(parent)?;
+    let logical_parent = canon_prefix.join(&remainder);
+    if !logical_parent.starts_with(&dest_root_canonical) {
+        return Err(AssetError::Corrupt(format!(
+            "refusing to access path outside destination: {}",
+            parent.display()
+        )));
+    }
+    // The existing prefix must be a directory for the parent chain to be
+    // creatable at all; a file (or a link to one) can never be a parent.
+    let is_dir = std::fs::metadata(&canon_prefix)
+        .map(|m| m.is_dir())
+        .map_err(|e| AssetError::Io(format!("cannot stat {}: {e}", canon_prefix.display())))?;
+    if !is_dir {
+        return Err(AssetError::Io(format!(
+            "destination parent is not a directory: {}",
+            parent.display()
+        )));
+    }
+    Ok(match dest_path.file_name() {
+        Some(name) => logical_parent.join(name),
+        None => logical_parent,
+    })
 }
 
 pub fn load_manifest(patch_dir: &std::path::Path) -> Result<PatchManifest, super::AssetError> {
@@ -198,15 +325,19 @@ pub fn plan_patch(
     dest: &std::path::Path,
     manifest: &PatchManifest,
 ) -> Result<PatchPlan, super::AssetError> {
-    validate_manifest(manifest)?;
+    let rel_paths = validate_manifest_paths(manifest)?;
     let mut to_write = Vec::new();
     let mut up_to_date = Vec::new();
-    for file in &manifest.files {
-        let rel = validate_rel_path(&file.path)?;
+    // One 64 KiB buffer reused for every file hashed by this plan.
+    let mut buf = vec![0u8; HASH_BUF_SIZE];
+    for (file, rel) in manifest.files.iter().zip(&rel_paths) {
         let dest_path = dest.join(rel);
+        // Size (or type/existence) mismatch short-circuits before any
+        // hashing: only same-size regular files are ever read.
         let identical = match std::fs::metadata(&dest_path) {
             Ok(meta) if meta.is_file() && meta.len() == file.size => {
-                hash_file(&dest_path)? == file.sha256
+                let digest = hash_file(&dest_path, &mut buf)?;
+                digest_matches_hex(&digest, &file.sha256)
             }
             Ok(_) => false,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
@@ -241,18 +372,23 @@ pub fn apply_local_patch(
         return Ok(0);
     }
 
-    // Destination must exist to be canonicalized; create it if needed.
-    std::fs::create_dir_all(dest)
-        .map_err(|e| AssetError::Io(format!("cannot create dest {}: {e}", dest.display())))?;
-    let dest_canonical = dest
-        .canonicalize()
-        .map_err(|e| AssetError::Io(format!("cannot canonicalize dest {}: {e}", dest.display())))?;
-
     let files_root = patch_dir.join("files");
 
-    // Pre-verify every payload BEFORE writing anything: a missing or
-    // hash-mismatched file aborts the whole apply with dest untouched.
-    let mut prepared: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(plan.to_write.len());
+    // Pre-verify every payload AND every destination parent BEFORE
+    // writing or backing up anything (and before creating dest: a
+    // failed pre-verify must leave an absent dest absent, B5b): a
+    // missing or hash-mismatched payload, or a dest parent escaping
+    // dest via symlink, aborts the whole apply with dest untouched.
+    // Containment for ALL files is validated here, against the
+    // canonical existing prefix of each parent (see
+    // `validate_dest_path`), so a bad parent on a later file cannot
+    // leave earlier files already written (B6b).
+    // This is a streaming first pass (one reused 64 KiB buffer, bytes are
+    // hashed and discarded — never stored); the write pass below copies
+    // each payload a second time. Keeping the passes separate is what
+    // preserves the abort-before-any-write semantics.
+    let mut prepared: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(plan.to_write.len());
+    let mut buf = vec![0u8; HASH_BUF_SIZE];
     for file in &plan.to_write {
         let rel = validate_rel_path(&file.path)?;
         let src = files_root.join(&rel);
@@ -268,22 +404,41 @@ pub fn apply_local_patch(
                 src.display()
             )));
         }
-        let actual = hash_file(&src)?;
-        if actual != file.sha256 {
+        let digest = hash_file(&src, &mut buf)?;
+        if !digest_matches_hex(&digest, &file.sha256) {
             return Err(AssetError::HashMismatch {
                 path: file.path.clone(),
                 expected: file.sha256.clone(),
-                actual,
+                // Hex is materialized only on the mismatch/error path.
+                actual: hex_lower(&digest),
             });
         }
-        prepared.push((rel, src));
+        let validated_dest_path = validate_dest_path(dest, &rel)?;
+        prepared.push((rel, src, validated_dest_path));
+    }
+
+    // All payloads verified and all dest parents contained: only now
+    // create dest (a failed pre-verify above created nothing).
+    std::fs::create_dir_all(dest)
+        .map_err(|e| AssetError::Io(format!("cannot create dest {}: {e}", dest.display())))?;
+    let dest_canonical = dest
+        .canonicalize()
+        .map_err(|e| AssetError::Io(format!("cannot canonicalize dest {}: {e}", dest.display())))?;
+    // Re-validate (dest now exists, so its canonical form is real)
+    // before any write or backup (defense in depth alongside the
+    // per-file guard below).
+    for (rel, _src, _validated) in &prepared {
+        validate_dest_path(dest, rel)?;
     }
 
     let backup_root = dest.join(".patch-backup").join(&version_dir);
     let mut written = 0usize;
 
-    for (rel, src) in &prepared {
-        let dest_path = dest.join(rel);
+    for (rel, src, validated_dest_path) in &prepared {
+        // Defense in depth: the per-file guard below re-checks the
+        // (possibly just-created) parent against the canonical dest
+        // root before anything is written through it.
+        let dest_path = validated_dest_path.as_path();
         let parent = dest_path.parent().unwrap_or(dest);
         std::fs::create_dir_all(parent)
             .map_err(|e| AssetError::Io(format!("cannot create {}: {e}", parent.display())))?;
@@ -298,7 +453,7 @@ pub fn apply_local_patch(
                 })?;
                 ensure_dir_inside(&dest_canonical, bparent)?;
             }
-            std::fs::copy(&dest_path, &backup_path).map_err(|e| {
+            std::fs::copy(dest_path, &backup_path).map_err(|e| {
                 AssetError::Io(format!(
                     "cannot back up {} to {}: {e}",
                     dest_path.display(),
@@ -325,7 +480,7 @@ pub fn apply_local_patch(
                 tmp.display()
             )));
         }
-        if let Err(e) = std::fs::rename(&tmp, &dest_path) {
+        if let Err(e) = std::fs::rename(&tmp, dest_path) {
             let _ = std::fs::remove_file(&tmp);
             return Err(AssetError::Io(format!(
                 "cannot install {} (rename from {}): {e}",
@@ -682,5 +837,100 @@ mod tests {
             .expect("dest parent")
             .join("evil.txt")
             .exists());
+    }
+
+    #[test]
+    fn apply_missing_payload_does_not_create_absent_dest() {
+        let patch = test_dir("missing-absent-patch");
+        let base = test_dir("missing-absent-base");
+        // Dest does not exist at all; a missing second payload must not
+        // cause it to be created (create_dir_all is deferred until all
+        // pre-verification passes).
+        let dest = base.path().join("new-dest");
+        assert!(!dest.exists());
+        make_patch(
+            patch.path(),
+            "v1",
+            &[("a.txt", b"data"), ("b.txt", b"more")],
+        );
+        std::fs::remove_file(patch.path().join("files/b.txt")).expect("remove payload");
+
+        let manifest = load_manifest(patch.path()).expect("load manifest");
+        let plan = plan_patch(&dest, &manifest).expect("plan patch");
+        assert_eq!(paths(&plan.to_write), vec!["a.txt", "b.txt"]);
+
+        assert!(matches!(
+            apply_local_patch(patch.path(), &dest, &plan),
+            Err(AssetError::NotFound(_))
+        ));
+        assert!(!dest.exists(), "failed apply must not create dest");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_symlinked_second_parent_aborts_before_writing_first() {
+        fn snapshot(root: &Path) -> Vec<String> {
+            fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+                let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+                    .expect("read dir")
+                    .map(|e| e.expect("dir entry").path())
+                    .collect();
+                entries.sort();
+                for entry in entries {
+                    let rel = entry
+                        .strip_prefix(root)
+                        .expect("entry under root")
+                        .to_string_lossy()
+                        .into_owned();
+                    let meta = std::fs::symlink_metadata(&entry).expect("stat entry");
+                    let ft = meta.file_type();
+                    if ft.is_symlink() {
+                        let target = std::fs::read_link(&entry).expect("read link");
+                        out.push(format!("{rel} -> {}", target.display()));
+                    } else if ft.is_dir() {
+                        out.push(format!("{rel}/"));
+                        walk(root, &entry, out);
+                    } else {
+                        let bytes = std::fs::read(&entry).expect("read entry");
+                        out.push(format!("{rel}={}", String::from_utf8_lossy(&bytes)));
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            walk(root, root, &mut out);
+            out
+        }
+
+        let patch = test_dir("symlink-patch");
+        let dest = test_dir("symlink-dest");
+        let outside = test_dir("symlink-outside");
+        make_patch(
+            patch.path(),
+            "v1",
+            &[("good.txt", b"new-good"), ("link/evil.txt", b"evil")],
+        );
+        write_file(&dest.path().join("good.txt"), b"old-good");
+        write_file(&dest.path().join("keep.txt"), b"keep");
+        std::os::unix::fs::symlink(outside.path(), dest.path().join("link"))
+            .expect("create escaping symlink");
+
+        let before = snapshot(dest.path());
+
+        let manifest = load_manifest(patch.path()).expect("load manifest");
+        let plan = plan_patch(dest.path(), &manifest).expect("plan patch");
+        // The escaping file is SECOND: a per-file containment check during
+        // the write loop would already have written good.txt.
+        assert_eq!(paths(&plan.to_write), vec!["good.txt", "link/evil.txt"]);
+
+        match apply_local_patch(patch.path(), dest.path(), &plan) {
+            Err(AssetError::Corrupt(_)) => {}
+            other => panic!("expected Corrupt (symlink escape), got {other:?}"),
+        }
+
+        // Dest snapshot unchanged: first file unwritten, nothing backed up,
+        // and nothing written through the symlink into `outside`.
+        assert_eq!(snapshot(dest.path()), before);
+        assert_eq!(read_file(&dest.path().join("good.txt")), b"old-good");
+        assert!(!outside.path().join("evil.txt").exists());
     }
 }

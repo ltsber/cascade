@@ -1,4 +1,7 @@
-/target
+target/
+# Local agent/tooling state (never commit)
+/.claude/
+/.deja/
 # NEVER commit Mojang assets, game JARs, worlds, or extracted resources.
 *.jar
 *.mca

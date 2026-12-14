@@ -1,0 +1,10 @@
+[package]
+name = "mc189-registry"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Vanilla Minecraft 1.8.9 static registries: block definitions (IDs 0..=197), item forms, meta variants, lang keys. Pure const tables, no I/O. Depends only on mc189-core ID types."
+
+[dependencies]
+mc189-core = { path = "../mc189-core" }

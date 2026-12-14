@@ -16,6 +16,7 @@
 use mc189_core::{BiomeId, BlockPos, BlockState, ChunkPos};
 use mc189_nbt::Tag;
 use std::collections::HashMap;
+pub mod lighting;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorldError {
@@ -46,10 +47,12 @@ pub struct Section {
     pub sky_light: Box<[u8; 2048]>,
 }
 
+#[inline(always)]
 fn idx(x: u8, y: u8, z: u8) -> usize {
     ((y & 15) as usize) * 256 + ((z & 15) as usize) * 16 + ((x & 15) as usize)
 }
 
+#[inline(always)]
 fn get_nibble(arr: &[u8; 2048], i: usize) -> u8 {
     let b = arr[i >> 1];
     if i & 1 == 0 {
@@ -59,6 +62,7 @@ fn get_nibble(arr: &[u8; 2048], i: usize) -> u8 {
     }
 }
 
+#[inline(always)]
 fn set_nibble(arr: &mut [u8; 2048], i: usize, v: u8) {
     debug_assert!(v <= 15);
     let byte = &mut arr[i >> 1];
@@ -80,11 +84,13 @@ impl Section {
         }
     }
 
+    #[inline]
     pub fn get_block(&self, x: u8, y: u8, z: u8) -> BlockState {
         let i = idx(x, y, z);
         BlockState::from_raw(((self.blocks[i] as u16) << 4) | get_nibble(&self.data, i) as u16)
     }
 
+    #[inline]
     pub fn set_block(&mut self, x: u8, y: u8, z: u8, s: BlockState) {
         let i = idx(x, y, z);
         self.blocks[i] = s.id().get();
@@ -95,12 +101,15 @@ impl Section {
         self.blocks.iter().all(|&b| b == 0)
     }
 
+    #[inline]
     pub fn get_block_light(&self, x: u8, y: u8, z: u8) -> u8 {
         get_nibble(&self.block_light, idx(x, y, z))
     }
+    #[inline]
     pub fn get_sky_light(&self, x: u8, y: u8, z: u8) -> u8 {
         get_nibble(&self.sky_light, idx(x, y, z))
     }
+    #[inline]
     pub fn set_block_light(&mut self, x: u8, y: u8, z: u8, v: u8) -> Result<(), WorldError> {
         if v > 15 {
             return Err(WorldError::InvalidLight(v));
@@ -108,6 +117,7 @@ impl Section {
         set_nibble(&mut self.block_light, idx(x, y, z), v);
         Ok(())
     }
+    #[inline]
     pub fn set_sky_light(&mut self, x: u8, y: u8, z: u8, v: u8) -> Result<(), WorldError> {
         if v > 15 {
             return Err(WorldError::InvalidLight(v));
@@ -154,12 +164,14 @@ impl Chunk {
         }
     }
 
+    #[inline]
     pub fn section(&self, section_y: u8) -> Option<&Section> {
         self.sections
             .get(section_y as usize)
             .and_then(|s| s.as_deref())
     }
 
+    #[inline]
     pub fn section_mut(&mut self, section_y: u8) -> Option<&mut Section> {
         self.sections
             .get_mut(section_y as usize)
@@ -167,33 +179,42 @@ impl Chunk {
     }
 
     /// Allocate the section for `section_y` if absent, then return it.
+    #[inline]
     pub fn ensure_section(&mut self, section_y: u8) -> &mut Section {
         let slot = &mut self.sections[(section_y & 15) as usize];
         slot.get_or_insert_with(|| Box::new(Section::new(section_y & 15)))
     }
 
     /// Local coordinates: x,z in 0..16; y in 0..256.
+    #[inline]
     pub fn get(&self, x: u8, y: u16, z: u8) -> BlockState {
         if y >= 256 {
             return BlockState::AIR;
         }
-        match self.section((y >> 4) as u8) {
+        // y < 256 here, so (y >> 4) is provably in 0..16: direct indexing
+        // is identical to section()'s bounds-checked lookup.
+        match &self.sections[(y >> 4) as usize] {
             Some(s) => s.get_block(x, (y & 15) as u8, z),
             None => BlockState::AIR,
         }
     }
 
+    #[inline]
     pub fn set(&mut self, x: u8, y: u16, z: u8, state: BlockState) -> Result<(), WorldError> {
         if y >= 256 {
             return Err(WorldError::OutOfRangeY(y as i32));
         }
+        // y < 256 here, so sy is provably in 0..16 (== sy & 15).
         let sy = (y >> 4) as u8;
-        // Setting air into an absent section stays allocation-free.
-        if state.is_air() && self.sections[sy as usize].is_none() {
-            return Ok(());
+        let slot = &mut self.sections[sy as usize];
+        match slot.as_deref_mut() {
+            Some(s) => s.set_block(x, (y & 15) as u8, z, state),
+            // Setting air into an absent section stays allocation-free.
+            None if state.is_air() => {}
+            None => slot
+                .insert(Box::new(Section::new(sy)))
+                .set_block(x, (y & 15) as u8, z, state),
         }
-        self.ensure_section(sy)
-            .set_block(x, (y & 15) as u8, z, state);
         Ok(())
     }
 
@@ -250,6 +271,14 @@ impl ChunkStore {
     pub fn new() -> Self {
         Self::default()
     }
+    /// Store pre-sized for `capacity` chunks (avoids HashMap growth
+    /// rehashing when bulk-loading a known number of chunks).
+    #[inline]
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            chunks: HashMap::with_capacity(capacity),
+        }
+    }
     pub fn len(&self) -> usize {
         self.chunks.len()
     }
@@ -298,6 +327,7 @@ impl WorldAccess for ChunkStore {
 }
 
 impl ChunkStore {
+    #[inline]
     fn light_at(&self, pos: BlockPos, sky: bool) -> u8 {
         if !(0..256).contains(&pos.y) {
             return 0;
@@ -306,7 +336,9 @@ impl ChunkStore {
             Some(c) => c,
             None => return 0,
         };
-        match c.section((pos.y >> 4) as u8) {
+        // pos.y ∈ 0..256 here, so (pos.y >> 4) is provably in 0..16:
+        // direct indexing is identical to section()'s checked lookup.
+        match &c.sections[(pos.y >> 4) as usize] {
             Some(s) => {
                 let (x, y, z) = ((pos.x & 15) as u8, (pos.y & 15) as u8, (pos.z & 15) as u8);
                 if sky {
@@ -341,6 +373,7 @@ impl WorldAccessMut for ChunkStore {
 }
 
 impl ChunkStore {
+    #[inline]
     fn set_light(&mut self, pos: BlockPos, v: u8, sky: bool) -> Result<(), WorldError> {
         if v > 15 {
             return Err(WorldError::InvalidLight(v));
@@ -355,11 +388,15 @@ impl ChunkStore {
             .ok_or(WorldError::ChunkNotLoaded(cp))?;
         let s = c.ensure_section((pos.y >> 4) as u8);
         let (x, y, z) = ((pos.x & 15) as u8, (pos.y & 15) as u8, (pos.z & 15) as u8);
+        // v <= 15 was proven above, so the re-validation inside
+        // set_{sky,block}_light could never fail here; write directly.
+        let i = idx(x, y, z);
         if sky {
-            s.set_sky_light(x, y, z, v)
+            set_nibble(&mut s.sky_light, i, v);
         } else {
-            s.set_block_light(x, y, z, v)
+            set_nibble(&mut s.block_light, i, v);
         }
+        Ok(())
     }
 }
 

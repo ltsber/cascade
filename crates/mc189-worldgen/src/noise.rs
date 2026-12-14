@@ -30,14 +30,28 @@ pub struct ImprovedNoise {
     pub z_offset: f64,
 }
 
+#[inline]
 fn fade(t: f64) -> f64 {
     t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
 }
 
+#[inline]
 fn lerp(t: f64, a: f64, b: f64) -> f64 {
     a + t * (b - a)
 }
 
+#[inline]
+fn perm_at(permutation: &[u8; 512], idx: usize) -> u8 {
+    debug_assert!(idx < 512, "permutation index out of range: {idx}");
+    // SAFETY: every call site in `ImprovedNoise::sample` passes an index
+    // proven <= 511: lattice coords are masked with `& 255` (0..=255),
+    // every table entry is a `u8` (0..=255), so `a`/`b` (entry + coord)
+    // are <= 510 and `aa`/`ab`/`ba`/`bb` are likewise <= 510; the `+1`
+    // forms are therefore <= 511 < 512. See the proof comment in `sample`.
+    unsafe { *permutation.get_unchecked(idx) }
+}
+
+#[inline]
 fn grad(hash: u8, x: f64, y: f64, z: f64) -> f64 {
     let h = hash & 15;
     let u = if h < 8 { x } else { y };
@@ -110,36 +124,52 @@ impl ImprovedNoise {
         let y = (yi & 255) as usize;
         let z = (zi & 255) as usize;
 
+        // Hoisted permutation slice local; all indices go through
+        // `perm_at` (`get_unchecked`). Safety proof: `x`/`y`/`z` above are
+        // in 0..=255 (`& 255`) and every entry is a `u8`, so
+        // `a = p[x] + y` and `b = p[x + 1] + y` are <= 510, and
+        // `aa`/`ab`/`ba`/`bb` (entry + `z`) are likewise <= 510. Hence
+        // every index used below, including the `+ 1` forms, is <= 511.
         let p = &self.permutation;
-        let a = p[x] as usize + y;
-        let aa = p[a] as usize + z;
-        let ab = p[a + 1] as usize + z;
-        let b = p[x + 1] as usize + y;
-        let ba = p[b] as usize + z;
-        let bb = p[b + 1] as usize + z;
+        let a = perm_at(p, x) as usize + y;
+        let aa = perm_at(p, a) as usize + z;
+        let ab = perm_at(p, a + 1) as usize + z;
+        let b = perm_at(p, x + 1) as usize + y;
+        let ba = perm_at(p, b) as usize + z;
+        let bb = perm_at(p, b + 1) as usize + z;
+        debug_assert!(aa + 1 < 512 && ab + 1 < 512 && ba + 1 < 512 && bb + 1 < 512);
 
         let u = fade(xf);
         let v = fade(yf);
         let w = fade(zf);
+        // Same subtractions the original inlined per `grad` call, hoisted
+        // so each is computed once; the values are bit-identical.
+        let xf_m1 = xf - 1.0;
+        let yf_m1 = yf - 1.0;
+        let zf_m1 = zf - 1.0;
 
         // Trilinear interpolation tree (candidate form, Agent 10 P0):
         //   lerp(w, lerp(v, lerp(u, gAA, gBA), lerp(u, gAB, gBB)),
         //           lerp(v, lerp(u, gAA1, gBA1), lerp(u, gAB1, gBB1)))
-        let a1 = lerp(u, grad(p[aa], xf, yf, zf), grad(p[ba], xf - 1.0, yf, zf));
+        let a1 = lerp(
+            u,
+            grad(perm_at(p, aa), xf, yf, zf),
+            grad(perm_at(p, ba), xf_m1, yf, zf),
+        );
         let a2 = lerp(
             u,
-            grad(p[ab], xf, yf - 1.0, zf),
-            grad(p[bb], xf - 1.0, yf - 1.0, zf),
+            grad(perm_at(p, ab), xf, yf_m1, zf),
+            grad(perm_at(p, bb), xf_m1, yf_m1, zf),
         );
         let a3 = lerp(
             u,
-            grad(p[aa + 1], xf, yf, zf - 1.0),
-            grad(p[ba + 1], xf - 1.0, yf, zf - 1.0),
+            grad(perm_at(p, aa + 1), xf, yf, zf_m1),
+            grad(perm_at(p, ba + 1), xf_m1, yf, zf_m1),
         );
         let a4 = lerp(
             u,
-            grad(p[ab + 1], xf, yf - 1.0, zf - 1.0),
-            grad(p[bb + 1], xf - 1.0, yf - 1.0, zf - 1.0),
+            grad(perm_at(p, ab + 1), xf, yf_m1, zf_m1),
+            grad(perm_at(p, bb + 1), xf_m1, yf_m1, zf_m1),
         );
         lerp(w, lerp(v, a1, a2), lerp(v, a3, a4))
     }
@@ -150,16 +180,27 @@ impl ImprovedNoise {
 /// from the supplied Random — UNVERIFIED, Agent 10 P0 #2).
 pub struct NoiseOctaves {
     pub octaves: Vec<ImprovedNoise>,
+    /// Per-octave `(freq_factor, amp_factor)` = `(2^i, (1/2)^i)`, built
+    /// alongside `octaves` in [`NoiseOctaves::new`] by the same repeated
+    /// `*= 2.0` / `*= 0.5` steps the sampling loop used to perform per
+    /// call. Invariant: `scales.len() == octaves.len()`.
+    scales: Vec<(f64, f64)>,
 }
 
 impl NoiseOctaves {
     pub fn new(rand: &mut JavaRandom, count: usize, variant: ShuffleVariant) -> Self {
         let mut octaves = Vec::with_capacity(count);
+        let mut scales = Vec::with_capacity(count);
+        let mut freq_factor = 1.0f64;
+        let mut amp_factor = 1.0f64;
         for _ in 0..count {
             let seed = rand.next_long();
             octaves.push(ImprovedNoise::with_seed(seed, variant));
+            scales.push((freq_factor, amp_factor));
+            freq_factor *= 2.0;
+            amp_factor *= 0.5;
         }
-        Self { octaves }
+        Self { octaves, scales }
     }
 
     pub fn with_seed(seed: i64, count: usize, variant: ShuffleVariant) -> Self {
@@ -174,13 +215,19 @@ impl NoiseOctaves {
     }
 
     pub fn sample_scaled(&self, x: f64, y: f64, z: f64, scale: f64, amp: f64) -> f64 {
+        debug_assert_eq!(self.octaves.len(), self.scales.len());
         let mut result = 0.0;
-        let mut freq = scale;
-        let mut a = amp;
-        for oct in &self.octaves {
-            result += oct.sample(x * freq, y * freq, z * freq) * a;
-            freq *= 2.0;
-            a *= 0.5;
+        // Sequential accumulation in octave order. Freq factors are exact
+        // powers of two (multiplying by 2^i is bit-identical to iterated
+        // doubling for finite scales). Amp is halved ITERATIVELY from the
+        // caller's amp (not amp * (1/2)^i): the two forms differ by 1 ulp
+        // in the subnormal range, and bit-exactness wins over the table
+        // lookup here (R2 review).
+        let mut octave_amp = amp;
+        for (oct, &(freq_factor, _amp_factor)) in self.octaves.iter().zip(self.scales.iter()) {
+            let freq = scale * freq_factor;
+            result += oct.sample(x * freq, y * freq, z * freq) * octave_amp;
+            octave_amp *= 0.5;
         }
         result
     }

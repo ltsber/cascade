@@ -1,0 +1,801 @@
+//! Renderer facade (frozen trait, Agent01 §2.6) + glow backend.
+//!
+//! The [`Renderer`] trait in this module is deliberately glow-free: no
+//! `glow`, `eframe`, or GL types appear in any trait signature, so the
+//! game/mesher crates can depend on this crate's types without pulling a
+//! GL context. The single glow-aware backend is [`GlowRenderer`] in
+//! [`glow_renderer`], which owns an `Arc<glow::Context>` (obtained from
+//! eframe's `CreationContext`, see [`GlowRenderer::new_from_eframe`]).
+//!
+//! Ownership splits (frozen here just enough for the parallel agents):
+//! - atlas stitching (producing an [`AtlasImage`] pixel buffer) is owned
+//!   by `atlas.rs` (Agent N21) — this crate only consumes pixels;
+//! - chunk meshing ([`mesher::mesh_chunk`]) is owned by `mesher.rs`
+//!   (Agent N19), returning per-layer `MeshedChunk` buckets; the glow
+//!   backend feeds it a stored [`atlas::AtlasIndex`] (set via
+//!   `GlowRenderer::set_atlas_index`) because the frozen
+//!   `prepare_chunk` signature has no atlas parameter;
+//! - this file owns the trait + shared value types + camera math +
+//!   the parametric (stub) lightmap generator.
+//!
+//! Coordinate conventions (v1, frozen for consumers of this crate):
+//! - World space is Minecraft space: X east, Y up, Z south, right-handed.
+//! - [`Mesh`] vertices are in *world* space (chunk-relative offsetting is
+//!   a later optimisation; the glow backend draws immediate-mode style).
+//! - [`Camera::yaw`]/[`Camera::pitch`] are *degrees* in Minecraft
+//!   convention: yaw 0 faces south (+Z), 90 faces west (-X), 180 north,
+//!   -90/270 east; pitch +90 looks straight down, -90 straight up.
+//!   [`Camera::fov`] is the *vertical* field of view in degrees.
+//! - [`AtlasImage::pixels`] are RGBA8, row-major, first row is the TOP
+//!   row of the image. UV `v` follows OpenGL convention after the glow
+//!   backend's vertical flip on upload: v=1 is the top of a sprite, so
+//!   the mesher must emit sprite UVs accordingly.
+//! - [`Vertex::light`] is `[block_light, sky_light]`, each 0..=15.
+//!   [`Lightmap16`] texel `(block, sky)` lives at texel index
+//!   `sky*16 + block`; texel row 0 (sky=0) is uploaded first (GL v=0).
+
+pub mod atlas;
+pub mod glow_renderer;
+pub mod mesher;
+
+pub use glow_renderer::GlowRenderer;
+pub use mc189_core::ChunkPos;
+pub use mc189_world::{Chunk, WorldAccess};
+
+use std::fmt;
+
+/// Opaque handle returned by [`Renderer::prepare_chunk`].
+///
+/// Handles are allocated by the backend implementation (monotonically
+/// increasing per renderer instance, 0 reserved as [`Self::INVALID`]).
+/// Callers must not interpret the numeric id beyond identity/equality;
+/// a handle for a chunk position is superseded when the same chunk is
+/// re-prepared, and becomes meaningless after
+/// [`Renderer::remove_chunk`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct ChunkMeshHandle(u64);
+
+impl ChunkMeshHandle {
+    pub const INVALID: Self = Self(0);
+
+    #[inline]
+    pub const fn new(id: u64) -> Self {
+        Self(id)
+    }
+
+    #[inline]
+    pub const fn id(self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn is_valid(self) -> bool {
+        self.0 != 0
+    }
+}
+
+/// Errors returned by renderer construction / chunk preparation.
+///
+/// Texture uploads (`set_atlas`/`set_lightmap`) cannot fail through the
+/// frozen trait (they return `()`), so invalid inputs there are ignored
+/// by implementations, keeping the previously uploaded texture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenderError {
+    /// Vertex/fragment shader failed to compile; payload is the GL info log.
+    ShaderCompile(String),
+    /// Shader program failed to link; payload is the GL info log.
+    ShaderLink(String),
+    /// A glow call that returns `Result<_, String>` failed.
+    Gl(String),
+    /// `new_from_eframe` was called but the eframe app was not created
+    /// with the glow renderer (`cc.gl` was `None`).
+    NoGlContext,
+    /// Atlas pixel buffer does not match `width * height * 4` (RGBA8),
+    /// or a dimension is zero.
+    InvalidAtlas {
+        width: u32,
+        height: u32,
+        expected: usize,
+        actual: usize,
+    },
+}
+
+impl fmt::Display for RenderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RenderError::ShaderCompile(log) => write!(f, "shader compile failed: {log}"),
+            RenderError::ShaderLink(log) => write!(f, "shader link failed: {log}"),
+            RenderError::Gl(msg) => write!(f, "glow error: {msg}"),
+            RenderError::NoGlContext => {
+                write!(f, "no glow context (eframe app not using Renderer::Glow?)")
+            }
+            RenderError::InvalidAtlas {
+                width,
+                height,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "invalid atlas {width}x{height}: expected {expected} RGBA bytes, got {actual}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RenderError {}
+
+/// An RGBA8 atlas pixel buffer. Stitching (which sprite goes where) is
+/// owned by the atlas module (Agent N21); the renderer-facing contract
+/// is pixels only. Row-major, first row = top of image (see crate docs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AtlasImage {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+impl AtlasImage {
+    /// Validate dimensions/pixel count for an RGBA8 upload.
+    pub fn validate(&self) -> Result<(), RenderError> {
+        let expected = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .unwrap_or(usize::MAX);
+        if self.width == 0 || self.height == 0 || self.pixels.len() != expected {
+            return Err(RenderError::InvalidAtlas {
+                width: self.width,
+                height: self.height,
+                expected,
+                actual: self.pixels.len(),
+            });
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn is_valid(&self) -> bool {
+        self.validate().is_ok()
+    }
+}
+
+/// 16x16 lightmap texture: texel `(block, sky)` at index `sky*16+block`,
+/// RGBA8. Sampled with light coordinates `(block/15, sky/15)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Lightmap16 {
+    pub texels: [u8; 16 * 16 * 4],
+}
+
+impl Lightmap16 {
+    /// Texel for `(block_light, sky_light)`, each clamped into 0..=15
+    /// by masking (callers pass nibble values; masking is defensive).
+    #[inline]
+    pub fn texel(&self, block: u8, sky: u8) -> [u8; 4] {
+        let i = ((sky & 15) as usize * 16 + (block & 15) as usize) * 4;
+        [
+            self.texels[i],
+            self.texels[i + 1],
+            self.texels[i + 2],
+            self.texels[i + 3],
+        ]
+    }
+
+    /// Parametric lightmap generator — STUB formula, fit against vanilla
+    /// later (Agent01: "fit later"). Monotonic in both light levels and
+    /// in both parameters, with exact endpoints:
+    /// - texel(0,0) is always pure black (0,0,0,255);
+    /// - texel(15,15) at `sky_brightness=1, brightness_option=1` is
+    ///   pure white (255,255,255,255).
+    ///
+    /// Formula (all terms in 0..=1):
+    /// - block curve: `(block/15)^1.4`
+    /// - sky curve:   `(sky/15)^1.2 * clamp01(sky_brightness)`
+    /// - combined:    screen blend `1-(1-block)(1-sky)`
+    /// - gamma:       `combined^(1/(0.55+0.9*clamp01(brightness_option)))`
+    ///   (brightness_option 0 darkens mid-tones, 1 brightens them;
+    ///   endpoints 0 and 1 are gamma-invariant.)
+    ///
+    /// NaN inputs sanitize to 0.0; infinities clamp to the range.
+    /// Alpha is always 255. Tint (vanilla day/night colour shifts) is
+    /// intentionally absent in this stub.
+    pub fn generate(sky_brightness: f32, brightness_option: f32) -> Self {
+        fn clamp01(x: f32) -> f32 {
+            if x.is_nan() {
+                0.0
+            } else {
+                x.clamp(0.0, 1.0)
+            }
+        }
+        let sky_b = clamp01(sky_brightness);
+        let bright = clamp01(brightness_option);
+        let gamma_exp = 1.0 / (0.55 + 0.9 * bright);
+        let mut texels = [0u8; 16 * 16 * 4];
+        for sky in 0..16u8 {
+            for block in 0..16u8 {
+                let block_c = (block as f32 / 15.0).powf(1.4);
+                let sky_c = (sky as f32 / 15.0).powf(1.2) * sky_b;
+                let combined = 1.0 - (1.0 - block_c) * (1.0 - sky_c);
+                let lit = combined.powf(gamma_exp).clamp(0.0, 1.0);
+                let v = (lit * 255.0).round() as u8;
+                let i = (sky as usize * 16 + block as usize) * 4;
+                texels[i] = v;
+                texels[i + 1] = v;
+                texels[i + 2] = v;
+                texels[i + 3] = 255;
+            }
+        }
+        Self { texels }
+    }
+}
+
+/// Vanilla graphics mode toggle (affects mipmap use / transparency
+/// handling in the mesher and backend; see [`RenderLayer`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GraphicsMode {
+    Fast,
+    #[default]
+    Fancy,
+}
+
+/// Options fed to the mesher per chunk preparation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenderOpts {
+    pub graphics: GraphicsMode,
+    pub smooth_lighting: bool,
+    pub mipmap_levels: u8,
+}
+
+impl Default for RenderOpts {
+    fn default() -> Self {
+        Self {
+            graphics: GraphicsMode::Fancy,
+            smooth_lighting: true,
+            mipmap_levels: 4,
+        }
+    }
+}
+
+/// Draw layer. Declaration order is the intended painter's order for a
+/// frame: opaque layers first, translucent/entity/gui last.
+///
+/// Backend state mapping (glow v1; `alpha_test` is the fragment
+/// discard threshold compared against `tex.a * vcolor.a`):
+/// - `Solid`: depth test on, no blend, alpha_test 0.0, nearest min filter
+/// - `CutoutMipped`: depth on, no blend, alpha_test 0.5, mipmap min filter
+/// - `Cutout`: depth on, no blend, alpha_test 0.5, nearest min filter
+/// - `Translucent`: depth on, blend SRC_ALPHA/ONE_MINUS_SRC_ALPHA,
+///   alpha_test 0.01, depth writes off
+/// - `Entity`: depth on, no blend, alpha_test 0.5 (entities use cutout
+///   sprites in vanilla; treated like Cutout until entity meshes exist)
+/// - `Gui`: depth test off, blend on, alpha_test 0.0, drawn with the
+///   current camera (callers wanting screen-space GUI must pass an
+///   orthographic-equivalent camera — v1 stub limitation)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum RenderLayer {
+    #[default]
+    Solid,
+    CutoutMipped,
+    Cutout,
+    Translucent,
+    Entity,
+    Gui,
+}
+
+/// One interleaved vertex, exactly 32 bytes (frozen stride).
+///
+/// Field offsets (repr(C) order): pos 0..12, color 12..16, uv 16..20,
+/// light 20..22, normal 22..25, pad 25, tail padding 26..32.
+/// The declared fields sum to 26 bytes, so `align(8)` is used to round
+/// the size up to the frozen 32-byte stride; the tail padding bytes are
+/// never read by shaders. The glow backend serializes vertices
+/// field-by-field into zero-filled 32-byte records, so tail bytes are
+/// deterministic (zero) on upload regardless of padding garbage.
+///
+/// - `color`: RGBA8 vertex colour (usually white; biome tint / face
+///   shading multipliers baked by the mesher, vanilla-style).
+/// - `uv`: atlas UVs as u16 normalized 0..=65535 -> 0.0..=1.0.
+/// - `light`: `[block_light, sky_light]`, each 0..=15 (raw nibble).
+/// - `normal`: signed unit-ish direction components (i8, normalized
+///   -128..127 -> -1..1); reserved — lighting is baked into
+///   color/light in v1, the glow shader does not consume normals.
+#[repr(C, align(8))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Vertex {
+    pub pos: [f32; 3],
+    pub color: [u8; 4],
+    pub uv: [u16; 2],
+    pub light: [u8; 2],
+    pub normal: [i8; 3],
+    pub pad: u8,
+}
+
+// Frozen 32-byte stride (compile-time proof; also asserted in tests).
+const _: () = assert!(core::mem::size_of::<Vertex>() == 32);
+
+impl Vertex {
+    /// Construct with `pad` zeroed (tail padding is implicit).
+    #[inline]
+    pub const fn new(
+        pos: [f32; 3],
+        color: [u8; 4],
+        uv: [u16; 2],
+        light: [u8; 2],
+        normal: [i8; 3],
+    ) -> Self {
+        Self {
+            pos,
+            color,
+            uv,
+            light,
+            normal,
+            pad: 0,
+        }
+    }
+}
+
+/// An indexed triangle mesh. Vertices are world-space (see crate docs).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Mesh {
+    pub vertices: Vec<Vertex>,
+    pub indices: Vec<u32>,
+}
+
+impl Mesh {
+    #[inline]
+    pub fn new(vertices: Vec<Vertex>, indices: Vec<u32>) -> Self {
+        Self { vertices, indices }
+    }
+
+    #[inline]
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.vertices.is_empty() || self.indices.is_empty()
+    }
+}
+
+/// Camera in Minecraft convention (see crate docs): position in world
+/// coordinates (f64 for far-from-origin precision), yaw/pitch/fov in
+/// degrees as `f32`. Matrices are computed in `f32`, so positions far
+/// from the origin lose sub-block precision in the view matrix — a
+/// documented v1 limitation (camera-relative rendering comes later).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Camera {
+    pub pos: [f64; 3],
+    pub yaw: f32,
+    pub pitch: f32,
+    pub fov: f32,
+}
+
+impl Camera {
+    /// Near plane for [`Camera::projection_matrix`] (v1 constant).
+    pub const NEAR: f32 = 0.1;
+    /// Far plane for [`Camera::projection_matrix`] (v1 constant).
+    pub const FAR: f32 = 1000.0;
+
+    /// Unit forward vector in Minecraft convention:
+    /// `(-sin(yaw)cos(pitch), -sin(pitch), cos(yaw)cos(pitch))`
+    /// with yaw/pitch converted from degrees to radians. Non-finite
+    /// angles sanitize to 0 degrees.
+    pub fn forward(&self) -> [f32; 3] {
+        let yaw = sanitize_deg(self.yaw).to_radians();
+        let pitch = sanitize_deg(self.pitch).to_radians();
+        let (sy, cy) = yaw.sin_cos();
+        let (sp, cp) = pitch.sin_cos();
+        [-sy * cp, -sp, cy * cp]
+    }
+
+    /// Orthonormal camera basis `(right, up, backward)` where
+    /// `backward = -forward`. Right is derived from the horizontal
+    /// forward so pitch = ±90 (looking straight up/down) stays
+    /// well-defined: right = `(-cos(yaw), 0, -sin(yaw))`.
+    fn basis(&self) -> ([f32; 3], [f32; 3], [f32; 3]) {
+        let yaw = sanitize_deg(self.yaw).to_radians();
+        let (sy, cy) = yaw.sin_cos();
+        let fwd = self.forward();
+        let right = [-cy, 0.0, -sy];
+        let backward = [-fwd[0], -fwd[1], -fwd[2]];
+        let up = cross3(backward, right);
+        (right, up, backward)
+    }
+
+    /// View matrix (world -> view), column-major `[f32; 16]` suitable
+    /// for `uniform_matrix_4_f32_slice(.., false, &m)` as-is.
+    /// Rows: right / up / backward basis with `-dot(basis, pos)` in the
+    /// translation column; view space looks down -Z.
+    pub fn view_matrix(&self) -> [f32; 16] {
+        let (right, up, backward) = self.basis();
+        let p = [
+            finite_or(self.pos[0], 0.0),
+            finite_or(self.pos[1], 0.0),
+            finite_or(self.pos[2], 0.0),
+        ];
+        let mut m = mat4_identity();
+        // Column-major: m[col*4+row]; row 0 = right basis, etc.
+        m[0] = right[0];
+        m[1] = up[0];
+        m[2] = backward[0];
+        m[4] = right[1];
+        m[5] = up[1];
+        m[6] = backward[1];
+        m[8] = right[2];
+        m[9] = up[2];
+        m[10] = backward[2];
+        m[12] = -(right[0] * p[0] + right[1] * p[1] + right[2] * p[2]);
+        m[13] = -(up[0] * p[0] + up[1] * p[1] + up[2] * p[2]);
+        m[14] = -(backward[0] * p[0] + backward[1] * p[1] + backward[2] * p[2]);
+        m
+    }
+
+    /// Perspective projection matrix, column-major `[f32; 16]`.
+    /// Standard OpenGL clip space (z in -1..=1). `aspect` is width /
+    /// height; non-finite or <= 0 aspect sanitizes to 1.0. `fov` is
+    /// vertical, degrees, clamped to 1..=179 (non-finite -> 90).
+    /// Near/far are [`Camera::NEAR`]/[`Camera::FAR`].
+    pub fn projection_matrix(&self, aspect: f32) -> [f32; 16] {
+        let aspect = if aspect.is_finite() && aspect > 0.0 {
+            aspect
+        } else {
+            1.0
+        };
+        let fov_deg = sanitize_deg(self.fov).clamp(1.0, 179.0);
+        // sanitize_deg maps non-finite to 0; fov 0 would clamp to 1, so
+        // special-case: a non-finite fov means "unspecified" -> 90.
+        let fov_deg = if self.fov.is_finite() { fov_deg } else { 90.0 };
+        let f = 1.0 / (fov_deg * 0.5).to_radians().tan();
+        let (near, far) = (Self::NEAR, Self::FAR);
+        let mut m = [0.0f32; 16];
+        m[0] = f / aspect;
+        m[5] = f;
+        m[10] = (far + near) / (near - far);
+        m[11] = -1.0;
+        m[14] = 2.0 * far * near / (near - far);
+        m
+    }
+
+    /// `projection * view` (apply view first), column-major.
+    pub fn view_projection_matrix(&self, aspect: f32) -> [f32; 16] {
+        mat4_mul(&self.projection_matrix(aspect), &self.view_matrix())
+    }
+}
+
+impl Default for Camera {
+    /// Origin, yaw 0 (facing south/+Z), pitch 0, fov 90.
+    fn default() -> Self {
+        Self {
+            pos: [0.0, 0.0, 0.0],
+            yaw: 0.0,
+            pitch: 0.0,
+            fov: 90.0,
+        }
+    }
+}
+
+/// Per-frame environment fed to [`Renderer::begin_frame`].
+///
+/// `fog_color` doubles as the clear colour. Fog is linear between
+/// `fog_start` and `fog_end` world units from the camera; the glow
+/// backend clamps the factor, so `fog_end <= fog_start` collapses to a
+/// step at `fog_start` and `fog_end = INFINITY` disables fog.
+/// `sky_brightness` is informational for backends that regenerate the
+/// lightmap per frame (the glow backend does not; callers pass a fresh
+/// [`Lightmap16`] via `set_lightmap` when it changes).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Environment {
+    pub fog_color: [f32; 3],
+    pub fog_start: f32,
+    pub fog_end: f32,
+    pub sky_brightness: f32,
+}
+
+impl Default for Environment {
+    /// Black clear colour, fog disabled (`fog_end = INFINITY`),
+    /// `sky_brightness = 1`. Callers override every field they rely on.
+    fn default() -> Self {
+        Self {
+            fog_color: [0.0, 0.0, 0.0],
+            fog_start: 0.0,
+            fog_end: f32::INFINITY,
+            sky_brightness: 1.0,
+        }
+    }
+}
+
+/// Column-major 4x4 identity.
+#[inline]
+pub fn mat4_identity() -> [f32; 16] {
+    let mut m = [0.0f32; 16];
+    m[0] = 1.0;
+    m[5] = 1.0;
+    m[10] = 1.0;
+    m[15] = 1.0;
+    m
+}
+
+/// Hand-coded 4x4 multiply for column-major matrices: returns `a * b`
+/// (apply `b` first, then `a`), in the same column-major layout.
+/// `c[col*4+row] = sum_k a[k*4+row] * b[col*4+k]`.
+pub fn mat4_mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
+    let mut c = [0.0f32; 16];
+    for col in 0..4 {
+        for row in 0..4 {
+            let mut sum = 0.0f32;
+            for k in 0..4 {
+                sum += a[k * 4 + row] * b[col * 4 + k];
+            }
+            c[col * 4 + row] = sum;
+        }
+    }
+    c
+}
+
+#[inline]
+fn sanitize_deg(x: f32) -> f32 {
+    if x.is_finite() {
+        x
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn finite_or(x: f64, fallback: f64) -> f32 {
+    if x.is_finite() {
+        x as f32
+    } else {
+        fallback as f32
+    }
+}
+
+#[inline]
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// Frozen renderer trait (Agent01 §2.6). Implementations are used
+/// single-threaded on the GL/eframe UI thread; `&mut self` receivers
+/// encode that. Frame protocol: [`Renderer::resize`] (on size change)
+/// -> [`Renderer::begin_frame`] -> any number of
+/// [`Renderer::draw_mesh`] -> [`Renderer::present`]. `set_atlas` /
+/// `set_lightmap` / `prepare_chunk` / `remove_chunk` may be called
+/// outside the frame protocol.
+pub trait Renderer {
+    /// Record the new drawable size in pixels (for viewport/aspect).
+    /// Zero width or height is legal to store (no viewport is set);
+    /// eframe owns the actual framebuffer size and swap.
+    fn resize(&mut self, w: u32, h: u32);
+
+    /// Upload a new atlas texture, replacing any previous one. Invalid
+    /// images (see [`AtlasImage::validate`]) are ignored, keeping the
+    /// previous texture. Pixel rows are flipped on upload (trait
+    /// contract: first row is the top of the image).
+    fn set_atlas(&mut self, atlas: &AtlasImage);
+
+    /// Upload a new 16x16 lightmap, replacing any previous one.
+    fn set_lightmap(&mut self, lightmap: &Lightmap16);
+
+    /// Mesh `chunk` (using `nbrs` for border blocks/light) and store
+    /// the result, replacing any mesh previously prepared for the same
+    /// chunk position. Returns a fresh handle; any earlier handle for
+    /// this position is superseded. Implementations keep the CPU-side
+    /// [`Mesh`] for v1 (GPU residency policy is backend-specific).
+    fn prepare_chunk(
+        &mut self,
+        chunk: &Chunk,
+        nbrs: &dyn WorldAccess,
+        opts: RenderOpts,
+    ) -> Result<ChunkMeshHandle, RenderError>;
+
+    /// Drop any mesh prepared for `pos`. Unknown positions are a no-op.
+    fn remove_chunk(&mut self, pos: ChunkPos);
+
+    /// Draw `mesh` now, in the current frame (after `begin_frame`,
+    /// before `present`), applying `layer` state. The glow backend
+    /// uploads vertex/index buffers immediately on every call (v1).
+    fn draw_mesh(&mut self, mesh: &Mesh, layer: RenderLayer);
+
+    /// Start a frame: set viewport from the last `resize`, clear to
+    /// `env.fog_color`, compute `cam`'s view-projection for the
+    /// current aspect, and upload fog/camera uniforms.
+    fn begin_frame(&mut self, cam: &Camera, env: &Environment);
+
+    /// Finish the frame. For eframe/glow this is a flush only — eframe
+    /// owns buffer swapping/presentation of the window framebuffer.
+    fn present(&mut self);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn apply(m: &[f32; 16], p: [f32; 4]) -> [f32; 4] {
+        let mut out = [0.0f32; 4];
+        for row in 0..4 {
+            let mut s = 0.0f32;
+            for col in 0..4 {
+                s += m[col * 4 + row] * p[col];
+            }
+            out[row] = s;
+        }
+        out
+    }
+
+    fn assert_near(a: f32, b: f32, eps: f32, what: &str) {
+        assert!((a - b).abs() <= eps, "{what}: {a} vs {b} (eps {eps})");
+    }
+
+    #[test]
+    fn vertex_is_32_bytes() {
+        assert_eq!(core::mem::size_of::<Vertex>(), 32);
+        // Stride equality is the compile-time assert too; field offsets
+        // are proven against the serialized layout in glow_renderer.
+        let v = Vertex::new(
+            [1.0, 2.0, 3.0],
+            [255, 0, 128, 64],
+            [1000, 2000],
+            [15, 7],
+            [0, 127, -128],
+        );
+        assert_eq!(v.pos, [1.0, 2.0, 3.0]);
+        assert_eq!(v.pad, 0);
+    }
+
+    #[test]
+    fn camera_default_known_yaw_view() {
+        // yaw 0 faces +Z (south). Origin camera: a point 1 block ahead
+        // (+Z) lands on view -Z; the right-hand side when facing south
+        // is -X (west), which must land on view +X.
+        let cam = Camera::default();
+        assert_eq!(cam.forward(), [0.0, 0.0, 1.0]);
+        let v = cam.view_matrix();
+        let ahead = apply(&v, [0.0, 0.0, 1.0, 1.0]);
+        assert_near(ahead[0], 0.0, 1e-6, "ahead x");
+        assert_near(ahead[1], 0.0, 1e-6, "ahead y");
+        assert_near(ahead[2], -1.0, 1e-6, "ahead z");
+        assert_near(ahead[3], 1.0, 1e-6, "ahead w");
+        let right = apply(&v, [-1.0, 0.0, 0.0, 1.0]);
+        assert_near(right[0], 1.0, 1e-6, "right x");
+        assert_near(right[2], 0.0, 1e-6, "right z");
+        // Camera position maps to the view origin.
+        let at_cam = apply(&v, [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(at_cam, [0.0, 0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn camera_yaw90_and_offset_position() {
+        // yaw 90 faces west (-X).
+        let cam = Camera {
+            pos: [10.0, 64.0, -5.0],
+            yaw: 90.0,
+            pitch: 0.0,
+            fov: 90.0,
+        };
+        let fwd = cam.forward();
+        assert_near(fwd[0], -1.0, 1e-6, "yaw90 fwd x");
+        assert_near(fwd[1], 0.0, 1e-6, "yaw90 fwd y");
+        assert_near(fwd[2], 0.0, 1e-6, "yaw90 fwd z");
+        let v = cam.view_matrix();
+        // One block west of the camera is straight ahead.
+        let ahead = apply(&v, [9.0, 64.0, -5.0, 1.0]);
+        assert_near(ahead[0], 0.0, 1e-5, "offset ahead x");
+        assert_near(ahead[1], 0.0, 1e-5, "offset ahead y");
+        assert_near(ahead[2], -1.0, 1e-5, "offset ahead z");
+        // Facing west, right hand side is north (-Z): view +X.
+        let right = apply(&v, [10.0, 64.0, -6.0, 1.0]);
+        assert_near(right[0], 1.0, 1e-5, "offset right x");
+        assert_near(right[2], 0.0, 1e-5, "offset right z");
+    }
+
+    #[test]
+    fn camera_pitch_extremes_are_well_defined() {
+        // pitch -90 looks straight up; basis must not degenerate (NaN).
+        let up_cam = Camera {
+            pos: [0.0, 0.0, 0.0],
+            yaw: 0.0,
+            pitch: -90.0,
+            fov: 90.0,
+        };
+        let fwd = up_cam.forward();
+        assert_near(fwd[1], 1.0, 1e-6, "pitch-up fwd y");
+        let v = up_cam.view_matrix();
+        let ahead = apply(&v, [0.0, 1.0, 0.0, 1.0]);
+        assert!(
+            ahead.iter().all(|x| x.is_finite()),
+            "view finite: {ahead:?}"
+        );
+        assert_near(ahead[2], -1.0, 1e-5, "pitch-up ahead z");
+        // pitch +90 looks straight down.
+        let down_cam = Camera {
+            pitch: 90.0,
+            ..up_cam
+        };
+        assert_near(down_cam.forward()[1], -1.0, 1e-6, "pitch-down fwd y");
+    }
+
+    #[test]
+    fn camera_projection_near_far_and_identity_mul() {
+        let cam = Camera::default(); // fov 90
+        let p = cam.projection_matrix(1.0);
+        // Near plane point in view space -> NDC z = -1; far -> +1.
+        let near_pt = apply(&p, [0.0, 0.0, -Camera::NEAR, 1.0]);
+        assert_near(near_pt[2] / near_pt[3], -1.0, 1e-5, "near NDC z");
+        let far_pt = apply(&p, [0.0, 0.0, -Camera::FAR, 1.0]);
+        assert_near(far_pt[2] / far_pt[3], 1.0, 1e-3, "far NDC z");
+        // fov 90, aspect 1: a point at 45 degrees (x == -z) sits on the
+        // right frustum edge -> NDC x = 1.
+        let edge = apply(&p, [1.0, 0.0, -1.0, 1.0]);
+        assert_near(edge[0] / edge[3], 1.0, 1e-5, "edge NDC x");
+        // mat4_mul with identity is a no-op on both sides.
+        let id = mat4_identity();
+        assert_eq!(mat4_mul(&p, &id), p);
+        assert_eq!(mat4_mul(&id, &p), p);
+        // view_projection = proj * view: origin camera looking +Z,
+        // point 1 ahead is inside the frustum (NDC z in -1..1, x=y=0).
+        let vp = cam.view_projection_matrix(1.0);
+        let c = apply(&vp, [0.0, 0.0, 1.0, 1.0]);
+        assert_near(c[0] / c[3], 0.0, 1e-5, "vp x");
+        assert_near(c[1] / c[3], 0.0, 1e-5, "vp y");
+        assert!((-1.0..1.0).contains(&(c[2] / c[3])), "vp z in range");
+    }
+
+    #[test]
+    fn lightmap_generate_endpoints() {
+        // Darkest corner is black at any settings.
+        let dark = Lightmap16::generate(0.0, 0.0);
+        assert_eq!(dark.texel(0, 0), [0, 0, 0, 255]);
+        assert_eq!(dark.texel(0, 15), [0, 0, 0, 255], "sky=0 kills sky term");
+        // Full bright: brightest corner saturates high (exact endpoint).
+        let bright = Lightmap16::generate(1.0, 1.0);
+        assert_eq!(bright.texel(15, 15), [255, 255, 255, 255]);
+        assert_eq!(bright.texel(0, 0), [0, 0, 0, 255]);
+        // Monotonicity along both axes at full settings.
+        let mid = bright.texel(7, 7)[0];
+        let hi = bright.texel(15, 15)[0];
+        assert!(mid > 0 && mid < hi, "mid {mid} strictly between");
+        assert!(bright.texel(15, 0)[0] > bright.texel(0, 0)[0]);
+        assert!(bright.texel(0, 15)[0] > bright.texel(0, 0)[0]);
+        // Alpha is always opaque.
+        assert!(bright.texels.iter().skip(3).step_by(4).all(|&a| a == 255));
+        // NaN sanitizes like 0 (no panic, no NaN-derived garbage).
+        let nan = Lightmap16::generate(f32::NAN, f32::NAN);
+        assert_eq!(nan.texel(0, 0), [0, 0, 0, 255]);
+        assert_eq!(nan, Lightmap16::generate(0.0, 0.0));
+    }
+
+    #[test]
+    fn atlas_validate() {
+        let ok = AtlasImage {
+            width: 2,
+            height: 1,
+            pixels: vec![0u8; 8],
+        };
+        assert!(ok.validate().is_ok());
+        let bad = AtlasImage {
+            width: 2,
+            height: 1,
+            pixels: vec![0u8; 7],
+        };
+        assert_eq!(
+            bad.validate(),
+            Err(RenderError::InvalidAtlas {
+                width: 2,
+                height: 1,
+                expected: 8,
+                actual: 7,
+            })
+        );
+        assert!(AtlasImage {
+            width: 0,
+            height: 4,
+            pixels: Vec::new()
+        }
+        .validate()
+        .is_err());
+    }
+}

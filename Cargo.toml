@@ -8,6 +8,15 @@ members = [
     "crates/mc189-world",
     "crates/mc189-assets",
     "crates/cascade-launcher",
+    "crates/mc189-protocol47",
+    "crates/mc189-render",
+    "crates/mc189-sim",
+    "crates/mc189-game",
+    "crates/mc189-gui",
+    "crates/mc189-anvil",
+    "crates/mc189-registry",
+    "crates/mc189-testutil",
+    "crates/mc189-audio",
 ]
 
 [workspace.package]
@@ -18,3 +27,14 @@ rust-version = "1.74"
 [profile.dev]
 # Keep HDD/4GB builds manageable: limited debuginfo.
 debug = 1
+
+[profile.release]
+# FP-safe size/speed settings: thin LTO and a single codegen unit do
+# not reassociate floating-point operations (Rust has no fast-math),
+# and symbol stripping does not affect executed code or FP semantics.
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+# Deliberately no panic = "abort": that would change unwinding
+# behaviour (e.g. catch_unwind in dependencies/UI threads).

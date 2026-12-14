@@ -63,14 +63,106 @@ Status vocabulary (only these): `Not started` · `Researching` ·
 - [x] Create Rust workspace skeleton (crates below), `.cargo/config.toml`
   with `jobs = 2`, `.gitignore` (target/, assets never committed).
   Two foundation crates implemented+tested (`mc189-java-math`,
-  `mc189-nbt`); remaining crates enter workspace as interfaces freeze.
-  — `Implemented`
+  `mc189-nbt`). — `Implemented` (Wave 1, 2026-12-14: unified — all 16
+  crates are root-workspace members; the former per-crate TEMP
+  `[workspace]` tables and crate-local `Cargo.lock` files were removed.
+  See “Wave 1 (Foundation & Safety)” below for verification.)
 - [ ] Create and keep current: `ARCHITECTURE.md`, `COMPATIBILITY.md`,
   `RESEARCH.md`, `MODDING.md`, `PROTOCOL.md`, `WORLD_FORMAT.md`,
   `ROADMAP.md`, `TESTING.md`, `KNOWN_DIFFERENCES.md`, this `TODO.md`.
   — `Implementing`
 - [ ] `COMPATIBILITY.md`: matrix of every system × status, evidence links.
   `KNOWN_DIFFERENCES.md`: every mismatch, severity, owner, test. — `Not started`
+
+## Wave 1 (Foundation & Safety) — 2026-12-14
+
+Evidence: `docs/waves/wave-01-spec.md` (S1), `docs/waves/wave-01-log.md`
+(D1), `docs/PROGRESS.md`. At D1 log time the wave was IN PROGRESS — exit
+gate NOT met (log §1/§5/§7); items below are only what the log/spec verify
+or the implementers reported. Cargo-shaped results were UNVERIFIED pending
+T1 (full matrix) + V1 (final `gate.sh` run) at log time — do not cite
+Wave 1 as gate-green until V1 records exit 0.
+
+- [x] Workspace unification — DONE 2026-12-14: all 16 crates are
+  root-workspace members (root `Cargo.toml` `members`, 16/16 dirs);
+  per-crate TEMP `[workspace]` tables removed (0 left) and crate-local
+  `Cargo.lock` files removed (single root `Cargo.lock` governs); every
+  crate manifest inherits `edition`/`license`/`rust-version` via
+  `*.workspace = true` (2021 / MIT / `1.74`), no crate-local `[profile.*]`
+  remains. Verify: `cargo metadata --offline --no-deps --format-version 1`
+  (expect 16 packages); `grep -rn '^\[workspace\]$' crates/*/Cargo.toml`
+  (expect none); `ls crates/*/Cargo.lock` (expect none). Evidence: log §3,
+  §6.1. — `Implemented`
+  - [ ] Exception still open: 8 orphan crate-local `target/` dirs
+    (~3.1 GB: anvil, audio, game, gui, registry, render, sim, testutil)
+    were still on disk at log time and at D2 check 2026-12-14 — not
+    deleted yet; deletion waits until the root build is confirmed without
+    them (blocks exit item 3). Tracked in `KNOWN_DIFFERENCES.md` Wave 1 §
+    (#9). — `Incomplete`
+- [x] Clippy/fmt sweep — agent-reported clean (UNVERIFIED pending T1/V1 at
+  log time): `mc189-render` clippy PASS re-run (I3; mesher/atlas fmt +
+  fixes); `mc189-sim` sweep (I5: `entities.rs` `map_or(false,…)`
+  → `is_some_and` ×7, survival NaN-safe negated comparisons, `redstone.rs`
+  fmt, inventory single-match → `if let` — ceil-half kept manual, see
+  `KNOWN_DIFFERENCES.md` #7); `mc189-gui` (I4: splash elided-lifetime fix,
+  derivable `Default`s verified, manual `VideoOptions`/`Options` defaults
+  untouched); `mc189-game` (I7, after I5: fmt residue in `play.rs`/
+  `main.rs`); confirm-zero for the other crates measured PASS at spec
+  time (spec §1: core, java-math, nbt, world, worldgen incl. examples,
+  assets, cascade-launcher, protocol47, anvil, registry, testutil,
+  audio). Reported test counts reconciled by D1 grep (log §3: 463 run +
+  5 ignored across 16 crates) but no cargo re-run by D1. —
+  `Implemented` (agent-reported; T1/V1 still to independently confirm
+  workspace-wide clippy `-D warnings` + `cargo fmt --all --check`)
+  - [ ] Tracked debt (game mod-level allows,
+    `crates/mc189-game/src/main.rs:21-29`, policy comment :8-20):
+    `#[allow(dead_code)]` on `mod panorama;`, `mod panorama_gl;`,
+    `mod voxel;`, plus
+    `#[allow(clippy::needless_range_loop, clippy::field_reassign_with_default)]`
+    on `panorama_gl` and `#[allow(clippy::manual_range_contains)]` on
+    `voxel` (pre-existing test-code warnings in files the fix round did
+    not own). Removal conditions: drop the panorama/panorama_gl
+    `dead_code` allows when the main-menu wiring lands (Waves 26–35);
+    drop the voxel `dead_code` allow when `play.rs` dedupes onto
+    `VoxelWorld` (mechanics waves); drop the extra clippy allows when the
+    owners of `panorama_gl.rs`/`voxel.rs` fix their test code. Allows sit
+    at the mod declarations only, never inside those modules; at MSRV
+    1.74 `#[expect]` is unavailable (1.81), so they must be removed by
+    hand when the condition clears (log §6.2–6.3). Tracked in
+    `KNOWN_DIFFERENCES.md` Wave 1 § (#8). — `Incomplete`
+- [x] Gate script (`scripts/gate.sh`, I8 audit/harden): exists and is
+  executable. Run: `scripts/gate.sh` (default: fmt + workspace
+  build/test/clippy, fallback crates, `tools/check_public_tree.py
+  --history`, launcher + game smokes); `scripts/gate.sh --quick` (same
+  core stages; skips smokes + release build); `scripts/gate.sh --release`
+  (default stages PLUS release `mc189-game` build + `cascade --help` on
+  the release binary; wins over `--quick` if both given). Env:
+  `CARGO_BUILD_JOBS` default 2, clamped ≤2; `TMPDIR` default
+  `/home/ltsber/.cache/mc189-tmp`; network-capable cargo calls run
+  `--offline`. Exit codes: 0 = every stage PASS or SKIP, 1 = at least
+  one stage FAIL, 2 = usage/setup error (bad flag, cannot cd/create
+  TMPDIR). Stage list/contract: `scripts/gate.sh` header + log §1. —
+  `Implemented` (script present/audited; no authoritative full gate run
+  recorded in-tree at log time — V1 owns the final run, log §7)
+- [x] Golden-harness tooling (candidate only):
+  `crates/mc189-worldgen/examples/golden_hash.rs` exists (FNV-1a hash
+  spec v1; empty-chunk hash pinned `0xc00e37e738ae6104`); CANDIDATE
+  baselines for the 3 user seeds (`new-world` -4731273322343239275,
+  `fps-test-cr` 3364116392406593341, `fps-test-world` -3369461037977538742,
+  chunk (0,0)) recorded in the wave log §4. These are candidate hashes
+  freezing current output — NOT vanilla goldens (terrain generator
+  unverified vs vanilla 1.8.9, `KNOWN_DIFFERENCES.md` #2b); never cite
+  them as 1.8.9 behaviour. — `Implemented` (tooling + candidate recording)
+  - [ ] Vanilla fitting NOT done: fitting the generator against
+    original-generated golden worlds is Waves 16–25 (Worldgen exactness);
+    Phase 4 and Phase 14 differential harnesses vs the original remain
+    `Not started` (see annotations there). Also still open from log
+    §4/G1: on-disk `tests/golden/seeds.txt` + `<slug>_dim0.golden.txt`
+    baselines and `crates/mc189-worldgen/examples/golden_capture.rs`
+    (I6 testutil-format capture) were absent at log time and still absent
+    at D2 check 2026-12-14, and the 3-seed chunk-(0,0) hash values were
+    not in-tree at log time (T2 to re-derive + pin, labelled CANDIDATE). —
+    `Incomplete`
 
 ## Phase 1 — Inspect the actual 1.8.9 installation (complete inventory)
 
@@ -169,11 +261,15 @@ data, structures, features, loot-relevant RNG consumption. Not “similar”.**
 - [ ] **Mandatory differential worldgen harness** (Phase 11): same seed →
   generate in Rust, compare every block/state + biome byte-for-byte vs
   original-generated chunks; seeds incl. negative, 0, large, edge cases;
-  record/fix every mismatch before marking complete. — `Not started`
+  record/fix every mismatch before marking complete. (Wave 1 candidate
+  `golden_hash` tooling exists — see Wave 1 section above; differential
+  fit vs original is Waves 16–25, not done.) — `Not started`
 
 ## Phase 5 — World format: Anvil/NBT persistence compatibility
 
-- [ ] NBT reader/writer (all 1.8.9 tag types, big-endian, named root). — `Not started`
+- [x] NBT reader/writer (all 1.8.9 tag types, big-endian, named root).
+  — `Tested` (unit: hand-built root, all-tag round-trip, bad-input handling
+  in `mc189-nbt`; real-save differential pending the Anvil reader — KD-2/KD-3)
 - [ ] Anvil region files: 32×32 chunk headers, sector allocation, gzip/zlib
   chunk compression, timestamps; read existing 1.8.9 worlds incl. user's saves. — `Not started`
 - [ ] `level.dat` (DataVersion 1.8.9-era), playerdata, block entities,
@@ -259,22 +355,43 @@ data, structures, features, loot-relevant RNG consumption. Not “similar”.**
 
 ## Phase 11 — Multiplayer: Protocol 47 (1.8.9) compatibility
 
-- [ ] `PROTOCOL.md`: framing, VarInt/VarLong, packet tables (handshake → login
+- [x] `PROTOCOL.md`: framing, VarInt/VarLong, packet tables (handshake → login
   → play), compression threshold, encryption/auth flow documented from spec
-  + observation (offline-mode servers fully; online/auth documented honestly). — `Not started`
-- [ ] Packet encode/decode for all play-state packets 1.8.9 needs this client:
-  chunk data, block change, entity spawn/move/equipment/metadata, inventory,
-  chat, commands, player movement/abilities, keepalive, etc. Golden packet
-  tests vs captured/known bytes. — `Not started`
-- [ ] Login + join a compatible original 1.8.9 server: chunk/entity/player/
-  inventory synchronization, chat, server commands, interaction packets. No
-  custom protocol renamed as compatibility. — `Not started`
+  + observation (offline-mode servers fully; online/auth documented honestly).
+  — `Tested` (offline scope: mock-server tests + live offline-server evidence
+  in PROTOCOL.md § "Live offline-server evidence"; online auth deferred)
+- [x] Packet encode/decode for the play-state packets in the PROTOCOL.md MUST
+  tables this client implements: chunk data, block change, entity
+  spawn/move/equipment/metadata, inventory, chat, commands, player
+  movement/abilities, keepalive, etc. Golden/round-trip packet tests in
+  `mc189-protocol47`. Deferrable families are skipped by frame length and
+  their layouts are not asserted. — `Tested` (offline scope; CAP exceptions
+  in the next item)
+- [ ] Live-capture resolution of the remaining CAP packet items against a
+  local offline 1.8.9 server (KeepAlive payload width, UpdateAttributes
+  propertyCount, BlockPlacement cursor scale, SteerVehicle trailing byte,
+  deferrable-family layouts). — `Incomplete`
+- [x] Login + join a compatible original 1.8.9 server in offline mode:
+  status ping and offline login to Play verified against a real vanilla
+  1.8.9 offline server, plus mock login/compression/encryption-rejection/
+  disconnect tests. No custom protocol renamed as compatibility.
+  — `Tested` (online auth rejected, not fabricated)
+- [ ] Sustained live play-state synchronization: chunk/entity/player/
+  inventory synchronization, chat, server commands, interaction packets in
+  a live session. — `Incomplete` (decoders/connection exist; live
+  sustained-session verification pending)
 - [ ] Integrated singleplayer server parity where 1.8.9 has it (same world
   gen/physics server-side rules reused by singleplayer). — `Not started`
 
 ## Phase 12 — Mod support (MANDATORY, two tracks)
 
 ### 12a Native Rust mods
+
+Tracker note: the local asset patch-bundle system (`mc189-assets::patch`) is
+implemented+tested (see "Cascade Launcher + local asset patching" below); it
+is not native-Rust-mod support and satisfies none of the items below, which
+remain unchecked.
+
 - [ ] Design plugin ABI/sandbox: evaluate WebAssembly (e.g. wasmtime guest
   ABI) vs native dylib (`libloading`) — decide with portability/safety
   evidence; do not assume dylibs are portable. `MODDING.md` is the contract. — `Not started`
@@ -293,6 +410,24 @@ data, structures, features, loot-relevant RNG consumption. Not “similar”.**
   LWJGL/native shims, Forge/FML compat layer), scope estimate, limits. — `Not started`
 - [ ] Implement only what the evidence supports; **never claim native Rust
   mods automatically support Java mods**. Document unsupported cases. — `Not started`
+
+## Cascade Launcher + local asset patching
+
+- [x] Cascade Launcher GUI (`cascade-launcher`): Overview/Prepare/Patches/
+  Verify/Settings screens, installation auto-detect + manual JAR/root
+  finder, prepare with progress/cancel worker. — `Implemented` (distinct
+  from the 1.8.9 game GUI in Phase 9, which remains unchecked)
+- [x] Local asset patch bundles (`mc189-assets::patch`): `patch.json`
+  manifest (version + per-file path/sha256/size), plan/apply over the
+  prepared destination with SHA-256 verification and `.patch-backup/`
+  backups; local directories only (no download transport claimed).
+  — `Tested` (synthetic-fixture tests in
+  `crates/mc189-assets/tests/fixture_install.rs` + `patch.rs` unit tests;
+  this is asset patching, not Phase 12a native-mod support)
+- [x] Asset prepare/verify (`mc189-assets::prepare` / `verify_prepared`):
+  merge client-JAR entries + index objects into a local destination, write
+  manifest, SHA-1-verify on request, re-verify a prepared tree.
+  — `Tested` (same fixture tests + `prepare.rs` unit tests)
 
 ## Phase 13 — Agents, coordination, integration
 
@@ -326,11 +461,16 @@ data, structures, features, loot-relevant RNG consumption. Not “similar”.**
 
 ## Phase 14 — Differential verification vs. the original (continuous)
 
-- [ ] Worldgen harness (Phase 4): multi-seed block+biome+structure diff. — `Not started`
+- [ ] Worldgen harness (Phase 4): multi-seed block+biome+structure diff.
+  (Wave 1 candidate `golden_hash` tooling only; vanilla fit is
+  Waves 16–25 — see Wave 1 section above.) — `Not started`
 - [ ] Physics harness: same pos/velocity/input scripts → compare trajectories. — `Not started`
 - [ ] Rendering harness: same camera/world/settings → screenshot diffs. — `Not started`
 - [ ] Gameplay harness: scripted interactions → compare resulting state. — `Not started`
-- [ ] Protocol harness: packet encode/decode + live-server behavior diffs. — `Not started`
+- [x] Protocol harness (offline scope): packet encode/decode mock tests +
+  live offline-server status/login evidence (PROTOCOL.md § "Live
+  offline-server evidence"); remaining CAP live captures tracked in
+  Phase 11 above. — `Tested`
 - [ ] Save-format harness: load original world → save in Rust → load in
   original → compare (and reverse). — `Not started`
 - [ ] Performance/memory profiling on target hardware; regression thresholds

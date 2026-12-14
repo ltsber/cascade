@@ -1,6 +1,9 @@
 //! Launcher settings persistence (Agent 9 owns full implementation).
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LauncherSettings {
@@ -85,6 +88,48 @@ pub(crate) fn default_dest_from(
     PathBuf::from(".local/share/cascade/assets")
 }
 
+/// Process-static memoization of `find_checkout_root` results, keyed by
+/// start directory, so repeated `load_settings` calls in one process do not
+/// re-read up to five `Cargo.toml` files each time. Keying by `start_dir`
+/// (rather than a single `OnceLock` value) keeps distinct start directories
+/// — e.g. tests using different temp fixtures — independent of each other.
+/// A relative start is keyed by its absolute join with the current directory
+/// at call time, so a working-directory change cannot alias a stale entry.
+/// The number of distinct start directories in a launcher process is tiny,
+/// so no eviction is needed.
+static CHECKOUT_ROOT_CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<PathBuf>>>> = OnceLock::new();
+
+fn checkout_root_cache() -> &'static Mutex<HashMap<PathBuf, Option<PathBuf>>> {
+    CHECKOUT_ROOT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// `find_checkout_root` with memoization per start directory. The lock is
+/// released before any filesystem I/O; a poisoned lock is recovered from
+/// (`into_inner`) so caching can never break settings loading.
+fn find_checkout_root(start: &Path) -> Option<PathBuf> {
+    let cache_key: Option<PathBuf> = if start.is_absolute() {
+        Some(start.to_path_buf())
+    } else {
+        std::env::current_dir().ok().map(|cwd| cwd.join(start))
+    };
+    if let Some(key) = &cache_key {
+        let cache = checkout_root_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(cached) = cache.get(key) {
+            return cached.clone();
+        }
+    }
+    let result = find_checkout_root_uncached(start);
+    if let Some(key) = cache_key {
+        let mut cache = checkout_root_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.insert(key, result.clone());
+    }
+    result
+}
+
 /// Walk up from `start` (itself plus at most 4 parents) looking for a
 /// `Cargo.toml` containing "cascade-launcher".
 ///
@@ -92,7 +137,7 @@ pub(crate) fn default_dest_from(
 /// `[workspace]` (the real workspace root — avoids mistaking a crate's own
 /// `Cargo.toml` inside the checkout for the root), otherwise fall back to
 /// the nearest manifest mentioning "cascade-launcher".
-fn find_checkout_root(start: &Path) -> Option<PathBuf> {
+fn find_checkout_root_uncached(start: &Path) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     let mut current: Option<&Path> = Some(start);
     for _ in 0..=4 {
@@ -140,31 +185,68 @@ fn with_appended_suffix(path: &Path, suffix: &str) -> PathBuf {
 }
 
 pub fn load_settings() -> LauncherSettings {
-    let path = settings_path();
-    match std::fs::read_to_string(&path) {
-        Ok(text) => match settings_from_json(&text) {
-            Some(settings) => settings,
-            None => {
-                // Corrupt JSON: back up best-effort, then fall back to defaults.
-                let backup = with_appended_suffix(&path, ".bak");
-                let _ = std::fs::write(&backup, &text);
+    load_settings_from(&settings_path())
+}
+
+/// Load settings from an explicit `path` (extracted from `load_settings`
+/// so tests can point it at a temp file instead of the env-based path).
+///
+/// - Read failure (e.g. missing file): defaults, no backup.
+/// - Non-UTF-8 content: copy the raw bytes to `path.bak` (best effort),
+///   then defaults. (`read_to_string` alone would silently skip the backup.)
+/// - Invalid JSON: copy the text to `path.bak` (best effort), then defaults.
+fn load_settings_from(path: &Path) -> LauncherSettings {
+    match std::fs::read(path) {
+        Err(_) => LauncherSettings::default(),
+        Ok(bytes) => match std::str::from_utf8(&bytes) {
+            Err(_) => {
+                // Non-UTF-8: preserve the raw bytes before falling back.
+                let backup = with_appended_suffix(path, ".bak");
+                let _ = std::fs::write(&backup, &bytes);
                 LauncherSettings::default()
             }
+            Ok(text) => match settings_from_json(text) {
+                Some(settings) => settings,
+                None => {
+                    // Corrupt JSON: back up best-effort, then fall back to defaults.
+                    let backup = with_appended_suffix(path, ".bak");
+                    let _ = std::fs::write(&backup, text);
+                    LauncherSettings::default()
+                }
+            },
         },
-        Err(_) => LauncherSettings::default(),
     }
 }
 
+/// Monotonic counter making each save's temporary file unique within this
+/// process (combined with the pid, unique across processes sharing the
+/// settings directory), so concurrent saves never truncate each other's
+/// tmp file or race on rename.
+static SAVE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 pub fn save_settings(s: &LauncherSettings) -> Result<(), String> {
-    let path = settings_path();
+    save_settings_to(&settings_path(), s)
+}
+
+/// Save `s` to an explicit `path` (extracted from `save_settings` so tests
+/// can point it at a temp file instead of the env-based path).
+///
+/// Atomic save: write a per-call unique tmp file
+/// (`settings.json.tmp.<pid>.<counter>`) in the same directory, then rename
+/// over `path`. On error only this call's own tmp file is removed, never a
+/// concurrent caller's.
+fn save_settings_to(path: &Path, s: &LauncherSettings) -> Result<(), String> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let text = settings_to_json(s);
-    // Atomic save: write `settings.json.tmp` in the same directory, then rename.
-    let tmp_path = with_appended_suffix(&path, ".tmp");
-    std::fs::write(&tmp_path, text).map_err(|e| e.to_string())?;
-    if let Err(e) = std::fs::rename(&tmp_path, &path) {
+    let counter = SAVE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = with_appended_suffix(path, &format!(".tmp.{}.{}", std::process::id(), counter));
+    if let Err(e) = std::fs::write(&tmp_path, text) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.to_string());
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e.to_string());
     }
@@ -319,6 +401,38 @@ mod tests {
     }
 
     #[test]
+    fn find_checkout_root_result_is_cached_per_start_dir() {
+        let root = make_checkout_fixture("checkout-cache-hit");
+        let nested = root.join("crates/cascade-launcher");
+        let first = default_dest_from(
+            None,
+            &nested,
+            Some(Path::new("/xdg/data")),
+            Some(Path::new("/home/tester")),
+        );
+        assert_eq!(first, root.join("local-assets/vanilla-1.8.9"));
+        // Removing the manifest must not change the memoized result for the
+        // same start dir (no re-read of Cargo.toml files), while a different
+        // start dir still resolves independently (falls through to XDG).
+        std::fs::remove_file(root.join("Cargo.toml")).expect("remove fixture Cargo.toml");
+        let second = default_dest_from(
+            None,
+            &nested,
+            Some(Path::new("/xdg/data")),
+            Some(Path::new("/home/tester")),
+        );
+        assert_eq!(second, root.join("local-assets/vanilla-1.8.9"));
+        let other = default_dest_from(
+            None,
+            Path::new("/definitely/not/a/cascade/checkout-cache-other"),
+            Some(Path::new("/xdg/data")),
+            Some(Path::new("/home/tester")),
+        );
+        assert_eq!(other, PathBuf::from("/xdg/data/cascade/assets"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn default_dest_from_checkout_beyond_four_parents_is_not_detected() {
         let root = make_checkout_fixture("checkout-miss");
         // Root is 5 parents above the start dir: outside the walk-up bound.
@@ -331,5 +445,163 @@ mod tests {
         );
         assert_eq!(dest, PathBuf::from("/xdg/data/cascade/assets"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn make_temp_settings_path(label: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "cascade-launcher-settings-test-{}-{}",
+            std::process::id(),
+            label
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create temp settings dir");
+        root.join("settings.json")
+    }
+
+    #[test]
+    fn load_settings_from_non_utf8_creates_bak_with_raw_bytes_and_defaults() {
+        let path = make_temp_settings_path("non-utf8");
+        // 0xFF/0xFE can never appear in valid UTF-8.
+        let raw: [u8; 5] = [0xff, 0xfe, 0x00, b'{', b'}'];
+        std::fs::write(&path, raw).expect("write non-UTF8 settings file");
+
+        let loaded = load_settings_from(&path);
+
+        let expected_default = LauncherSettings::default();
+        assert_eq!(loaded.dest, expected_default.dest);
+        assert_eq!(loaded.install_override, None);
+        assert_eq!(loaded.jar_override, None);
+        assert_eq!(loaded.patch_source, None);
+        assert_eq!(loaded.last_prepared_at, None);
+        assert_eq!(loaded.last_prepared_version, None);
+
+        let backup = with_appended_suffix(&path, ".bak");
+        let backed_up = std::fs::read(&backup).expect("non-UTF8 load must create .bak");
+        assert_eq!(backed_up, raw);
+
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+
+    #[test]
+    fn load_settings_from_missing_file_returns_defaults_without_bak() {
+        let path = make_temp_settings_path("missing");
+        // Parent dir exists (fixture), but the settings file does not.
+        let loaded = load_settings_from(&path);
+
+        let expected_default = LauncherSettings::default();
+        assert_eq!(loaded.dest, expected_default.dest);
+        assert_eq!(loaded.install_override, None);
+        assert_eq!(loaded.jar_override, None);
+
+        let backup = with_appended_suffix(&path, ".bak");
+        assert!(!backup.exists(), "missing file must not create a .bak");
+
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+
+    #[test]
+    fn load_settings_from_invalid_json_creates_bak_and_defaults() {
+        let path = make_temp_settings_path("invalid-json");
+        std::fs::write(&path, "{ not json").expect("write invalid-JSON settings file");
+
+        let loaded = load_settings_from(&path);
+
+        let expected_default = LauncherSettings::default();
+        assert_eq!(loaded.dest, expected_default.dest);
+        assert_eq!(loaded.install_override, None);
+
+        let backup = with_appended_suffix(&path, ".bak");
+        let backed_up = std::fs::read_to_string(&backup).expect("invalid JSON must create .bak");
+        assert_eq!(backed_up, "{ not json");
+
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+
+    #[test]
+    fn concurrent_save_settings_to_all_succeed_and_final_parses() {
+        use std::sync::{Arc, Barrier};
+
+        let path = make_temp_settings_path("concurrent-save");
+        let barrier = Arc::new(Barrier::new(20));
+        let mut handles = Vec::new();
+        for thread in 0..20usize {
+            let barrier = Arc::clone(&barrier);
+            let path = path.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for iteration in 0..10usize {
+                    let marker = format!("{thread}-{iteration}");
+                    let settings = LauncherSettings {
+                        install_override: None,
+                        jar_override: None,
+                        dest: PathBuf::from(format!("/data/concurrent/{marker}")),
+                        patch_source: None,
+                        last_prepared_at: Some(marker.clone()),
+                        last_prepared_version: Some(marker),
+                    };
+                    save_settings_to(&path, &settings)
+                        .expect("concurrent save_settings_to must succeed");
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("concurrent save thread panicked");
+        }
+
+        let text = std::fs::read_to_string(&path).expect("settings file must exist after saves");
+        let parsed =
+            settings_from_json(&text).expect("final settings file must parse (not torn JSON)");
+        // Final file must equal exactly one written value set: dest and the
+        // marker fields all came from the same save.
+        let marker = parsed
+            .dest
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("final dest must carry a marker file name")
+            .to_owned();
+        assert_eq!(
+            parsed.last_prepared_version.as_deref(),
+            Some(marker.as_str())
+        );
+        assert_eq!(parsed.last_prepared_at.as_deref(), Some(marker.as_str()));
+        let mut parts = marker.split('-');
+        let thread: usize = parts
+            .next()
+            .expect("marker thread")
+            .parse()
+            .expect("thread id");
+        let iteration: usize = parts
+            .next()
+            .expect("marker iteration")
+            .parse()
+            .expect("iteration id");
+        assert!(
+            parts.next().is_none(),
+            "marker must be <thread>-<iteration>"
+        );
+        assert!((0..20).contains(&thread) && (0..10).contains(&iteration));
+
+        // No per-call tmp files may be left behind.
+        if let Some(parent) = path.parent() {
+            let mut names: Vec<String> = std::fs::read_dir(parent)
+                .expect("read settings dir")
+                .map(|entry| {
+                    entry
+                        .expect("dir entry")
+                        .file_name()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            names.sort();
+            assert_eq!(names, vec!["settings.json".to_string()]);
+            let _ = std::fs::remove_dir_all(parent);
+        }
     }
 }

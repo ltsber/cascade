@@ -1,0 +1,13 @@
+[package]
+name = "mc189-anvil"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Anvil region (.mca) and level.dat reading/writing for Minecraft 1.8.9 saves (gzip/zlib, chunk sections, Forge data preserved verbatim)."
+
+[dependencies]
+mc189-core = { path = "../mc189-core" }
+mc189-nbt = { path = "../mc189-nbt" }
+mc189-world = { path = "../mc189-world" }
+flate2 = "1.1"

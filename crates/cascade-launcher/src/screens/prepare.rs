@@ -336,6 +336,10 @@ pub fn draw(ui: &mut egui::Ui, app: &mut CascadeApp) {
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.label(egui::RichText::new("Log").strong().color(theme::INK));
         ui.add_space(4.0);
+        // Plain layout for every line (cap 500 in push_log): log lines
+        // routinely wrap (long paths, hash-mismatch entries), and
+        // ScrollArea::show_rows' fixed row height would misplace/clip
+        // wrapped rows and misreport scroll height (R11 review: revert).
         egui::ScrollArea::vertical()
             .max_height(160.0)
             .auto_shrink([false, false])

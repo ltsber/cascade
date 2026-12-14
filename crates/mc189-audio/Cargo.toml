@@ -1,0 +1,22 @@
+[package]
+name = "mc189-audio"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Minecraft 1.8.9 audio: sounds.json registry, gain/pitch math and voice state (no playback output yet). Ships no Mojang assets."
+
+[features]
+default = []
+# Reserved for real decode/output (symphonia ogg/vorbis decode + cpal
+# output). Intentionally dependency-free in v1: enabling this feature
+# currently changes nothing. See the feature-gate plan in lib.rs docs.
+playback = []
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+# Internal path-only dependency (no external crates): exact
+# java.util.Random semantics needed for deterministic weighted picks.
+# This is the sole source of the JavaRandom type used by pick/resolve.
+mc189-java-math = { path = "../mc189-java-math" }

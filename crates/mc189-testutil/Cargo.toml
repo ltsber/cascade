@@ -1,0 +1,10 @@
+[package]
+name = "mc189-testutil"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Test utilities for Minecraft 1.8.9 differential testing: streaming SHA-256, chunk golden files, seed registry, temp-dir guards. Test-only crate."
+
+[dependencies]
+sha2 = "0.10"

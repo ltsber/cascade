@@ -1,0 +1,476 @@
+//! `cascade` — mc189-game skeleton binary (Minecraft 1.8.9, protocol 47).
+//!
+//! Thin CLI over `mc189-protocol47`: server status ping and an
+//! offline-mode login that polls incoming Play packets (echoing
+//! KeepAlive) for a bounded time and prints a per-packet-id summary.
+//! No game world yet — that arrives with later mc189-game work.
+
+// Not-yet-wired modules (dead-code policy):
+// `panorama` and `panorama_gl` are consumed by the main-menu wiring
+// in Waves 26-35, and `voxel` is consumed when `play.rs` dedupes
+// onto `VoxelWorld` (mechanics waves). Until those non-test callers
+// land, tests keep them exercised, so `dead_code` is allowed at
+// these module declarations only — remove each allow when its
+// caller lands, rather than adding allows inside
+// `voxel.rs`/`panorama*.rs`. The extra clippy allows below
+// likewise cover only pre-existing test-code warnings in files
+// this fix-round does not own (`panorama_gl.rs` tests:
+// `needless_range_loop` + `field_reassign_with_default`;
+// `voxel.rs` tests: `manual_range_contains`); drop them when
+// those files' owners fix the test code.
+#[allow(dead_code)]
+mod panorama;
+#[allow(dead_code)]
+#[allow(clippy::needless_range_loop, clippy::field_reassign_with_default)]
+mod panorama_gl;
+mod play;
+#[allow(dead_code)]
+#[allow(clippy::manual_range_contains)]
+mod voxel;
+
+use mc189_protocol47::offline::OfflineClient;
+use mc189_protocol47::packets::{KeepAlive, SetCompression};
+use mc189_protocol47::{ConnState, PacketReader, ProtoError};
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+const DEFAULT_PORT: u16 = 25565;
+const READ_TIMEOUT: Duration = Duration::from_secs(2);
+
+const USAGE: &str = "\
+Usage: cascade <command> [args]
+
+Commands:
+  (no args)                       Launch the playable singleplayer window
+  --play [--seed <n>]             Launch the playable singleplayer window
+                                  (default seed 3364116392406593341)
+  --help                          Show this help and exit 0
+  --version                       Print version and exit 0
+  --status <host[:port]>          Status-ping a server (default port 25565)
+  --offline-login <host[:port]> <username> [--seconds <n>]
+        Offline-login, then poll Play packets for up to <n> seconds
+        (default 5), echoing KeepAlive and printing a summary by packet id
+
+Exit codes: 0 ok, 1 runtime/connection error, 2 usage/parse error
+";
+
+/// Parse `<host>`, `<host>:<port>`, `[<ipv6>]`, or `[<ipv6>]:<port>`.
+/// The default port is 25565. Bare (unbracketed) IPv6 literals are NOT
+/// supported: the non-bracket form splits on the last colon, so an
+/// IPv6 host must use the bracketed form.
+fn parse_host_port(input: &str) -> Result<(String, u16), String> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Err("empty host".to_string());
+    }
+    if let Some(rest) = input.strip_prefix('[') {
+        let close = rest
+            .find(']')
+            .ok_or_else(|| format!("unterminated '[' in host '{input}'"))?;
+        let host = &rest[..close];
+        if host.is_empty() {
+            return Err(format!("empty host in '{input}'"));
+        }
+        let after = &rest[close + 1..];
+        if after.is_empty() {
+            return Ok((host.to_string(), DEFAULT_PORT));
+        }
+        match after.strip_prefix(':') {
+            Some(port_str) => Ok((host.to_string(), parse_port(port_str, input)?)),
+            None => Err(format!("unexpected '{after}' after ']' in host '{input}'")),
+        }
+    } else {
+        match input.rsplit_once(':') {
+            Some((host, port_str)) => {
+                if host.is_empty() {
+                    return Err(format!("empty host in '{input}'"));
+                }
+                Ok((host.to_string(), parse_port(port_str, input)?))
+            }
+            None => Ok((input.to_string(), DEFAULT_PORT)),
+        }
+    }
+}
+
+fn parse_port(port_str: &str, input: &str) -> Result<u16, String> {
+    if port_str.is_empty() {
+        return Err(format!("missing port in '{input}'"));
+    }
+    port_str
+        .parse::<u16>()
+        .map_err(|e| format!("invalid port '{port_str}' in '{input}': {e}"))
+}
+
+/// Print usage to stderr (with an optional error line) and return exit code 2.
+fn usage_error(msg: Option<&str>) -> i32 {
+    if let Some(m) = msg {
+        eprintln!("error: {m}");
+    }
+    eprint!("{USAGE}");
+    2
+}
+
+/// A socket read timeout surfaces through the framing layer only as
+/// `ProtoError::Io(<os error string>)` (the io::ErrorKind is lost), so
+/// recognise the usual Linux/macOS renderings of EAGAIN/ETIMEDOUT.
+fn is_timeout_like(err: &ProtoError) -> bool {
+    match err {
+        ProtoError::Io(m) => {
+            let m = m.to_ascii_lowercase();
+            m.contains("timed out")
+                || m.contains("timeout")
+                || m.contains("temporarily unavailable")
+                || m.contains("would block")
+        }
+        _ => false,
+    }
+}
+
+fn print_summary(counts: &BTreeMap<i32, u64>, total: u64, elapsed: Duration) {
+    println!("summary: {total} packets in {:.1}s", elapsed.as_secs_f64());
+    if counts.is_empty() {
+        println!("  (none)");
+    } else {
+        for (id, count) in counts {
+            println!("  0x{id:02x}: {count}");
+        }
+    }
+}
+
+/// Parse `--offline-login` arguments: `<host[:port]> <username>` positionals
+/// plus an optional `--seconds <n>` (or `--seconds=<n>`) anywhere after the
+/// command flag. Returns (host_arg, username, budget).
+fn parse_login_args(args: &[String]) -> Result<(String, String, Duration), String> {
+    let mut host: Option<String> = None;
+    let mut username: Option<String> = None;
+    let mut seconds: u64 = 5;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--seconds" {
+            let value = args
+                .get(i + 1)
+                .ok_or_else(|| "--seconds requires a value".to_string())?;
+            seconds = value
+                .parse::<u64>()
+                .map_err(|e| format!("invalid --seconds value '{value}': {e}"))?;
+            i += 2;
+        } else if let Some(value) = arg.strip_prefix("--seconds=") {
+            seconds = value
+                .parse::<u64>()
+                .map_err(|e| format!("invalid --seconds value '{value}': {e}"))?;
+            i += 1;
+        } else if arg.starts_with("--") {
+            return Err(format!("unknown option '{arg}'"));
+        } else if host.is_none() {
+            host = Some(arg.clone());
+            i += 1;
+        } else if username.is_none() {
+            username = Some(arg.clone());
+            i += 1;
+        } else {
+            return Err(format!("unexpected argument '{arg}'"));
+        }
+    }
+    let host = host.ok_or_else(|| "missing <host[:port]> argument".to_string())?;
+    let username = username.ok_or_else(|| "missing <username> argument".to_string())?;
+    Ok((host, username, Duration::from_secs(seconds)))
+}
+
+fn run_status(args: &[String]) -> i32 {
+    if args.len() != 1 {
+        return usage_error(Some("--status expects exactly one <host[:port]> argument"));
+    }
+    let (host, port) = match parse_host_port(&args[0]) {
+        Ok(v) => v,
+        Err(e) => return usage_error(Some(&e)),
+    };
+    match mc189_protocol47::offline::status_ping(&host, port) {
+        Ok((json, ping_ms)) => {
+            println!("{json}");
+            println!("ping: {ping_ms} ms");
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            1
+        }
+    }
+}
+
+fn run_offline_login(args: &[String]) -> i32 {
+    let (host_arg, username, budget) = match parse_login_args(args) {
+        Ok(v) => v,
+        Err(e) => return usage_error(Some(&e)),
+    };
+    let (host, port) = match parse_host_port(&host_arg) {
+        Ok(v) => v,
+        Err(e) => return usage_error(Some(&e)),
+    };
+
+    let mut client = match OfflineClient::connect_offline(&host, port, &username) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let uuid = client.uuid_string.clone().unwrap_or_default();
+    println!("Logged in as {} uuid={uuid}", client.username);
+    println!("state: {:?}", client.conn.state);
+    debug_assert_eq!(client.conn.state, ConnState::Play);
+
+    // Shorten the 30s socket timeouts set at connect time so the poll loop
+    // wakes periodically to check the --seconds budget.
+    if let Err(e) = client.set_timeouts(READ_TIMEOUT, READ_TIMEOUT) {
+        eprintln!("error: {e}");
+        return 1;
+    }
+
+    let started = Instant::now();
+    let mut counts: BTreeMap<i32, u64> = BTreeMap::new();
+    let mut total: u64 = 0;
+    loop {
+        if started.elapsed() >= budget {
+            break;
+        }
+        match client.conn.poll() {
+            Ok(Some((id, payload))) => {
+                *counts.entry(id).or_insert(0) += 1;
+                total += 1;
+                println!("packet 0x{id:02x}");
+                if id == KeepAlive::ID {
+                    // Play 0x00 is KeepAlive: echo the exact value back or
+                    // the server drops us.
+                    match KeepAlive::decode(&mut PacketReader::new(&payload)) {
+                        Ok(ka) => {
+                            if let Err(e) = client.conn.send_packet(KeepAlive::ID, &ka.encode()) {
+                                eprintln!("error: {e}");
+                                print_summary(&counts, total, started.elapsed());
+                                return 1;
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("error: decoding KeepAlive: {e}");
+                            print_summary(&counts, total, started.elapsed());
+                            return 1;
+                        }
+                    }
+                } else if id == SetCompression::PLAY_ID {
+                    // Play Set Compression: apply the threshold so later
+                    // compressed frames decode correctly.
+                    match SetCompression::decode(&mut PacketReader::new(&payload)) {
+                        Ok(sc) => client.conn.codec.set_threshold(sc.threshold),
+                        Err(e) => {
+                            eprintln!("error: decoding Set Compression: {e}");
+                            print_summary(&counts, total, started.elapsed());
+                            return 1;
+                        }
+                    }
+                }
+            }
+            Ok(None) => {
+                println!("connection closed");
+                break;
+            }
+            Err(e) if is_timeout_like(&e) => {
+                // Read timeout at (or before) a frame boundary: loop back
+                // and let the budget check at the top stop us.
+                if started.elapsed() >= budget {
+                    break;
+                }
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                print_summary(&counts, total, started.elapsed());
+                return 1;
+            }
+        }
+    }
+    print_summary(&counts, total, started.elapsed());
+    0
+}
+
+/// Default world seed for the playable window (the user's
+/// `fps test cr` Creative world seed from their Flatpak saves).
+const DEFAULT_PLAY_SEED: i64 = 3364116392406593341;
+
+/// Parse `--play` arguments: optional `--seed <n>` / `--seed=<n>`.
+fn parse_play_args(args: &[String]) -> Result<i64, String> {
+    let mut seed = DEFAULT_PLAY_SEED;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--seed" {
+            let value = args
+                .get(i + 1)
+                .ok_or_else(|| "--seed requires a value".to_string())?;
+            seed = value
+                .parse::<i64>()
+                .map_err(|e| format!("invalid --seed value '{value}': {e}"))?;
+            i += 2;
+        } else if let Some(value) = arg.strip_prefix("--seed=") {
+            seed = value
+                .parse::<i64>()
+                .map_err(|e| format!("invalid --seed value '{value}': {e}"))?;
+            i += 1;
+        } else {
+            return Err(format!("unexpected argument '{arg}'"));
+        }
+    }
+    Ok(seed)
+}
+
+fn run_play(args: &[String]) -> i32 {
+    match parse_play_args(args) {
+        Ok(seed) => play::run(seed),
+        Err(e) => usage_error(Some(&e)),
+    }
+}
+
+fn real_main() -> i32 {
+    let args: Vec<String> = std::env::args().collect();
+    let Some(cmd) = args.get(1) else {
+        // No args: launch the playable window (the common case).
+        return run_play(&[]);
+    };
+    match cmd.as_str() {
+        "--help" => {
+            print!("{USAGE}");
+            0
+        }
+        "--version" => {
+            println!("Cascade 0.1.0 (mc189-game skeleton)");
+            0
+        }
+        "--play" => run_play(&args[2..]),
+        "--status" => run_status(&args[2..]),
+        "--offline-login" => run_offline_login(&args[2..]),
+        other => usage_error(Some(&format!("unknown command '{other}'"))),
+    }
+}
+
+fn main() {
+    std::process::exit(real_main());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_port_when_omitted() {
+        assert_eq!(
+            parse_host_port("localhost").unwrap(),
+            ("localhost".to_string(), 25565)
+        );
+        assert_eq!(
+            parse_host_port("127.0.0.1").unwrap(),
+            ("127.0.0.1".to_string(), 25565)
+        );
+    }
+
+    #[test]
+    fn explicit_port() {
+        assert_eq!(
+            parse_host_port("example.com:25566").unwrap(),
+            ("example.com".to_string(), 25566)
+        );
+        assert_eq!(
+            parse_host_port("127.0.0.1:1234").unwrap(),
+            ("127.0.0.1".to_string(), 1234)
+        );
+    }
+
+    #[test]
+    fn splits_on_last_colon() {
+        assert_eq!(
+            parse_host_port("a:b:25566").unwrap(),
+            ("a:b".to_string(), 25566)
+        );
+    }
+
+    #[test]
+    fn invalid_port_rejected() {
+        for bad in ["host:abc", "host:99999", "host:", "host:-1", "host:12x"] {
+            assert!(parse_host_port(bad).is_err(), "expected Err for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn empty_host_rejected() {
+        for bad in ["", "   ", ":25565"] {
+            assert!(parse_host_port(bad).is_err(), "expected Err for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn bracketed_ipv6() {
+        assert_eq!(
+            parse_host_port("[::1]:25566").unwrap(),
+            ("::1".to_string(), 25566)
+        );
+        assert_eq!(
+            parse_host_port("[2001:db8::1]").unwrap(),
+            ("2001:db8::1".to_string(), 25565)
+        );
+        assert_eq!(
+            parse_host_port("[::1]").unwrap(),
+            ("::1".to_string(), 25565)
+        );
+    }
+
+    #[test]
+    fn bracketed_ipv6_errors() {
+        for bad in ["[::1", "[]:25565", "[::1]foo", "[::1]:abc", "[::1]:"] {
+            assert!(parse_host_port(bad).is_err(), "expected Err for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn timeout_like_detection() {
+        assert!(is_timeout_like(&ProtoError::Io(
+            "Resource temporarily unavailable (os error 11)".into()
+        )));
+        assert!(is_timeout_like(&ProtoError::Io(
+            "Connection timed out (os error 110)".into()
+        )));
+        assert!(!is_timeout_like(&ProtoError::Io(
+            "Broken pipe (os error 32)".into()
+        )));
+        assert!(!is_timeout_like(&ProtoError::InvalidVarint));
+    }
+
+    #[test]
+    fn login_args_seconds_parsing() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            parse_login_args(&a(&["host", "Steve"])).unwrap(),
+            (
+                "host".to_string(),
+                "Steve".to_string(),
+                Duration::from_secs(5)
+            )
+        );
+        assert_eq!(
+            parse_login_args(&a(&["host:1", "Steve", "--seconds", "9"])).unwrap(),
+            (
+                "host:1".to_string(),
+                "Steve".to_string(),
+                Duration::from_secs(9)
+            )
+        );
+        assert_eq!(
+            parse_login_args(&a(&["--seconds=3", "host", "Steve"])).unwrap(),
+            (
+                "host".to_string(),
+                "Steve".to_string(),
+                Duration::from_secs(3)
+            )
+        );
+        assert!(parse_login_args(&a(&["host"])).is_err());
+        assert!(parse_login_args(&a(&["host", "Steve", "--seconds"])).is_err());
+        assert!(parse_login_args(&a(&["host", "Steve", "--seconds", "x"])).is_err());
+        assert!(parse_login_args(&a(&["host", "Steve", "--bogus"])).is_err());
+    }
+}

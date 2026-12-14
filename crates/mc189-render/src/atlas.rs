@@ -1,0 +1,1227 @@
+//! Texture-atlas stitching from a prepared local-assets tree.
+//!
+//! The prepared tree is the user's own files, read at runtime (see
+//! `mc189-assets::prepare_assets`: JAR entries land at
+//! `<dest>/assets/<jar-entry>`). This module never embeds assets.
+//!
+//! # Discovery
+//!
+//! [`build_atlas`] / [`AtlasBuilder::build`] accept any of:
+//!
+//! * `<dir>/assets/minecraft/textures` (the prepared-tree root),
+//! * `<dir>/assets/<namespace>/textures` (first, sorted),
+//! * `<dir>/minecraft/textures`, `<dir>/textures`,
+//! * `<dir>` itself when it directly holds `blocks/` / `items/`.
+//!
+//! The first existing candidate wins. Under the textures root, every
+//! `*.png` below `blocks/` and `items/` (recursively) becomes one
+//! sprite named `"blocks/<relative path without .png>"` or
+//! `"items/<…>"`. `.png.mcmeta` sidecars are excluded by extension;
+//! animation metadata parsing is **v1-skipped** (an animated strip is
+//! just a tall PNG, see the oversize policy). Other texture areas
+//! (`entity/`, `gui/`, `particle/`, …) are not collected in v1.
+//!
+//! # Packing
+//!
+//! Sprites are sorted by name (deterministic output), then shelf/
+//! grid-packed at a fixed `tile_size` pitch: cell `(col, row)` starts
+//! at `(col * tile_size, row * tile_size)`, with
+//! `cols = ceil(sqrt(cells))`. A sprite smaller than the tile keeps
+//! its real `w`/`h` in the rect; the rest of its cell stays
+//! transparent. The canvas is the grid size rounded up to a power of
+//! two in each axis. A procedural magenta/black checkerboard
+//! `missingno` tile (16×16 at production tile sizes, scaled down to
+//! `min(tile_size, 16)` for tiny test tiles) is synthesized — no file
+//! is read for it — and packed last. Unknown sprite lookups fall back
+//! to it via [`uv_rect`].
+//!
+//! A sprite larger than `tile_size` in either axis hits
+//! [`TooLargePolicy`] (default [`TooLargePolicy::Error`], returned as
+//! [`AtlasError::TileTooLarge`]): vanilla 1.8.9 has 11 animated
+//! strips taller than 16 px (fire, portal, water/lava, sea lantern,
+//! clock, compass), so a production caller that wants a 16 px atlas
+//! should pick `Skip` (the sprite is omitted, recorded in
+//! [`AtlasIndex::skipped`], and lookups fall back to `missingno`) or
+//! `FirstFrame` (top-left `tile_size × tile_size` clipped in).
+//!
+//! # PNG subset
+//!
+//! [`decode_png`] implements just enough PNG for MC 1.8.9 block/item
+//! textures, with no `image` crate: colour types 2 (RGB) and 6
+//! (RGBA), bit depth 8, non-interlaced (Adam7 →
+//! [`AtlasError::Unsupported`]; vanilla textures are non-interlaced),
+//! all five scanline filters (None/Sub/Up/Average/Paeth), multiple
+//! `IDAT` chunks, CRC checked. Output is always RGBA8, row-major,
+//! top-left origin. Needs the `flate2` crate for zlib (`IDAT` data);
+//! see the crate-level dependency note in the stitching report.
+//!
+//! # Contract from the crate root (Agent N18, landed)
+//!
+//! `crate::AtlasImage { width: u32, height: u32, pixels: Vec<u8> }`
+//! with `pixels` RGBA8, row-major, first row = top. The `mipmaps`
+//! parameter is carried on [`AtlasBuilder`] for API compatibility
+//! but is **not** baked into `AtlasImage` (it has no mip-chain
+//! field); the renderer is expected to build the mip chain from the
+//! base level. [`AtlasIndex::uv_rect`] returns image-space
+//! `[u0, v0, u1, v1]` with `v0` at the sprite's top edge; the mesher
+//! converts to GL `v = 1 - v_pixel` (see `mesher::sprite_uv`).
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+/// Largest single PNG dimension accepted by [`decode_png`].
+const MAX_PNG_DIMENSION: u32 = 2048;
+/// Classic missing-no checkerboard size at production tile sizes.
+const MISSINGNO_SIZE: u32 = 16;
+
+/// Sprite name → texel rect `[x, y, w, h]`, plus atlas dimensions
+/// (for UV normalisation) and the names skipped by the oversize
+/// policy. `rects` is the contract field; the rest are additive.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AtlasIndex {
+    pub rects: BTreeMap<String, [u16; 4]>,
+    /// Atlas width in texels (0 for a hand-built index).
+    pub width: u32,
+    /// Atlas height in texels (0 for a hand-built index).
+    pub height: u32,
+    /// Sprites omitted by [`TooLargePolicy::Skip`], sorted.
+    pub skipped: Vec<String>,
+}
+
+impl AtlasIndex {
+    /// Texel rect for `name`, if present.
+    pub fn get(&self, name: &str) -> Option<[u16; 4]> {
+        self.rects.get(name).copied()
+    }
+
+    /// Normalised UVs for `name` using this index's own dimensions.
+    /// See [`uv_rect`].
+    pub fn uv_rect(&self, name: &str) -> [f32; 4] {
+        uv_rect_with_size(self, name, self.width, self.height)
+    }
+
+    /// Like [`AtlasIndex::uv_rect`], but `None` for unknown names
+    /// instead of falling back to `missingno`.
+    pub fn try_uv_rect(&self, name: &str) -> Option<[f32; 4]> {
+        try_uv_rect_with_size(self, name, self.width, self.height)
+    }
+}
+
+/// What to do with a sprite larger than the tile in either axis.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum TooLargePolicy {
+    /// Fail the whole build with [`AtlasError::TileTooLarge`].
+    #[default]
+    Error,
+    /// Omit the sprite (recorded in [`AtlasIndex::skipped`]).
+    Skip,
+    /// Clip to the top-left `tile_size × tile_size` region.
+    FirstFrame,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AtlasError {
+    /// Prepared dir / textures root does not exist.
+    NotFound(String),
+    /// Filesystem failure, with context.
+    Io(String),
+    /// Malformed PNG / atlas input.
+    Corrupt(String),
+    /// Valid PNG feature outside the supported subset
+    /// (interlace, bit depth ≠ 8, colour type ≠ 2/6, huge dimension).
+    Unsupported(String),
+    /// Bad caller argument (e.g. `tile_size == 0`).
+    InvalidArgument(String),
+    /// A sprite exceeds the tile under [`TooLargePolicy::Error`].
+    TileTooLarge {
+        name: String,
+        width: u32,
+        height: u32,
+        tile_size: u32,
+    },
+    /// Dimensions/sizes overflow `u16` rects or `usize`.
+    Overflow(String),
+}
+
+impl fmt::Display for AtlasError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AtlasError::NotFound(m) => write!(f, "not found: {m}"),
+            AtlasError::Io(m) => write!(f, "io error: {m}"),
+            AtlasError::Corrupt(m) => write!(f, "corrupt: {m}"),
+            AtlasError::Unsupported(m) => write!(f, "unsupported: {m}"),
+            AtlasError::InvalidArgument(m) => write!(f, "invalid argument: {m}"),
+            AtlasError::TileTooLarge {
+                name,
+                width,
+                height,
+                tile_size,
+            } => write!(
+                f,
+                "sprite {name} is {width}x{height}, larger than tile_size {tile_size}"
+            ),
+            AtlasError::Overflow(m) => write!(f, "overflow: {m}"),
+        }
+    }
+}
+impl std::error::Error for AtlasError {}
+
+/// Builder form of [`build_atlas`]; the free function is a thin
+/// wrapper with the default (strict) oversize policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AtlasBuilder {
+    /// Cell pitch in texels. Sprites are padded/clipped to this.
+    pub tile_size: u32,
+    /// Requested mip levels. Stored for the caller/renderer; not
+    /// baked into `AtlasImage` (see module docs).
+    pub mipmaps: u32,
+    /// Behaviour for sprites larger than `tile_size`.
+    pub on_too_large: TooLargePolicy,
+}
+
+impl Default for AtlasBuilder {
+    fn default() -> Self {
+        AtlasBuilder {
+            tile_size: 16,
+            mipmaps: 4,
+            on_too_large: TooLargePolicy::Error,
+        }
+    }
+}
+
+impl AtlasBuilder {
+    pub fn new(tile_size: u32, mipmaps: u32) -> Self {
+        AtlasBuilder {
+            tile_size,
+            mipmaps,
+            on_too_large: TooLargePolicy::Error,
+        }
+    }
+
+    pub fn with_too_large_policy(mut self, policy: TooLargePolicy) -> Self {
+        self.on_too_large = policy;
+        self
+    }
+
+    /// Stitch the prepared tree at `prepared_assets_dir` (see module
+    /// docs for the accepted layouts). Returns the atlas image and
+    /// the sprite index (including the synthesized `missingno`).
+    pub fn build(
+        &self,
+        prepared_assets_dir: &Path,
+    ) -> Result<(crate::AtlasImage, AtlasIndex), AtlasError> {
+        build_atlas_inner(prepared_assets_dir, self.tile_size, self.on_too_large)
+    }
+}
+
+/// Stitch an atlas from a prepared local-assets tree with the strict
+/// ([`TooLargePolicy::Error`]) oversize policy. See module docs.
+pub fn build_atlas(
+    prepared_assets_dir: &Path,
+    tile_size: u32,
+    mipmaps: u32,
+) -> Result<(crate::AtlasImage, AtlasIndex), AtlasError> {
+    let _ = mipmaps; // carried by AtlasBuilder; not baked into AtlasImage.
+    AtlasBuilder::new(tile_size, mipmaps).build(prepared_assets_dir)
+}
+
+// ---------------------------------------------------------------------
+// UV helpers
+// ---------------------------------------------------------------------
+
+/// Normalised `[u0, v0, u1, v1]` for `name`, inset by half a texel on
+/// every side so bilinear sampling never bleeds into neighbours.
+/// Unknown names fall back to `missingno`; if there is no
+/// `missingno`, returns `[0.0; 4]`.
+pub fn uv_rect(index: &AtlasIndex, name: &str) -> [f32; 4] {
+    uv_rect_with_size(index, name, index.width, index.height)
+}
+
+/// [`uv_rect`] with explicit atlas dimensions (for indexes that only
+/// carry `rects`).
+pub fn uv_rect_with_size(
+    index: &AtlasIndex,
+    name: &str,
+    atlas_width: u32,
+    atlas_height: u32,
+) -> [f32; 4] {
+    try_uv_rect_with_size(index, name, atlas_width, atlas_height)
+        .or_else(|| try_uv_rect_with_size(index, "missingno", atlas_width, atlas_height))
+        .unwrap_or([0.0; 4])
+}
+
+/// Strict [`uv_rect_with_size`]: `None` for unknown names (no
+/// `missingno` fallback), or when a dimension is zero.
+pub fn try_uv_rect_with_size(
+    index: &AtlasIndex,
+    name: &str,
+    atlas_width: u32,
+    atlas_height: u32,
+) -> Option<[f32; 4]> {
+    if atlas_width == 0 || atlas_height == 0 {
+        return None;
+    }
+    let [x, y, w, h] = index.rects.get(name).copied()?;
+    let aw = atlas_width as f32;
+    let ah = atlas_height as f32;
+    Some([
+        (x as f32 + 0.5) / aw,
+        (y as f32 + 0.5) / ah,
+        (x as f32 + w as f32 - 0.5) / aw,
+        (y as f32 + h as f32 - 0.5) / ah,
+    ])
+}
+
+// ---------------------------------------------------------------------
+// Minimal PNG decoder (subset documented at the top of the module)
+// ---------------------------------------------------------------------
+
+/// A decoded PNG, always RGBA8.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedPng {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+const fn make_crc_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 != 0 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+            k += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+}
+
+const CRC_TABLE: [u32; 256] = make_crc_table();
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut c = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        c = CRC_TABLE[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8);
+    }
+    c ^ 0xFFFF_FFFF
+}
+
+fn paeth(a: i32, b: i32, c: i32) -> u8 {
+    let p = a + b - c;
+    let pa = (p - a).abs();
+    let pb = (p - b).abs();
+    let pc = (p - c).abs();
+    if pa <= pb && pa <= pc {
+        a as u8
+    } else if pb <= pc {
+        b as u8
+    } else {
+        c as u8
+    }
+}
+
+/// Decode a PNG from the supported subset (see module docs) to RGBA8.
+pub fn decode_png(bytes: &[u8]) -> Result<DecodedPng, AtlasError> {
+    let corrupt = |m: String| AtlasError::Corrupt(m);
+    if bytes.len() < PNG_SIGNATURE.len() || &bytes[..8] != PNG_SIGNATURE {
+        return Err(corrupt("not a PNG (bad signature)".into()));
+    }
+
+    let (mut width, mut height, mut colour_type) = (0u32, 0u32, 0u8);
+    let mut seen_ihdr = false;
+    let mut idat: Vec<u8> = Vec::new();
+    let mut pos = 8usize;
+    while pos < bytes.len() {
+        if bytes.len() - pos < 12 {
+            return Err(corrupt(format!("truncated chunk at offset {pos}")));
+        }
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]);
+        let len = len as usize;
+        let ctype = &bytes[pos + 4..pos + 8];
+        let data_start = pos + 8;
+        let data_end = data_start
+            .checked_add(len)
+            .ok_or_else(|| corrupt(format!("chunk length overflow at offset {pos}")))?;
+        if data_end
+            .checked_add(4)
+            .map_or(true, |end| end > bytes.len())
+        {
+            return Err(corrupt(format!(
+                "chunk {} at offset {pos} runs past end of file",
+                String::from_utf8_lossy(ctype)
+            )));
+        }
+        let data = &bytes[data_start..data_end];
+        let stored_crc = u32::from_be_bytes([
+            bytes[data_end],
+            bytes[data_end + 1],
+            bytes[data_end + 2],
+            bytes[data_end + 3],
+        ]);
+        if crc32(&bytes[pos + 4..data_end]) != stored_crc {
+            return Err(corrupt(format!(
+                "CRC mismatch in chunk {}",
+                String::from_utf8_lossy(ctype)
+            )));
+        }
+        match ctype {
+            b"IHDR" => {
+                if seen_ihdr || data.len() != 13 {
+                    return Err(corrupt("duplicate or malformed IHDR".into()));
+                }
+                seen_ihdr = true;
+                width = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                height = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+                let bit_depth = data[8];
+                colour_type = data[9];
+                let (compression, filter_method, interlace) = (data[10], data[11], data[12]);
+                if width == 0 || height == 0 {
+                    return Err(corrupt(format!("zero dimension {width}x{height}")));
+                }
+                if width > MAX_PNG_DIMENSION || height > MAX_PNG_DIMENSION {
+                    return Err(AtlasError::Unsupported(format!(
+                        "dimension {width}x{height} exceeds {MAX_PNG_DIMENSION}px cap"
+                    )));
+                }
+                if bit_depth != 8 {
+                    return Err(AtlasError::Unsupported(format!(
+                        "bit depth {bit_depth} (only 8 is supported)"
+                    )));
+                }
+                if colour_type != 2 && colour_type != 6 {
+                    return Err(AtlasError::Unsupported(format!(
+                        "colour type {colour_type} (only 2=RGB and 6=RGBA are supported)"
+                    )));
+                }
+                if compression != 0 || filter_method != 0 {
+                    return Err(corrupt(format!(
+                        "unknown compression/filter method {compression}/{filter_method}"
+                    )));
+                }
+                if interlace == 1 {
+                    return Err(AtlasError::Unsupported(
+                        "Adam7 interlacing is not supported (vanilla textures are \
+                         non-interlaced)"
+                            .into(),
+                    ));
+                } else if interlace != 0 {
+                    return Err(corrupt(format!("unknown interlace method {interlace}")));
+                }
+            }
+            b"IDAT" => {
+                if !seen_ihdr {
+                    return Err(corrupt("IDAT before IHDR".into()));
+                }
+                idat.extend_from_slice(data);
+            }
+            b"IEND" => break,
+            _ => {} // PLTE/tRNS/ancillary chunks: not needed for types 2/6.
+        }
+        pos = data_end + 4;
+    }
+    if !seen_ihdr {
+        return Err(corrupt("missing IHDR".into()));
+    }
+    if idat.is_empty() {
+        return Err(corrupt("missing IDAT".into()));
+    }
+
+    let bpp: usize = if colour_type == 6 { 4 } else { 3 };
+    let row_bytes = (width as usize)
+        .checked_mul(bpp)
+        .ok_or_else(|| AtlasError::Overflow("row size overflow".into()))?;
+    let expected = (height as usize)
+        .checked_mul(row_bytes + 1)
+        .ok_or_else(|| AtlasError::Overflow("image size overflow".into()))?;
+
+    let mut raw = Vec::with_capacity(expected);
+    let decoder = flate2::read::ZlibDecoder::new(&idat[..]);
+    decoder
+        .take((expected + 1) as u64)
+        .read_to_end(&mut raw)
+        .map_err(|e| corrupt(format!("zlib inflate failed: {e}")))?;
+    if raw.len() != expected {
+        return Err(corrupt(format!(
+            "inflated {len} bytes, expected {expected}",
+            len = raw.len()
+        )));
+    }
+
+    // Undo per-scanline filters (0=none 1=sub 2=up 3=average 4=paeth).
+    let mut unfiltered = vec![0u8; (height as usize) * row_bytes];
+    for row in 0..height as usize {
+        let filter = raw[row * (row_bytes + 1)];
+        let src = &raw[row * (row_bytes + 1) + 1..(row + 1) * (row_bytes + 1)];
+        let dst_start = row * row_bytes;
+        for i in 0..row_bytes {
+            let left = if i >= bpp {
+                unfiltered[dst_start + i - bpp]
+            } else {
+                0
+            };
+            let up = if row > 0 {
+                unfiltered[dst_start - row_bytes + i]
+            } else {
+                0
+            };
+            let up_left = if row > 0 && i >= bpp {
+                unfiltered[dst_start - row_bytes + i - bpp]
+            } else {
+                0
+            };
+            let pred = match filter {
+                0 => 0,
+                1 => left,
+                2 => up,
+                3 => ((left as u16 + up as u16) / 2) as u8,
+                4 => paeth(left as i32, up as i32, up_left as i32),
+                other => {
+                    return Err(corrupt(format!(
+                        "unknown scanline filter {other} on row {row}"
+                    )))
+                }
+            };
+            unfiltered[dst_start + i] = src[i].wrapping_add(pred);
+        }
+    }
+
+    let pixels = if bpp == 4 {
+        unfiltered
+    } else {
+        let mut rgba = Vec::with_capacity(unfiltered.len() / 3 * 4);
+        for px in unfiltered.chunks_exact(3) {
+            rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+        }
+        rgba
+    };
+    Ok(DecodedPng {
+        width,
+        height,
+        pixels,
+    })
+}
+
+// ---------------------------------------------------------------------
+// Discovery + stitching
+// ---------------------------------------------------------------------
+
+fn io_context(context: String, error: std::io::Error) -> AtlasError {
+    AtlasError::Io(format!("{context}: {error}"))
+}
+
+fn with_path_context(error: AtlasError, path: &Path) -> AtlasError {
+    let label = path.display().to_string();
+    match error {
+        AtlasError::Io(m) => AtlasError::Io(format!("{label}: {m}")),
+        AtlasError::Corrupt(m) => AtlasError::Corrupt(format!("{label}: {m}")),
+        AtlasError::Unsupported(m) => AtlasError::Unsupported(format!("{label}: {m}")),
+        other => other,
+    }
+}
+
+/// First existing textures root under `prepared` (see module docs).
+fn find_textures_root(prepared: &Path) -> Result<PathBuf, AtlasError> {
+    if !prepared.exists() {
+        return Err(AtlasError::NotFound(format!(
+            "prepared assets dir not found: {}",
+            prepared.display()
+        )));
+    }
+    if !prepared.is_dir() {
+        return Err(AtlasError::InvalidArgument(format!(
+            "prepared assets dir is not a directory: {}",
+            prepared.display()
+        )));
+    }
+    let candidates = [
+        prepared.join("assets/minecraft/textures"),
+        prepared.join("minecraft/textures"),
+        prepared.join("textures"),
+    ];
+    for candidate in &candidates {
+        if candidate.is_dir() {
+            return Ok(candidate.clone());
+        }
+    }
+    // Prepared root (or its `assets/` dir) holding `<ns>/textures`.
+    for base in [prepared.to_path_buf(), prepared.join("assets")] {
+        if let Ok(entries) = std::fs::read_dir(&base) {
+            let mut namespaces: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            namespaces.sort();
+            for ns in namespaces {
+                let textures = ns.join("textures");
+                if textures.is_dir() {
+                    // Only accept a namespace dir that really looks
+                    // like a textures root, not e.g. `assets/indexes`.
+                    if textures.join("blocks").is_dir() || textures.join("items").is_dir() {
+                        return Ok(textures);
+                    }
+                }
+            }
+        }
+    }
+    if prepared.join("blocks").is_dir() || prepared.join("items").is_dir() {
+        return Ok(prepared.to_path_buf());
+    }
+    Err(AtlasError::NotFound(format!(
+        "no textures directory under {} (looked for assets/minecraft/textures, \
+         minecraft/textures, textures, <namespace>/textures)",
+        prepared.display()
+    )))
+}
+
+struct TileSource {
+    name: String,
+    path: PathBuf,
+}
+
+/// Collect `blocks/**/*.png` + `items/**/*.png` under `textures_root`,
+/// sorted by sprite name. Non-PNG files (incl. `.png.mcmeta`) skipped.
+fn collect_tiles(textures_root: &Path) -> Result<Vec<TileSource>, AtlasError> {
+    let mut out: Vec<TileSource> = Vec::new();
+    for category in ["blocks", "items"] {
+        let dir = textures_root.join(category);
+        if !dir.is_dir() {
+            continue;
+        }
+        let mut stack = vec![dir.clone()];
+        while let Some(current) = stack.pop() {
+            let entries = std::fs::read_dir(&current)
+                .map_err(|e| io_context(format!("failed to read {}", current.display()), e))?;
+            for entry in entries {
+                let entry = entry
+                    .map_err(|e| io_context(format!("failed to read {}", current.display()), e))?;
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+                {
+                    let Ok(relative) = path.strip_prefix(&dir) else {
+                        continue;
+                    };
+                    let stem = relative.with_extension("");
+                    let rel_name = stem
+                        .components()
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    out.push(TileSource {
+                        name: format!("{category}/{rel_name}"),
+                        path,
+                    });
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
+    out.dedup_by(|a, b| a.name == b.name);
+    Ok(out)
+}
+
+fn next_pow2(value: u32) -> Result<u32, AtlasError> {
+    if value == 0 {
+        return Err(AtlasError::Overflow("zero canvas dimension".into()));
+    }
+    value
+        .checked_next_power_of_two()
+        .ok_or_else(|| AtlasError::Overflow(format!("canvas dimension {value} too large")))
+}
+
+fn ceil_sqrt(n: usize) -> u32 {
+    if n == 0 {
+        return 0;
+    }
+    let mut r = (n as f64).sqrt() as u32;
+    while (r as usize)
+        .checked_mul(r as usize)
+        .map_or(true, |sq| sq < n)
+    {
+        r += 1;
+    }
+    while r > 0
+        && ((r - 1) as usize)
+            .checked_mul((r - 1) as usize)
+            .is_some_and(|sq| sq >= n)
+    {
+        r -= 1;
+    }
+    r
+}
+
+fn to_u16_rect_part(value: u32, what: &str) -> Result<u16, AtlasError> {
+    u16::try_from(value)
+        .map_err(|_| AtlasError::Overflow(format!("{what} {value} does not fit u16 atlas rect")))
+}
+
+fn build_atlas_inner(
+    prepared_assets_dir: &Path,
+    tile_size: u32,
+    on_too_large: TooLargePolicy,
+) -> Result<(crate::AtlasImage, AtlasIndex), AtlasError> {
+    if tile_size == 0 {
+        return Err(AtlasError::InvalidArgument(
+            "tile_size must be at least 1".into(),
+        ));
+    }
+    if tile_size > u16::MAX as u32 {
+        return Err(AtlasError::InvalidArgument(format!(
+            "tile_size {tile_size} exceeds u16 atlas rect range"
+        )));
+    }
+    let textures_root = find_textures_root(prepared_assets_dir)?;
+    let sources = collect_tiles(&textures_root)?;
+
+    // Decode everything up front; keep sprites (name + RGBA) in
+    // sorted order. The oversize policy is applied here.
+    struct Tile {
+        name: String,
+        /// Copied width (clipped under `FirstFrame`).
+        width: u32,
+        /// Copied height (clipped under `FirstFrame`).
+        height: u32,
+        /// Width of the decoded sprite; row stride in `pixels`.
+        full_width: u32,
+        pixels: Vec<u8>,
+    }
+    let mut tiles: Vec<Tile> = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
+    for source in &sources {
+        let bytes = std::fs::read(&source.path)
+            .map_err(|e| io_context(format!("failed to read {}", source.path.display()), e))?;
+        let decoded = decode_png(&bytes).map_err(|e| with_path_context(e, &source.path))?;
+        if decoded.width > tile_size || decoded.height > tile_size {
+            match on_too_large {
+                TooLargePolicy::Error => {
+                    return Err(AtlasError::TileTooLarge {
+                        name: source.name.clone(),
+                        width: decoded.width,
+                        height: decoded.height,
+                        tile_size,
+                    })
+                }
+                TooLargePolicy::Skip => {
+                    skipped.push(source.name.clone());
+                    continue;
+                }
+                TooLargePolicy::FirstFrame => tiles.push(Tile {
+                    name: source.name.clone(),
+                    width: decoded.width.min(tile_size),
+                    height: decoded.height.min(tile_size),
+                    full_width: decoded.width,
+                    pixels: decoded.pixels,
+                }),
+            }
+        } else {
+            tiles.push(Tile {
+                name: source.name.clone(),
+                width: decoded.width,
+                height: decoded.height,
+                full_width: decoded.width,
+                pixels: decoded.pixels,
+            });
+        }
+    }
+
+    // +1 cell for the synthesized missingno tile, packed last.
+    let cells = tiles.len() + 1;
+    let cols = ceil_sqrt(cells).max(1);
+    let rows = (cells as u32).div_ceil(cols);
+    let raw_w = cols
+        .checked_mul(tile_size)
+        .ok_or_else(|| AtlasError::Overflow("canvas width overflow".into()))?;
+    let raw_h = rows
+        .checked_mul(tile_size)
+        .ok_or_else(|| AtlasError::Overflow("canvas height overflow".into()))?;
+    let canvas_w = next_pow2(raw_w)?;
+    let canvas_h = next_pow2(raw_h)?;
+    let pixel_len = (canvas_w as usize)
+        .checked_mul(canvas_h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| AtlasError::Overflow("canvas pixel size overflow".into()))?;
+    let mut pixels = vec![0u8; pixel_len];
+
+    let mut rects: BTreeMap<String, [u16; 4]> = BTreeMap::new();
+    for (i, tile) in tiles.iter().enumerate() {
+        let i = i as u32;
+        let x = (i % cols) * tile_size;
+        let y = (i / cols) * tile_size;
+        // FirstFrame tiles are clipped: copy only the rect region,
+        // striding by the decoded sprite's full width.
+        let copy_w = tile.width.min(tile_size);
+        let copy_h = tile.height.min(tile_size);
+        for row in 0..copy_h {
+            let src_start = ((row * tile.full_width) * 4) as usize;
+            let dst_start = (((y + row) * canvas_w + x) * 4) as usize;
+            let nbytes = (copy_w * 4) as usize;
+            pixels[dst_start..dst_start + nbytes]
+                .copy_from_slice(&tile.pixels[src_start..src_start + nbytes]);
+        }
+        rects.insert(
+            tile.name.clone(),
+            [
+                to_u16_rect_part(x, "x")?,
+                to_u16_rect_part(y, "y")?,
+                to_u16_rect_part(copy_w, "w")?,
+                to_u16_rect_part(copy_h, "h")?,
+            ],
+        );
+    }
+
+    // missingno: procedural checkerboard, no source file.
+    let put = |pixels: &mut Vec<u8>, x: u32, y: u32, rgba: [u8; 4]| {
+        let at = (((y * canvas_w) + x) * 4) as usize;
+        pixels[at..at + 4].copy_from_slice(&rgba);
+    };
+    {
+        let i = tiles.len() as u32;
+        let x = (i % cols) * tile_size;
+        let y = (i / cols) * tile_size;
+        let size = tile_size.min(MISSINGNO_SIZE);
+        let cell = (size / 2).max(1);
+        let magenta = [255u8, 0, 255, 255];
+        let black = [0u8, 0, 0, 255];
+        for ty in 0..size {
+            for tx in 0..size {
+                let colour = if ((tx / cell) + (ty / cell)) % 2 == 0 {
+                    magenta
+                } else {
+                    black
+                };
+                put(&mut pixels, x + tx, y + ty, colour);
+            }
+        }
+        rects.insert(
+            "missingno".to_string(),
+            [
+                to_u16_rect_part(x, "x")?,
+                to_u16_rect_part(y, "y")?,
+                to_u16_rect_part(size, "w")?,
+                to_u16_rect_part(size, "h")?,
+            ],
+        );
+    }
+
+    Ok((
+        crate::AtlasImage {
+            width: canvas_w,
+            height: canvas_h,
+            pixels,
+        },
+        AtlasIndex {
+            rects,
+            width: canvas_w,
+            height: canvas_h,
+            skipped,
+        },
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // --- Minimal PNG encoder (test-only) -------------------------------
+
+    fn chunk(ctype: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + data.len());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(ctype);
+        out.extend_from_slice(data);
+        let mut crc_input = Vec::with_capacity(4 + data.len());
+        crc_input.extend_from_slice(ctype);
+        crc_input.extend_from_slice(data);
+        out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+        out
+    }
+
+    /// Forward-filter `rows` (each: filter byte + unfiltered scanline)
+    /// exactly as a PNG encoder would, then wrap in a zlib stream.
+    fn filter_rows(rows: &[(u8, Vec<u8>)], bpp: usize) -> Vec<u8> {
+        let mut filtered_all = Vec::new();
+        let mut prev: Vec<u8> = Vec::new();
+        for (filter, raw) in rows {
+            if prev.is_empty() {
+                prev = vec![0u8; raw.len()];
+            }
+            filtered_all.push(*filter);
+            for i in 0..raw.len() {
+                let left = if i >= bpp { raw[i - bpp] } else { 0 };
+                let up = prev[i];
+                let up_left = if i >= bpp { prev[i - bpp] } else { 0 };
+                let pred = match filter {
+                    0 => 0,
+                    1 => left,
+                    2 => up,
+                    3 => ((left as u16 + up as u16) / 2) as u8,
+                    4 => paeth(left as i32, up as i32, up_left as i32),
+                    _ => unreachable!("test filters are 0..=4"),
+                };
+                filtered_all.push(raw[i].wrapping_sub(pred));
+            }
+            prev = raw.clone();
+        }
+        filtered_all
+    }
+
+    fn encode_png_ex(
+        width: u32,
+        height: u32,
+        bit_depth: u8,
+        colour_type: u8,
+        interlace: u8,
+        rows: &[(u8, Vec<u8>)],
+        split_idat: bool,
+    ) -> Vec<u8> {
+        let bpp = if colour_type == 6 { 4 } else { 3 };
+        let filtered = filter_rows(rows, bpp);
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&filtered).unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[bit_depth, colour_type, 0, 0, interlace]);
+
+        let mut out = Vec::new();
+        out.extend_from_slice(PNG_SIGNATURE);
+        out.extend_from_slice(&chunk(b"IHDR", &ihdr));
+        if split_idat && compressed.len() > 2 {
+            let mid = compressed.len() / 2;
+            out.extend_from_slice(&chunk(b"IDAT", &compressed[..mid]));
+            out.extend_from_slice(&chunk(b"IDAT", &compressed[mid..]));
+        } else {
+            out.extend_from_slice(&chunk(b"IDAT", &compressed));
+        }
+        out.extend_from_slice(&chunk(b"IEND", &[]));
+        out
+    }
+
+    fn encode_png(width: u32, height: u32, colour_type: u8, rows: &[(u8, Vec<u8>)]) -> Vec<u8> {
+        encode_png_ex(width, height, 8, colour_type, 0, rows, false)
+    }
+
+    /// Solid-colour RGBA PNG bytes (filter 0 on every row).
+    fn solid_rgba_png(width: u32, height: u32, px: [u8; 4]) -> Vec<u8> {
+        let row: Vec<u8> = px.repeat(width as usize);
+        let rows: Vec<(u8, Vec<u8>)> = (0..height).map(|_| (0u8, row.clone())).collect();
+        encode_png(width, height, 6, &rows)
+    }
+
+    // --- Temp tree helper ------------------------------------------------
+
+    struct TempTree {
+        base: PathBuf,
+    }
+
+    impl TempTree {
+        fn new(label: &str) -> TempTree {
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let base = std::env::temp_dir().join(format!(
+                "mc189-atlas-test-{label}-{}-{nanos}-{n}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&base).unwrap();
+            TempTree { base }
+        }
+
+        fn write_png(&self, rel: &str, bytes: &[u8]) {
+            let path = self.base.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+        }
+
+        fn texture_rel(&self, segments: &str) -> String {
+            format!("assets/minecraft/textures/{segments}")
+        }
+    }
+
+    impl Drop for TempTree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    // --- PNG decoder tests ----------------------------------------------
+
+    #[test]
+    fn png_all_filters_roundtrip() {
+        // 3x5 RGBA, one row per filter (0..=4), deterministic pixels.
+        let width = 3u32;
+        let height = 5u32;
+        let mut pixels: Vec<u8> = Vec::new();
+        let mut rows: Vec<(u8, Vec<u8>)> = Vec::new();
+        for row in 0..height {
+            let mut scanline = Vec::new();
+            for col in 0..width {
+                let px = [
+                    (row * 37 + col * 11 + 5) as u8,
+                    (row * 13 + col * 53 + 200) as u8,
+                    (row * 91 + col * 7 + 40) as u8,
+                    (row * 7 + col * 101) as u8,
+                ];
+                scanline.extend_from_slice(&px);
+                pixels.extend_from_slice(&px);
+            }
+            rows.push((row as u8, scanline)); // filters 0,1,2,3,4
+        }
+        let bytes = encode_png(width, height, 6, &rows);
+        let decoded = decode_png(&bytes).unwrap();
+        assert_eq!(decoded.width, width);
+        assert_eq!(decoded.height, height);
+        assert_eq!(decoded.pixels, pixels);
+    }
+
+    #[test]
+    fn png_rgb_expands_alpha_and_split_idat() {
+        let rows = vec![(4u8, vec![255u8, 0, 0, 0, 255, 0])]; // Paeth row
+        let bytes = encode_png_ex(2, 1, 8, 2, 0, &rows, true);
+        let decoded = decode_png(&bytes).unwrap();
+        assert_eq!(decoded.pixels, vec![255, 0, 0, 255, 0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn png_rejects_interlace_bitdepth_and_nonsense() {
+        let rows = vec![(0u8, vec![1u8, 2, 3, 4])];
+        let interlaced = encode_png_ex(1, 1, 8, 6, 1, &rows, false);
+        assert!(matches!(
+            decode_png(&interlaced),
+            Err(AtlasError::Unsupported(_))
+        ));
+
+        let deep = encode_png_ex(1, 1, 16, 6, 0, &rows, false);
+        assert!(matches!(decode_png(&deep), Err(AtlasError::Unsupported(_))));
+
+        let palette = encode_png_ex(1, 1, 8, 3, 0, &rows, false);
+        assert!(matches!(
+            decode_png(&palette),
+            Err(AtlasError::Unsupported(_))
+        ));
+
+        assert!(matches!(
+            decode_png(b"not a png at all........"),
+            Err(AtlasError::Corrupt(_))
+        ));
+
+        let good = encode_png(1, 1, 6, &rows);
+        let mut truncated = good.clone();
+        truncated.truncate(good.len() - 20);
+        assert!(matches!(
+            decode_png(&truncated),
+            Err(AtlasError::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn crc32_matches_ieee_check_value() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    // --- Stitching tests --------------------------------------------------
+
+    #[test]
+    fn stitch_three_tiny_tiles_plus_missingno() {
+        let tree = TempTree::new("stitch");
+        let red = [255u8, 0, 0, 255];
+        let green = [0u8, 255, 0, 255];
+        let blue = [0u8, 0, 255, 128];
+        tree.write_png(
+            &tree.texture_rel("blocks/a.png"),
+            &solid_rgba_png(4, 4, red),
+        );
+        tree.write_png(
+            &tree.texture_rel("blocks/b.png"),
+            &solid_rgba_png(4, 4, green),
+        );
+        // 2x4: narrower than the tile, padding must stay transparent.
+        tree.write_png(
+            &tree.texture_rel("items/c.png"),
+            &solid_rgba_png(2, 4, blue),
+        );
+        // Sidecar must be ignored (animation metadata is skipped in v1).
+        tree.write_png(&tree.texture_rel("blocks/a.png.mcmeta"), b"{}");
+
+        let (atlas, index) = build_atlas(&tree.base, 4, 4).unwrap();
+
+        // 3 sprites + missingno = 4 cells, 2x2 grid, 8x8 pow2 canvas.
+        assert_eq!(atlas.width, 8);
+        assert_eq!(atlas.height, 8);
+        assert_eq!(atlas.pixels.len(), 8 * 8 * 4);
+        assert_eq!(atlas.width.count_ones(), 1);
+        assert_eq!(index.rects.len(), 4);
+        assert!(index.rects.contains_key("blocks/a"));
+        assert!(index.rects.contains_key("blocks/b"));
+        assert!(index.rects.contains_key("items/c"));
+        assert!(index.rects.contains_key("missingno"));
+        assert_eq!(index.get("items/c").unwrap()[2], 2); // real width kept
+
+        // No two rects overlap.
+        let rects: Vec<[u16; 4]> = index.rects.values().copied().collect();
+        for i in 0..rects.len() {
+            for j in i + 1..rects.len() {
+                let (a, b) = (rects[i], rects[j]);
+                let overlap = a[0] < b[0] + b[2]
+                    && b[0] < a[0] + a[2]
+                    && a[1] < b[1] + b[3]
+                    && b[1] < a[1] + a[3];
+                assert!(!overlap, "rects {a:?} and {b:?} overlap");
+            }
+        }
+
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let at = (((y * atlas.width) + x) * 4) as usize;
+            atlas.pixels[at..at + 4].try_into().unwrap()
+        };
+        let [ax, ay, ..] = index.get("blocks/a").unwrap();
+        assert_eq!(px(ax as u32, ay as u32), red);
+        assert_eq!(px(ax as u32 + 3, ay as u32 + 3), red);
+        let [bx, by, ..] = index.get("blocks/b").unwrap();
+        assert_eq!(px(bx as u32, by as u32), green);
+        let [cx, cy, cw, _] = index.get("items/c").unwrap();
+        assert_eq!(px(cx as u32, cy as u32), blue);
+        // Padding right of the 2-wide sprite stays transparent.
+        assert_eq!(px(cx as u32 + cw as u32, cy as u32), [0, 0, 0, 0]);
+
+        // missingno: magenta at its origin, black in the next check.
+        let [mx, my, mw, mh] = index.get("missingno").unwrap();
+        assert_eq!(px(mx as u32, my as u32), [255, 0, 255, 255]);
+        let half = (mw / 2).max(1) as u32;
+        assert_eq!(px(mx as u32 + half, my as u32), [0, 0, 0, 255]);
+        assert!(mw > 0 && mh > 0);
+
+        // UV: half-texel inset inside the rect, missingno fallback.
+        let uv = uv_rect(&index, "blocks/a");
+        let aw = atlas.width as f32;
+        let (w, h) = (
+            index.get("blocks/a").unwrap()[2],
+            index.get("blocks/a").unwrap()[3],
+        );
+        assert!((uv[0] - (ax as f32 + 0.5) / aw).abs() < 1e-6);
+        assert!((uv[2] - (ax as f32 + w as f32 - 0.5) / aw).abs() < 1e-6);
+        assert!((uv[3] - (ay as f32 + h as f32 - 0.5) / aw).abs() < 1e-6);
+        assert_eq!(
+            uv_rect(&index, "nope/nothing"),
+            uv_rect(&index, "missingno")
+        );
+        assert_eq!(index.try_uv_rect("nope"), None);
+    }
+
+    #[test]
+    fn oversize_tile_errors_by_default_and_skip_policy_records_it() {
+        let tree = TempTree::new("oversize");
+        tree.write_png(
+            &tree.texture_rel("blocks/big.png"),
+            &solid_rgba_png(8, 8, [9, 9, 9, 255]),
+        );
+        let err = build_atlas(&tree.base, 4, 0).unwrap_err();
+        assert_eq!(
+            err,
+            AtlasError::TileTooLarge {
+                name: "blocks/big".to_string(),
+                width: 8,
+                height: 8,
+                tile_size: 4,
+            }
+        );
+
+        let builder = AtlasBuilder::new(4, 0).with_too_large_policy(TooLargePolicy::Skip);
+        let (_atlas, index) = builder.build(&tree.base).unwrap();
+        assert_eq!(index.skipped, vec!["blocks/big".to_string()]);
+        assert!(!index.rects.contains_key("blocks/big"));
+        assert!(index.rects.contains_key("missingno"));
+        // Omitted sprite lookups fall back to missingno.
+        assert_eq!(uv_rect(&index, "blocks/big"), uv_rect(&index, "missingno"));
+    }
+
+    #[test]
+    fn first_frame_policy_clips_oversize_tile() {
+        let tree = TempTree::new("firstframe");
+        // 8x12 sprite, pixel (x, y) = [x*10 + y, 0, 0, 255]: wide and
+        // tall, so clipping must also stride by the full width (8).
+        let mut rows: Vec<(u8, Vec<u8>)> = Vec::new();
+        for y in 0..12u8 {
+            let mut scanline = Vec::new();
+            for x in 0..8u8 {
+                scanline.extend_from_slice(&[x * 10 + y, 0, 0, 255]);
+            }
+            rows.push((0, scanline));
+        }
+        tree.write_png(
+            &tree.texture_rel("blocks/strip.png"),
+            &encode_png(8, 12, 6, &rows),
+        );
+        let builder = AtlasBuilder::new(4, 0).with_too_large_policy(TooLargePolicy::FirstFrame);
+        let (atlas, index) = builder.build(&tree.base).unwrap();
+        assert_eq!(index.get("blocks/strip"), Some([0, 0, 4, 4]));
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let at = (((y * atlas.width) + x) * 4) as usize;
+            atlas.pixels[at..at + 4].try_into().unwrap()
+        };
+        assert_eq!(px(0, 0), [0, 0, 0, 255]);
+        assert_eq!(px(3, 3), [33, 0, 0, 255]);
+        assert_eq!(px(0, 1), [1, 0, 0, 255]);
+    }
+
+    #[test]
+    fn discovery_accepts_textures_dir_layouts() {
+        // `<dir>/textures/blocks/...` (no assets/minecraft prefix).
+        let tree = TempTree::new("layout-textures");
+        tree.write_png(
+            "textures/blocks/x.png",
+            &solid_rgba_png(4, 4, [7, 7, 7, 255]),
+        );
+        let (_atlas, index) = build_atlas(&tree.base, 4, 0).unwrap();
+        assert!(index.rects.contains_key("blocks/x"));
+
+        // `<dir>` itself is the textures root.
+        let tree2 = TempTree::new("layout-direct");
+        tree2.write_png("blocks/y.png", &solid_rgba_png(4, 4, [8, 8, 8, 255]));
+        let (_atlas, index) = build_atlas(&tree2.base.join("."), 4, 0).unwrap();
+        assert!(index.rects.contains_key("blocks/y"));
+    }
+
+    #[test]
+    fn empty_textures_dir_yields_missingno_only_and_bad_args_error() {
+        let tree = TempTree::new("empty");
+        std::fs::create_dir_all(tree.base.join("assets/minecraft/textures")).unwrap();
+        let (atlas, index) = build_atlas(&tree.base, 16, 4).unwrap();
+        assert_eq!(atlas.width, 16);
+        assert_eq!(index.rects.len(), 1);
+        assert_eq!(index.get("missingno"), Some([0, 0, 16, 16]));
+
+        assert!(matches!(
+            build_atlas(&tree.base, 0, 0),
+            Err(AtlasError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            build_atlas(&tree.base.join("does-not-exist"), 16, 0),
+            Err(AtlasError::NotFound(_))
+        ));
+    }
+}

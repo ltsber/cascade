@@ -9,6 +9,7 @@ use crate::app::LauncherState;
 use crate::theme;
 use eframe::egui;
 use mc189_assets::patch::{apply_local_patch, load_manifest, plan_patch, PatchPlan};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 /// Record a status line (shown on screen) and mirror it into the log.
@@ -60,15 +61,21 @@ pub fn draw(ui: &mut egui::Ui, state: &mut LauncherState) {
     );
     ui.add_space(12.0);
 
-    let settings_patch = state.settings.patch_source.clone();
-
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.label(egui::RichText::new("Patch folder").strong());
-        let mut s = state
+        // `Cow` text buffer: for a valid-UTF-8 path this borrows the path's
+        // bytes, so an idle frame allocates no String. egui's `TextBuffer`
+        // impl for `Cow<str>` materializes an owned string only if the
+        // user actually edits the field.
+        let mut s: Cow<'_, str> = state
             .patch_dir
             .as_ref()
-            .map(|p| p.to_string_lossy().into_owned())
+            .map(|p| p.to_string_lossy())
             .unwrap_or_default();
+        // Defer the write-back until after `ui.horizontal` returns: the
+        // closure captures `s` (borrowed from `state.patch_dir`), so
+        // assigning `state.patch_dir` inside it would not compile.
+        let mut folder_changed = false;
         ui.horizontal(|ui| {
             ui.label("Folder:");
             let response = ui.add(
@@ -76,16 +83,24 @@ pub fn draw(ui: &mut egui::Ui, state: &mut LauncherState) {
                     .desired_width(440.0)
                     .hint_text("/path/to/patch-bundle"),
             );
-            if response.changed() {
+            folder_changed = response.changed();
+        });
+        if folder_changed {
+            // Copy into an owned PathBuf first so the borrow of
+            // `state.patch_dir` (via `s`) has ended before assignment.
+            let new_dir = {
                 let trimmed = s.trim();
-                state.patch_dir = if trimmed.is_empty() {
+                if trimmed.is_empty() {
                     None
                 } else {
                     Some(PathBuf::from(trimmed))
-                };
-            }
-        });
-        match &settings_patch {
+                }
+            };
+            state.patch_dir = new_dir;
+        }
+        // Borrow in place instead of cloning `patch_source` every frame;
+        // the path is cloned only inside the click branch below.
+        match &state.settings.patch_source {
             Some(p) => {
                 ui.label(
                     egui::RichText::new(format!("Settings patch source: {}", p.display()))
@@ -95,11 +110,12 @@ pub fn draw(ui: &mut egui::Ui, state: &mut LauncherState) {
                     .add_enabled(!state.busy, egui::Button::new("Use selected from settings"))
                     .clicked()
                 {
-                    state.patch_dir = settings_patch.clone();
-                    set_status(
-                        state,
-                        format!("Patch folder set from settings: {}", p.display()),
-                    );
+                    // Build the (owned) message first so the borrow of
+                    // `settings.patch_source` ends before `set_status`
+                    // takes `&mut state`.
+                    let message = format!("Patch folder set from settings: {}", p.display());
+                    state.patch_dir = state.settings.patch_source.clone();
+                    set_status(state, message);
                 }
             }
             None => {
@@ -128,20 +144,24 @@ pub fn draw(ui: &mut egui::Ui, state: &mut LauncherState) {
         );
         ui.add_space(4.0);
 
-        let patch_dir = state.patch_dir.clone();
-        let has_path = patch_dir
-            .as_ref()
-            .map(|p| !p.to_string_lossy().trim().is_empty())
-            .unwrap_or(false);
+        // Borrow in place; `to_str()` is the zero-allocation fast path and
+        // the lossy conversion runs only for non-UTF-8 paths, matching the
+        // previous `to_string_lossy().trim()` emptiness check exactly.
+        let has_path = state.patch_dir.as_ref().is_some_and(|p| match p.to_str() {
+            Some(s) => !s.trim().is_empty(),
+            None => !p.to_string_lossy().trim().is_empty(),
+        });
         let enabled = !state.busy && has_path;
 
+        // `patch_dir` is cloned only inside a click branch (next to the
+        // load/plan/apply I/O it feeds) instead of on every idle frame.
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(enabled, egui::Button::new("Check patch"))
                 .clicked()
             {
-                if let Some(dir) = &patch_dir {
-                    match load_and_plan(state, dir) {
+                if let Some(dir) = state.patch_dir.clone() {
+                    match load_and_plan(state, &dir) {
                         Ok(plan) => set_status(
                             state,
                             format!(
@@ -160,8 +180,8 @@ pub fn draw(ui: &mut egui::Ui, state: &mut LauncherState) {
                 .add_enabled(enabled, egui::Button::new("Apply patch"))
                 .clicked()
             {
-                if let Some(dir) = &patch_dir {
-                    match load_and_plan(state, dir) {
+                if let Some(dir) = state.patch_dir.clone() {
+                    match load_and_plan(state, &dir) {
                         Ok(plan) => {
                             let version = plan.manifest.version.clone();
                             let to_write = plan.to_write.len();
@@ -169,7 +189,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut LauncherState) {
                             state.push_log(format!(
                                 "Applying patch v{version}: {to_write} file(s) to write..."
                             ));
-                            match apply_local_patch(dir, &state.dest, &plan) {
+                            match apply_local_patch(&dir, &state.dest, &plan) {
                                 Ok(written) => {
                                     let backup = state.dest.join(".patch-backup").join(&version);
                                     set_status(

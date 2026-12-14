@@ -31,6 +31,9 @@ pub struct LauncherState {
     /// Manual-finder text fields (jar path / install-folder path).
     pub manual_jar_text: String,
     pub manual_root_text: String,
+    /// In-flight background verify (worker::VerifyHandle), polled every
+    /// frame from `update()` regardless of the visible tab.
+    pub verify_worker: Option<crate::worker::VerifyHandle>,
 }
 
 impl LauncherState {
@@ -50,6 +53,15 @@ pub struct CascadeApp {
     pub state: LauncherState,
     pub tab: Tab,
     worker: Option<PrepareHandle>,
+    /// Cache for the status-bar report summary, so `update` does not
+    /// `format!` (allocate) it on every frame. Keyed by the only two
+    /// report fields the summary depends on, `(files_copied,
+    /// total_bytes)` (`None` when there is no report): any assignment
+    /// to `state.report` — worker `Done` here, the verify screen, or
+    /// the prepare screen clearing it to `None` — changes the key and
+    /// refreshes the cache, with no setter needed in those files.
+    cached_report_key: Option<(usize, u64)>,
+    cached_report_summary: Option<String>,
 }
 
 impl CascadeApp {
@@ -83,10 +95,13 @@ impl CascadeApp {
                     .as_ref()
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default(),
+                verify_worker: None,
                 settings,
             },
             tab: Tab::Overview,
             worker: None,
+            cached_report_key: None,
+            cached_report_summary: None,
         }
     }
 
@@ -107,37 +122,75 @@ impl CascadeApp {
     }
 
     fn poll_worker(&mut self) {
-        let Some(h) = &self.worker else { return };
-        match h.rx.try_recv() {
-            Ok(WorkerEvent::Progress(p)) => {
-                if p.total > 0 {
-                    self.state.progress = p.done as f32 / p.total as f32;
+        // Drain every pending event this frame, in queue order, instead
+        // of one event per frame: while busy the UI only repaints every
+        // 100 ms, so a fast worker can queue many Progress events (and
+        // the final Done behind them) between frames, and handling one
+        // per frame would lag the progress display and Done handling by
+        // a frame per queued event. Intermediate Progress values are
+        // overwritten, so progress/progress_text end at the latest
+        // queued event — the same state successive frames would show.
+        // `Disconnected` is only reported once the queue is empty, so
+        // no queued event is skipped by draining.
+        loop {
+            let Some(h) = &self.worker else { return };
+            match h.rx.try_recv() {
+                Ok(WorkerEvent::Progress(p)) => {
+                    if p.total > 0 {
+                        self.state.progress = p.done as f32 / p.total as f32;
+                    }
+                    self.state.progress_text = format!("[{}] {}", p.phase, p.message);
                 }
-                self.state.progress_text = format!("[{}] {}", p.phase, p.message);
+                Ok(WorkerEvent::Done(Ok(report))) => {
+                    self.state.push_log(format!(
+                        "Prepared {} files ({} bytes) -> {}",
+                        report.files_copied,
+                        report.total_bytes,
+                        report.dest.display()
+                    ));
+                    self.state.report = Some(report);
+                    self.state.busy = false;
+                    self.worker = None;
+                    return;
+                }
+                Ok(WorkerEvent::Done(Err(e))) => {
+                    self.state.push_log(format!("Failed: {e}"));
+                    self.state.busy = false;
+                    self.worker = None;
+                    return;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if crate::worker::is_cancelled(h) {
+                        self.state.push_log("Prepare cancelled");
+                    }
+                    self.state.busy = false;
+                    self.worker = None;
+                    return;
+                }
             }
-            Ok(WorkerEvent::Done(Ok(report))) => {
-                self.state.push_log(format!(
-                    "Prepared {} files ({} bytes) -> {}",
-                    report.files_copied,
-                    report.total_bytes,
-                    report.dest.display()
-                ));
-                self.state.report = Some(report);
-                self.state.busy = false;
-                self.worker = None;
+        }
+    }
+
+    /// Poll the background verify handle (if any) once per frame,
+    /// regardless of the visible tab, so a finished result lands even
+    /// while the user is on another screen.
+    fn poll_verify_worker(&mut self) {
+        let Some(handle) = self.state.verify_worker.take() else {
+            return;
+        };
+        match handle.rx.try_recv() {
+            Ok(result) => {
+                crate::screens::verify::apply_verify_result(&mut self.state, result);
             }
-            Ok(WorkerEvent::Done(Err(e))) => {
-                self.state.push_log(format!("Failed: {e}"));
-                self.state.busy = false;
-                self.worker = None;
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.state.verify_worker = Some(handle);
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                if crate::worker::is_cancelled(h) {
-                    self.state.push_log("Prepare cancelled");
-                }
-                self.state.busy = false;
-                self.worker = None;
+                crate::screens::verify::apply_verify_result(
+                    &mut self.state,
+                    Err("verify worker exited without result".to_string()),
+                );
             }
         }
     }
@@ -177,6 +230,7 @@ impl CascadeApp {
 impl eframe::App for CascadeApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_worker();
+        self.poll_verify_worker();
         self.handle_tab_shortcuts(ctx);
 
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
@@ -228,13 +282,26 @@ impl eframe::App for CascadeApp {
         let has_selected = self.state.selected_installation().is_some();
         let found_count = self.state.installations.len();
         let progress = self.state.progress.clamp(0.0, 1.0);
-        let progress_text = self.state.progress_text.clone();
-        let report_summary = self.state.report.as_ref().map(|report| {
-            format!(
-                "Prepared assets: {} files, {} bytes",
-                report.files_copied, report.total_bytes
-            )
-        });
+        // Borrowed snapshots: the panel closure only reads these, and
+        // the Cancel click is applied after the panel closes (below),
+        // so no clone of the progress text is needed per frame.
+        let progress_text = self.state.progress_text.as_str();
+        // Re-format the summary only when the report's
+        // (files_copied, total_bytes) key changes; otherwise reuse
+        // the cached string instead of allocating a fresh one
+        // every frame.
+        let current_report_key = self
+            .state
+            .report
+            .as_ref()
+            .map(|report| (report.files_copied, report.total_bytes));
+        if current_report_key != self.cached_report_key {
+            self.cached_report_key = current_report_key;
+            self.cached_report_summary = current_report_key.map(|(files_copied, total_bytes)| {
+                format!("Prepared assets: {files_copied} files, {total_bytes} bytes")
+            });
+        }
+        let report_summary = self.cached_report_summary.as_deref();
         let mut cancel_requested = false;
 
         egui::TopBottomPanel::bottom("statusbar").show(ctx, |ui| {
@@ -260,7 +327,7 @@ impl eframe::App for CascadeApp {
                 if busy {
                     ui.add(egui::ProgressBar::new(progress).desired_width(220.0));
                     if !progress_text.is_empty() {
-                        ui.label(progress_text.as_str());
+                        ui.label(progress_text);
                     }
                     if ui
                         .button(egui::RichText::new("Cancel").color(theme::DANGER))
@@ -269,9 +336,9 @@ impl eframe::App for CascadeApp {
                         cancel_requested = true;
                     }
                 }
-                if let Some(summary) = &report_summary {
+                if let Some(summary) = report_summary {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(egui::RichText::new(summary.as_str()).color(theme::MUTED));
+                        ui.label(egui::RichText::new(summary).color(theme::MUTED));
                     });
                 }
             });
@@ -286,7 +353,7 @@ impl eframe::App for CascadeApp {
             Tab::Patches => crate::screens::patches::draw(ui, &mut self.state),
             Tab::Settings => crate::screens::settings::draw(ui, &mut self.state),
         });
-        if self.state.busy {
+        if self.state.busy || self.state.verify_worker.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }

@@ -2,6 +2,7 @@
 // contrast helpers are exercised by unit tests; GUI wiring uses the shortcut table
 mod a11y;
 mod app;
+mod patch_download;
 mod platform;
 mod screens;
 mod settings;

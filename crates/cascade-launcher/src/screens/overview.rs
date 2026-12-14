@@ -12,7 +12,9 @@ pub fn draw(ui: &mut egui::Ui, state: &mut LauncherState) {
     );
     ui.add_space(12.0);
 
-    theme::card_frame().show(ui, |ui| {
+    // `Frame` is `Copy` in egui 0.29; build once, show for both cards.
+    let card = theme::card_frame();
+    card.show(ui, |ui| {
         theme::section_heading(ui, "Detected installations");
         if state.installations.is_empty() {
             ui.label(
@@ -32,7 +34,7 @@ pub fn draw(ui: &mut egui::Ui, state: &mut LauncherState) {
     ui.add_space(8.0);
     let mut open_clicked = false;
     let mut reveal_clicked = false;
-    theme::card_frame().show(ui, |ui| {
+    card.show(ui, |ui| {
         theme::section_heading(ui, "Prepared assets");
         ui.label(theme::muted_text(format!(
             "Destination: {}",

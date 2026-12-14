@@ -94,10 +94,16 @@ pub fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
 /// Uses the environment directly instead of `std::env::home_dir`, which
 /// is deprecated in newer rustc releases.
 pub fn home() -> PathBuf {
-    home_from(
-        std::env::var_os("HOME").filter(|v| !v.is_empty()),
-        std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()),
-    )
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty());
+    // Only consult USERPROFILE when HOME is unset/empty. Function arguments
+    // are evaluated eagerly, so avoid paying the second env lookup (and
+    // possible allocation) on the common path where HOME is set.
+    let userprofile = if home.is_none() {
+        std::env::var_os("USERPROFILE").filter(|v| !v.is_empty())
+    } else {
+        None
+    };
+    home_from(home, userprofile)
 }
 
 /// [`home`] as a lossy string (convenience for text-entry defaults).

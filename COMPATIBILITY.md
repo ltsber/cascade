@@ -10,8 +10,8 @@ installed 1.8.9 (see TESTING.md). Anything else is a claim without evidence.
 
 | System | Status | Evidence / tracker |
 |---|---|---|
-| java.util.Random stream | Verified against original (oracle) | `mc189-java-math` tests vs captured Java oracle vectors |
-| NBT wire format | Implemented (unit-tested) | `mc189-nbt` tests; real-save verification pending (Agent 31) |
+| java.util.Random stream | Verified against original (oracle) | `mc189-java-math` tests vs captured Java oracle vectors; scoped Verified for the tested stream values — `nextGaussian` values Incomplete (KD-1: ~1 ulp libm tolerance vs Java oracle) |
+| NBT wire format | Tested | Implemented in `mc189-nbt` (unit tests: hand-built root parse, all-tag round-trip, truncated/bad input, negative length); real-save differential pending Anvil reader |
 | World generation (exact seeds) | Not started | TODO Phase 4; research Agent 10 |
 | Biomes / decoration / structures | Not started | TODO Phase 4 |
 | Loot / RNG consumption order | Not started | TODO Phase 4 |
@@ -20,7 +20,11 @@ installed 1.8.9 (see TESTING.md). Anything else is a claim without evidence.
 | Blocks/items registries (ID+meta) | Not started | Agents 12/13 |
 | Player physics/collision | Not started | Agents 14/15 |
 | Rendering/GUI/audio | Not started | Agents 5/6 |
-| Protocol 47 multiplayer | Not started | Agent 25 |
+| Protocol 47 multiplayer | Implemented+Tested | `mc189-protocol47` offline client/codec: mock-server tests (real FrameCodec both ends: status, offline login+compression, encryption-request rejection, disconnect) + live offline vanilla 1.8.9 server evidence in `PROTOCOL.md` § Live offline-server evidence (status ping + offline login to Play, offline UUID matched); online-mode auth deferred (rejected, not fabricated); remaining packet CAPs need live capture (PROTOCOL.md) |
+| Cascade Launcher (setup GUI, not the game GUI) | Implemented | `cascade-launcher` Overview/Prepare/Patches/Verify/Settings screens over `mc189-assets`: installation detection + manual JAR/root finder, prepare (progress/cancel worker), local patch bundles, verify; logic/smoke tests in `crates/cascade-launcher/tests/launcher_logic.rs` + crate unit tests |
+| mc189-assets prepare/patch | Implemented+Tested | Local prepare/verify/patch in `mc189-assets`: synthetic-fixture integration tests (`crates/mc189-assets/tests/fixture_install.rs`: detect, JAR+index merge with manifest, patch plan/apply/up-to-date) + unit tests in prepare.rs/patch.rs/detect.rs; patch bundles are local directories only (no download transport) |
+| mc189-world chunk model | Implemented+Tested | Sparse 16x16x16 sections + `WorldAccess`/`ChunkStore` in `mc189-world`; unit tests (section nibbles, sparse sections/air, biome preservation, store access) in `crates/mc189-world/src/lib.rs`; packing golden vs original chunk pending (nibble order is self-tested, not golden-verified) |
+| Benchmark harnesses | Implemented | Measurement-only example binaries: `crates/mc189-java-math/examples/bench_random.rs` (`JavaRandom`, `BENCH_ITERS`, folded checksum) and `crates/mc189-worldgen/examples/bench_noise.rs` (`ImprovedNoise`/`NoiseOctaves` sample + sample2d); run with `cargo run --release --example ...` |
 | Native Rust mods | Not started | Agents 28–30 (ABI decision) |
 | Java/Forge mod bytecode support | Researching (feasibility) | Agents 28–30; never claim from native mods |
 
@@ -76,7 +80,7 @@ installed 1.8.9 (see TESTING.md). Anything else is a claim without evidence.
 | Time/day cycle/sleep | Not started | commands.time.* |
 | Anvil persistence (read Researching, write Not started) | Researching | Agent31: 1895 chunks |
 | Worldgen/biomes/structures/loot (exact seed) | Not started | Agent10 P0 list |
-| Protocol 47 multiplayer | Researching | Agent25 spec + CAP list |
+| Protocol 47 multiplayer | Implemented+Tested | Offline scope: mock + live offline server evidence (PROTOCOL.md live-evidence section); online auth deferred, remaining CAPs open |
 | Audio (OGG from asset objects; 0 in JAR) | Not started | 1.8.json sounds 578 |
 | Screenshot/debug overlay (+reducedDebugInfo) | Not started | screenshot.* commands.debug.* |
 | Realms entry stub / misc singletons | Not started | mcoServer.title etc — Realms scoped out honestly |

@@ -74,3 +74,15 @@ OpenSSL vectors) as unit tests; loopback mock-server scripted scenarios
 window NBT echo, fuzz robustness); later live capture vs local offline
 1.8.9 server oracle to resolve all CAP items. Online Microsoft/Mojang auth
 explicitly deferred — do not fabricate.
+## Live offline-server evidence (2026-12-13, Agent C + RMC review)
+
+The offline client was verified against a real vanilla 1.8.9 server
+(official server jar SHA-1 `b58b2ceb36e01bcd8dbf49c8fb66c55a9f0676cd`,
+downloaded to local scratch only — never in this repo; Java 8 runtime from
+the user's launcher install, dev-oracle only): `online-mode=false`,
+FLAT world, view-distance 3. `status_ping` returned the real 1.8.9/47
+status JSON and `OfflineClient::connect_offline("SteveTest")` reached Play
+(server logged the join; UUID matched the offline derivation). Server was
+stopped afterwards and the port freed. Mock-server tests (real FrameCodec
+on both ends, joined threads) cover status/login/encryption-rejection/
+disconnect without a live server.

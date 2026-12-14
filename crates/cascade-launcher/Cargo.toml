@@ -15,3 +15,8 @@ eframe = { version = "0.29.1", default-features = false, features = ["glow", "wa
 mc189-assets = { path = "../mc189-assets" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+# ureq 2.12 has no "rustls" feature: HTTPS via rustls is the "tls" feature
+# (rustls + webpki-roots + rustls-pki-types). sha2 is a direct dep here for
+# streaming SHA-256 verification of downloaded payloads in patch_download.
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+sha2 = "0.10"

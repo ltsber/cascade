@@ -1,0 +1,21 @@
+[package]
+name = "mc189-game"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Cascade game client skeleton (binary: cascade): status ping + offline login packet poll for Minecraft 1.8.9 (protocol 47)."
+
+[[bin]]
+name = "cascade"
+path = "src/main.rs"
+
+[dependencies]
+mc189-protocol47 = { path = "../mc189-protocol47" }
+mc189-java-math = { path = "../mc189-java-math" }
+mc189-core = { path = "../mc189-core" }
+mc189-world = { path = "../mc189-world" }
+mc189-worldgen = { path = "../mc189-worldgen" }
+mc189-sim = { path = "../mc189-sim" }
+mc189-render = { path = "../mc189-render" }
+eframe = { version = "0.29.1", default-features = false, features = ["glow", "wayland", "x11", "default_fonts"] }

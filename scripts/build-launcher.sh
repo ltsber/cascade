@@ -38,6 +38,15 @@ trap 'rm -rf "${STAGE_DIR}"' EXIT
 mkdir -p "${STAGE_DIR}/${PKG}"
 
 install -m 0755 target/release/cascade-launcher "${STAGE_DIR}/${PKG}/cascade-launcher"
+
+# Belt-and-braces for the tarball: [profile.release] strip = true in the
+# workspace Cargo.toml already strips symbols, so this is a no-op in
+# practice, but it keeps the packaged binary minimal even if the
+# profile is ever relaxed. Strips only the staged copy (after the
+# build, before tar), leaving the cargo artifact untouched.
+if command -v strip >/dev/null 2>&1; then
+    strip "${STAGE_DIR}/${PKG}/cascade-launcher"
+fi
 install -m 0644 packaging/cascade-launcher.desktop "${STAGE_DIR}/${PKG}/cascade-launcher.desktop"
 install -m 0644 icons/cascade-launcher.svg "${STAGE_DIR}/${PKG}/cascade-launcher.svg"
 install -m 0644 LICENSE "${STAGE_DIR}/${PKG}/LICENSE"
