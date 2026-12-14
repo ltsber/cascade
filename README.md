@@ -1,8 +1,22 @@
 # Cascade
 
+[![Stars](https://img.shields.io/github/stars/ltsber/cascade?style=flat-square)](https://github.com/ltsber/cascade/stargazers)
+[![Forks](https://img.shields.io/github/forks/ltsber/cascade?style=flat-square)](https://github.com/ltsber/cascade/network/members)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](LICENSE)
+[![Latest release](https://img.shields.io/github/v/release/ltsber/cascade?style=flat-square)](https://github.com/ltsber/cascade/releases)
+[![Downloads](https://img.shields.io/github/downloads/ltsber/cascade/total?style=flat-square)](https://github.com/ltsber/cascade/releases)
+
 **Minecraft Java Edition 1.8.9, reimplemented in Rust — no Java at runtime.**
-(Cascade = the Rust client/launcher being built in this repo. Work in
-progress: foundations + research; see `TODO.md` for the full tracker.)
+
+> 🚧 **Status: under active development — this project is NOT finished and
+> is still in the building stage.** The launcher works (asset preparation
+> from your own 1.8.9 install), and a playable singleplayer slice exists
+> (first-person movement, break/place blocks, generated terrain), but most
+> systems are incomplete: world generation is not yet bit-identical to the
+> original for a given seed, there is no survival gameplay loop, menus/
+> multiplayer/audio/mods are in progress. Expect missing features and
+> rough edges. See `TODO.md` / `KNOWN_DIFFERENCES.md` for the honest
+> tracker, and `docs/PROGRESS.md` for wave-by-wave status.
 
 > NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH
 > MOJANG OR MICROSOFT. Minecraft is a trademark of Mojang Synergies AB; its
@@ -28,9 +42,8 @@ ships no Minecraft files, downloads nothing from Mojang, and never executes
 Java/Mojang code. See [`docs/LAUNCHER.md`](docs/LAUNCHER.md) for the full
 first-run flow, patch bundles, and troubleshooting.
 
-Download a launcher build from this repository's Releases page when one is
-published (the repo is currently private, so only people with repo access
-can download until the owner makes it public), or build from source:
+Download a launcher build from this repository's Releases page, or build
+from source:
 
 ```bash
 cargo build -p cascade-launcher
@@ -82,5 +95,17 @@ compatible without differential evidence against the original game.
 - `crates/mc189-worldgen` — 1.8.9 world generation (candidate noise so far)
 - more crates per `ARCHITECTURE.md` (world, anvil, assets, registry,
   protocol47, render, sim, gui, audio, mods, game)
+
+## Performance goals
+
+Measured on the development machine (Intel i3-5005U, Intel HD 5500,
+60 Hz panel): release build holds the 60 FPS vsync cap at spawn
+(radius-3 chunks, ~369k vertices). Uncapped-FPS targets are staged
+honestly: **500 FPS at spawn (radius 3, uncapped) is the parity goal**
+(the original Java client reaches ~500 FPS there on this machine);
+**2,000–4,000 FPS is a stretch goal** pursued only at minimal settings
+(tiny render distance, fancy graphics off) — it is not claimed for
+full-radius play. See `docs/waves/wave-02-fps-runbook.md` for the
+measurement method and `docs/PROGRESS.md` for current numbers.
 
 License: MIT for Cascade's own code (see `LICENSE`).
