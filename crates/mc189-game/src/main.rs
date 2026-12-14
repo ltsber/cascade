@@ -6,26 +6,26 @@
 //! No game world yet — that arrives with later mc189-game work.
 
 // Not-yet-wired modules (dead-code policy):
-// `panorama` and `panorama_gl` are consumed by the main-menu wiring
-// in Waves 26-35, and `voxel` is consumed when `play.rs` dedupes
-// onto `VoxelWorld` (mechanics waves). Until those non-test callers
-// land, tests keep them exercised, so `dead_code` is allowed at
-// these module declarations only — remove each allow when its
-// caller lands, rather than adding allows inside
-// `voxel.rs`/`panorama*.rs`. The extra clippy allows below
-// likewise cover only pre-existing test-code warnings in files
-// this fix-round does not own (`panorama_gl.rs` tests:
-// `needless_range_loop` + `field_reassign_with_default`;
-// `voxel.rs` tests: `manual_range_contains`); drop them when
-// those files' owners fix the test code.
+// `panorama` and `panorama_gl` have no non-test caller yet — they
+// are consumed by the main-menu wiring in Waves 26-35 (`panorama`
+// is used only by `panorama_gl` and its own tests; `panorama_gl`
+// only by its own tests). Until that caller lands, `dead_code` is
+// allowed at these module declarations only — remove each allow
+// when its caller lands, rather than adding allows inside
+// `panorama*.rs`. The extra clippy allows on `panorama_gl` likewise
+// cover only pre-existing test-code warnings in `panorama_gl.rs`
+// tests (`needless_range_loop` + `field_reassign_with_default`);
+// drop those two allows when that file's owner fixes the test
+// code (the `dead_code` allow stays until the Waves 26-35 wiring).
+// `voxel` needs no allow: it is live code since the Wave-2 `play.rs`
+// dedupe onto `VoxelWorld`, and its former `manual_range_contains`
+// allow was removed with the dedupe (clippy stays clean without it).
 #[allow(dead_code)]
 mod panorama;
 #[allow(dead_code)]
 #[allow(clippy::needless_range_loop, clippy::field_reassign_with_default)]
 mod panorama_gl;
 mod play;
-#[allow(dead_code)]
-#[allow(clippy::manual_range_contains)]
 mod voxel;
 
 use mc189_protocol47::offline::OfflineClient;
@@ -44,8 +44,8 @@ Commands:
   (no args)                       Launch the playable singleplayer window
   --play [--seed <n>]             Launch the playable singleplayer window
                                   (default seed 3364116392406593341)
-  --help                          Show this help and exit 0
-  --version                       Print version and exit 0
+  --help, -h                      Show this help and exit 0
+  --version, -V                   Print version and exit 0
   --status <host[:port]>          Status-ping a server (default port 25565)
   --offline-login <host[:port]> <username> [--seconds <n>]
         Offline-login, then poll Play packets for up to <n> seconds
@@ -328,21 +328,31 @@ fn run_play(args: &[String]) -> i32 {
     }
 }
 
+/// `--help` and its `-h` alias (exact spellings only).
+fn is_help_flag(arg: &str) -> bool {
+    arg == "--help" || arg == "-h"
+}
+
+/// `--version` and its `-V` alias (exact spellings only).
+fn is_version_flag(arg: &str) -> bool {
+    arg == "--version" || arg == "-V"
+}
+
 fn real_main() -> i32 {
     let args: Vec<String> = std::env::args().collect();
     let Some(cmd) = args.get(1) else {
         // No args: launch the playable window (the common case).
         return run_play(&[]);
     };
+    if is_help_flag(cmd) {
+        print!("{USAGE}");
+        return 0;
+    }
+    if is_version_flag(cmd) {
+        println!("Cascade 0.1.0 (mc189-game skeleton)");
+        return 0;
+    }
     match cmd.as_str() {
-        "--help" => {
-            print!("{USAGE}");
-            0
-        }
-        "--version" => {
-            println!("Cascade 0.1.0 (mc189-game skeleton)");
-            0
-        }
         "--play" => run_play(&args[2..]),
         "--status" => run_status(&args[2..]),
         "--offline-login" => run_offline_login(&args[2..]),
@@ -472,5 +482,28 @@ mod tests {
         assert!(parse_login_args(&a(&["host", "Steve", "--seconds"])).is_err());
         assert!(parse_login_args(&a(&["host", "Steve", "--seconds", "x"])).is_err());
         assert!(parse_login_args(&a(&["host", "Steve", "--bogus"])).is_err());
+    }
+
+    #[test]
+    fn help_version_flag_aliases() {
+        assert!(is_help_flag("--help"));
+        assert!(is_help_flag("-h"));
+        assert!(is_version_flag("--version"));
+        assert!(is_version_flag("-V"));
+        // Exact spellings only: near-misses are neither flag.
+        for bad in ["-help", "--HELP", "", "-v", "--h", "help", "--Version"] {
+            assert!(!is_help_flag(bad), "is_help_flag({bad:?})");
+            assert!(!is_version_flag(bad), "is_version_flag({bad:?})");
+        }
+        assert!(!is_help_flag("-V"));
+        assert!(!is_help_flag("--version"));
+        assert!(!is_version_flag("-h"));
+        assert!(!is_version_flag("--help"));
+    }
+
+    #[test]
+    fn usage_shows_both_alias_spellings() {
+        assert!(USAGE.contains("--help, -h"));
+        assert!(USAGE.contains("--version, -V"));
     }
 }

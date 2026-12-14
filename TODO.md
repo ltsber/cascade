@@ -93,18 +93,19 @@ Wave 1 as gate-green until V1 records exit 0.
   (expect 16 packages); `grep -rn '^\[workspace\]$' crates/*/Cargo.toml`
   (expect none); `ls crates/*/Cargo.lock` (expect none). Evidence: log §3,
   §6.1. — `Implemented`
-  - [ ] Exception still open: 8 orphan crate-local `target/` dirs
-    (~3.1 GB: anvil, audio, game, gui, registry, render, sim, testutil)
-    were still on disk at log time and at D2 check 2026-12-14 — not
-    deleted yet; deletion waits until the root build is confirmed without
-    them (blocks exit item 3). Tracked in `KNOWN_DIFFERENCES.md` Wave 1 §
-    (#9). — `Incomplete`
+  - [x] Exception closed in Wave 2: the 8 orphan crate-local `target/`
+    dirs (~3.1 GB at Wave-1 `du`: anvil, audio, game, gui, registry,
+    render, sim, testutil) are deleted (~3.0 GB freed), verified absent
+    2026-12-14; root `target/` intact. (Wave-1 state was: still on disk,
+    deletion pending.) Tracked in `KNOWN_DIFFERENCES.md` (#9, Fixed).
+    — `Implemented` (see Wave 2 section below)
 - [x] Clippy/fmt sweep — agent-reported clean (UNVERIFIED pending T1/V1 at
   log time): `mc189-render` clippy PASS re-run (I3; mesher/atlas fmt +
   fixes); `mc189-sim` sweep (I5: `entities.rs` `map_or(false,…)`
   → `is_some_and` ×7, survival NaN-safe negated comparisons, `redstone.rs`
-  fmt, inventory single-match → `if let` — ceil-half kept manual, see
-  `KNOWN_DIFFERENCES.md` #7); `mc189-gui` (I4: splash elided-lifetime fix,
+  fmt, inventory single-match → `if let` — ceil-half kept manual at
+  Wave-1 time (superseded in Wave 2: `div_ceil`, KD#7 Fixed — see Wave 2
+  section)); `mc189-gui` (I4: splash elided-lifetime fix,
   derivable `Default`s verified, manual `VideoOptions`/`Options` defaults
   untouched); `mc189-game` (I7, after I5: fmt residue in `play.rs`/
   `main.rs`); confirm-zero for the other crates measured PASS at spec
@@ -114,22 +115,24 @@ Wave 1 as gate-green until V1 records exit 0.
   5 ignored across 16 crates) but no cargo re-run by D1. —
   `Implemented` (agent-reported; T1/V1 still to independently confirm
   workspace-wide clippy `-D warnings` + `cargo fmt --all --check`)
-  - [ ] Tracked debt (game mod-level allows,
-    `crates/mc189-game/src/main.rs:21-29`, policy comment :8-20):
-    `#[allow(dead_code)]` on `mod panorama;`, `mod panorama_gl;`,
+  - [ ] Tracked debt, partially fixed in Wave 2 (game mod-level allows,
+    `crates/mc189-game/src/main.rs`, policy comment :8-22). At Wave-1
+    time `#[allow(dead_code)]` sat on `mod panorama;`, `mod panorama_gl;`,
     `mod voxel;`, plus
     `#[allow(clippy::needless_range_loop, clippy::field_reassign_with_default)]`
     on `panorama_gl` and `#[allow(clippy::manual_range_contains)]` on
-    `voxel` (pre-existing test-code warnings in files the fix round did
-    not own). Removal conditions: drop the panorama/panorama_gl
-    `dead_code` allows when the main-menu wiring lands (Waves 26–35);
-    drop the voxel `dead_code` allow when `play.rs` dedupes onto
-    `VoxelWorld` (mechanics waves); drop the extra clippy allows when the
-    owners of `panorama_gl.rs`/`voxel.rs` fix their test code. Allows sit
-    at the mod declarations only, never inside those modules; at MSRV
-    1.74 `#[expect]` is unavailable (1.81), so they must be removed by
-    hand when the condition clears (log §6.2–6.3). Tracked in
-    `KNOWN_DIFFERENCES.md` Wave 1 § (#8). — `Incomplete`
+    `voxel`. Wave-2 update: voxel `dead_code` allow (and former
+    `manual_range_contains` allow) REMOVED — `voxel` is live code via the
+    `play.rs` dedupe onto `VoxelWorld`; panorama/panorama_gl `dead_code`
+    allows remain until the main-menu wiring lands (Waves 26–35), and
+    the `panorama_gl` test-code clippy allows remain (owner fix
+    pending). Removal conditions otherwise unchanged: drop each panorama
+    allow when its caller / test-code fix lands. Allows sit at the mod
+    declarations only, never inside those modules; at MSRV 1.74
+    `#[expect]` is unavailable (1.81), so they must be removed by hand
+    when the condition clears (log §6.2–6.3). Tracked in
+    `KNOWN_DIFFERENCES.md` (#8, Partially Fixed). — `Incomplete`
+    (panorama part only; voxel part Fixed)
 - [x] Gate script (`scripts/gate.sh`, I8 audit/harden): exists and is
   executable. Run: `scripts/gate.sh` (default: fmt + workspace
   build/test/clippy, fallback crates, `tools/check_public_tree.py
@@ -156,13 +159,90 @@ Wave 1 as gate-green until V1 records exit 0.
   - [ ] Vanilla fitting NOT done: fitting the generator against
     original-generated golden worlds is Waves 16–25 (Worldgen exactness);
     Phase 4 and Phase 14 differential harnesses vs the original remain
-    `Not started` (see annotations there). Also still open from log
-    §4/G1: on-disk `tests/golden/seeds.txt` + `<slug>_dim0.golden.txt`
-    baselines and `crates/mc189-worldgen/examples/golden_capture.rs`
-    (I6 testutil-format capture) were absent at log time and still absent
-    at D2 check 2026-12-14, and the 3-seed chunk-(0,0) hash values were
-    not in-tree at log time (T2 to re-derive + pin, labelled CANDIDATE). —
-    `Incomplete`
+    `Not started` (see annotations there). Wave-2 update (closes the
+    log §4/G1 on-disk gap): `crates/mc189-worldgen/examples/golden_capture.rs`,
+    on-disk `tests/golden/seeds.txt` (11 == REGISTRY) +
+    `<slug>_dim0.golden.txt` baselines now exist in-tree as a CANDIDATE
+    complement to the frozen FNV pin (not vanilla goldens, KD#2b); T2
+    capture-twice / corrupted-golden checks still pending at Wave-2
+    write time. Vanilla fitting itself remains Waves 16–25. —
+    `Incomplete` (candidate capture DONE in Wave 2; vanilla fit not done)
+
+## Wave 2 (Foundation hardening cont.) — 2026-12-14
+
+Evidence: `docs/waves/wave-02-spec.md` (W2-S1), `docs/waves/wave-02-log.md`
+(D1), `docs/waves/wave-02-perf1.md` (PERF1), `KNOWN_DIFFERENCES.md`. At
+write time Wave 2 is **uncommitted working-tree state** (HEAD still the
+Wave-1 commit `5e31f3f`); items below that resolve a KD say "fixed in
+Wave 2 working tree" where a resolution commit is pending.
+**Wave-2 exit gate: PENDING** — T1 PASS (491 tests) is agent-reported,
+but T2 / PERF2 / Safety / Verifier were still pending at write time, so
+the full `gate.sh` exit gate is **not** signed and Wave 2 must not be
+cited as gate-green.
+
+- [x] Streaming budget in `play.rs` — DONE: three deduped nearest-first
+  queues (`pending_gen` / `pending_prepare` / `pending_reprepare`), pump
+  priority prepare > generate > reprepare, centre-only synchronous
+  startup, shared `prepare_chunk_now` edit path, `CASCADE_STREAM_JOBS`
+  parse (none/garbage → 1, `0` legacy-unlimited, >8 → 8),
+  `cascade-stream` / `cascade-stream-settled` probe, scripted walk.
+  Settled oracle (PERF1): A/B `vertices_desired` equal at (6,3) (282072;
+  loaded/prepared 109/109, idle `jobs=0` windows). Includes the F3 C5
+  fix: `pending_reprepare` retained + re-sorted on centre jumps instead
+  of cleared (KD#11 Fixed; R1 finding, latent case unit-pinned). Code /
+  probe DONE; exit-gate bounds verdicts remain unsigned (see gate
+  bullet). — `Implemented`
+- [x] Voxel dedupe onto `VoxelWorld` — DONE: `play.rs` routes through
+  `VoxelWorld` (`load_chunk`/`is_loaded`/`block`/`set_block`), former
+  `WorldAdapter`/`raycast_voxel`/`BlockHit`/`light_chunk` deleted,
+  `voxel::raycast` adopted wholesale, private sky fill aligned to former
+  play semantics; differential + fill-parity pins in `voxel.rs`. Voxel
+  `dead_code` (and `manual_range_contains`) allows removed — voxel is
+  live code (KD#8 voxel part Fixed). Degenerate start-inside /
+  finiteness-guard raycast diffs are pinned DELIBERATE (log §5.8).
+  — `Implemented`
+- [x] Inventory count-255 fix — DONE: `(count + 1) / 2` →
+  `count.div_ceil(2)` (`crates/mc189-sim/src/inventory.rs`): 255 ->
+  take 128 / remain 127, counts ≤254 unchanged,
+  `#[allow(clippy::manual_div_ceil)]` removed; pins
+  `right_pickup_half_ceil_255` + sweep 0/1/2/3/254/255. KD#7 Fixed
+  (fixed in Wave 2 working tree). — `Implemented`
+- [x] Orphan `target/` cleanup — DONE: all 8 crate-local dirs deleted
+  (~3.0 GB freed), verified absent 2026-12-14; root `target/` intact.
+  KD#9 Fixed. (Supersedes the Wave-1 exception above.) — `Implemented`
+- [x] Focus/wake polish L1+L2 — DONE (L3 rejected): L1
+  `with_active(true).with_visible(true)` in `run()` and L2 pre-frame
+  `request_repaint()` kick in `new()` landed; L3
+  `ViewportCommand::Focus` rejected in code (focus-steal / first-paint
+  race). No auto cursor capture. Bare-launch outcome (≥5 windows/40 s
+  bare) still PENDING T2 (integrator-signed exception is the alternative
+  exit path) — code DONE, wake exit item unsigned. — `Implemented`
+- [x] Golden capture complement — DONE: new `golden_capture` example
+  (ChunkGolden v1 single-part stream freeze), `tests/golden/seeds.txt`
+  (11 == REGISTRY) and 3 user-seed CANDIDATE baselines
+  (`<slug>_dim0.golden.txt`, radius-1 cross, 5 chunks/file). Complements,
+  never supersedes, the frozen FNV pin (untouched; FNV wins conflicts);
+  baselines are CANDIDATE output, not vanilla goldens (KD#2b).
+  — `Implemented`
+- [x] `-h`/`-V` CLI aliases + `main.rs` allow audit — DONE: `-h` ≡
+  `--help`, `-V` ≡ `--version` (pure helpers + tests, USAGE shows both
+  spellings; other CLI behaviour preserved). Allow audit: voxel allow
+  gone (KD#8 voxel part Fixed, above); panorama/panorama_gl `dead_code`
+  allows retained until the Waves 26–35 wiring, `panorama_gl`
+  test-code clippy allows remain (owner fix pending). Binary exit proof
+  (`-h`/`-V` -> 0, `--bogus` -> 2) is T2's — pending, see gate bullet.
+  — `Implemented`
+- [ ] Wave-2 exit gate — PENDING at write time (do not cite as green):
+  T1 full-matrix PASS reported (491 tests run = 470 Wave-1 + 21 new,
+  zero lost; fmt / test / clippy / build / golden / smokes). Still
+  pending at write time: T2 (streaming/parity/adversarial, 255
+  debug+release, `-h`/`-V` binary proof, capture-twice/corruption
+  checks, manual click-test, bare wake check), PERF2 (independent
+  clean-window repeat; PERF1 bounds verdicts are
+  INCONCLUSIVE-contended), Safety (`check_public_tree.py --history`
+  re-run + diff scan), Verifier (full `scripts/gate.sh` exit 0 on the
+  settled tree). The gate is unsigned until the Verifier run lands
+  in-tree — **PENDING**, not green.
 
 ## Phase 1 — Inspect the actual 1.8.9 installation (complete inventory)
 

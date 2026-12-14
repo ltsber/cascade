@@ -2,9 +2,11 @@
 //! mc189-render / mc189-world / mc189-worldgen / mc189-sim crates.
 //!
 //! The integrator declares `mod play;` in `main.rs` and calls
-//! [`run`]. Self-contained: all adapters (BlockWorld, voxel raycast,
-//! procedural fallback atlas) live in this file.
+//! [`run`]. The voxel world (chunk store owner, sky-light fill,
+//! raycast) lives in the sibling `voxel` module (`VoxelWorld`);
+//! this file owns only the client shell and streaming pump.
 
+use crate::voxel::VoxelWorld;
 use eframe::egui::{
     vec2, Align2, Area, Color32, Context, CursorGrab, CursorIcon, Frame, Id, Key, LayerId, Margin,
     Order, PointerButton, RichText, Stroke, Vec2, ViewportBuilder, ViewportCommand,
@@ -15,8 +17,8 @@ use mc189_render::{
     AtlasImage, Camera, Environment, GlowRenderer, Lightmap16, RenderOpts, Renderer,
 };
 use mc189_sim::collision::move_entity;
-use mc189_sim::player::{BlockWorld, Input, PlayerBody};
-use mc189_world::{Chunk, ChunkStorage, ChunkStore, WorldAccess, WorldAccessMut};
+use mc189_sim::player::{Input, PlayerBody};
+use mc189_world::WorldAccess;
 use mc189_worldgen::terrain::TerrainGenerator;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -26,6 +28,14 @@ const TITLE: &str = "Cascade (1.8.9 playable slice)";
 const LOAD_RADIUS: i32 = 3;
 const TICK_SECS: f64 = 0.05;
 const REACH: f64 = 6.0;
+/// Scripted-walk teleport targets (`CASCADE_STREAM_WALK=1`, PERF2 §5.6.2):
+/// straight, straight, diagonal-ish, multi-chunk jump.
+const STREAM_WALK_TARGETS: [ChunkPos; 4] = [
+    ChunkPos::new(1, 0),
+    ChunkPos::new(2, 0),
+    ChunkPos::new(3, 3),
+    ChunkPos::new(6, 3),
+];
 /// (display name, block id) for slots 1..=10 (digits 1-9 + scroll).
 const HOTBAR: [(&str, u8); 10] = [
     ("Stone", 1),
@@ -50,90 +60,6 @@ const DIGIT_KEYS: [Key; 9] = [
     Key::Num8,
     Key::Num9,
 ];
-
-/// Local `BlockWorld` adapter over the chunk store (mc189-sim).
-struct WorldAdapter<'a>(&'a ChunkStore);
-
-impl BlockWorld for WorldAdapter<'_> {
-    fn block_at(&self, x: i32, y: i32, z: i32) -> BlockState {
-        self.0.block(BlockPos::new(x, y, z))
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Voxel raycast (Amanatides & Woo DDA)
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Copy)]
-struct BlockHit {
-    pos: BlockPos,
-    normal: [i32; 3],
-}
-
-fn raycast_voxel(
-    store: &ChunkStore,
-    origin: [f64; 3],
-    dir: [f64; 3],
-    max_dist: f64,
-) -> Option<BlockHit> {
-    let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
-    if len <= f64::EPSILON || !len.is_finite() {
-        return None;
-    }
-    let d = [dir[0] / len, dir[1] / len, dir[2] / len];
-    let mut voxel = [
-        origin[0].floor() as i32,
-        origin[1].floor() as i32,
-        origin[2].floor() as i32,
-    ];
-    let mut step = [0; 3];
-    let mut t_max = [f64::INFINITY; 3];
-    let mut t_delta = [f64::INFINITY; 3];
-    for i in 0..3 {
-        step[i] = if d[i] > 0.0 {
-            1
-        } else if d[i] < 0.0 {
-            -1
-        } else {
-            0
-        };
-        if step[i] > 0 {
-            t_delta[i] = 1.0 / d[i];
-            t_max[i] = (voxel[i] as f64 + 1.0 - origin[i]) / d[i];
-        } else if step[i] < 0 {
-            t_delta[i] = -1.0 / d[i];
-            t_max[i] = (origin[i] - voxel[i] as f64) / -d[i];
-        }
-    }
-    let here = BlockPos::new(voxel[0], voxel[1], voxel[2]);
-    if !store.block(here).is_air() {
-        return Some(BlockHit {
-            pos: here,
-            normal: [0, 1, 0],
-        });
-    }
-    loop {
-        let axis = if t_max[0] <= t_max[1] && t_max[0] <= t_max[2] {
-            0
-        } else if t_max[1] <= t_max[2] {
-            1
-        } else {
-            2
-        };
-        let t = t_max[axis];
-        if t > max_dist {
-            return None;
-        }
-        voxel[axis] += step[axis];
-        t_max[axis] += t_delta[axis];
-        let pos = BlockPos::new(voxel[0], voxel[1], voxel[2]);
-        if !store.block(pos).is_air() {
-            let mut normal = [0, 0, 0];
-            normal[axis] = -step[axis];
-            return Some(BlockHit { pos, normal });
-        }
-    }
-}
 
 fn block_intersects_player(player: &PlayerBody, pos: BlockPos) -> bool {
     let (min, max) = player.bounding_box();
@@ -292,85 +218,154 @@ fn load_atlas() -> (AtlasImage, AtlasIndex) {
 }
 
 // ---------------------------------------------------------------------------
-// Chunk streaming: generate + sky-light + prepare
+// Chunk streaming: generate + prepare (sky-light fill lives in
+// `VoxelWorld::load_chunk`, voxel module — Wave 2 dedupe)
 // ---------------------------------------------------------------------------
 
-/// Sky light 15 at/above each column's heightmap (heightmap stores
-/// top-solid + 1, so that cell is the first cell above the surface).
-/// Block light stays 0. Allocates the sections it touches: the
-/// mesher reads absent sections as light 0, which would black out
-/// surface faces.
-fn light_chunk(chunk: &mut Chunk) {
-    for lz in 0..16u8 {
-        for lx in 0..16u8 {
-            let h = chunk.heightmap[lz as usize * 16 + lx as usize] as i32;
-            for y in h.clamp(0, 256)..256 {
-                let section = chunk.ensure_section((y >> 4) as u8);
-                let _ = section.set_sky_light(lx, (y & 15) as u8, lz, 15);
-            }
-        }
-    }
-}
-
-fn prepare_chunk_at(renderer: &mut GlowRenderer, store: &ChunkStore, pos: ChunkPos) {
-    let Some(chunk) = store.chunk_if_loaded(pos) else {
-        return;
-    };
-    if let Err(e) = renderer.prepare_chunk(chunk, store, RenderOpts::default()) {
-        eprintln!("cascade play: prepare chunk {pos:?} failed: {e}");
-    }
-}
-
-/// Generate + prepare every chunk in the radius-`LOAD_RADIUS` square
-/// around `center` that is not loaded yet, then re-prepare already
-/// loaded neighbours of newly appeared chunks (their border faces
-/// were meshed against air).
-fn ensure_chunks(
-    store: &mut ChunkStore,
-    renderer: &mut GlowRenderer,
-    prepared: &mut Vec<ChunkPos>,
-    gen: &TerrainGenerator,
-    center: ChunkPos,
-) {
-    let mut missing: Vec<ChunkPos> = Vec::new();
+/// The `LOAD_RADIUS` square (7x7) of chunk positions around `center`.
+fn desired_chunks(center: ChunkPos) -> Vec<ChunkPos> {
+    let mut desired = Vec::new();
     for dz in -LOAD_RADIUS..=LOAD_RADIUS {
         for dx in -LOAD_RADIUS..=LOAD_RADIUS {
-            let pos = ChunkPos::new(center.x + dx, center.z + dz);
-            if !store.is_chunk_loaded(pos) {
-                missing.push(pos);
+            desired.push(ChunkPos::new(center.x + dx, center.z + dz));
+        }
+    }
+    desired
+}
+
+/// The 8 neighbouring chunk positions around `pos` (no self), in
+/// dz/dx scan order.
+fn neighbours8(pos: ChunkPos) -> [ChunkPos; 8] {
+    let mut neighbours = [ChunkPos::new(0, 0); 8];
+    let mut i = 0;
+    for dz in -1..=1 {
+        for dx in -1..=1 {
+            if dx == 0 && dz == 0 {
+                continue;
             }
+            neighbours[i] = ChunkPos::new(pos.x + dx, pos.z + dz);
+            i += 1;
         }
     }
-    if missing.is_empty() {
-        return;
+    neighbours
+}
+
+/// Nearest-first sort key: squared distance to `center` (widened to
+/// i64 so teleport-scale deltas cannot overflow i32), ties by (dz, dx).
+fn nearest_key(pos: ChunkPos, center: ChunkPos) -> (i64, i64, i64) {
+    let dx = i64::from(pos.x) - i64::from(center.x);
+    let dz = i64::from(pos.z) - i64::from(center.z);
+    (dx * dx + dz * dz, dz, dx)
+}
+
+fn sort_nearest(queue: &mut [ChunkPos], center: ChunkPos) {
+    queue.sort_by_key(|p| nearest_key(*p, center));
+}
+
+/// Push `pos` unless already present. Returns whether it was added.
+fn push_unique(queue: &mut Vec<ChunkPos>, pos: ChunkPos) -> bool {
+    if queue.contains(&pos) {
+        return false;
     }
-    for &pos in &missing {
-        let mut chunk = gen.generate_chunk(pos);
-        light_chunk(&mut chunk);
-        store.insert_chunk(chunk);
-        if !prepared.contains(&pos) {
-            prepared.push(pos);
-        }
+    queue.push(pos);
+    true
+}
+
+/// Push `pos` unless already present, inserting at the position that
+/// keeps `queue` nearest-first around `center`.
+fn push_unique_sorted(queue: &mut Vec<ChunkPos>, pos: ChunkPos, center: ChunkPos) -> bool {
+    if queue.contains(&pos) {
+        return false;
     }
-    for &pos in &missing {
-        prepare_chunk_at(renderer, store, pos);
+    let key = nearest_key(pos, center);
+    let idx = queue
+        .iter()
+        .position(|p| nearest_key(*p, center) > key)
+        .unwrap_or(queue.len());
+    queue.insert(idx, pos);
+    true
+}
+
+/// True when any streaming queue holds work.
+fn queues_pending(gen: &[ChunkPos], prep: &[ChunkPos], reprep: &[ChunkPos]) -> bool {
+    !gen.is_empty() || !prep.is_empty() || !reprep.is_empty()
+}
+
+/// Retain pending reprepares across a streaming-centre change,
+/// re-sorted nearest-first around the new centre (R1 fix,
+/// superseding Wave-2 C5).
+///
+/// C5 cleared this queue when Chebyshev(old, new) > 1 on the
+/// theory that a later generation scan would re-enqueue anything
+/// that matters. That scan only queues *unmeshed* chunks
+/// (`pending_prepare`), so a cleared entry for an already-meshed
+/// chunk whose border changed (a neighbour was generated after it
+/// was meshed) was lost permanently: on revisit the chunk still
+/// has a mesh, so nothing re-enqueues it, and it stays
+/// stale-meshed forever while `vertices_desired` can still look
+/// settled.
+///
+/// Retaining is bounded, not a leak: entries are added only by
+/// the generate path for loaded, already-meshed neighbours, via
+/// `push_unique_sorted` (deduped), and removed when pumped (or by
+/// `prepare_chunk_now` on an edit/prepare of the same chunk). So
+/// `pending_reprepare` is always a subset of the loaded-meshed
+/// set — far-off entries merely sit past nearer work (re-sorted
+/// here) until the priority pump reaches them; their count
+/// cannot exceed the loaded set, which the chunk store grows
+/// monotonically anyway (no eviction in this client). Settle
+/// detection is unaffected in kind: retained entries keep
+/// `queues_pending` true until they drain, and the pump drains
+/// reprepares whenever prepare/generate are empty, so the
+/// settled line still emits exactly when all queues empty —
+/// just later, with the formerly-dropped reprepares now actually
+/// executed (hence a higher `jobs_total`).
+fn retain_pending_reprepare(pending_reprepare: &mut [ChunkPos], pc: ChunkPos) {
+    sort_nearest(pending_reprepare, pc);
+}
+
+/// Parse `CASCADE_STREAM_JOBS` (Wave 2 clarification C2): None / empty /
+/// non-numeric -> 1 (default budgeted mode), `"0"` -> 0 (legacy
+/// unlimited synchronous drain), `1..=8` as-is, larger -> 8.
+fn parse_stream_jobs(value: Option<String>) -> usize {
+    match value {
+        None => 1,
+        Some(v) => match v.parse::<usize>() {
+            Ok(0) => 0,
+            Ok(n) => n.min(8),
+            Err(_) => 1,
+        },
     }
-    let mut affected: Vec<ChunkPos> = Vec::new();
-    for &pos in &missing {
-        for dz in -1..=1 {
-            for dx in -1..=1 {
-                if dx == 0 && dz == 0 {
-                    continue;
-                }
-                let n = ChunkPos::new(pos.x + dx, pos.z + dz);
-                if store.is_chunk_loaded(n) && !missing.contains(&n) && !affected.contains(&n) {
-                    affected.push(n);
-                }
-            }
-        }
+}
+
+/// Scripted-walk teleport height (clarification C4): target chunk's
+/// `height_at`; >0 -> h+2.0, ==0 (ungenerated) -> 74.0 (the spawn
+/// fallback height plus the same +2.0).
+fn walk_target_y(height: u16) -> f64 {
+    if height == 0 {
+        74.0
+    } else {
+        f64::from(height) + 2.0
     }
-    for pos in affected {
-        prepare_chunk_at(renderer, store, pos);
+}
+
+fn walk_teleport_pos(target: ChunkPos, height: u16) -> [f64; 3] {
+    [
+        f64::from(target.x) * 16.0 + 8.5,
+        walk_target_y(height),
+        f64::from(target.z) * 16.0 + 8.5,
+    ]
+}
+
+/// Walk-script target for a monotonic frame number (PERF2 §5.6.2:
+/// frames 180/420/660/900 -> (1,0)/(2,0)/(3,3)/(6,3)).
+fn walk_target_for_frame(frame_count: u64) -> Option<ChunkPos> {
+    match frame_count {
+        180 => Some(STREAM_WALK_TARGETS[0]),
+        420 => Some(STREAM_WALK_TARGETS[1]),
+        660 => Some(STREAM_WALK_TARGETS[2]),
+        900 => Some(STREAM_WALK_TARGETS[3]),
+        _ => None,
     }
 }
 
@@ -445,8 +440,42 @@ fn grab_cursor(ctx: &Context) {
 
 struct PlayApp {
     renderer: GlowRenderer,
-    store: ChunkStore,
+    /// Voxel world / chunk-store owner (sibling `voxel` module).
+    /// Store-level API needed by the mesher/probe paths is reached
+    /// via `.store` (`&world.store`); gameplay routes via
+    /// `VoxelWorld` (`load_chunk`/`is_loaded`/`block`/`set_block`).
+    world: VoxelWorld,
     prepared: Vec<ChunkPos>,
+    /// Budgeted streaming queues (PERF2 §5.4), all nearest-first
+    /// around `stream_center` and deduped via `contains`: chunks
+    /// desired but not yet generated / generated but not yet meshed /
+    /// meshed neighbours whose border changed (lowest priority).
+    pending_gen: Vec<ChunkPos>,
+    pending_prepare: Vec<ChunkPos>,
+    pending_reprepare: Vec<ChunkPos>,
+    stream_center: ChunkPos,
+    /// Per-update streaming job budget (`CASCADE_STREAM_JOBS`, C2);
+    /// 0 = legacy unlimited drain in a single update.
+    stream_jobs: usize,
+    /// `CASCADE_STREAM_BUDGET=1` probe enable.
+    stream_log: bool,
+    /// `CASCADE_STREAM_WALK=1` scripted teleports enable.
+    stream_walk: bool,
+    /// Whether the queues were non-empty at the previous frame end
+    /// (settled-transition detection; starts true: startup queues
+    /// are non-empty by construction).
+    stream_was_pending: bool,
+    // Stream probe counters: per-window (reset every 120 frames)
+    // plus cumulative totals since start (C3) and the monotonic
+    // frame counter (`probe_frames` resets, so it cannot drive the
+    // walk script or `at_frame=`).
+    probe_max_ms: f64,
+    probe_hitches: u32,
+    probe_jobs: u64,
+    probe_stream_ms: f64,
+    probe_jobs_total: u64,
+    probe_stream_ms_total: f64,
+    frame_count: u64,
     generator: TerrainGenerator,
     player: PlayerBody,
     captured: bool,
@@ -469,6 +498,20 @@ struct PlayApp {
 
 impl PlayApp {
     fn new(cc: &eframe::CreationContext<'_>, seed: i64) -> Result<Self, mc189_render::RenderError> {
+        // Pre-frame wake kick (Wave 2 I5): schedule a repaint
+        // before any frame exists. `update` already calls
+        // `request_repaint` every frame, but that cannot fire
+        // until a first `RedrawRequested` arrives; PERF2 §1.2
+        // observed bare launches sitting frameless (asleep in
+        // `poll_schedule_timeout`) until a click. Requesting here
+        // goes through egui's repaint callback -> eframe's
+        // event-loop proxy -> `request_redraw`, independent of
+        // window expose/focus state. Deliberately no
+        // `ViewportCommand::Focus` (processed only after the
+        // first paint, races X11 visibility, steals focus; PERF2's
+        // stall persisted with the window already active) and no
+        // cursor grab (capture still happens only on click).
+        cc.egui_ctx.request_repaint();
         let mut renderer = GlowRenderer::new_from_eframe(cc)?;
         let (atlas_image, atlas_index) = load_atlas();
         renderer.set_atlas(&atlas_image);
@@ -476,17 +519,26 @@ impl PlayApp {
         renderer.set_lightmap(&Lightmap16::generate(1.0, 1.0));
 
         let generator = TerrainGenerator::new(seed, false);
-        let mut store = ChunkStore::new();
-        let mut prepared: Vec<ChunkPos> = Vec::new();
-        ensure_chunks(
-            &mut store,
-            &mut renderer,
-            &mut prepared,
-            &generator,
-            ChunkPos::new(0, 0),
-        );
+        let mut world = VoxelWorld::new();
+        // Progressive startup (PERF2 §5.4.4): synchronously generate +
+        // light ONLY the centre chunk (spawn `height_at(8, 8)` needs
+        // exactly it); the other 48 desired chunks stream in through
+        // the per-frame budget. With `CASCADE_STREAM_JOBS=0` the
+        // first update drains the queues synchronously (the old
+        // freeze shifts into that frame; settled state identical).
+        // `load_chunk` performs generate + sky-light fill (voxel
+        // module; Wave 2 dedupe — former local light fill deleted).
+        let center = ChunkPos::new(0, 0);
+        world.load_chunk(&generator, center);
+        let mut pending_gen: Vec<ChunkPos> = Vec::new();
+        for &p in &desired_chunks(center) {
+            if p != center && !world.is_loaded(p) {
+                push_unique(&mut pending_gen, p);
+            }
+        }
+        sort_nearest(&mut pending_gen, center);
 
-        let height = store.height_at(8, 8);
+        let height = world.store.height_at(8, 8);
         let spawn_y = if height == 0 {
             72.0
         } else {
@@ -494,8 +546,23 @@ impl PlayApp {
         };
         Ok(Self {
             renderer,
-            store,
-            prepared,
+            world,
+            prepared: Vec::new(),
+            pending_gen,
+            pending_prepare: vec![center],
+            pending_reprepare: Vec::new(),
+            stream_center: center,
+            stream_jobs: parse_stream_jobs(std::env::var("CASCADE_STREAM_JOBS").ok()),
+            stream_log: std::env::var("CASCADE_STREAM_BUDGET").is_ok_and(|v| v == "1"),
+            stream_walk: std::env::var("CASCADE_STREAM_WALK").is_ok_and(|v| v == "1"),
+            stream_was_pending: true,
+            probe_max_ms: 0.0,
+            probe_hitches: 0,
+            probe_jobs: 0,
+            probe_stream_ms: 0.0,
+            probe_jobs_total: 0,
+            probe_stream_ms_total: 0.0,
+            frame_count: 0,
             generator,
             player: PlayerBody::new([8.5, spawn_y, 8.5]),
             captured: false,
@@ -514,15 +581,144 @@ impl PlayApp {
     }
 
     fn prepare_chunk(&mut self, pos: ChunkPos) {
-        let Some(chunk) = self.store.chunk_if_loaded(pos) else {
+        let Some(chunk) = self.world.store.chunk_if_loaded(pos) else {
             return;
         };
         if let Err(e) = self
             .renderer
-            .prepare_chunk(chunk, &self.store, RenderOpts::default())
+            .prepare_chunk(chunk, &self.world.store, RenderOpts::default())
         {
             eprintln!("cascade play: prepare chunk {pos:?} failed: {e}");
         }
+    }
+
+    /// Mesh `pos` right now (PERF2 §5.4.6): the shared path for pump
+    /// prepare jobs and for break/place edits. Removes `pos` from
+    /// both pending mesh queues (its mesh is fresh; a queued job
+    /// would be pure waste) and pushes it into `prepared` iff this
+    /// was its first successful mesh (`prepared` = drawable now).
+    fn prepare_chunk_now(&mut self, pos: ChunkPos) {
+        self.pending_prepare.retain(|p| *p != pos);
+        self.pending_reprepare.retain(|p| *p != pos);
+        let was_prepared = self.prepared.contains(&pos);
+        self.prepare_chunk(pos);
+        if !was_prepared && self.renderer.chunk_meshes(pos).is_some() {
+            self.prepared.push(pos);
+        }
+    }
+
+    /// Rebuild the streaming queues for a new player chunk (PERF2
+    /// §5.4.2 + clarification C1; C5 superseded by R1 — see
+    /// `retain_pending_reprepare`). Only runs when `pc` changed;
+    /// pumping itself runs every frame.
+    fn rebuild_stream_queues(&mut self, pc: ChunkPos) {
+        if pc == self.stream_center {
+            return;
+        }
+        let desired = desired_chunks(pc);
+        // Generation queue: drop no-longer-desired, add missing, sort.
+        self.pending_gen.retain(|p| desired.contains(p));
+        for &p in &desired {
+            if !self.world.is_loaded(p) {
+                push_unique(&mut self.pending_gen, p);
+            }
+        }
+        // R1 (supersedes C5): retain pending reprepares across the
+        // jump — clearing them strands already-meshed chunks whose
+        // borders changed (see `retain_pending_reprepare`).
+        retain_pending_reprepare(&mut self.pending_reprepare, pc);
+        self.stream_center = pc;
+        // C1 ("symmetric prepare-retain"): also drop unmeshed chunks
+        // that fell out of the desired square; they re-queue on
+        // revisit via the loaded-unmeshed scan below.
+        self.pending_prepare.retain(|p| desired.contains(p));
+        for &p in &desired {
+            if self.world.is_loaded(p)
+                && self.renderer.chunk_meshes(p).is_none()
+                && !self.pending_prepare.contains(&p)
+            {
+                push_unique(&mut self.pending_prepare, p);
+            }
+        }
+        sort_nearest(&mut self.pending_gen, pc);
+        sort_nearest(&mut self.pending_prepare, pc);
+    }
+
+    /// Run up to the per-frame job budget (PERF2 §5.4.3): priority
+    /// prepare > generate > reprepare, one job each, nearest-first.
+    /// `stream_jobs == 0` drains all queues in the calling update
+    /// (legacy synchronous behaviour). Returns jobs executed. There
+    /// is deliberately no neighbours-loaded gate: a chunk meshed
+    /// before a neighbour exists is re-enqueued for reprepare when
+    /// that neighbour is generated, so the settled mesh converges
+    /// to the synchronous result (§5.1c).
+    fn pump_streaming(&mut self, pc: ChunkPos) -> u64 {
+        self.rebuild_stream_queues(pc);
+        // A rebuild can make the queues non-empty and this same call
+        // can drain them again (legacy unlimited budget): record the
+        // pending sighting now so the end-of-frame settled check
+        // observes the whole non-empty -> empty transition instead
+        // of only frame-boundary samples.
+        if queues_pending(
+            &self.pending_gen,
+            &self.pending_prepare,
+            &self.pending_reprepare,
+        ) {
+            self.stream_was_pending = true;
+        }
+        let mut budget = if self.stream_jobs == 0 {
+            usize::MAX
+        } else {
+            self.stream_jobs
+        };
+        let mut jobs_done: u64 = 0;
+        while budget > 0 {
+            if let Some(&pos) = self.pending_prepare.first() {
+                self.pending_prepare.remove(0);
+                self.prepare_chunk_now(pos);
+            } else if let Some(&pos) = self.pending_gen.first() {
+                self.pending_gen.remove(0);
+                // Generate + sky-light fill + insert in one call
+                // (voxel module; Wave 2 dedupe).
+                self.world.load_chunk(&self.generator, pos);
+                let center = self.stream_center;
+                push_unique_sorted(&mut self.pending_prepare, pos, center);
+                for n in neighbours8(pos) {
+                    if self.world.is_loaded(n)
+                        && self.renderer.chunk_meshes(n).is_some()
+                        && !self.pending_prepare.contains(&n)
+                    {
+                        push_unique_sorted(&mut self.pending_reprepare, n, center);
+                    }
+                }
+            } else if let Some(&pos) = self.pending_reprepare.first() {
+                self.pending_reprepare.remove(0);
+                if self.world.is_loaded(pos) {
+                    self.prepare_chunk_now(pos);
+                }
+            } else {
+                break;
+            }
+            budget -= 1;
+            jobs_done += 1;
+        }
+        jobs_done
+    }
+
+    /// Vertex sum over the current desired 7x7 square only (the
+    /// settled-probe metric; unlike `cascade-fps` `vertices~`, which
+    /// sums every prepared chunk ever meshed).
+    fn desired_vertices(&self) -> usize {
+        desired_chunks(self.stream_center)
+            .iter()
+            .filter_map(|&pos| self.renderer.chunk_meshes(pos))
+            .map(|m| {
+                m.solid.vertices.len()
+                    + m.cutout_mipped.vertices.len()
+                    + m.cutout.vertices.len()
+                    + m.translucent.vertices.len()
+            })
+            .sum()
     }
 
     /// Re-prepare the chunk holding `pos` plus adjacent chunks when
@@ -541,8 +737,10 @@ impl PlayApp {
             }
         }
         for t in targets {
-            if self.store.is_chunk_loaded(t) {
-                self.prepare_chunk(t);
+            if self.world.is_loaded(t) {
+                // Immediate and unbudgeted (PERF2 §5.4.6): edits show
+                // the same frame; also dequeues the edited chunk.
+                self.prepare_chunk_now(t);
             }
         }
     }
@@ -572,8 +770,9 @@ impl PlayApp {
             let len = (wish[0] * wish[0] + wish[1] * wish[1] + wish[2] * wish[2]).sqrt();
             let scale = if len > 1e-6 { 0.55 / len } else { 0.0 };
             self.player.vel = [wish[0] * scale, wish[1] * scale, wish[2] * scale];
-            let adapter = WorldAdapter(&self.store);
-            move_entity(&mut self.player, &adapter);
+            // VoxelWorld itself impls BlockWorld (voxel module;
+            // Wave 2 dedupe — former local adapter deleted).
+            move_entity(&mut self.player, &self.world);
         } else {
             let input = Input {
                 forward,
@@ -582,8 +781,7 @@ impl PlayApp {
                 sprint: false,
                 sneak,
             };
-            let adapter = WorldAdapter(&self.store);
-            self.player.tick(&input, &adapter);
+            self.player.tick(&input, &self.world);
         }
     }
 }
@@ -591,6 +789,7 @@ impl PlayApp {
 impl eframe::App for PlayApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         ctx.request_repaint();
+        self.frame_count += 1;
 
         let now = Instant::now();
         let raw_secs = now.duration_since(self.last_instant).as_secs_f64();
@@ -599,7 +798,19 @@ impl eframe::App for PlayApp {
         if dt > 0.0 {
             self.fps += ((1.0 / dt) - self.fps) * 0.05;
         }
-        if self.fps_log {
+        if self.stream_log {
+            // Per-frame hitch accounting over raw frame intervals
+            // (PERF2 §5.6.1); the interval ending now contains the
+            // previous frame's pump work.
+            let raw_ms = raw_secs * 1000.0;
+            if raw_ms > self.probe_max_ms {
+                self.probe_max_ms = raw_ms;
+            }
+            if raw_ms > 50.0 {
+                self.probe_hitches += 1;
+            }
+        }
+        if self.fps_log || self.stream_log {
             self.probe_frames += 1;
             self.probe_secs += raw_secs;
             if self.probe_frames >= 120 {
@@ -617,17 +828,38 @@ impl eframe::App for PlayApp {
                             + m.translucent.vertices.len()
                     })
                     .sum();
-                eprintln!(
-                    "cascade-fps: frames={} avg_ms={:.2} fps={:.1} loaded_chunks={} prepared_chunks={} vertices~{}",
-                    self.probe_frames,
-                    self.probe_secs * 1000.0 / f64::from(self.probe_frames),
-                    f64::from(self.probe_frames) / self.probe_secs.max(f64::EPSILON),
-                    self.store.len(),
-                    self.prepared.len(),
-                    vertices,
-                );
+                if self.fps_log {
+                    eprintln!(
+                        "cascade-fps: frames={} avg_ms={:.2} fps={:.1} loaded_chunks={} prepared_chunks={} vertices~{}",
+                        self.probe_frames,
+                        self.probe_secs * 1000.0 / f64::from(self.probe_frames),
+                        f64::from(self.probe_frames) / self.probe_secs.max(f64::EPSILON),
+                        self.world.store.len(),
+                        self.prepared.len(),
+                        vertices,
+                    );
+                }
+                if self.stream_log {
+                    eprintln!(
+                        "cascade-stream: frames={} max_ms={:.1} hitches>50ms={} jobs={} stream_ms={:.1} pending_gen={} pending_prep={} pending_reprep={} loaded={} prepared={}",
+                        self.probe_frames,
+                        self.probe_max_ms,
+                        self.probe_hitches,
+                        self.probe_jobs,
+                        self.probe_stream_ms,
+                        self.pending_gen.len(),
+                        self.pending_prepare.len(),
+                        self.pending_reprepare.len(),
+                        self.world.store.len(),
+                        self.prepared.len(),
+                    );
+                }
                 self.probe_frames = 0;
                 self.probe_secs = 0.0;
+                self.probe_max_ms = 0.0;
+                self.probe_hitches = 0;
+                self.probe_jobs = 0;
+                self.probe_stream_ms = 0.0;
             }
         }
 
@@ -700,6 +932,23 @@ impl eframe::App for PlayApp {
             self.selected = (self.selected + HOTBAR.len() - 1) % HOTBAR.len();
         }
 
+        if self.stream_walk {
+            // Scripted teleports (PERF2 §5.6.2 + C4), before the
+            // player tick: frames 180/420/660/900 jump to
+            // (1,0)/(2,0)/(3,3)/(6,3) in fly mode with zero velocity.
+            // The target chunk may be ungenerated (intended stress
+            // case; height falls back per C4). Never exits.
+            if let Some(target) = walk_target_for_frame(self.frame_count) {
+                let height = self
+                    .world
+                    .store
+                    .height_at(target.x * 16 + 8, target.z * 16 + 8);
+                self.player.pos = walk_teleport_pos(target, height);
+                self.player.vel = [0.0, 0.0, 0.0];
+                self.fly = true;
+            }
+        }
+
         let forward = (w_down as i32 - s_down as i32) as f32;
         let strafe = (a_down as i32 - d_down as i32) as f32;
         self.accumulator += f64::from(dt);
@@ -719,20 +968,28 @@ impl eframe::App for PlayApp {
             self.player.pos[2].floor() as i32,
         )
         .chunk_pos();
-        ensure_chunks(
-            &mut self.store,
-            &mut self.renderer,
-            &mut self.prepared,
-            &self.generator,
-            pc,
-        );
+        // Budgeted streaming pump at the old `ensure_chunks` site:
+        // after player ticks, before break/place (PERF2 §5.4.3).
+        let stream_t0 = self.stream_log.then_some(Instant::now());
+        let jobs_done = self.pump_streaming(pc);
+        if let Some(t0) = stream_t0 {
+            let stream_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            self.probe_jobs += jobs_done;
+            self.probe_stream_ms += stream_ms;
+            self.probe_jobs_total += jobs_done;
+            self.probe_stream_ms_total += stream_ms;
+        }
 
         // Break / place, only if the pointer was already captured
         // before this frame (the capturing click must not edit).
         let can_act = was_captured && !escape;
+        // Voxel raycast (voxel module; Wave 2 dedupe). `RayHit`
+        // carries `dist`, which the edit path ignores; call-site
+        // guards below are unchanged. Degenerate start-inside
+        // normal differs deliberately (see voxel parity tests).
         let hit = if can_act && (primary || secondary) {
-            raycast_voxel(
-                &self.store,
+            crate::voxel::raycast(
+                &self.world,
                 self.player.eye_pos(),
                 self.player.look_dir(),
                 REACH,
@@ -742,7 +999,7 @@ impl eframe::App for PlayApp {
         };
         if primary {
             if let Some(hit) = hit {
-                if self.store.set_block(hit.pos, BlockState::AIR).is_ok() {
+                if self.world.set_block(hit.pos, BlockState::AIR).is_ok() {
                     self.reprepare_block(hit.pos);
                 }
             }
@@ -755,11 +1012,11 @@ impl eframe::App for PlayApp {
                 );
                 let id = HOTBAR[self.selected].1;
                 if (0..256).contains(&target.y)
-                    && self.store.is_chunk_loaded(target.chunk_pos())
-                    && self.store.block(target).is_air()
+                    && self.world.is_loaded(target.chunk_pos())
+                    && self.world.block(target).is_air()
                     && !block_intersects_player(&self.player, target)
                     && self
-                        .store
+                        .world
                         .set_block(target, BlockState::new(BlockId(id), 0))
                         .is_ok()
                 {
@@ -767,6 +1024,28 @@ impl eframe::App for PlayApp {
                 }
             }
         }
+
+        // Settled edge (PERF2 §5.6.1 + C3 cumulative totals): emit
+        // once when the queues transition non-empty -> empty. Checked
+        // after edits too, since `prepare_chunk_now` can dequeue the
+        // last pending chunk outside the pump.
+        let pending_now = queues_pending(
+            &self.pending_gen,
+            &self.pending_prepare,
+            &self.pending_reprepare,
+        );
+        if self.stream_log && self.stream_was_pending && !pending_now {
+            eprintln!(
+                "cascade-stream-settled: at_frame={} loaded={} prepared={} vertices_desired={} jobs_total={} stream_ms_total={:.1}",
+                self.frame_count,
+                self.world.store.len(),
+                self.prepared.len(),
+                self.desired_vertices(),
+                self.probe_jobs_total,
+                self.probe_stream_ms_total,
+            );
+        }
+        self.stream_was_pending = pending_now;
 
         let cam = Camera {
             pos: self.player.eye_pos(),
@@ -812,7 +1091,7 @@ impl eframe::App for PlayApp {
             sel_name,
             sel_id,
             self.selected + 1,
-            self.store.len(),
+            self.world.store.len(),
             self.fps,
         );
         hud_box(
@@ -870,10 +1149,19 @@ impl eframe::App for PlayApp {
 /// Run the playable slice. Returns a process exit code: 0 on clean
 /// shutdown, 1 if renderer/window creation fails.
 pub fn run(seed: i64) -> i32 {
+    // Initially active/visible, best-effort (Wave 2 I5): on X11
+    // winit documents `active` as Unsupported (egui-winit already
+    // defaults it to true) and eframe's glow integration forces
+    // the root window hidden until after the first paint, so
+    // these flags are inert on this stack — the pre-frame
+    // `request_repaint` kick in `PlayApp::new` is the load-bearing
+    // wake lever. Kept so supported platforms get the intent.
     let viewport = ViewportBuilder::default()
         .with_title(TITLE)
         .with_app_id("cascade")
-        .with_inner_size(vec2(1280.0, 720.0));
+        .with_inner_size(vec2(1280.0, 720.0))
+        .with_active(true)
+        .with_visible(true);
     let options = eframe::NativeOptions {
         viewport,
         renderer: eframe::Renderer::Glow,
@@ -897,5 +1185,184 @@ pub fn run(seed: i64) -> i32 {
             eprintln!("cascade play: failed to run: {e}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cp(x: i32, z: i32) -> ChunkPos {
+        ChunkPos::new(x, z)
+    }
+
+    #[test]
+    fn parse_stream_jobs_table() {
+        // Wave 2 clarification C2 / spec §I1 table.
+        assert_eq!(parse_stream_jobs(None), 1);
+        assert_eq!(parse_stream_jobs(Some(String::new())), 1);
+        assert_eq!(parse_stream_jobs(Some("abc".to_string())), 1);
+        assert_eq!(parse_stream_jobs(Some("-1".to_string())), 1);
+        assert_eq!(parse_stream_jobs(Some("0".to_string())), 0);
+        assert_eq!(parse_stream_jobs(Some("1".to_string())), 1);
+        assert_eq!(parse_stream_jobs(Some("2".to_string())), 2);
+        assert_eq!(parse_stream_jobs(Some("8".to_string())), 8);
+        assert_eq!(parse_stream_jobs(Some("9".to_string())), 8);
+        assert_eq!(parse_stream_jobs(Some("999".to_string())), 8);
+    }
+
+    #[test]
+    fn sort_nearest_orders_by_distance_then_dz_dx() {
+        // Equal-distance ties break by (dz, dx) ascending.
+        let mut q = vec![cp(1, 0), cp(0, 1), cp(-1, 0), cp(0, -1), cp(2, 0)];
+        sort_nearest(&mut q, cp(0, 0));
+        assert_eq!(q, vec![cp(0, -1), cp(-1, 0), cp(1, 0), cp(0, 1), cp(2, 0)]);
+    }
+
+    #[test]
+    fn sort_nearest_teleport_coords() {
+        // Teleport-scale centres (incl. the walk target (6,3) and a
+        // far-away centre) still order purely by the i64 key.
+        let mut q = vec![cp(9, 6), cp(6, 3), cp(5, 3), cp(6, 4), cp(3, 3)];
+        sort_nearest(&mut q, cp(6, 3));
+        assert_eq!(q, vec![cp(6, 3), cp(5, 3), cp(6, 4), cp(3, 3), cp(9, 6)]);
+
+        let mut far = vec![cp(1005, -1020), cp(1000, -1000), cp(999, -1000)];
+        sort_nearest(&mut far, cp(1000, -1000));
+        assert_eq!(far, vec![cp(1000, -1000), cp(999, -1000), cp(1005, -1020)]);
+    }
+
+    #[test]
+    fn push_unique_dedups() {
+        let mut q = Vec::new();
+        assert!(push_unique(&mut q, cp(1, 2)));
+        assert!(push_unique(&mut q, cp(3, 4)));
+        assert!(!push_unique(&mut q, cp(1, 2)));
+        assert_eq!(q, vec![cp(1, 2), cp(3, 4)]);
+    }
+
+    #[test]
+    fn push_unique_sorted_keeps_nearest_first_and_dedups() {
+        let mut q = Vec::new();
+        assert!(push_unique_sorted(&mut q, cp(3, 0), cp(0, 0)));
+        assert!(push_unique_sorted(&mut q, cp(0, 0), cp(0, 0)));
+        assert!(push_unique_sorted(&mut q, cp(1, 0), cp(0, 0)));
+        assert!(push_unique_sorted(&mut q, cp(0, -1), cp(0, 0)));
+        assert!(!push_unique_sorted(&mut q, cp(1, 0), cp(0, 0)));
+        assert_eq!(q, vec![cp(0, 0), cp(0, -1), cp(1, 0), cp(3, 0)]);
+    }
+
+    #[test]
+    fn desired_chunks_is_7x7_square_around_centre() {
+        let desired = desired_chunks(cp(2, -1));
+        assert_eq!(desired.len(), 49);
+        assert!(desired.contains(&cp(2, -1)));
+        assert!(desired.contains(&cp(-1, -4)));
+        assert!(desired.contains(&cp(5, 2)));
+        assert!(!desired.contains(&cp(6, -1)));
+        let mut sorted = desired.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), 49);
+    }
+
+    #[test]
+    fn neighbours8_excludes_self_covers_all_adjacent() {
+        let n = neighbours8(cp(4, -2));
+        assert_eq!(n.len(), 8);
+        assert!(!n.contains(&cp(4, -2)));
+        for expected in [
+            cp(3, -3),
+            cp(4, -3),
+            cp(5, -3),
+            cp(3, -2),
+            cp(5, -2),
+            cp(3, -1),
+            cp(4, -1),
+            cp(5, -1),
+        ] {
+            assert!(n.contains(&expected), "missing {expected:?}");
+        }
+        assert!(n
+            .iter()
+            .all(|&p| (p.x - 4).abs() <= 1 && (p.z + 2).abs() <= 1));
+    }
+
+    #[test]
+    fn queues_pending_any_nonempty() {
+        assert!(!queues_pending(&[], &[], &[]));
+        assert!(queues_pending(&[cp(0, 0)], &[], &[]));
+        assert!(queues_pending(&[], &[cp(0, 0)], &[]));
+        assert!(queues_pending(&[], &[], &[cp(0, 0)]));
+    }
+
+    #[test]
+    fn pending_reprepare_retained_across_multi_chunk_teleport() {
+        // R1 regression: a centre jump of Chebyshev > 1 (here
+        // (0,0) -> (6,3), distance 6) must not drop pending
+        // reprepares. The old C5 clear dropped them, and the
+        // rebuild prepare-scan only re-queues *unmeshed* chunks,
+        // so an already-meshed stale chunk was stranded forever.
+        let mut reprepare = Vec::new();
+        for pos in [cp(0, 0), cp(1, 0), cp(-1, 1)] {
+            assert!(push_unique_sorted(&mut reprepare, pos, cp(0, 0)));
+        }
+        retain_pending_reprepare(&mut reprepare, cp(6, 3));
+        // Nothing dropped; re-sorted nearest-first to the new centre.
+        assert_eq!(reprepare, vec![cp(1, 0), cp(0, 0), cp(-1, 1)]);
+        // Pump-style drain (pop front, as the reprepare branch
+        // does) empties it eventually — settle still certifies.
+        let mut drained = Vec::new();
+        while !reprepare.is_empty() {
+            drained.push(reprepare.remove(0));
+        }
+        assert_eq!(drained, vec![cp(1, 0), cp(0, 0), cp(-1, 1)]);
+        assert!(!queues_pending(&[], &[], &reprepare));
+    }
+
+    #[test]
+    fn pending_reprepare_retain_is_bounded_and_deduped() {
+        // Bounded growth: re-running the retain step for successive
+        // centres never duplicates or drops entries — the queue
+        // stays a deduped subset of the enqueued (loaded-meshed)
+        // set, so its length is bounded by that set.
+        let mut reprepare = Vec::new();
+        assert!(push_unique_sorted(&mut reprepare, cp(3, 3), cp(0, 0)));
+        assert!(push_unique_sorted(&mut reprepare, cp(0, 0), cp(0, 0)));
+        assert!(!push_unique_sorted(&mut reprepare, cp(3, 3), cp(0, 0)));
+        assert!(push_unique_sorted(&mut reprepare, cp(2, 0), cp(0, 0)));
+        assert_eq!(reprepare.len(), 3);
+        for center in [cp(1, 0), cp(2, 0), cp(3, 3), cp(6, 3), cp(0, 0)] {
+            retain_pending_reprepare(&mut reprepare, center);
+            assert_eq!(reprepare.len(), 3, "retain at {center:?} changed size");
+            let mut deduped = reprepare.clone();
+            deduped.sort();
+            deduped.dedup();
+            assert_eq!(deduped.len(), 3);
+        }
+        // Back at the origin centre the nearest entry drains first.
+        retain_pending_reprepare(&mut reprepare, cp(0, 0));
+        assert_eq!(reprepare.first(), Some(&cp(0, 0)));
+    }
+
+    #[test]
+    fn walk_script_frames_and_targets() {
+        assert_eq!(walk_target_for_frame(180), Some(cp(1, 0)));
+        assert_eq!(walk_target_for_frame(420), Some(cp(2, 0)));
+        assert_eq!(walk_target_for_frame(660), Some(cp(3, 3)));
+        assert_eq!(walk_target_for_frame(900), Some(cp(6, 3)));
+        assert_eq!(walk_target_for_frame(0), None);
+        assert_eq!(walk_target_for_frame(179), None);
+        assert_eq!(walk_target_for_frame(901), None);
+    }
+
+    #[test]
+    fn walk_height_and_teleport_pos_follow_c4() {
+        // Ungenerated target: height 0 -> spawn-fallback height + 2.
+        assert_eq!(walk_target_y(0), 74.0);
+        assert_eq!(walk_target_y(63), 65.0);
+        assert_eq!(walk_target_y(255), 257.0);
+        assert_eq!(walk_teleport_pos(cp(6, 3), 0), [104.5, 74.0, 56.5]);
+        assert_eq!(walk_teleport_pos(cp(1, 0), 63), [24.5, 65.0, 8.5]);
     }
 }

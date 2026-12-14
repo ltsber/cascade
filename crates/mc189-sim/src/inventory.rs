@@ -436,7 +436,6 @@ impl Inventory {
     /// stack being placed/swapped into it. Pickup-from-slot and the
     /// destination leg of a swap consult the validator exactly like
     /// placement does.
-    #[allow(clippy::manual_div_ceil)]
     pub fn click<F, V>(
         &mut self,
         mode: ClickMode,
@@ -520,9 +519,12 @@ impl Inventory {
                         // Right: take ceil-half / place one / add one.
                         match (self.cursor.clone(), slot_stack) {
                             (None, Some(mut existing)) => {
-                                // Manual ceil-half, not div_ceil: at count == 255, count + 1
-                                // overflows u8 (debug panic / release wrap). Allow is on click.
-                                let take = (existing.count + 1) / 2;
+                                // KD#7 deliberate behavior change at count == 255 only:
+                                // the old `(count + 1) / 2` on u8 overflowed there
+                                // (debug panic / release wrap to split(0) no-op).
+                                // `div_ceil` gives the correct take of 128, leaving
+                                // 127; counts 0..254 are unchanged.
+                                let take = existing.count.div_ceil(2);
                                 if let Some(taken) = existing.split(take) {
                                     self.cursor = Some(taken);
                                     self.slot_set(reference, normalized(Some(existing)));
@@ -1260,6 +1262,44 @@ mod tests {
         inv.click_simple(ClickMode::Pickup, 1, 11, 0);
         assert_eq!(count_of(&inv.slots[11]), 7);
         assert_eq!(inv.cursor.as_ref().map(|s| s.id), Some(1));
+    }
+
+    #[test]
+    fn right_pickup_half_ceil_255() {
+        // KD#7 pin: 255 previously overflowed u8 in `(count + 1) / 2`
+        // (debug panic / release wrap to a split(0) no-op); now the
+        // correct ceil-half split is cursor 128 / slot 127.
+        let mut inv = Inventory::new();
+        inv.set_slot(0, Some(ItemStack::new(1, 255, 0)));
+        inv.click_simple(ClickMode::Pickup, 1, 36, 0);
+        assert_eq!(inv.cursor.as_ref().map(|s| s.count), Some(128));
+        assert_eq!(count_of(&inv.slots[0]), 127);
+    }
+
+    #[test]
+    fn right_pickup_half_ceil_sweep() {
+        // (count, cursor, remaining); 0 is filtered by set_slot's
+        // normalisation, so it stays a no-op. 1 empties the slot
+        // (take == count, normalised remainder is None).
+        let cases: [(u8, Option<u8>, Option<u8>); 6] = [
+            (0, None, None),
+            (1, Some(1), None),
+            (2, Some(1), Some(1)),
+            (3, Some(2), Some(1)),
+            (254, Some(127), Some(127)),
+            (255, Some(128), Some(127)),
+        ];
+        for (count, cursor, remaining) in cases {
+            let mut inv = Inventory::new();
+            inv.set_slot(0, stack(1, count, 0));
+            inv.click_simple(ClickMode::Pickup, 1, 36, 0);
+            assert_eq!(
+                inv.cursor.as_ref().map(|s| s.count),
+                cursor,
+                "count={count}"
+            );
+            assert_eq!(inv.get_slot(0).map(|s| s.count), remaining, "count={count}");
+        }
     }
 
     #[test]

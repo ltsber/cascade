@@ -1,7 +1,7 @@
 # Cascade — 100-Wave Program Progress
 
 Plan: `docs/PLAN_100_WAVES.md` (approved by user). Pre-plan agents excluded from counts.
-Plan agents launched: **25 / 2100** (+50 final test agents after Wave 100).
+Plan agents launched: **48 / 2100** (+50 final test agents after Wave 100). Wave 1 committed locally `5e31f3f` (not pushed).
 Effort instruction to all agents: maximum (xhigh).
 
 ## Pre-plan summary (not counted)
@@ -14,3 +14,4 @@ Effort instruction to all agents: maximum (xhigh).
 | Wave | Agents launched (cum.) | Gate | Headlines |
 |---|---:|---|---|
 | 1 (Foundation) | 25 launched, PERF2 pending | **PASS** (gate.sh exit 0: 8 PASS / 0 FAIL / 3 SKIP, 470 tests) | 16-crate workspace unified; clippy/fmt clean tree-wide (game mod-level allows documented); gate.sh; golden candidate baselines pinned in-tree; release FPS median 59.7 idle (4 FPS was pre-GPU-buffer); .gitignore fixed (crate target/ dirs ignored) |
+| 2 (Foundation cont.) | 23 launched (48 cum.) | **PASS-WITH-WAIVER(host jitter)** (gate.sh exit 0, 491 tests; item (c) hitch bound NOT MET AS WRITTEN — KD#12 waiver signed) | Budgeted streaming (settled oracle exact, hitches 0.3–10.7s legacy → ≤53ms clean budgeted); voxel dedupe (parity exact); count-255 fixed; orphans deleted (−3.0GB); focus/wake L1+L2; golden_capture complement; -h/-V; idle 59.9 FPS, startup residual 0.02s |

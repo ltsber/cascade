@@ -1,0 +1,13 @@
+# mc189 golden seeds
+seed slug=new-world value=-4731273322343239275 kind=user
+seed slug=fps-test-cr value=3364116392406593341 kind=user
+seed slug=fps-test-world value=-3369461037977538742 kind=user
+
+seed slug=zero value=0 kind=synthetic
+seed slug=neg-one value=-1 kind=synthetic
+seed slug=one value=1 kind=synthetic
+seed slug=i64-min value=-9223372036854775808 kind=synthetic
+seed slug=i64-max value=9223372036854775807 kind=synthetic
+seed slug=pow53-plus-1 value=9007199254740993 kind=synthetic
+seed slug=pow48-minus-1 value=281474976710655 kind=edge
+seed slug=neg-pow48 value=-281474976710656 kind=edge

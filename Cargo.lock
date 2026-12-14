@@ -1478,6 +1478,7 @@ dependencies = [
  "mc189-core",
  "mc189-java-math",
  "mc189-nbt",
+ "mc189-testutil",
  "mc189-world",
 ]
 

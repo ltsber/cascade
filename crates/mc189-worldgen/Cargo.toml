@@ -11,3 +11,6 @@ mc189-core = { path = "../mc189-core" }
 mc189-java-math = { path = "../mc189-java-math" }
 mc189-world = { path = "../mc189-world" }
 mc189-nbt = { path = "../mc189-nbt" }
+
+[dev-dependencies]
+mc189-testutil = { path = "../mc189-testutil" }
