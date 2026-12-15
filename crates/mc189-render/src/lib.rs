@@ -39,7 +39,9 @@ pub mod glow_renderer;
 pub mod mesher;
 pub mod model;
 pub mod model_cow_chicken;
+pub mod model_horse_wolf_ocelot;
 pub mod model_pig_sheep;
+pub mod model_rabbit_squid_bat;
 
 pub use glow_renderer::GlowRenderer;
 pub use mc189_core::ChunkPos;

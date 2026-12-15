@@ -54,13 +54,32 @@
 //!   (the texture dims). This is forced by the pixels: `sheep_fur` body
 //!   and leg alpha rects are *identical* to the core rects while the
 //!   in-game wool geometry is larger (see evidence table).
+//! - `layer>=2` is an **overlay with no growth** (Wave-5 spec §5):
+//!   geometry is identical to the same box at `layer=0` and UVs come
+//!   from the stored `size`/`tex_offset`. Horse markings/armor, the
+//!   wolf collar and the pig saddle reuse their core box definitions
+//!   this way (same offset/size/pivot/rotation, different
+//!   `texture`/`layer`), so an overlay tracks its core part's pose
+//!   exactly. Only `layer==1` grows — pinned by
+//!   `layer2_overlay_geometry_equals_layer0_and_layer1_grows`.
 //! - Pose rotations (right-handed, model frame, applied after base): head
 //!   group (head+snout/beak/wattle/horns/wool head) about the `PART_HEAD`
 //!   pivot by `Ry(head_yaw) * Rx(head_pitch + graze_pitch)` — positive
 //!   pitch pitches the front down; legs about their own pivot by
 //!   `Rx(leg_swing[i])` — positive swing moves the foot toward `-z`
 //!   (rearward); wings about their own pivot by `Rz(+wing_roll)` for the
-//!   `+x` wing and `Rz(-wing_roll)` for the `-x` wing (symmetric flap up).
+//!   `+x` wing and `Rz(-wing_roll)` for the `-x` wing (symmetric flap
+//!   up). Wave-5 additions: tail parts (`PART_TAIL`) rotate by
+//!   `Ry(tail_wag)` about their own pivot; tentacle parts
+//!   (`PART_TENTACLE_0..=7`) rotate by `Rx(leg_swing[(id-20)%4])` about
+//!   their own pivot (the extended `leg_index` mapping — 8 tentacles
+//!   share 4 swing slots in staggered pairs); finally `body_pitch`
+//!   rotates **every** part by `Rx(body_pitch)` about the `PART_BODY`
+//!   pivot (the feet origin when no body part is present), after the
+//!   part-local pose above and before `scale`/entity yaw. At
+//!   `body_pitch=0` that stage is skipped, so Wave-4 zero-pose meshes
+//!   are bit-identical. Bat wings reuse `PART_WING_LEFT/RIGHT` +
+//!   `wing_roll` (no new ids).
 //! - Face shading is baked by the rotated (post-base, post-pose,
 //!   pre-entity-yaw) normal's dominant axis: +Y 255, -Y 128, +/-Z 204,
 //!   +/-X 153, alpha 255; `hurt` multiplies RGB by (1.0, 0.3, 0.3).
@@ -142,6 +161,32 @@ pub const PART_WING_RIGHT: u8 = 13;
 pub const PART_WOOL_HEAD: u8 = 14;
 /// Part id: sheep wool body overlay (layer 1).
 pub const PART_WOOL_BODY: u8 = 15;
+/// Part id: tail (Wave 5; `Ry(tail_wag)` about its own pivot).
+pub const PART_TAIL: u8 = 16;
+/// Part id: ear on the animal's left (+x side) (head group, Wave 5).
+pub const PART_EAR_LEFT: u8 = 17;
+/// Part id: ear on the animal's right (-x side) (head group, Wave 5).
+pub const PART_EAR_RIGHT: u8 = 18;
+/// Part id: mane (head group, Wave 5).
+pub const PART_MANE: u8 = 19;
+/// Part id: squid tentacle 0 (Wave 5; swing slot `(id-20)%4`).
+pub const PART_TENTACLE_0: u8 = 20;
+/// Part id: squid tentacle 1 (Wave 5; swing slot `(id-20)%4`).
+pub const PART_TENTACLE_1: u8 = 21;
+/// Part id: squid tentacle 2 (Wave 5; swing slot `(id-20)%4`).
+pub const PART_TENTACLE_2: u8 = 22;
+/// Part id: squid tentacle 3 (Wave 5; swing slot `(id-20)%4`).
+pub const PART_TENTACLE_3: u8 = 23;
+/// Part id: squid tentacle 4 (Wave 5; swing slot `(id-20)%4`).
+pub const PART_TENTACLE_4: u8 = 24;
+/// Part id: squid tentacle 5 (Wave 5; swing slot `(id-20)%4`).
+pub const PART_TENTACLE_5: u8 = 25;
+/// Part id: squid tentacle 6 (Wave 5; swing slot `(id-20)%4`).
+pub const PART_TENTACLE_6: u8 = 26;
+/// Part id: squid tentacle 7 (Wave 5; swing slot `(id-20)%4`).
+pub const PART_TENTACLE_7: u8 = 27;
+/// Part id: wolf collar overlay (layer>=2, Wave 5; not head group).
+pub const PART_COLLAR: u8 = 28;
 
 /// Entity atlas sprite name for the pig texture (atlas allowlist name).
 pub const TEX_PIG: &str = "entity/pig/pig";
@@ -161,8 +206,9 @@ pub const TEX_CHICKEN: &str = "entity/chicken";
 /// is the unfold origin in the part's own texture (64x32 in Wave 4);
 /// `rotation` is the base Euler in radians `[rx, ry, rz]` applied
 /// `Rz*Ry*Rx` about `pivot`; `layer` 0 = core, 1 = growth overlay
-/// (geometry +1px/side, UVs from stored `size`); `texture` is the
-/// entity-atlas sprite name.
+/// (geometry +1px/side, UVs from stored `size`), >=2 = no-growth
+/// overlay (geometry identical to layer 0, UVs from stored `size`);
+/// `texture` is the entity-atlas sprite name.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PartBox {
     pub id: u8,
@@ -190,6 +236,12 @@ pub struct PartPose {
     /// Extra downward head pitch (sheep graze); added to `head_pitch`.
     pub graze_pitch: f32,
     pub scale: f32,
+    /// Wave-5: `Rx` about the `PART_BODY` pivot applied to all parts
+    /// after part-local pose, before scale/yaw (bat hang `PI`, squid
+    /// tilt, rabbit hop lean). 0.0 = no body rotation.
+    pub body_pitch: f32,
+    /// Wave-5: `Ry` about each tail part's own pivot. 0.0 = no wag.
+    pub tail_wag: f32,
 }
 
 impl Default for PartPose {
@@ -201,6 +253,8 @@ impl Default for PartPose {
             wing_roll: 0.0,
             graze_pitch: 0.0,
             scale: 1.0,
+            body_pitch: 0.0,
+            tail_wag: 0.0,
         }
     }
 }
@@ -296,6 +350,9 @@ fn is_head_group(id: u8) -> bool {
             | PART_BEAK
             | PART_WATTLE
             | PART_WOOL_HEAD
+            | PART_EAR_LEFT
+            | PART_EAR_RIGHT
+            | PART_MANE
     )
 }
 
@@ -305,6 +362,12 @@ fn leg_index(id: u8) -> Option<usize> {
         PART_LEG_FR => Some(1),
         PART_LEG_BL => Some(2),
         PART_LEG_BR => Some(3),
+        // Wave-5 tentacles share the 4 swing slots in staggered pairs:
+        // slot = (id - 20) % 4, rotated Rx about their own pivot.
+        PART_TENTACLE_0 | PART_TENTACLE_4 => Some(0),
+        PART_TENTACLE_1 | PART_TENTACLE_5 => Some(1),
+        PART_TENTACLE_2 | PART_TENTACLE_6 => Some(2),
+        PART_TENTACLE_3 | PART_TENTACLE_7 => Some(3),
         _ => None,
     }
 }
@@ -312,7 +375,9 @@ fn leg_index(id: u8) -> Option<usize> {
 /// Apply the pose rotation (no translation) for `part` to a vector that
 /// is already base-rotated. Head-group parts rotate about the head
 /// pivot for points and about the origin for directions — callers use
-/// [`pose_point`] for points; this helper is the direction form.
+/// [`pose_point`] for points; this helper is the direction form. This
+/// is the part-local stage only; the builder applies `body_pitch`
+/// afterwards (to directions there, to points in [`pose_point`]).
 fn pose_dir(part: &PartBox, head_pitch: f32, pose: &PartPose, n: [f32; 3]) -> [f32; 3] {
     if is_head_group(part.id) {
         rot_y(rot_x(n, head_pitch), pose.head_yaw)
@@ -322,6 +387,8 @@ fn pose_dir(part: &PartBox, head_pitch: f32, pose: &PartPose, n: [f32; 3]) -> [f
         rot_z(n, pose.wing_roll)
     } else if part.id == PART_WING_RIGHT {
         rot_z(n, -pose.wing_roll)
+    } else if part.id == PART_TAIL {
+        rot_y(n, pose.tail_wag)
     } else {
         n
     }
@@ -330,16 +397,18 @@ fn pose_dir(part: &PartBox, head_pitch: f32, pose: &PartPose, n: [f32; 3]) -> [f
 fn pose_point(
     part: &PartBox,
     head_pivot: [f32; 3],
+    body_pivot: [f32; 3],
     head_pitch: f32,
     pose: &PartPose,
     p: [f32; 3],
 ) -> [f32; 3] {
-    if is_head_group(part.id) {
+    let local = if is_head_group(part.id) {
         let r = rot_y(rot_x(sub(p, head_pivot), head_pitch), pose.head_yaw);
         add(head_pivot, r)
     } else if leg_index(part.id).is_some()
         || part.id == PART_WING_LEFT
         || part.id == PART_WING_RIGHT
+        || part.id == PART_TAIL
     {
         add(
             part.pivot,
@@ -347,6 +416,15 @@ fn pose_point(
         )
     } else {
         p
+    };
+    // Wave-5 body stage: Rx about the PART_BODY pivot, after the
+    // part-local pose above, before scale/yaw in the builder. Skipped
+    // at exactly 0 so zero-pose (Wave-4) meshes are bit-identical.
+    let body_pitch = finite_or_zero(pose.body_pitch);
+    if body_pitch != 0.0 {
+        add(body_pivot, rot_x(sub(local, body_pivot), body_pitch))
+    } else {
+        local
     }
 }
 
@@ -499,6 +577,14 @@ pub fn build_part_mesh(
         .find(|p| p.id == PART_HEAD)
         .map(|p| p.pivot)
         .unwrap_or([0.0; 3]);
+    // Wave-5 body stage pivot: the (first) PART_BODY part's pivot, or
+    // the feet origin when a mesh carries no body part.
+    let body_pivot = parts
+        .iter()
+        .find(|p| p.id == PART_BODY)
+        .map(|p| p.pivot)
+        .unwrap_or([0.0; 3]);
+    let body_pitch = finite_or_zero(pose.body_pitch);
     let head_pitch = finite_or_zero(pose.head_pitch) + finite_or_zero(pose.graze_pitch);
     let scale = if pose.scale.is_finite() && pose.scale > 0.0 {
         pose.scale
@@ -530,7 +616,9 @@ pub fn build_part_mesh(
     mesh.indices.reserve(parts.len() * 36);
 
     for part in parts {
-        // Geometry box (layer 1 = growth overlay, +1px/side).
+        // Geometry box: layer==1 grows +1px/side (wool); layer 0 and
+        // layer>=2 (markings/armor/collar/saddle overlays) do not grow —
+        // overlay geometry equals the core box, UVs use stored size.
         let grow = if part.layer == 1 { 1.0 } else { 0.0 };
         let goff = [
             finite_or_zero(part.offset[0]) - grow,
@@ -559,12 +647,19 @@ pub fn build_part_mesh(
                     flip_u = true;
                 }
             }
-            let n_model = pose_dir(
+            let n_local = pose_dir(
                 part,
                 head_pitch,
                 pose,
                 rot_euler(*normal_local, part.rotation),
             );
+            // Body stage for directions: the same Rx(body_pitch) the
+            // points get in pose_point, after the part-local pose.
+            let n_model = if body_pitch != 0.0 {
+                rot_x(n_local, body_pitch)
+            } else {
+                n_local
+            };
             let color = shade_for(n_model, hurt);
             // World normal: entity yaw (spec formula) applied to (x,z).
             let n_world = [
@@ -588,7 +683,7 @@ pub fn build_part_mesh(
                     part.pivot,
                     rot_euler(sub(local_px, part.pivot), part.rotation),
                 );
-                p = pose_point(part, head_pivot, head_pitch, pose, p);
+                p = pose_point(part, head_pivot, body_pivot, head_pitch, pose, p);
                 let lb = [
                     p[0] * scale / 16.0,
                     p[1] * scale / 16.0,
@@ -1063,6 +1158,8 @@ pub fn quadruped_pose(
         wing_roll: 0.0,
         graze_pitch,
         scale,
+        body_pitch: 0.0,
+        tail_wag: 0.0,
     }
 }
 
@@ -1101,6 +1198,8 @@ pub fn chicken_pose(
         wing_roll,
         graze_pitch: 0.0,
         scale,
+        body_pitch: 0.0,
+        tail_wag: 0.0,
     }
 }
 
@@ -1764,6 +1863,371 @@ mod tests {
         // Body verts (first part) unchanged.
         for k in 0..24 {
             assert_eq!(rest.vertices[k].pos, flapped.vertices[k].pos);
+        }
+    }
+
+    #[test]
+    fn wave5_part_ids_and_head_group_are_frozen() {
+        assert_eq!(PART_TAIL, 16);
+        assert_eq!(PART_EAR_LEFT, 17);
+        assert_eq!(PART_EAR_RIGHT, 18);
+        assert_eq!(PART_MANE, 19);
+        assert_eq!(PART_TENTACLE_0, 20);
+        assert_eq!(PART_TENTACLE_7, 27);
+        assert_eq!(PART_COLLAR, 28);
+        for i in 0..8u8 {
+            assert_eq!(PART_TENTACLE_0 + i, 20 + i);
+        }
+        // Ears and mane join the head group (spec §5); tail, collar
+        // and tentacles do not.
+        for id in [PART_HEAD, PART_EAR_LEFT, PART_EAR_RIGHT, PART_MANE] {
+            assert!(is_head_group(id), "id {id} in head group");
+        }
+        for id in [PART_TAIL, PART_COLLAR, PART_TENTACLE_0, PART_BODY] {
+            assert!(!is_head_group(id), "id {id} not in head group");
+        }
+    }
+
+    #[test]
+    fn wave5_pose_fields_default_zero_in_pose_and_helpers() {
+        let d = PartPose::default();
+        assert_eq!(d.body_pitch, 0.0);
+        assert_eq!(d.tail_wag, 0.0);
+        assert_eq!(d.scale, 1.0);
+        let q = quadruped_pose(1.0, 0.1, 0.2, 0.3, 1.0);
+        assert_eq!(q.body_pitch, 0.0);
+        assert_eq!(q.tail_wag, 0.0);
+        let c = chicken_pose(1.0, 0.1, 0.2, true, 7, 1.0);
+        assert_eq!(c.body_pitch, 0.0);
+        assert_eq!(c.tail_wag, 0.0);
+    }
+
+    #[test]
+    fn body_pitch_pi_flips_all_parts_about_body_pivot() {
+        // Body pivot (0,10,0)px. Body box y10..14 z0..4 (rel dy/dz
+        // 0..4); leg box y10..14 z2..6. Rx(pi) negates dy and dz.
+        let body = part(
+            PART_BODY,
+            [-2.0, 10.0, 0.0],
+            [4.0, 4.0, 4.0],
+            [0, 0],
+            [0.0, 10.0, 0.0],
+            NO_ROT,
+            false,
+        );
+        let leg = part(
+            PART_LEG_FL,
+            [6.0, 10.0, 2.0],
+            [4.0, 4.0, 4.0],
+            [0, 16],
+            [8.0, 12.0, 4.0],
+            NO_ROT,
+            false,
+        );
+        let parts = [body, leg];
+        let rest = build(&parts, &PartPose::default());
+        let (mn, mx) = bbox_px(&Mesh::new(rest.vertices[..24].to_vec(), vec![]));
+        pos_near(mn, [-2.0, 10.0, 0.0], 1e-3, "body rest min");
+        pos_near(mx, [2.0, 14.0, 4.0], 1e-3, "body rest max");
+        assert_eq!(rest.vertices[0].normal, [0, 127, 0]); // top face
+        let pose = PartPose {
+            body_pitch: core::f32::consts::PI,
+            ..PartPose::default()
+        };
+        let flipped = build(&parts, &pose);
+        // Body: y 10..14 -> 6..10, z 0..4 -> -4..0 about (0,10,0).
+        let (mn, mx) = bbox_px(&Mesh::new(flipped.vertices[..24].to_vec(), vec![]));
+        pos_near(mn, [-2.0, 6.0, -4.0], 1e-3, "body flipped min");
+        pos_near(mx, [2.0, 10.0, 0.0], 1e-3, "body flipped max");
+        // Top-face normal flips to -Y under the same Rx(pi).
+        assert_eq!(flipped.vertices[0].normal, [0, -127, 0]);
+        // ALL parts take the body stage: the leg flips too
+        // (y 10..14 -> 6..10, z 2..6 -> -6..-2; x untouched).
+        let (mn, mx) = bbox_px(&Mesh::new(flipped.vertices[24..].to_vec(), vec![]));
+        pos_near(mn, [6.0, 6.0, -6.0], 1e-3, "leg flipped min");
+        pos_near(mx, [10.0, 10.0, -2.0], 1e-3, "leg flipped max");
+    }
+
+    #[test]
+    fn tail_wag_rotates_only_tail_parts_about_own_pivot() {
+        // Tail pivot (0,10,-6); box x-2..2 y8..12 z-14..-6, i.e. rel
+        // pivot x[-2,2] y[-2,2] z[-8,0]. Ry(pi/2): (x,z)->(z,-x).
+        let body = part(
+            PART_BODY,
+            [-4.0, 8.0, -4.0],
+            [8.0, 6.0, 8.0],
+            [28, 8],
+            [0.0, 10.0, 0.0],
+            NO_ROT,
+            false,
+        );
+        let tail = part(
+            PART_TAIL,
+            [-2.0, 8.0, -14.0],
+            [4.0, 4.0, 8.0],
+            [0, 16],
+            [0.0, 10.0, -6.0],
+            NO_ROT,
+            false,
+        );
+        let parts = [body, tail];
+        let rest = build(&parts, &PartPose::default());
+        let (mn, mx) = bbox_px(&Mesh::new(rest.vertices[24..].to_vec(), vec![]));
+        pos_near(mn, [-2.0, 8.0, -14.0], 1e-3, "tail rest min");
+        pos_near(mx, [2.0, 12.0, -6.0], 1e-3, "tail rest max");
+        let pose = PartPose {
+            tail_wag: core::f32::consts::FRAC_PI_2,
+            ..PartPose::default()
+        };
+        let wagged = build(&parts, &pose);
+        // Wagged about own pivot: x[-8,0] y[8,12] z[-8,-4].
+        let (mn, mx) = bbox_px(&Mesh::new(wagged.vertices[24..].to_vec(), vec![]));
+        pos_near(mn, [-8.0, 8.0, -8.0], 1e-3, "tail wagged min");
+        pos_near(mx, [0.0, 12.0, -4.0], 1e-3, "tail wagged max");
+        // Only tail ids rotate: the body slice is bit-identical.
+        for k in 0..24 {
+            assert_eq!(rest.vertices[k].pos, wagged.vertices[k].pos);
+        }
+    }
+
+    #[test]
+    fn body_pitch_applies_after_tail_wag() {
+        // Same fixture as the tail test. Local Ry(pi/2) gives tail
+        // x[-8,0] y[8,12] z[-8,-4]; then Rx(pi) about the body pivot
+        // (0,10,0) gives z[4,8] (y range is symmetric about 10). The
+        // reversed order would land at x[12,20] z[-8,-4] instead.
+        let body = part(
+            PART_BODY,
+            [-4.0, 8.0, -4.0],
+            [8.0, 6.0, 8.0],
+            [28, 8],
+            [0.0, 10.0, 0.0],
+            NO_ROT,
+            false,
+        );
+        let tail = part(
+            PART_TAIL,
+            [-2.0, 8.0, -14.0],
+            [4.0, 4.0, 8.0],
+            [0, 16],
+            [0.0, 10.0, -6.0],
+            NO_ROT,
+            false,
+        );
+        let pose = PartPose {
+            body_pitch: core::f32::consts::PI,
+            tail_wag: core::f32::consts::FRAC_PI_2,
+            ..PartPose::default()
+        };
+        let posed = build(&[body, tail], &pose);
+        let (mn, mx) = bbox_px(&Mesh::new(posed.vertices[24..].to_vec(), vec![]));
+        pos_near(mn, [-8.0, 8.0, 4.0], 1e-3, "tail composed min");
+        pos_near(mx, [0.0, 12.0, 8.0], 1e-3, "tail composed max");
+    }
+
+    #[test]
+    fn tentacle_slots_share_leg_swing_in_staggered_pairs() {
+        for i in 0..8u8 {
+            assert_eq!(leg_index(PART_TENTACLE_0 + i), Some((i % 4) as usize));
+        }
+        assert_eq!(leg_index(PART_TAIL), None);
+        assert_eq!(leg_index(PART_COLLAR), None);
+        // Identical tentacle boxes at distinct ids: swing slot 0 (Rx
+        // pi/2) must move tentacles 0 and 4 identically and leave
+        // slots 1..3 (tentacles 1,2,3,5,6,7) untouched.
+        let parts: Vec<PartBox> = (0..8u8)
+            .map(|i| {
+                part(
+                    PART_TENTACLE_0 + i,
+                    [-2.0, 0.0, -2.0],
+                    [4.0, 16.0, 4.0],
+                    [0, 16],
+                    [0.0, 16.0, 0.0],
+                    NO_ROT,
+                    false,
+                )
+            })
+            .collect();
+        let rest = build(&parts, &PartPose::default());
+        let pose = PartPose {
+            leg_swing: [core::f32::consts::FRAC_PI_2, 0.0, 0.0, 0.0],
+            ..PartPose::default()
+        };
+        let posed = build(&parts, &pose);
+        fn slice(m: &Mesh, i: usize) -> &[Vertex] {
+            &m.vertices[i * 24..i * 24 + 24]
+        }
+        assert!(
+            slice(&posed, 0)
+                .iter()
+                .zip(slice(&rest, 0).iter())
+                .any(|(a, b)| a.pos != b.pos),
+            "tentacle 0 moves under slot-0 swing"
+        );
+        for (a, b) in slice(&posed, 0).iter().zip(slice(&posed, 4).iter()) {
+            assert_eq!(a.pos, b.pos, "tentacles 0 and 4 share slot 0");
+        }
+        for i in [1usize, 2, 3, 5, 6, 7] {
+            for (a, b) in slice(&posed, i).iter().zip(slice(&rest, i).iter()) {
+                assert_eq!(a.pos, b.pos, "tentacle {i} in an unswung slot");
+            }
+        }
+    }
+
+    #[test]
+    fn layer2_overlay_geometry_equals_layer0_and_layer1_grows() {
+        // Core box reused as an overlay (markings/armor/collar/saddle
+        // pattern): only `layer` (and in real use `texture`) differ.
+        let core = part(
+            PART_HEAD,
+            [2.0, 3.0, 4.0],
+            [4.0, 6.0, 8.0],
+            [0, 0],
+            [4.0, 6.0, 8.0],
+            NO_ROT,
+            false,
+        );
+        let mut overlay = core;
+        overlay.layer = 2;
+        let mut overlay3 = core;
+        overlay3.layer = 3;
+        let mut grown = core;
+        grown.layer = 1;
+        let m0 = build(&[core], &PartPose::default());
+        // Full mesh equality: positions, normals, colours, UVs, indices.
+        assert_eq!(build(&[overlay], &PartPose::default()), m0);
+        assert_eq!(build(&[overlay3], &PartPose::default()), m0);
+        // Overlay geometry is unchanged under a different texture name.
+        let mut marking = core;
+        marking.layer = 2;
+        marking.texture = "entity/horse/horse_markings_white";
+        let mm = build(&[marking], &PartPose::default());
+        for (a, b) in mm.vertices.iter().zip(m0.vertices.iter()) {
+            assert_eq!(a.pos, b.pos);
+            assert_eq!(a.normal, b.normal);
+        }
+        // A layer>=2 duplicate of a head-group box tracks the core
+        // part's pose exactly (same id, same box).
+        let pitched = PartPose {
+            head_pitch: 0.7,
+            ..PartPose::default()
+        };
+        assert_eq!(build(&[overlay], &pitched), build(&[core], &pitched));
+        // Layer 1, by contrast, grows 1px on every side over layer 0.
+        let m1 = build(&[grown], &PartPose::default());
+        let (mn0, mx0) = bbox_px(&m0);
+        let (mn1, mx1) = bbox_px(&m1);
+        pos_near(mn0, [2.0, 3.0, 4.0], 1e-3, "core min");
+        pos_near(mx0, [6.0, 9.0, 12.0], 1e-3, "core max");
+        pos_near(mn1, [1.0, 2.0, 3.0], 1e-3, "grown min");
+        pos_near(mx1, [7.0, 10.0, 13.0], 1e-3, "grown max");
+        for i in 0..3 {
+            assert!(
+                mn1[i] < mn0[i] && mx1[i] > mx0[i],
+                "layer1 strictly larger on axis {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn fits_in_texture_at_wave5_sizes() {
+        // Horse-scale part fits 128x128 exactly at the u edge
+        // (64+64) but not 64x64 (unfold 64x48 at offset (64,64)).
+        let horse = part(
+            PART_BODY,
+            [0.0; 3],
+            [16.0, 32.0, 16.0],
+            [64, 64],
+            [0.0; 3],
+            NO_ROT,
+            false,
+        );
+        assert_eq!(unfold_rect(&horse), [64, 64, 64, 48]);
+        assert!(fits_in_texture(&horse, 128, 128));
+        assert!(!fits_in_texture(&horse, 64, 64));
+        // Bat-scale part fits 64x64 but its unfold height exceeds 32.
+        let bat = part(
+            PART_BODY,
+            [0.0; 3],
+            [8.0, 16.0, 8.0],
+            [20, 10],
+            [0.0; 3],
+            NO_ROT,
+            false,
+        );
+        assert!(fits_in_texture(&bat, 64, 64));
+        assert!(!fits_in_texture(&bat, 64, 32));
+        // One texel past the 128 edge stays out.
+        let over = part(
+            PART_BODY,
+            [0.0; 3],
+            [16.0, 32.0, 16.0],
+            [65, 64],
+            [0.0; 3],
+            NO_ROT,
+            false,
+        );
+        assert!(!fits_in_texture(&over, 128, 128));
+    }
+
+    #[test]
+    fn ears_and_mane_follow_head_pitch() {
+        let head = part(
+            PART_HEAD,
+            [-4.0, 20.0, 0.0],
+            [8.0, 8.0, 8.0],
+            [0, 0],
+            [0.0, 20.0, 4.0],
+            NO_ROT,
+            false,
+        );
+        let ear = part(
+            PART_EAR_LEFT,
+            [2.0, 28.0, 2.0],
+            [2.0, 6.0, 4.0],
+            [0, 0],
+            [3.0, 28.0, 4.0],
+            NO_ROT,
+            false,
+        );
+        let mane = part(
+            PART_MANE,
+            [-1.0, 24.0, -6.0],
+            [2.0, 6.0, 12.0],
+            [0, 0],
+            [0.0, 27.0, 0.0],
+            NO_ROT,
+            false,
+        );
+        let body = part(
+            PART_BODY,
+            [-4.0, 8.0, -4.0],
+            [8.0, 8.0, 8.0],
+            [28, 8],
+            [0.0, 12.0, 0.0],
+            NO_ROT,
+            false,
+        );
+        let parts = [head, ear, mane, body];
+        let rest = build(&parts, &PartPose::default());
+        let pose = PartPose {
+            head_pitch: core::f32::consts::FRAC_PI_2,
+            ..PartPose::default()
+        };
+        let pitched = build(&parts, &pose);
+        // Ear (slice 1) and mane (slice 2) ride the head pivot.
+        for i in [1usize, 2] {
+            assert!(
+                pitched.vertices[i * 24..i * 24 + 24]
+                    .iter()
+                    .zip(rest.vertices[i * 24..i * 24 + 24].iter())
+                    .any(|(a, b)| a.pos != b.pos),
+                "part slice {i} follows head pitch"
+            );
+        }
+        // Body slice (3) is not in the head group: unchanged.
+        for k in 0..24 {
+            assert_eq!(rest.vertices[72 + k].pos, pitched.vertices[72 + k].pos);
         }
     }
 }

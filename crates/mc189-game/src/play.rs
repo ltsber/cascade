@@ -21,17 +21,24 @@ use mc189_core::{BlockId, BlockPos, BlockState, ChunkPos};
 use mc189_java_math::JavaRandom;
 use mc189_render::atlas::{build_entity_atlas, AtlasBuilder, AtlasIndex, TooLargePolicy};
 use mc189_render::model::build_part_mesh;
-use mc189_render::model_cow_chicken::{
-    chicken_model, chicken_pose, cow_model, cow_pose, species_scale,
+use mc189_render::model_cow_chicken::{chicken_model, chicken_pose, cow_model, cow_pose};
+use mc189_render::model_horse_wolf_ocelot::{
+    donkey_model, horse_coat_model, horse_pose, mule_model, ocelot_model, ocelot_pose,
+    skeleton_horse_model, wolf_model, wolf_pose, zombie_horse_model,
 };
-use mc189_render::model_pig_sheep::{pig_model, pig_sheep_pose_for_state, sheep_model};
+use mc189_render::model_pig_sheep::{pig_model, pig_saddle_parts, pig_sheep_pose, sheep_model};
+use mc189_render::model_rabbit_squid_bat::{
+    bat_model, bat_pose, rabbit_model, rabbit_pose, squid_model, squid_pose,
+};
 use mc189_render::{
     AtlasImage, Camera, Environment, GlowRenderer, GraphicsMode as RenderGraphics, Lightmap16,
     Mesh, RenderLayer, RenderOpts, Renderer,
 };
-use mc189_sim::animal_goals::species_scheduler;
+use mc189_sim::animal_goals::{species_scheduler, tamed_scheduler};
 use mc189_sim::animal_sounds::sound_name;
-use mc189_sim::animals::{AnimalEvent, AnimalKind, AnimalRenderState, AnimalWorld};
+use mc189_sim::animals::{
+    AnimalEvent, AnimalKind, AnimalRenderState, AnimalTickInput, AnimalWorld, InteractOutcome,
+};
 use mc189_sim::collision::move_entity;
 use mc189_sim::gamemode::GameMode;
 use mc189_sim::inventory::ItemStack;
@@ -744,6 +751,124 @@ fn tempt_item_for(
     }
 }
 
+/// Held item fed to [`AnimalWorld::interact`] (spec §10.3): the
+/// `CASCADE_TEMPT_ITEM` override wins; otherwise the selected slot's
+/// id when its stack is non-empty — block slots report their block
+/// id too (interact tables simply will not match, documented there),
+/// unlike [`tempt_item_for`] which only reports foods. A depleted
+/// slot reads as the empty hand (`None`), which is what drives the
+/// wolf/ocelot sit toggle and the horse tame attempt.
+fn held_item_for_interact(
+    override_item: Option<u16>,
+    selected: usize,
+    counts: &[u32; HOTBAR.len()],
+) -> Option<u16> {
+    if let Some(id) = override_item {
+        return Some(id);
+    }
+    if counts[selected] > 0 {
+        Some(HOTBAR[selected].1)
+    } else {
+        None
+    }
+}
+
+/// Whether an [`InteractOutcome`] carries a `consume` flag (the
+/// unit variants `Milked`/`SitToggled`/`Bucked`/`Disturbed`/`None`/
+/// `NotApplicable` never do).
+fn outcome_consumes(outcome: InteractOutcome) -> bool {
+    match outcome {
+        InteractOutcome::FedLove { consume }
+        | InteractOutcome::Healed { consume }
+        | InteractOutcome::Grew { consume }
+        | InteractOutcome::Sheared { consume }
+        | InteractOutcome::Saddled { consume }
+        | InteractOutcome::Armored { consume }
+        | InteractOutcome::Collared { consume } => consume,
+        InteractOutcome::TameRoll { consume, .. } => consume,
+        InteractOutcome::None
+        | InteractOutcome::SitToggled { .. }
+        | InteractOutcome::Milked
+        | InteractOutcome::Bucked
+        | InteractOutcome::Disturbed
+        | InteractOutcome::NotApplicable => false,
+    }
+}
+
+/// Apply an interact outcome to the hotbar counts + give counters
+/// (spec §10.3/§10.4), returning a log note (empty when there is
+/// nothing to note).
+///
+/// - `consume`: decrement the selected stack iff there is no
+///   `CASCADE_TEMPT_ITEM` override (debug items are not spent) and
+///   the slot id matches the item passed to `interact`.
+/// - `Milked`: the bucket (325) becomes a milk bucket — same id in
+///   1.8.9, meta distinguishes and stacks here are id-only, so the
+///   net count is unchanged; the give is counted + logged.
+/// - `Sheared`: wool (35) has no slot to land in (no item entities
+///   / inventory yet, Wave 39+) — counted as dropped + logged.
+#[allow(clippy::too_many_arguments)]
+fn apply_interact_outcome(
+    outcome: InteractOutcome,
+    held_item: Option<u16>,
+    override_item: Option<u16>,
+    selected: usize,
+    counts: &mut [u32; HOTBAR.len()],
+    wool_dropped: &mut u32,
+    milk_given: &mut u32,
+) -> String {
+    if outcome_consumes(outcome) && override_item.is_none() {
+        if let Some(item) = held_item {
+            if HOTBAR[selected].1 == item && counts[selected] > 0 {
+                counts[selected] -= 1;
+            }
+        }
+    }
+    match outcome {
+        InteractOutcome::Milked => {
+            *milk_given = milk_given.saturating_add(1);
+            format!("gives=325(milk_bucket) milk_total={milk_given}")
+        }
+        InteractOutcome::Sheared { .. } => {
+            *wool_dropped = wool_dropped.saturating_add(1);
+            format!("gives=35(wool) dropped wool_total={wool_dropped}")
+        }
+        _ => String::new(),
+    }
+}
+
+/// `CASCADE_ANIMAL_VARIANT=<u8>` parse: trimmed decimal; absent,
+/// empty, garbage or overflowing input yields 0 (spec §10.1).
+fn parse_animal_variant(raw: Option<&str>) -> u8 {
+    raw.and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(0)
+}
+
+/// `CASCADE_ANIMAL_MARKINGS=<u8>` parse: like
+/// [`parse_animal_variant`], then clamped to the 0..=4 markings
+/// table (spec §10.1 "markings likewise clamped").
+fn parse_animal_markings(raw: Option<&str>) -> u8 {
+    parse_animal_variant(raw).min(4)
+}
+
+/// Continuous render scale from the snapshot (spec §3.2): babies
+/// interpolate `baby_scale..1.0` by `growth_progress` (0 = newborn,
+/// 1 = adult), adults are exactly 1.0. Non-finite progress reads
+/// as adult. Love hearts are vanilla particles — skipped (no
+/// particle system in this slice; `love_ticks` is carried on the
+/// snapshot but renders nothing here).
+fn render_scale(state: &AnimalRenderState) -> f32 {
+    if !state.is_baby {
+        return 1.0;
+    }
+    let baby = state.kind.params().baby_scale;
+    let grown = if state.growth_progress.is_finite() {
+        state.growth_progress.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    baby + (1.0 - baby) * grown
+}
+
 /// Y (feet) of the first solid block in the column at (`x`, `z`),
 /// scanning top-down (`BlockWorld::is_solid`, whose default is
 /// non-air). Falls back to the player-spawn fallback height (72)
@@ -809,12 +934,288 @@ fn spawn_showcase_animals(
     ids
 }
 
-/// Build the separate Wave-4 entity atlas (pitch 64) from the
-/// resolved prepared-assets root ([`load_atlas`] result). `None` on
-/// any build error (logged once by the caller context): animals are
+/// One Wave-5 showcase spawn (spec §10.1): kind, x/z offset from
+/// the spawn centre, baby flag, skin `variant` (rabbit skin /
+/// horse coat / cat morph), horse-family `markings`, a `tamed`
+/// debug flag (none in the default plan; the scheduler choice
+/// below honours it), and a feet-Y lift over [`surface_y`]
+/// (bat +6 so it starts in flight).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Animal2Spawn {
+    kind: AnimalKind,
+    offset: [f64; 2],
+    baby: bool,
+    variant: u8,
+    markings: u8,
+    tamed: bool,
+    y_offset: f64,
+}
+
+/// Wave-5 showcase plan (spec §10.1): rabbit adult+baby, horse,
+/// donkey, wild wolf, wild ocelot, squid, bat — at ±2.5/±5-block
+/// offsets, all inside the synchronously loaded centre chunk from
+/// `[8.5, _, 8.5]`. Variants: adult rabbit brown (7 = caerbannog
+/// killer bunny under `CASCADE_KILLER_BUNNY=1`), baby rabbit white
+/// (1, contrast showcase), horse coat/markings from the env params
+/// (clamped here: coat 0..=6, markings 0..=4), donkey inherits the
+/// markings env, everything else variant 0. Wolf/ocelot spawn
+/// wild (tame arrives through the RMB interact path, §10.3).
+/// Offsets put the predators (wolf, ocelot) in the −z corners and
+/// their prey (rabbits, bat) in the opposite +x corners: the
+/// wolf's 16-block prey aggro exceeds any in-chunk separation, so
+/// this only buys the rabbits a few seconds before the hunt
+/// closes (live-verified: adjacent-corner spawns died in ~4 s).
+fn animal2_spawn_plan(horse_variant: u8, markings: u8, killer_bunny: bool) -> [Animal2Spawn; 8] {
+    let coat = horse_variant.min(6);
+    let marks = markings.min(4);
+    let rabbit = |offset: [f64; 2], baby: bool, variant: u8| Animal2Spawn {
+        kind: AnimalKind::Rabbit,
+        offset,
+        baby,
+        variant,
+        markings: 0,
+        tamed: false,
+        y_offset: 0.0,
+    };
+    [
+        rabbit([5.0, 5.0], false, if killer_bunny { 7 } else { 0 }),
+        rabbit([5.0, 2.5], true, 1),
+        Animal2Spawn {
+            kind: AnimalKind::Horse,
+            offset: [-5.0, 5.0],
+            baby: false,
+            variant: coat,
+            markings: marks,
+            tamed: false,
+            y_offset: 0.0,
+        },
+        Animal2Spawn {
+            kind: AnimalKind::Donkey,
+            offset: [-2.5, 5.0],
+            baby: false,
+            variant: 0,
+            markings: marks,
+            tamed: false,
+            y_offset: 0.0,
+        },
+        Animal2Spawn {
+            kind: AnimalKind::Wolf,
+            offset: [-5.0, -5.0],
+            baby: false,
+            variant: 0,
+            markings: 0,
+            tamed: false,
+            y_offset: 0.0,
+        },
+        Animal2Spawn {
+            kind: AnimalKind::Ocelot,
+            offset: [-5.0, -2.5],
+            baby: false,
+            variant: 0,
+            markings: 0,
+            tamed: false,
+            y_offset: 0.0,
+        },
+        // Squid at the surface column (dry-flop on land — the
+        // headless pool fixture is the swim arbiter, spec §10.1).
+        Animal2Spawn {
+            kind: AnimalKind::Squid,
+            offset: [2.5, -5.0],
+            baby: false,
+            variant: 0,
+            markings: 0,
+            tamed: false,
+            y_offset: 0.0,
+        },
+        // Bat +6 above the surface: starts in flight (open sky has
+        // no ceiling to hang from — the ceiling fixture is the
+        // headless hang arbiter).
+        Animal2Spawn {
+            kind: AnimalKind::Bat,
+            offset: [5.0, -5.0],
+            baby: false,
+            variant: 0,
+            markings: 0,
+            tamed: false,
+            y_offset: 6.0,
+        },
+    ]
+}
+
+/// Spawn the Wave-5 showcase into `animals` around `centre`:
+/// [`animal2_spawn_plan`] entries via `spawn_with_variant`, species
+/// scheduler installed (`tamed_scheduler` for any tame-flagged
+/// entry — wolf/ocelot), `persistence_required` so the showcase
+/// never despawns, yaw facing `centre`. The killer-bunny adult
+/// rabbit additionally gets `entity.named` (the §6.1.2 hostility
+/// gate). Returns the spawned ids in plan order.
+fn spawn_showcase_animals2(
+    animals: &mut AnimalWorld,
+    world: &VoxelWorld,
+    centre: [f64; 3],
+    horse_variant: u8,
+    markings: u8,
+    killer_bunny: bool,
+) -> Vec<u32> {
+    let plan = animal2_spawn_plan(horse_variant, markings, killer_bunny);
+    let mut ids = Vec::with_capacity(plan.len());
+    for entry in &plan {
+        let x = centre[0] + entry.offset[0];
+        let z = centre[2] + entry.offset[1];
+        let y = surface_y(world, x, z) + entry.y_offset;
+        let params = entry.kind.params();
+        let id = animals.spawn_with_variant(
+            params,
+            [x, y, z],
+            entry.baby,
+            entry.variant,
+            entry.markings,
+        );
+        if let Some(state) = animals.get_mut(id) {
+            state.tamed = entry.tamed;
+            state.scheduler = if entry.tamed {
+                tamed_scheduler(state.params)
+            } else {
+                species_scheduler(state.params)
+            };
+            state.entity.persistence_required = true;
+            state.entity.yaw = yaw_deg_facing([x, z], [centre[0], centre[2]]);
+            if killer_bunny && entry.kind == AnimalKind::Rabbit && !entry.baby {
+                state.entity.named = true;
+            }
+        }
+        ids.push(id);
+    }
+    ids
+}
+
+/// Ray vs feet-centre AABB pick over fabricated entries
+/// `(id, feet_pos, width, height)` (spec §10.3 geometry core):
+/// nearest entry whose box (`pos ± width/2`, `pos.y..pos.y+height`)
+/// the unit-normalised ray from `eye` along `dir` enters within
+/// `reach` blocks wins; ties keep the earlier entry. A ray
+/// starting inside a box reports distance 0 for it. Non-finite or
+/// zero direction, or non-positive reach, picks nothing.
+fn pick_animal_from_entries(
+    entries: &[(u32, [f64; 3], f64, f64)],
+    eye: [f64; 3],
+    dir: [f64; 3],
+    reach: f64,
+) -> Option<u32> {
+    if !reach.is_finite() || reach <= 0.0 {
+        return None;
+    }
+    let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+    if !len.is_finite() || len <= 0.0 {
+        return None;
+    }
+    let d = [dir[0] / len, dir[1] / len, dir[2] / len];
+    let mut best: Option<(u32, f64)> = None;
+    for &(id, pos, width, height) in entries {
+        if !(width.is_finite() && height.is_finite()) || width <= 0.0 || height <= 0.0 {
+            continue;
+        }
+        let min = [pos[0] - width * 0.5, pos[1], pos[2] - width * 0.5];
+        let max = [pos[0] + width * 0.5, pos[1] + height, pos[2] + width * 0.5];
+        // Slab test: [t_near, t_far] is the ray's overlap with the box.
+        let (mut t_near, mut t_far) = (0.0_f64, f64::INFINITY);
+        let mut misses = false;
+        for axis in 0..3 {
+            if d[axis].abs() < f64::EPSILON {
+                if eye[axis] < min[axis] || eye[axis] > max[axis] {
+                    misses = true;
+                    break;
+                }
+            } else {
+                let t1 = (min[axis] - eye[axis]) / d[axis];
+                let t2 = (max[axis] - eye[axis]) / d[axis];
+                let (lo, hi) = if t1 <= t2 { (t1, t2) } else { (t2, t1) };
+                t_near = t_near.max(lo);
+                t_far = t_far.min(hi);
+                if t_near > t_far {
+                    misses = true;
+                    break;
+                }
+            }
+        }
+        if misses || t_far < 0.0 {
+            continue;
+        }
+        let dist = if t_near > 0.0 { t_near } else { 0.0 };
+        if dist > reach {
+            continue;
+        }
+        let nearer = match best {
+            None => true,
+            Some((_, best_dist)) => dist < best_dist,
+        };
+        if nearer {
+            best = Some((id, dist));
+        }
+    }
+    best.map(|(id, _)| id)
+}
+
+/// Nearest animal intersected by the ray within `reach` (spec
+/// §10.3): entries are built from the tracked spawn-order `ids`
+/// through [`AnimalWorld::get`], using each animal's
+/// `effective_width/height` (the continuous baby scale, §3.2) —
+/// missing/dead ids are skipped. `ids` is maintained by the
+/// showcase spawns plus `Born` appends / `Died` removals in
+/// `tick_animals`, mirroring the world's spawn order.
+fn pick_animal(
+    animals: &AnimalWorld,
+    ids: &[u32],
+    eye: [f64; 3],
+    dir: [f64; 3],
+    reach: f64,
+) -> Option<u32> {
+    let entries: Vec<(u32, [f64; 3], f64, f64)> = ids
+        .iter()
+        .filter_map(|&id| {
+            let state = animals.get(id)?;
+            if state.entity.health <= 0.0 {
+                return None;
+            }
+            Some((
+                id,
+                state.entity.pos,
+                f64::from(state.effective_width()),
+                f64::from(state.effective_height()),
+            ))
+        })
+        .collect();
+    pick_animal_from_entries(&entries, eye, dir, reach)
+}
+
+/// Per-kind count suffix for the `cascade-animals:` probe line
+/// (spec §10.2, additive): `Kind=n` for nonzero counts over the
+/// tracked `ids`, in [`AnimalKind::all`] order; `none` when empty.
+fn animal_kind_count_suffix(animals: &AnimalWorld, ids: &[u32]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for kind in AnimalKind::all() {
+        let n = ids
+            .iter()
+            .filter(|&&id| animals.get(id).is_some_and(|s| s.kind() == kind))
+            .count();
+        if n > 0 {
+            parts.push(format!("{kind:?}={n}"));
+        }
+    }
+    if parts.is_empty() {
+        "none".to_string()
+    } else {
+        parts.join(",")
+    }
+}
+
+/// Build the single entity atlas (pitch 128, Wave-5 spec §4 — the
+/// 42-sprite allowlist needs the larger cell) from the resolved
+/// prepared-assets root ([`load_atlas`] result). `None` on any
+/// build error (logged once by the caller context): animals are
 /// then simply not built/drawn, the world still boots (spec §9).
 fn load_entity_atlas(dir: &std::path::Path) -> Option<(AtlasImage, AtlasIndex)> {
-    match build_entity_atlas(dir, 64) {
+    match build_entity_atlas(dir, 128) {
         Ok(pair) => Some(pair),
         Err(e) => {
             eprintln!(
@@ -827,42 +1228,60 @@ fn load_entity_atlas(dir: &std::path::Path) -> Option<(AtlasImage, AtlasIndex)> 
 }
 
 /// One animal's render mesh from its snapshot: species part table
-/// (I5/I6 canonical files) + pose helper (walk-phase leg swing,
-/// head yaw/pitch — sheep graze arrives folded into `head_pitch`
-/// from the sim Graze goal, so `graze_pitch` stays 0 and cannot
-/// double-apply; chicken wing flap only while `falling`, peck from
-/// the deterministic tick cycle), baby uniform scale (0.5), hurt
-/// red tint while `hurt_ticks > 0`, entity yaw passed to the
-/// builder for world rotation. Texture dims are the Wave-4
-/// allowlist's uniform 64x32 (spec §1.5).
+/// (canonical model files) + pose helper (walk-phase leg swing,
+/// head yaw/pitch — graze arrives folded into `head_pitch` from
+/// the sim Graze goal, so `graze_pitch` arguments stay 0 and
+/// cannot double-apply; chicken wing flap only while `falling`,
+/// peck from the deterministic tick cycle). Baby scale is the
+/// continuous [`render_scale`] (`growth_progress`), hurt red tint
+/// while `hurt_ticks > 0`, entity yaw passed to the builder for
+/// world rotation. Texture dims are per-kind
+/// `SpeciesParams.tex_w/tex_h` (horse family 128x128, bat 64x64,
+/// the rest 64x32; spec §10.2). Wave-5 state arms: pig saddle
+/// overlay when saddled; horse coat/markings/armor layers (saddle
+/// is state-only — no saddle texture exists, I6 KD); wolf
+/// tame/angry texture swap + collar overlay + sit pose via
+/// `wolf_pose` (health fraction is not on the render snapshot, so
+/// the tail-droop health term reads a full-health 1.0); ocelot
+/// wild/tamed morph by `variant`; bat hang inversion
+/// (`body_pitch = π`) and squid tentacle swing + `vel_y` tilt via
+/// their pose helpers. Love hearts are particles — skipped.
 fn build_animal_mesh(state: &AnimalRenderState, atlas: &AtlasImage, index: &AtlasIndex) -> Mesh {
+    let scale = render_scale(state);
+    // "Following" for the tail-wag helpers: a tamed, standing
+    // wolf/ocelot (the FollowOwner scheduler row). Distance to the
+    // owner is not on the render snapshot.
+    let following = state.tamed && !state.sitting;
     let (parts, pose) = match state.kind {
-        AnimalKind::Pig => (
-            pig_model(),
-            pig_sheep_pose_for_state(
-                state.walk_phase,
-                state.head_yaw,
-                state.head_pitch,
-                state.is_baby,
-            ),
-        ),
+        AnimalKind::Pig => {
+            let mut parts = pig_model();
+            if state.saddled {
+                parts.extend(pig_saddle_parts());
+            }
+            (
+                parts,
+                pig_sheep_pose(
+                    state.walk_phase,
+                    state.head_yaw,
+                    state.head_pitch,
+                    0.0,
+                    scale,
+                ),
+            )
+        }
         AnimalKind::Sheep => (
             sheep_model(state.sheared),
-            pig_sheep_pose_for_state(
+            pig_sheep_pose(
                 state.walk_phase,
                 state.head_yaw,
                 state.head_pitch,
-                state.is_baby,
+                0.0,
+                scale,
             ),
         ),
         AnimalKind::Cow => (
             cow_model(),
-            cow_pose(
-                state.walk_phase,
-                state.head_yaw,
-                state.head_pitch,
-                species_scale(state.is_baby),
-            ),
+            cow_pose(state.walk_phase, state.head_yaw, state.head_pitch, scale),
         ),
         AnimalKind::Chicken => (
             chicken_model(),
@@ -872,18 +1291,115 @@ fn build_animal_mesh(state: &AnimalRenderState, atlas: &AtlasImage, index: &Atla
                 state.head_pitch,
                 state.falling,
                 state.tick,
-                species_scale(state.is_baby),
+                scale,
+            ),
+        ),
+        AnimalKind::Rabbit => (
+            rabbit_model(state.variant),
+            rabbit_pose(
+                state.walk_phase,
+                state.vel_y as f32,
+                state.head_yaw,
+                state.head_pitch,
+                state.tick,
+                scale,
+            ),
+        ),
+        AnimalKind::Squid => (
+            squid_model(),
+            squid_pose(state.tick, state.vel_y as f32, scale),
+        ),
+        AnimalKind::Bat => (bat_model(), bat_pose(state.tick, state.hanging, scale)),
+        AnimalKind::Horse => (
+            horse_coat_model(state.variant, state.markings, state.saddled, state.armor),
+            horse_pose(
+                state.walk_phase,
+                state.head_yaw,
+                state.head_pitch,
+                0.0,
+                state.tick,
+                scale,
+            ),
+        ),
+        AnimalKind::Donkey => (
+            donkey_model(state.markings, state.saddled, state.armor),
+            horse_pose(
+                state.walk_phase,
+                state.head_yaw,
+                state.head_pitch,
+                0.0,
+                state.tick,
+                scale,
+            ),
+        ),
+        AnimalKind::Mule => (
+            mule_model(state.markings, state.saddled, state.armor),
+            horse_pose(
+                state.walk_phase,
+                state.head_yaw,
+                state.head_pitch,
+                0.0,
+                state.tick,
+                scale,
+            ),
+        ),
+        AnimalKind::SkeletonHorse => (
+            skeleton_horse_model(state.markings, state.saddled, state.armor),
+            horse_pose(
+                state.walk_phase,
+                state.head_yaw,
+                state.head_pitch,
+                0.0,
+                state.tick,
+                scale,
+            ),
+        ),
+        AnimalKind::ZombieHorse => (
+            zombie_horse_model(state.markings, state.saddled, state.armor),
+            horse_pose(
+                state.walk_phase,
+                state.head_yaw,
+                state.head_pitch,
+                0.0,
+                state.tick,
+                scale,
+            ),
+        ),
+        AnimalKind::Wolf => (
+            wolf_model(state.tamed, state.angry, state.sitting, 1.0),
+            wolf_pose(
+                state.walk_phase,
+                state.head_yaw,
+                state.head_pitch,
+                state.tick,
+                following,
+                state.sitting,
+                1.0,
+                scale,
+            ),
+        ),
+        AnimalKind::Ocelot => (
+            ocelot_model(state.tamed, state.variant),
+            ocelot_pose(
+                state.walk_phase,
+                state.head_yaw,
+                state.head_pitch,
+                state.tick,
+                following,
+                scale,
             ),
         ),
     };
+    let params = state.kind.params();
+    let (tex_w, tex_h) = (params.tex_w, params.tex_h);
     build_part_mesh(
         &parts,
         &pose,
         &|name| index.get(name),
         atlas.width,
         atlas.height,
-        64,
-        32,
+        tex_w,
+        tex_h,
         state.pos,
         state.yaw_deg,
         state.hurt_ticks > 0,
@@ -1428,11 +1944,24 @@ struct PlayApp {
     /// (F5 determinism source is `AnimalWorld::new(seed)`); empty
     /// unless the showcase env spawned animals into it.
     animals: AnimalWorld,
-    /// Separate entity atlas (pitch 64); `None` when the prepared
+    /// Separate entity atlas (pitch 128); `None` when the prepared
     /// tree has no usable entity textures (animals not drawn).
     entity_atlas: Option<(AtlasImage, AtlasIndex)>,
     /// `CASCADE_SPAWN_ANIMALS=1` showcase enable.
     spawn_animals: bool,
+    /// `CASCADE_SPAWN_ANIMALS2=1` Wave-5 showcase enable.
+    spawn_animals2: bool,
+    /// Spawn-order animal ids (showcase spawns, then `Born`
+    /// appends / `Died` removals in `tick_animals`): the id list
+    /// `pick_animal` + the probe counts resolve through
+    /// `AnimalWorld::get` (`AnimalRenderState` carries no id).
+    animal_ids: Vec<u32>,
+    /// Wool given by shearing but dropped (no slot/item-entity
+    /// system yet — spec §10.4 KD#W5-1); counted + logged.
+    animal_wool_dropped: u32,
+    /// Milk buckets given by milking (325 stays 325 in the slot —
+    /// id-only stacks; the give is counted + logged, spec §10.4).
+    animal_milk_given: u32,
     /// `CASCADE_ANIMALS_LOG=1`: log animal events + 120-frame probe.
     animals_log: bool,
     /// `CASCADE_TEMPT_ITEM=<id>` held-item override for tempt.
@@ -1520,12 +2049,18 @@ impl PlayApp {
         // the showcase spawn on the synchronously loaded centre
         // chunk columns. Env-off: empty `AnimalWorld` only.
         let spawn_animals = env_is_one(std::env::var("CASCADE_SPAWN_ANIMALS").ok());
+        let spawn_animals2 = env_is_one(std::env::var("CASCADE_SPAWN_ANIMALS2").ok());
+        let killer_bunny = env_is_one(std::env::var("CASCADE_KILLER_BUNNY").ok());
+        let animal_variant =
+            parse_animal_variant(std::env::var("CASCADE_ANIMAL_VARIANT").ok().as_deref());
+        let animal_markings =
+            parse_animal_markings(std::env::var("CASCADE_ANIMAL_MARKINGS").ok().as_deref());
         let animals_log = env_is_one(std::env::var("CASCADE_ANIMALS_LOG").ok());
         let tempt_item = parse_tempt_item(std::env::var("CASCADE_TEMPT_ITEM").ok().as_deref());
         let entity_atlas = match assets_root.as_deref() {
             Some(dir) => load_entity_atlas(dir),
             None => {
-                if spawn_animals {
+                if spawn_animals || spawn_animals2 {
                     eprintln!("cascade play: no asset tree for entity atlas; animals not drawn");
                 }
                 None
@@ -1544,13 +2079,40 @@ impl PlayApp {
         }
         let mut animals = AnimalWorld::new(seed);
         let mut animal_first_pig: Option<u32> = None;
+        // Spawn-order id list for `pick_animal` (see field docs);
+        // both showcases may run together (ids append in call order).
+        let mut animal_ids: Vec<u32> = Vec::new();
         if spawn_animals {
             let ids = spawn_showcase_animals(&mut animals, &world, [8.5, spawn_y, 8.5]);
             animal_first_pig = ids.first().copied();
+            animal_ids.extend(ids.iter().copied());
             eprintln!(
                 "cascade play: spawned {} showcase animals (ids {ids:?}, entity_atlas={})",
                 animals.len(),
                 entity_atlas.is_some()
+            );
+        }
+        if spawn_animals2 {
+            let ids = spawn_showcase_animals2(
+                &mut animals,
+                &world,
+                [8.5, spawn_y, 8.5],
+                animal_variant,
+                animal_markings,
+                killer_bunny,
+            );
+            animal_ids.extend(ids.iter().copied());
+            eprintln!(
+                "cascade play: spawned {} Wave-5 showcase animals (ids {}, entity_atlas={}, variant={}, markings={}, killer_bunny={})",
+                ids.len(),
+                ids.iter()
+                    .map(|i| i.to_string())
+                    .collect::<Vec<_>>()
+                    .join(","),
+                entity_atlas.is_some(),
+                animal_variant,
+                animal_markings,
+                killer_bunny,
             );
         }
         Ok(Self {
@@ -1601,6 +2163,10 @@ impl PlayApp {
             animals,
             entity_atlas,
             spawn_animals,
+            spawn_animals2,
+            animal_ids,
+            animal_wool_dropped: 0,
+            animal_milk_given: 0,
             animals_log,
             tempt_item,
             animal_first_pig,
@@ -1909,22 +2475,64 @@ impl PlayApp {
         }
     }
 
-    /// One animal sim tick (spec §9): inside the existing 20 Hz
-    /// accumulator, after player/hand ticks. `VoxelWorld` already
-    /// impls `BlockWorld`. Events: `Died` always logs one line
-    /// (with the I8 sound-event name, log-only — no audio);
-    /// everything else logs only under `CASCADE_ANIMALS_LOG=1`.
-    /// An empty world (env off) returns no events.
-    fn tick_animals(&mut self) {
+    /// One animal sim tick (spec §9/§10.2): inside the existing
+    /// 20 Hz accumulator, after player/hand ticks. `VoxelWorld`
+    /// already impls `BlockWorld`. Pause freeze comes from the
+    /// caller: the accumulator loop is gated on `!screens_active`
+    /// (SETTINGS-WIRE pattern, verified at the call site), so no
+    /// animal tick runs while a screen is open. Events: `Died`
+    /// always logs one line (with the I8 sound-event name,
+    /// log-only — no audio); everything else logs only under
+    /// `CASCADE_ANIMALS_LOG=1`. An empty world (env off) returns
+    /// no events. `Born` babies already carry a species scheduler
+    /// from the bridge breeding sweep (verified in
+    /// `mc189-sim` `tick_with_input` — the sweep installs it), so
+    /// they are *not* re-installed here; only the spawn-order id
+    /// list is appended. `Tamed` on a wolf/ocelot re-installs the
+    /// tamed scheduler table (the bridge's tame roll already
+    /// installs it — this guarantees the swap on the event).
+    fn tick_animals(&mut self, sneaking: bool) {
         let held = tempt_item_for(self.tempt_item, self.selected, &self.hotbar_counts);
-        let events = self.animals.tick(&self.world, self.player.pos, held);
+        let events = self.animals.tick_with_input(
+            &self.world,
+            AnimalTickInput {
+                player_pos: self.player.pos,
+                held_item: held,
+                sneaking,
+            },
+        );
         for ev in events {
+            match ev {
+                AnimalEvent::Born { id, .. } => {
+                    if !self.animal_ids.contains(&id) {
+                        self.animal_ids.push(id);
+                    }
+                }
+                AnimalEvent::Died { id, .. } => {
+                    self.animal_ids.retain(|&known| known != id);
+                }
+                AnimalEvent::Tamed { id } => {
+                    if let Some(state) = self.animals.get_mut(id) {
+                        if matches!(state.params.kind, AnimalKind::Wolf | AnimalKind::Ocelot) {
+                            let params = state.params;
+                            state.scheduler = tamed_scheduler(params);
+                        }
+                    }
+                }
+                _ => {}
+            }
             let id = match ev {
                 AnimalEvent::Hurt { id, .. }
                 | AnimalEvent::Died { id, .. }
                 | AnimalEvent::Ambient { id }
                 | AnimalEvent::LayEgg { id, .. }
-                | AnimalEvent::Shear { id } => id,
+                | AnimalEvent::Shear { id }
+                | AnimalEvent::Attack { id, .. }
+                | AnimalEvent::Bucked { id }
+                | AnimalEvent::Tamed { id }
+                | AnimalEvent::Born { id, .. }
+                | AnimalEvent::Milked { id }
+                | AnimalEvent::GrownUp { id } => id,
             };
             match ev {
                 AnimalEvent::Died { kind, .. } => {
@@ -1956,7 +2564,7 @@ impl PlayApp {
     /// Skips all work when the entity atlas is absent or no animals
     /// exist (spec §9).
     fn build_animal_meshes(&mut self, cam: [f64; 3]) -> (usize, usize) {
-        if !self.spawn_animals {
+        if !self.spawn_animals && !self.spawn_animals2 {
             return (0, 0);
         }
         let Some((atlas, index)) = &self.entity_atlas else {
@@ -2243,6 +2851,27 @@ impl eframe::App for PlayApp {
             }
         }
 
+        // Animal RMB precedence (spec §10.3): raycast animals
+        // *before* the tick loop's eat drive and the block
+        // place/eat block below. Picked on the use edge while the
+        // bind is held (`use_down`): the press frame routes to
+        // `interact` instead of place/eat, and holding use while
+        // aiming at an animal never starts eating. Reach is the
+        // gamemode reach (§10.3), same conjuncts as `can_act`
+        // below (recomputed there for the branch guards).
+        let animal_pick_now = if use_down && was_captured && !screens_active && !escape {
+            pick_animal(
+                &self.animals,
+                &self.animal_ids,
+                self.player.eye_pos(),
+                self.player.look_dir(),
+                self.gamemode.reach(),
+            )
+        } else {
+            None
+        };
+        let animal_pick_press = if use_pressed { animal_pick_now } else { None };
+
         // While a screen is open the sim is frozen (vanilla
         // singleplayer pause): no player tick, no survival/eat tick,
         // no animal tick. The accumulator is drained so resuming
@@ -2294,7 +2923,12 @@ impl eframe::App for PlayApp {
                     true,
                 );
             }
-            if was_captured && self.gamemode.hunger_affects() {
+            // Animal pick wins over eat (spec §10.3): while aiming
+            // at an animal with use held, the eat drive does not run
+            // this frame (an in-progress eat pauses, then resumes
+            // once the aim leaves the animal — or is cancelled by
+            // the interact press below).
+            if was_captured && self.gamemode.hunger_affects() && animal_pick_now.is_none() {
                 if let Some(done) = drive_eating_tick(
                     &mut self.eating,
                     &mut self.hotbar_counts,
@@ -2317,9 +2951,11 @@ impl eframe::App for PlayApp {
                 }
                 self.hand.eating = self.eating.is_some();
             }
-            // Wave-4 animals per sim tick (spec §9, same
-            // accumulator — no second timer).
-            self.tick_animals();
+            // Wave-4/5 animals per sim tick (spec §9/§10.2, same
+            // accumulator — no second timer; sneak feeds the
+            // ocelot tempt/tame gates). Frozen while a screen is
+            // open because this whole loop is `!screens_active`.
+            self.tick_animals(sneak);
             self.accumulator -= TICK_SECS;
             ticks += 1;
         }
@@ -2379,6 +3015,34 @@ impl eframe::App for PlayApp {
                         self.reprepare_block(hit.pos);
                     }
                 }
+            }
+        } else if use_pressed && can_act && animal_pick_press.is_some() {
+            // Animal interact wins over place/eat (spec §10.3):
+            // the pick was computed before the tick loop (eat
+            // gated on it); on the use edge the picked animal
+            // consumes the press whatever the outcome (including
+            // `NotApplicable` — a squid/bat click still swings,
+            // vanilla-style, and places nothing).
+            self.hand.trigger_swing();
+            if mc189_sim::survival::cancel_eating(&mut self.eating) {
+                self.hand.eating = false;
+            }
+            let animal_id = animal_pick_press.expect("branch guarded by pick");
+            let held = held_item_for_interact(self.tempt_item, self.selected, &self.hotbar_counts);
+            let outcome = self.animals.interact(animal_id, held, sneak);
+            let note = apply_interact_outcome(
+                outcome,
+                held,
+                self.tempt_item,
+                self.selected,
+                &mut self.hotbar_counts,
+                &mut self.animal_wool_dropped,
+                &mut self.animal_milk_given,
+            );
+            if self.animals_log {
+                eprintln!(
+                    "cascade-animals: interact id={animal_id} item={held:?} sneak={sneak} outcome={outcome:?} {note}"
+                );
             }
         } else if use_pressed
             && self.gamemode.can_place_blocks()
@@ -2511,10 +3175,11 @@ impl eframe::App for PlayApp {
                     })
                     .unwrap_or_else(|| "none".to_string());
                 eprintln!(
-                    "cascade-animals: n={} tick={} pig0={}",
+                    "cascade-animals: n={} tick={} pig0={} kinds={}",
                     self.animals.len(),
                     self.animals.tick_count(),
-                    pig0
+                    pig0,
+                    animal_kind_count_suffix(&self.animals, &self.animal_ids)
                 );
             }
         }
@@ -3560,6 +4225,19 @@ mod tests {
             falling: false,
             tick: 0,
             sheared: false,
+            // Wave-5 additions (spec §3.4).
+            variant: 0,
+            markings: 0,
+            tamed: false,
+            sitting: false,
+            angry: false,
+            saddled: false,
+            armor: 0,
+            collar_color: 14,
+            hanging: false,
+            love_ticks: 0,
+            vel_y: 0.0,
+            growth_progress: 1.0,
         };
         let adult = build_animal_mesh(&base, &image, &index);
         assert_eq!(adult.vertices.len(), 7 * 24, "pig: 7 parts x 24 verts");
@@ -3579,10 +4257,12 @@ mod tests {
             &index,
         );
         assert!(hurt.vertices.iter().all(|v| v.color[0] > v.color[1]));
-        // Baby: uniform 0.5 scale ⇒ strictly lower top.
+        // Baby: newborn (growth_progress 0) ⇒ 0.5 scale, strictly
+        // lower top than the adult.
         let baby = build_animal_mesh(
             &AnimalRenderState {
                 is_baby: true,
+                growth_progress: 0.0,
                 ..base
             },
             &image,
@@ -3632,6 +4312,467 @@ mod tests {
         };
         assert_eq!(
             build_animal_mesh(&chicken, &image, &index).vertices.len(),
+            8 * 24
+        );
+    }
+
+    /// Full-literal render-state factory for the Wave-5 mesh tests
+    /// (adult defaults; callers override the state arms).
+    fn render_state_for(kind: AnimalKind) -> AnimalRenderState {
+        AnimalRenderState {
+            kind,
+            pos: [0.0, 64.0, 0.0],
+            yaw_deg: 0.0,
+            walk_phase: 0.0,
+            head_yaw: 0.0,
+            head_pitch: 0.0,
+            is_baby: false,
+            hurt_ticks: 0,
+            falling: false,
+            tick: 0,
+            sheared: false,
+            variant: 0,
+            markings: 0,
+            tamed: false,
+            sitting: false,
+            angry: false,
+            saddled: false,
+            armor: 0,
+            collar_color: 14,
+            hanging: false,
+            love_ticks: 0,
+            vel_y: 0.0,
+            growth_progress: 1.0,
+        }
+    }
+
+    #[test]
+    fn animal_variant_markings_parse_table() {
+        assert_eq!(parse_animal_variant(Some("3")), 3);
+        assert_eq!(parse_animal_variant(Some(" 6 ")), 6);
+        assert_eq!(parse_animal_variant(Some("x")), 0);
+        assert_eq!(parse_animal_variant(Some("")), 0);
+        assert_eq!(parse_animal_variant(Some("-1")), 0);
+        assert_eq!(parse_animal_variant(Some("999")), 0);
+        assert_eq!(parse_animal_variant(None), 0);
+        assert_eq!(parse_animal_markings(Some("4")), 4);
+        assert_eq!(parse_animal_markings(Some("9")), 4, "markings clamped");
+        assert_eq!(parse_animal_markings(Some("nope")), 0);
+    }
+
+    #[test]
+    fn animal2_spawn_plan_shape_variants_and_clamps() {
+        let plan = animal2_spawn_plan(9, 9, false);
+        let kinds: Vec<AnimalKind> = plan.iter().map(|e| e.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                AnimalKind::Rabbit,
+                AnimalKind::Rabbit,
+                AnimalKind::Horse,
+                AnimalKind::Donkey,
+                AnimalKind::Wolf,
+                AnimalKind::Ocelot,
+                AnimalKind::Squid,
+                AnimalKind::Bat,
+            ]
+        );
+        let babies: Vec<bool> = plan.iter().map(|e| e.baby).collect();
+        assert_eq!(
+            babies,
+            vec![false, true, false, false, false, false, false, false]
+        );
+        // Horse coat/markings clamped; rabbit skins brown/white.
+        assert_eq!(plan[2].variant, 6);
+        assert_eq!(plan[2].markings, 4);
+        assert_eq!(plan[3].markings, 4);
+        assert_eq!(plan[0].variant, 0);
+        assert_eq!(plan[1].variant, 1);
+        assert!(
+            plan.iter().all(|e| !e.tamed),
+            "spec: no tame-flagged spawns"
+        );
+        // Bat is the only lifted spawn; every offset stays in the
+        // centre chunk from [8.5, 8.5] like the W4 plan.
+        assert_eq!(plan[7].y_offset, 6.0);
+        assert!(plan[..7].iter().all(|e| e.y_offset == 0.0));
+        for e in &plan {
+            assert!(e.offset[0].abs() <= 5.0 && e.offset[1].abs() <= 5.0);
+            assert!((8.5 + e.offset[0]) >= 0.0 && (8.5 + e.offset[0]) < 16.0);
+            assert!((8.5 + e.offset[1]) >= 0.0 && (8.5 + e.offset[1]) < 16.0);
+        }
+        // Killer bunny flips only the adult rabbit to variant 7.
+        let killer = animal2_spawn_plan(0, 0, true);
+        assert_eq!(killer[0].variant, 7);
+        assert_eq!(killer[1].variant, 1);
+    }
+
+    #[test]
+    fn showcase2_spawn_installs_schedulers_persistence_named_and_bat_height() {
+        let world = animal_test_world();
+        let mut animals = AnimalWorld::new(99);
+        // Variant/markings arrive clamped-by-plan (9 -> 6/4).
+        let ids = spawn_showcase_animals2(&mut animals, &world, [8.5, 64.0, 8.5], 9, 9, true);
+        assert_eq!(ids.len(), 8);
+        assert_eq!(animals.len(), 8);
+        for &id in &ids {
+            let s = animals.get(id).expect("spawned animal present");
+            assert!(
+                !s.scheduler.goals.is_empty(),
+                "scheduler installed for {id}"
+            );
+            assert!(s.entity.persistence_required, "persistent showcase2 {id}");
+            assert_eq!(s.entity.pos[1] % 1.0, 0.0, "surface-aligned spawn {id}");
+        }
+        let adult_rabbit = animals.get(ids[0]).unwrap();
+        assert_eq!(adult_rabbit.variant, 7);
+        assert!(adult_rabbit.entity.named, "killer bunny gate");
+        let baby_rabbit = animals.get(ids[1]).unwrap();
+        assert!(baby_rabbit.is_baby && baby_rabbit.variant == 1);
+        assert!(!baby_rabbit.entity.named);
+        let horse = animals.get(ids[2]).unwrap();
+        assert_eq!((horse.variant, horse.markings), (6, 4));
+        // Bat spawns 6 above the stone surface (feet y=64 there).
+        assert_eq!(animals.get(ids[7]).unwrap().entity.pos[1], 70.0);
+        // Non-killer run: adult rabbit is plain brown + unnamed.
+        let mut plain = AnimalWorld::new(5);
+        let plain_ids = spawn_showcase_animals2(&mut plain, &world, [8.5, 64.0, 8.5], 0, 0, false);
+        let plain_rabbit = plain.get(plain_ids[0]).unwrap();
+        assert_eq!(plain_rabbit.variant, 0);
+        assert!(!plain_rabbit.entity.named);
+    }
+
+    #[test]
+    fn held_item_for_interact_table() {
+        let counts = HOTBAR_INITIAL_COUNTS;
+        // Override wins even on a depleted slot.
+        assert_eq!(held_item_for_interact(Some(352), 11, &counts), Some(352));
+        // Block slot reports its block id (spec §10.3).
+        assert_eq!(held_item_for_interact(None, 0, &counts), Some(1));
+        // Food slot reports its food id.
+        assert_eq!(held_item_for_interact(None, 11, &counts), Some(260));
+        // Depleted slot = empty hand.
+        let mut empty = HOTBAR_INITIAL_COUNTS;
+        empty[11] = 0;
+        assert_eq!(held_item_for_interact(None, 11, &empty), None);
+    }
+
+    #[test]
+    fn apply_interact_outcome_consume_milk_shear_rules() {
+        let mut counts = HOTBAR_INITIAL_COUNTS;
+        let (mut wool, mut milk) = (0u32, 0u32);
+        // Consume decrements the matching slot (apple slot 11).
+        let note = apply_interact_outcome(
+            InteractOutcome::FedLove { consume: true },
+            Some(260),
+            None,
+            11,
+            &mut counts,
+            &mut wool,
+            &mut milk,
+        );
+        assert_eq!(counts[11], 0);
+        assert!(note.is_empty());
+        // Override mode never decrements (debug item is infinite).
+        let mut counts = HOTBAR_INITIAL_COUNTS;
+        apply_interact_outcome(
+            InteractOutcome::TameRoll {
+                success: false,
+                consume: true,
+            },
+            Some(352),
+            Some(352),
+            11,
+            &mut counts,
+            &mut wool,
+            &mut milk,
+        );
+        assert_eq!(counts[11], HOTBAR_INITIAL_COUNTS[11]);
+        // Slot-id mismatch never decrements.
+        apply_interact_outcome(
+            InteractOutcome::FedLove { consume: true },
+            Some(296),
+            None,
+            11,
+            &mut counts,
+            &mut wool,
+            &mut milk,
+        );
+        assert_eq!(counts[11], HOTBAR_INITIAL_COUNTS[11]);
+        // Milked: net count unchanged (325 -> milk bucket 325),
+        // give counted + logged.
+        let note = apply_interact_outcome(
+            InteractOutcome::Milked,
+            Some(325),
+            None,
+            0,
+            &mut counts,
+            &mut wool,
+            &mut milk,
+        );
+        assert_eq!(counts[0], HOTBAR_INITIAL_COUNTS[0]);
+        assert_eq!(milk, 1);
+        assert!(note.contains("gives=325(milk_bucket)"), "{note}");
+        // Sheared: wool counted as dropped + logged, no consume.
+        let note = apply_interact_outcome(
+            InteractOutcome::Sheared { consume: false },
+            Some(359),
+            None,
+            0,
+            &mut counts,
+            &mut wool,
+            &mut milk,
+        );
+        assert_eq!(wool, 1);
+        assert!(note.contains("gives=35(wool)"), "{note}");
+        assert!(note.contains("dropped"), "{note}");
+        // Sit toggle: no count/counter change.
+        apply_interact_outcome(
+            InteractOutcome::SitToggled { sitting: true },
+            None,
+            None,
+            0,
+            &mut counts,
+            &mut wool,
+            &mut milk,
+        );
+        assert_eq!((wool, milk), (1, 1));
+    }
+
+    #[test]
+    fn pick_animal_from_entries_nearest_reach_and_miss() {
+        // Far listed first: nearest-within-reach must still win.
+        let entries = [
+            (7u32, [0.0, 64.0, 8.0], 1.0, 1.0),
+            (3u32, [0.0, 64.0, 4.0], 1.0, 1.0),
+        ];
+        let eye = [0.0, 64.5, 0.0];
+        assert_eq!(
+            pick_animal_from_entries(&entries, eye, [0.0, 0.0, 1.0], 5.0),
+            Some(3)
+        );
+        // Beyond reach (entry face at 3.5 > 2.0).
+        assert_eq!(
+            pick_animal_from_entries(&entries, eye, [0.0, 0.0, 1.0], 2.0),
+            None
+        );
+        // Wrong direction misses everything.
+        assert_eq!(
+            pick_animal_from_entries(&entries, eye, [0.0, 0.0, -1.0], 5.0),
+            None
+        );
+        // Parallel ray outside the slab misses; inside picks at 0.
+        let inside = [(9u32, [0.0, 64.0, 0.0], 2.0, 2.0)];
+        assert_eq!(
+            pick_animal_from_entries(&inside, eye, [0.0, 0.0, 1.0], 5.0),
+            Some(9)
+        );
+        // Degenerate inputs pick nothing.
+        assert_eq!(
+            pick_animal_from_entries(&entries, eye, [0.0, 0.0, 0.0], 5.0),
+            None
+        );
+        assert_eq!(
+            pick_animal_from_entries(&entries, eye, [0.0, 0.0, 1.0], 0.0),
+            None
+        );
+    }
+
+    #[test]
+    fn pick_animal_world_wrapper_hit_miss_and_dead_skip() {
+        let mut animals = AnimalWorld::new(42);
+        let id = animals.spawn(AnimalKind::Pig.params(), [8.5, 64.0, 8.5], false);
+        let ids = [id];
+        let eye = [8.5, 64.6, 5.5];
+        assert_eq!(
+            pick_animal(&animals, &ids, eye, [0.0, 0.0, 1.0], 5.0),
+            Some(id)
+        );
+        assert_eq!(
+            pick_animal(&animals, &ids, eye, [0.0, 0.0, -1.0], 5.0),
+            None
+        );
+        assert_eq!(pick_animal(&animals, &ids, eye, [0.0, 0.0, 1.0], 2.0), None);
+        // Dead-pending animals are skipped even when aimed at.
+        assert!(animals.hurt(id, 999.0, None));
+        assert_eq!(pick_animal(&animals, &ids, eye, [0.0, 0.0, 1.0], 5.0), None);
+    }
+
+    #[test]
+    fn animal_kind_count_suffix_counts_tracked_ids() {
+        let mut animals = AnimalWorld::new(3);
+        let p1 = animals.spawn(AnimalKind::Pig.params(), [0.0, 64.0, 0.0], false);
+        let p2 = animals.spawn(AnimalKind::Pig.params(), [1.0, 64.0, 0.0], false);
+        let r = animals.spawn(AnimalKind::Rabbit.params(), [2.0, 64.0, 0.0], false);
+        let suffix = animal_kind_count_suffix(&animals, &[p1, p2, r]);
+        assert!(suffix.contains("Pig=2"), "{suffix}");
+        assert!(suffix.contains("Rabbit=1"), "{suffix}");
+        assert!(
+            suffix.find("Pig=2").unwrap() < suffix.find("Rabbit=1").unwrap(),
+            "all() order: {suffix}"
+        );
+        assert_eq!(animal_kind_count_suffix(&animals, &[]), "none");
+    }
+
+    #[test]
+    fn render_scale_continuous_growth() {
+        let baby = |growth_progress: f32| AnimalRenderState {
+            is_baby: true,
+            growth_progress,
+            ..render_state_for(AnimalKind::Rabbit)
+        };
+        assert_eq!(render_scale(&baby(0.0)), 0.5);
+        assert_eq!(render_scale(&baby(0.5)), 0.75);
+        assert_eq!(render_scale(&baby(1.0)), 1.0);
+        // Adults are exactly 1.0 regardless of the progress field.
+        assert_eq!(render_scale(&render_state_for(AnimalKind::Pig)), 1.0);
+    }
+
+    #[test]
+    fn build_animal_mesh_wave5_kinds_and_state_arms() {
+        use std::collections::BTreeMap;
+        let mut rects = BTreeMap::new();
+        for name in [
+            "entity/pig/pig",
+            "entity/pig/pig_saddle",
+            "entity/rabbit/brown",
+            "entity/rabbit/white",
+            "entity/rabbit/caerbannog",
+            "entity/squid",
+            "entity/bat",
+            "entity/horse/horse_black",
+            "entity/horse/horse_markings_white",
+            "entity/horse/armor/horse_armor_iron",
+            "entity/horse/donkey",
+            "entity/horse/mule",
+            "entity/horse/horse_skeleton",
+            "entity/horse/horse_zombie",
+            "entity/wolf/wolf",
+            "entity/wolf/wolf_tame",
+            "entity/wolf/wolf_angry",
+            "entity/wolf/wolf_collar",
+            "entity/cat/ocelot",
+            "entity/cat/black",
+        ] {
+            rects.insert(name.to_string(), [0u16, 0, 128, 128]);
+        }
+        let image = AtlasImage {
+            width: 256,
+            height: 256,
+            pixels: vec![0u8; 256 * 256 * 4],
+        };
+        let index = AtlasIndex {
+            rects,
+            width: 256,
+            height: 256,
+            skipped: Vec::new(),
+        };
+        let verts = |s: &AnimalRenderState| build_animal_mesh(s, &image, &index).vertices.len();
+        // Rabbit: every skin builds the same geometry (variant
+        // only swaps the texture rect).
+        let rabbit0 = verts(&render_state_for(AnimalKind::Rabbit));
+        assert!(rabbit0 > 0);
+        assert_eq!(
+            verts(&AnimalRenderState {
+                variant: 7,
+                ..render_state_for(AnimalKind::Rabbit)
+            }),
+            rabbit0
+        );
+        // Squid + bat build real geometry.
+        assert!(verts(&render_state_for(AnimalKind::Squid)) > 0);
+        let bat_fly = build_animal_mesh(&render_state_for(AnimalKind::Bat), &image, &index);
+        assert!(!bat_fly.vertices.is_empty());
+        // Hanging bat is the π body-pitch inversion: same vertex
+        // count, different positions.
+        let bat_hang = build_animal_mesh(
+            &AnimalRenderState {
+                hanging: true,
+                ..render_state_for(AnimalKind::Bat)
+            },
+            &image,
+            &index,
+        );
+        assert_eq!(bat_hang.vertices.len(), bat_fly.vertices.len());
+        assert!(bat_hang
+            .vertices
+            .iter()
+            .zip(&bat_fly.vertices)
+            .any(|(a, b)| a.pos != b.pos));
+        // Horse: plain coat; +markings layer strictly more; +armor
+        // strictly more than plain.
+        let horse_plain = verts(&render_state_for(AnimalKind::Horse));
+        assert!(horse_plain > 0);
+        assert!(
+            verts(&AnimalRenderState {
+                markings: 1,
+                ..render_state_for(AnimalKind::Horse)
+            }) > horse_plain
+        );
+        assert!(
+            verts(&AnimalRenderState {
+                armor: 1,
+                ..render_state_for(AnimalKind::Horse)
+            }) > horse_plain
+        );
+        // The rest of the horse family builds on its own texture.
+        for kind in [
+            AnimalKind::Donkey,
+            AnimalKind::Mule,
+            AnimalKind::SkeletonHorse,
+            AnimalKind::ZombieHorse,
+        ] {
+            assert!(verts(&render_state_for(kind)) > 0, "{kind:?} builds");
+        }
+        // Wolf: 9 wild parts; tamed adds the collar overlay part;
+        // angry swaps texture only (same count); sitting changes
+        // the pose (positions differ at equal count).
+        let wolf_wild = verts(&render_state_for(AnimalKind::Wolf));
+        assert_eq!(wolf_wild, 9 * 24);
+        assert_eq!(
+            verts(&AnimalRenderState {
+                tamed: true,
+                ..render_state_for(AnimalKind::Wolf)
+            }),
+            10 * 24
+        );
+        assert_eq!(
+            verts(&AnimalRenderState {
+                angry: true,
+                ..render_state_for(AnimalKind::Wolf)
+            }),
+            wolf_wild
+        );
+        let wolf_stand = build_animal_mesh(&render_state_for(AnimalKind::Wolf), &image, &index);
+        let wolf_sit = build_animal_mesh(
+            &AnimalRenderState {
+                tamed: true,
+                sitting: true,
+                ..render_state_for(AnimalKind::Wolf)
+            },
+            &image,
+            &index,
+        );
+        assert!(wolf_sit
+            .vertices
+            .iter()
+            .zip(&wolf_stand.vertices)
+            .any(|(a, b)| a.pos != b.pos));
+        // Ocelot wild + tamed morph both build.
+        assert!(verts(&render_state_for(AnimalKind::Ocelot)) > 0);
+        assert!(
+            verts(&AnimalRenderState {
+                tamed: true,
+                variant: 1,
+                ..render_state_for(AnimalKind::Ocelot)
+            }) > 0
+        );
+        // Saddled pig gains the saddle overlay part (7 -> 8).
+        assert_eq!(
+            verts(&AnimalRenderState {
+                saddled: true,
+                ..render_state_for(AnimalKind::Pig)
+            }),
             8 * 24
         );
     }

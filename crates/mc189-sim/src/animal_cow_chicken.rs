@@ -28,7 +28,7 @@
 //! `mc189_render::model_cow_chicken::chicken_pose`).
 
 use crate::animal_goals::species_scheduler;
-use crate::animals::{AnimalKind, AnimalState, SpeciesParams};
+use crate::animals::AnimalState;
 use crate::entities::AiScheduler;
 
 /// Cow tempt food: wheat (296). Raw 1.8.9 id (spec §1.4; registry
@@ -41,37 +41,9 @@ pub const ITEM_PUMPKIN_SEEDS: u16 = 361;
 /// Chicken tempt food: melon seeds (362).
 pub const ITEM_MELON_SEEDS: u16 = 362;
 
-/// Cow: 0.9x1.3 (MOB_TABLE), health 10 (spec §8), walk 0.21 /
-/// panic 0.34 blocks/tick (F7 candidates), food wheat, no fall
-/// clamp, baby scale 0.5.
-pub const COW_PARAMS: SpeciesParams = SpeciesParams {
-    kind: AnimalKind::Cow,
-    spawn_type: 92,
-    width: 0.9,
-    height: 1.3,
-    health: 10.0,
-    walk_speed: 0.21,
-    panic_speed: 0.34,
-    tempt_foods: &[ITEM_WHEAT],
-    fall_clamp: 0.0,
-    baby_scale: 0.5,
-};
-
-/// Chicken: 0.4x0.7 (MOB_TABLE), health 4 (spec §8), walk 0.24 /
-/// panic 0.38 blocks/tick (F7 candidates), foods wheat seeds /
-/// pumpkin seeds / melon seeds, fall clamp 0.12, baby scale 0.5.
-pub const CHICKEN_PARAMS: SpeciesParams = SpeciesParams {
-    kind: AnimalKind::Chicken,
-    spawn_type: 93,
-    width: 0.4,
-    height: 0.7,
-    health: 4.0,
-    walk_speed: 0.24,
-    panic_speed: 0.38,
-    tempt_foods: &[ITEM_WHEAT_SEEDS, ITEM_PUMPKIN_SEEDS, ITEM_MELON_SEEDS],
-    fall_clamp: 0.12,
-    baby_scale: 0.5,
-};
+/// Cow/chicken params: single-home re-exports of the canonical consts
+/// in `crate::animals` (Wave-5 §3.1 fields live there; integrator dedupe).
+pub use crate::animals::{CHICKEN_PARAMS, COW_PARAMS};
 
 /// Cow AI scheduler via the shared I4 factory
 /// ([`species_scheduler`]): Swim, Panic, Tempt (wheat),
@@ -103,7 +75,8 @@ pub fn debug_set_egg_timer(state: &mut AnimalState, t: u32) {
 mod tests {
     use super::*;
     use crate::animals::{
-        AnimalEvent, AnimalWorld, CHICKEN_PARAMS as CANON_CHICKEN, COW_PARAMS as CANON_COW,
+        AnimalEvent, AnimalKind, AnimalWorld, CHICKEN_PARAMS as CANON_CHICKEN,
+        COW_PARAMS as CANON_COW,
     };
     use crate::player::BlockWorld;
     use mc189_core::{BlockId, BlockState};
@@ -169,10 +142,10 @@ mod tests {
     #[test]
     fn schedulers_reuse_species_factory_counts() {
         // Factory order Swim/Panic/Tempt*n/FollowParent/WanderLand/
-        // IdleLook/WatchClosest: cow = 7 (1 food), chicken = 9
-        // (3 seed foods). No Graze (sheep only).
-        assert_eq!(cow_scheduler().goals.len(), 7);
-        assert_eq!(chicken_scheduler().goals.len(), 9);
+        // IdleLook/WatchClosest: cow = 8 (1 food), chicken = 10
+        // (3 seed foods) since Wave-5 MateNear insertion. No Graze.
+        assert_eq!(cow_scheduler().goals.len(), 8);
+        assert_eq!(chicken_scheduler().goals.len(), 10);
         // Building from the canonical params gives the same shape.
         assert_eq!(
             species_scheduler(&CANON_COW).goals.len(),

@@ -903,6 +903,24 @@ pub struct AiContext<'a> {
     pub standing_on_grass: bool,
     pub head_yaw_add: f32,
     pub head_pitch: f32,
+    // Additive Wave-5 animal fields (wave-05-spec §3.3; bridge in
+    // animals.rs fills all of these per tick, goals may read/write
+    // `hanging` only). `ceiling_dist` defaults to the 16.0 cap ("no
+    // solid found"), matching the bridge probe's no-hit value.
+    pub player_pos: Option<[f64; 3]>,
+    pub player_sneaking: bool,
+    pub sitting: bool,
+    pub hanging: bool,
+    /// Nearest adult same-kind animal in love within 8 blocks.
+    pub mate_pos: Option<[f64; 3]>,
+    /// Nearest prey-kind animal within the species aggro range.
+    pub prey_pos: Option<[f64; 3]>,
+    /// Solid-above-head distance for the bat probe, capped at 16.0.
+    pub ceiling_dist: f32,
+    // Additive Wave-5 R2-C2 field (killer bunny): bridge-computed in
+    // animals.rs (rabbit variant 7 + `entity.named`, spec §6.1.2);
+    // gates `animal_goals::KillerBunnyAttack`. Default false.
+    pub killer_bunny: bool,
 }
 
 impl<'a> AiContext<'a> {
@@ -926,6 +944,14 @@ impl<'a> AiContext<'a> {
             standing_on_grass: false,
             head_yaw_add: 0.0,
             head_pitch: 0.0,
+            player_pos: None,
+            player_sneaking: false,
+            sitting: false,
+            hanging: false,
+            mate_pos: None,
+            prey_pos: None,
+            ceiling_dist: 16.0,
+            killer_bunny: false,
         }
     }
 

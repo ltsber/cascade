@@ -500,6 +500,99 @@ it; the `play.rs` wiring half landed during this pass (see KD#21).
   recorded, D1/D2/Safety artifacts in-tree — none certified yet; this
   section certifies nothing (integrator/Verifier sign, log §1).
 
+## Wave 5 (Animals II) — 2026-12-15
+
+Evidence: `docs/waves/wave-05-spec.md` (S1), `docs/waves/wave-05-log.md`
+(D1; IN PROGRESS at log time, §§3–5/G28–G36), `docs/waves/wave-05-r1.md`
+(R1 PASS), `docs/waves/wave-05-r2.md` (R2 CONDITIONAL, C1–C4),
+`docs/waves/wave-05-r3.md` (R3 PASS-WITH-EXCEPTIONS),
+`docs/waves/wave-05-r4.md` (R4 PASS-WITH-EXCEPTIONS, minor only),
+`docs/waves/wave-05-t1.md`/`wave-05-t2.md`, `docs/waves/wave-05-perf1.md`,
+`docs/waves/wave-05-animals.md` (I8-doc), `KNOWN_DIFFERENCES.md`
+#12 Wave-5 annotation + #24–#28 (D2). **Exit gate PENDING (NOT met —
+do not claim green):** PERF2/Safety/Verifier verdicts are absent in-tree
+at D2 write time (log G28); T1's as-executed count is 785 with the
+post-drift expectation 803 still an **unverified gate figure** pending
+the Verifier recount on the settled tree (G36); the restated bound is
+**NOT-CERTIFIED (BLOCKED-BY-COMPETITOR)** per PERF1 (§3.11/G29). The
+banner stays IN PROGRESS until the Verifier runs the full gate
+(`gate.sh` default + `--release`) on the settled, committed tree.
+
+- [x] Entity atlas pitch 128 (I1) — DONE: one 42-sprite allowlist
+  (`pig_saddle` in, `mooshroom` out), pitch-128 production call site
+  (I7), oversize Skip-never-Error and soft-skip unchanged, block path
+  bit-identical (R1 PASS, log §3.1). — `Implemented`
+- [x] Model core extensions (I2) — DONE: `PartPose` appended
+  `body_pitch`/`tail_wag`, part ids 16–28, tentacle `(id−20)%4` slots,
+  `layer>=2` no-growth overlay pin, ears/mane head-group (R1 PASS,
+  log §3.2). — `Implemented`
+- [x] Sim framework II + breeding (I3) — DONE: 14 kinds,
+  `SpeciesParams`/`AnimalState`/`AiContext` appended fields, bridge
+  probes/movers/damage/teleport/breeding sweep, `interact()` precedence,
+  continuous baby growth (R2 PASS, log §3.3/§3.5). — `Implemented`
+- [x] Goals II + killer-bunny fix (I4/FIXKB) — DONE in code: `HopMove`/
+  `AvoidPlayer`/`FollowOwner`/`MateNear`/`SquidSwim`/`BatFlutter` plus
+  scheduler tables, and the R2-C2 amendment (`ctx.killer_bunny` flag +
+  `KillerBunnyAttack` at rabbit index 2; rabbit row 11→12; KD#25 Fixed,
+  damage const RECALL-LOW 1.0). — `Implemented`
+- [x] Species models (I5 rabbit/squid/bat, I6 horse/wolf/ocelot) —
+  DONE: pixel-derived tables with LOW parts carried to the Wave-6
+  arbiter (KD#24), horse saddle state-only (KD#26); R3
+  PASS-WITH-EXCEPTIONS on doc arithmetic/test strength only (log §3.6).
+  — `Implemented`
+- [x] Sounds extension (I8-sounds) — DONE as a map: `sound_name`
+  extended to 14 kinds × all events, 36 distinct mapped names all
+  present in the runtime `sounds.json`, still no playback (KD#22;
+  R4 PASS in sounds scope, log §3.7). — `Implemented` (map only)
+- [x] Play integration (I7) — DONE: `CASCADE_SPAWN_ANIMALS2` showcase,
+  `tick_with_input` sneak plumbing, 14-arm render dispatch at per-kind
+  tex dims on the pitch-128 atlas, RMB pick/interact with consume rules
+  (R4 PASS-WITH-EXCEPTIONS, minor only, log §3.8). — `Implemented`
+- [x] Live verdicts recorded (T2 + R4 §A5) — PARTIAL-PASS, recorded
+  honestly: rabbit (incl. airborne hop) and bat flight PASS live, herd
+  probe counts PASS; horse/donkey PARTIAL (R4 credits I7 captures with
+  horse/donkey tame PASS live), squid dry-LIMIT, wolf/ocelot/bat-hang
+  NOT VERIFIED live, panic/graze unverified live (headless-proven;
+  log §3.10/G33). — `Implemented` (evidence run; verdict PARTIAL)
+- [x] Batch-C integration tests (T2) — DONE: `tests/animals_wave5.rs`
+  landed, **18/18 PASS** through the real bridge + production
+  schedulers; full sim 247; T1 as-executed workspace 785, post-drift
+  expectation 803 (log §3.9/§3.10/G36). — `Tested` (T1/T2 level;
+  settled-tree gate recount owed below)
+- [x] Runbook parameterization + animals reference (I8-doc/DOCFIX) —
+  DONE: runbook §8.2 G4 radius-parameterized (`r = min(clamp(
+  render_distance,2,32),6)`, r=3/r=6 tables, pin-RD3 rule; KD#12
+  Wave-5 annotation) and `docs/waves/wave-05-animals.md` reference in
+  tree. — `Implemented` (docs)
+- [ ] PERF2 verdict — PENDING: no `wave-05-perf2.md` in-tree at D2
+  write time (entity cost / atlas build / sim tick µs / settled FPS;
+  log §5 item 1/G28).
+- [ ] Safety audit — PENDING: no `wave-05-safety.md` in-tree
+  (`check_public_tree.py --history`, no-assets-in-diff, F2 audit;
+  log §5 item 3/G28).
+- [ ] Verifier + exit gate — PENDING (**do not claim green**): no
+  `wave-05-verifier.md` in-tree; `scripts/gate.sh` default **and**
+  `--release` on the settled, committed tree still owed, including
+  the 803 recount and the integrator independent rebuild/tally
+  (log §1/§4/G36).
+- [ ] Bound/bare certification reruns — OWED: competitor-free window
+  (PERF1 poll found pids 50795 and 202963 at all 25 polls), then the
+  RD=3-pinned certifying release walk + classifier PASS, RD=3 idle
+  control, debug walk, bare/legacy (G5) reruns, and a clean
+  0-vs-8-animal pair. RD3 + RD6 settle oracles are exact on this tree
+  (PERF1) — certification itself is NOT-CERTIFIED until then
+  (log §3.11/§5 items 4–5/G29). The queue bullet above stays open.
+- [ ] Wolf live tame — OWED: a live tame/sit/collar frame (T2 never
+  located the wolf on seed 7, zero interact lines; headless seeded
+  tame/sit/follow/teleport exact, log §3.10/G33). Ocelot live,
+  horse-coat close-up, and live panic/graze frames ride along on the
+  retry (log §5 items 9–10).
+- [ ] Wave-6 items — mooshroom; natural spawning with the edge/height
+  guard (KD#27 pig void-fall); screenshot-compare arbiter for the LOW
+  model parts (KD#24, incl. carried KD#20 rows); pathfinding/terrain
+  chase handling for the wolf ridge stall (KD#28). Horse riding stays
+  deferred to Wave 39+ (log §6 Decision 3/§7).
+
 ## Phase 1 — Inspect the actual 1.8.9 installation (complete inventory)
 
 Primary reference confirmed by deja + filesystem: **“PineconeMC” = ElyPrismLauncher

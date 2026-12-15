@@ -242,7 +242,10 @@ cascade-fps: frames=120 avg_ms=16.69 fps=59.9 loaded_chunks=49 prepared_chunks=4
 ```
 
 Emitted every 120 `update()` calls when `CASCADE_FPS_LOG=1` (exact `"1"`,
-`play.rs:577`; emission `play.rs:831-841`). Per window, over the summed
+`play.rs:577`; emission `play.rs:831-841`). The example line above is the
+**radius-3** (`render_distance=3`) settle; at the default radius 6 the settled
+line reads `loaded_chunks=169 prepared_chunks=169 vertices~1137728` (§8.2 G4).
+Per window, over the summed
 **raw** (unclamped — note `dt` for physics is clamped to 0.25 s at
 `play.rs:796`, the probe sum is not) frame seconds `Σ` since the last report:
 
@@ -254,7 +257,8 @@ Emitted every 120 `update()` calls when `CASCADE_FPS_LOG=1` (exact `"1"`,
   (`prepare_chunk_now`, `play.rs:600-608`), so during streaming fill
   `prepared < loaded` transiently and `prepared` means "drawable now".
   When settled (all queues empty) `loaded == prepared` over the desired
-  square; in a settled idle run both readings give 49/49.
+  square; in a settled idle run both readings give 49/49 at r=3
+  (`render_distance=3`; 169/169 at the r=6 default, §8.2 G4).
 - `vertices~` — Σ over **all** `prepared` chunks of CPU mesh vertex counts
   across the 4 layers (solid + cutout-mipped + cutout + translucent;
   `play.rs:820-830`). Post-exploration this exceeds the 7×7 figure because
@@ -314,7 +318,10 @@ An idle run is comparable to PERF1/PERF2 **iff**: repo-root cwd, default
 seed `3364116392406593341` (bare invocation), real atlas (atlas line names
 `local-assets/vanilla-1.8.9`, not the procedural fallback), stationary,
 settled `loaded=49 prepared=49 vertices~=369012` in every window
-(radius 3 ⇒ 7×7, `play.rs:26`), load labelled. Any deviation (different
+**at r=3** (`render_distance` pinned to 3; radius 3 ⇒ 7×7, `play.rs:26`
+legacy const — live radius per §8.2 G4), load labelled. At default settings
+(rd 12 → r=6) the comparable settled line is `169/169/1137728`; never judge
+an r=6 run against the r=3 line (§8.2 G4). Any deviation (different
 seed via `--play --seed`, `CASCADE_ASSETS` set, moved/walked) ⇒ new
 condition, reported separately with the deviation stated.
 
@@ -328,7 +335,7 @@ condition, reported separately with the deviation stated.
 | PERF1 release 90 s (recomputed) | 59.6 | 58.91 | 53.4–60.1 | 32 |
 | PERF1 debug 150 s (recomputed) | 58.1 | 57.56 | 48.3–60.0 | 59 |
 
-All windows above: `loaded=49 prepared=49 vertices~369012`. PERF2's
+All windows above (Wave-1 radius-3 runs): `loaded=49 prepared=49 vertices~369012` at r=3. PERF2's
 release medians sit 0.3–0.4 FPS above PERF1's with tighter spread —
 explained by falling contention (load ~7→5 vs PERF1's 10–13), not by code
 (PERF2 §2.3). Wave-2 PERF verdicts are against this table (spec §7:
@@ -462,10 +469,14 @@ On each queues-empty transition (non-empty → all three empty):
 cascade-stream-settled: at_frame=N loaded=.. prepared=.. vertices_desired=369012 jobs_total=.. stream_ms_total=..
 ```
 
-`vertices_desired` sums mesh vertices over the **current 7×7 square only**
-(PERF2 §5.6.1; `desired_vertices`, `play.rs:708-722`) — at spawn-settle it
-is 369012, matching §5.4; after walks it is the only `vertices~`-comparable
-figure. `at_frame` is the monotonic `frame_count` (`play.rs:478`, emitted
+`vertices_desired` sums mesh vertices over the **current square only**
+(at r=3 that is the 7×7 square; generally (2r+1)×(2r+1), §8.2 G4)
+(PERF2 §5.6.1; `desired_vertices`, `play.rs:708-722`) — at spawn-settle
+**at r=3** it is 369012, matching §5.4 (r=3); at the **r=6 default**
+spawn-settle it is 1137728 (`loaded=169`, §8.2 G4). The example settled
+line above (`vertices_desired=369012`) is likewise the r=3 form. After
+walks it is the only `vertices~`-comparable
+figure (at the walk's own radius). `at_frame` is the monotonic `frame_count` (`play.rs:478`, emitted
 `play.rs:1037-1047` on the queues-empty transition, `queues_pending`
 `play.rs:290-292`); the fps probe's `probe_frames` resets each window and
 cannot be reused for scripting.
@@ -528,17 +539,61 @@ integrator re-derives the cap — no silent stretching.
   window `max_ms ≤ 75`. G2 total streaming-window `hitches>50ms ≤ 2` per run.
   G3 idle windows excluded from G1/G2 but reported (count, worst, hitches);
   idle worst >90 ms at load <3 = HOST-ANOMALY flag (not a streaming FAIL).
-  G4 settle oracle unchanged (`vertices_desired`/`at_frame`/`jobs_total`
-  sequence; legacy-vs-budgeted equality at final centre — intermediates per
-  I5 disposition). G5 legacy validation unchanged (straight crosses ≥200 ms).
+  G4 settle oracle — **parameterized by effective stream radius** (Wave-5
+  I8-doc wording per `docs/waves/wave-04-perf2.md` §6; both radii reproduced
+  exactly on the Wave-5 tree by `docs/waves/wave-05-perf1.md` §2.1/§5).
+  Effective radius `r = min(clamp(render_distance, 2, 32), 6)`
+  (`effective_stream_radius`, `play.rs:526-528`; `MAX_STREAM_RADIUS=6`,
+  `play.rs:62`; default `render_distance=12`, `screens_ui.rs:1272` → r=6).
+  Every perf run records `render_distance`, `r`, and settings-file state
+  (absent = default rd 12, or pinned value + path + sha256) next to its load
+  labels. The oracle applies **per-radius only**: a settle mismatch against
+  a table for a different radius is a labelling error (INCONCLUSIVE), not a
+  streaming FAIL, and an exact match at the run's own radius is
+  oracle-correctness evidence only — bound certification still requires a
+  competitor-free, load-clean certifying run (above). The
+  `vertices_desired`/`at_frame`/`jobs_total` sequence, legacy-vs-budgeted
+  equality at the final centre, and the I5 intermediates disposition apply
+  at the run's own radius.
+  - **r=3 table (historical Wave-2/3 oracle; applies only when the run pins
+    `render_distance=3`):** spawn/idle settle `loaded=49, at_frame=142,
+    vertices_desired=369012, jobs_total=142`; walk centres
+    `(1,0)=56/205/326624/168`, `(2,0)=63/445/303104/194`,
+    `(3,3)=88/742/276472/277`, `(6,3)=109/967/282072/345`
+    (loaded/at_frame/vertices_desired/jobs_total).
+  - **r=6 default (`render_distance ≥6`, incl. the rd-12 default):**
+    idle/spawn settle `loaded=169, at_frame=502, vertices_desired=1137728,
+    jobs_total=502`. Walk-centre r=6 settles are **not a fixed table**:
+    scripted teleports at frames 180/420/660/900 routinely fire before
+    queues-empty at jobs=1, so centres merge — compare an r=6 walk settle
+    only centre-by-centre against a settled line emitted for that centre in
+    the same run, and never against the r=3 table.
+  - **Pin rule for certification:** a certifying run MUST pin
+    `render_distance=3` (`~/.config/cascade/settings.json`) as a
+    **full-defaults file** (every other field at `GameSettings::default` —
+    a minimal `{"render_distance":3}` file is **not** equivalent: missing
+    fields zero before `clamp()`, e.g. `max_framerate` 0 → 10) and MUST
+    verify the pin two ways: the `cascade play: settings loaded from …`
+    stderr line (`play.rs:478`) **and** a spawn settle at `loaded=49`.
+    Restore/remove the pin file after the run (record before/after sha256
+    or absence). Default-settings (r=6) runs remain valuable diagnostics
+    but are labelled by radius and never judged against the r=3 table.
+  G5 legacy validation unchanged (straight crosses ≥200 ms).
   G6 (auditor rule, plan gate #4): `stream_ms_total` to final settle within
-  ±5% of the Wave-2 band (5076–5255 ms) or explained.
+  ±5% of the Wave-2 band (5076–5255 ms) or explained — this band is
+  **r=3 only** (measured at rd=3); do not apply it to r=6 runs (W4 contended
+  r=6 idles measured `stream_ms_total` 9288.7–9526.9 ms; an r=6 G6 band, if
+  wanted, must be measured competitor-free at r=6 and published
+  separately).
 - **Debug, budgeted:** D1 every streaming window `max_ms ≤ 250`; **no frame
   ≥500 ms in any post-teleport window incl. idle**. D2 settle oracle identical
-  to release. (Debug `hitches>50` unbounded — ~116 ms/prepare is expected.)
+  to release (at the run's own radius, G4 above). (Debug `hitches>50`
+  unbounded — ~116 ms/prepare is expected.)
 
-`tools/stream_classify.py` (I7) encodes G1–G3/D1–D2 exactly; PERF/T2 run it
-and hand-check one window per run against the raw line.
+`tools/stream_classify.py` encodes G1–G3/D1 only (its header states
+G4/G5/G6/D2 are not evaluated there); G4 is hand-checked against the
+per-radius table above — no classifier change for this parameterization.
+PERF/T2 run it and hand-check one window per run against the raw line.
 
 A legacy run *without* the predicted hitch (G5) invalidates the probe, not
 the design — investigate the probe before believing budgeted numbers.
@@ -577,7 +632,7 @@ Idle-FPS table (one row per run; §5.2 recipe, window 1 excluded):
 
 | Run | Binary | Load (1-min) | Act. | Windows (tot/excl.) | FPS median | FPS mean | FPS min–max | avg_ms median | loaded/prepared/vertices~ |
 |---|---|---|---|---|---|---|---|---|---|
-| … | release | … | activated | …/**…** | … | … | …–… | … | 49/49/369012 |
+| … | release | … | activated | …/**…** | … | … | …–… | … | loaded/prepared/vertices~ at the run's radius (r=3 example: 49/49/369012; r=6 default: 169/169/1137728) |
 
 Startup table (§6):
 

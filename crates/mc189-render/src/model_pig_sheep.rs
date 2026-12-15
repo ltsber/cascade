@@ -25,6 +25,7 @@
 //! | Pig ears | — none — | — | **HIGH (absence)** | 0 opaque pixels outside head+snout+legs+body unfolds (full-image scan). There is no separate ear box in the texture; ear-like painting, if any, is on the head box. No ear `PartBox` emitted (prompt's "ears" resolved against pixels) |
 //! | Pig body | 10,16,8 | (28,8) pig | **HIGH** (spec LOW-conflict resolved) | Spec candidate (10,10,16): unfold 52x26 cols28-79 rows8-33 **overflows** 64x32, faces partial (bottom 60%, west 80%, east clips) => rejected. Resolved (10,16,8): unfold 36x24 cols28-63 rows8-31, all faces occ 100%, pink dominant. Axis-swap hypothesis in spec confirmed: dy=16 is the length, dz=8 the height. Base `Rx(-90deg)` => world 10 wide x 8 tall x 16 long, y 6..14 |
 //! | Pig legs x4 | 4,6,4 | (0,16) shared | **HIGH** | unfold 16x10 cols0-15 rows16-25; top cols4-11 rows16-19, sides rows20-25, all faces occ 100%; bottom dark `(137,71,70)` hoof shade in (8,16,4,4) |
+//! | Pig saddle overlay (Wave-5 §8.4) | 10,16,8 (= body tex dims) | (28,8) on pig_saddle, layer=2 | **HIGH (mapping)** | `pig_saddle.png` 64x32, 106 opaque px all inside the body unfold (28,8,36,24): south rect 48% (= world top under `Rx(-90deg)`, the saddle seat cols53-63 rows20-28), west 12%, east 12% (side straps), top/bottom/north 0%. Unfold-mapped, so the overlay is emitted (not omitted); transparent texels are discarded by the entity alpha test |
 //! | Sheep head | 6,6,8 | (0,0) sheep | **HIGH** (spec MED confirmed) | unfold 28x14 cols0-27 rows0-13, all faces occ 100%; eyes `(8,8,8)`@(8,10), `(0,0,0)`@(13,10) on north rect (8,8,6,6); greys ~(215,215,215), north tan `(142,114,94)` face paint |
 //! | Sheep body core | 8,16,6 | (28,8) sheep | **MED-HIGH** | Spec candidate (10,16,20): unfold 60x36 cols28-87 rows8-43 overflows, faces <=68% => rejected. Resolved: side strip cols28-55 rows14-29 (28x16 => 2dx+2dz=28, dy=16), top strip rows8-13 => dz=6, dx=8; all faces occ 100%, tan `(193,168,149)`/`(186,157,135)` dominant. Alternative (9,17,5) misplaces every strip boundary by 1px (its west face row 13 is transparent) => rejected. **Unresolved LOW remnant:** extra opaque 2x6 strip cols50-51 rows8-13 in both sheep textures (tan in core, white in fur), outside the (8,16,6) top/bottom rects (cols34-49). Fits a (1,6,1)-ish ear box only with most faces unpainted and no recalled part; ears **omitted, LOW**, Wave-6 screenshot arbiter |
 //! | Sheep legs x4 | 4,12,4 | (0,16) shared | **HIGH** | unfold 16x16 cols0-15 rows16-31; top rows16-19, sides rows20-31 (dy=12), all faces occ 100%; bottom/hoof dark `(84,72,63)` |
@@ -305,6 +306,31 @@ pub fn pig_sheep_pose_for_state(
 ) -> PartPose {
     let scale = if is_baby { 0.5 } else { 1.0 };
     quadruped_pose(walk_phase, head_yaw, head_pitch, 0.0, scale)
+}
+
+/// Entity atlas sprite name for the pig saddle overlay texture
+/// (`entity/pig/pig_saddle.png`, 64x32; Wave-5 allowlist, spec §1.3/§4).
+pub const TEX_PIG_SADDLE: &str = "entity/pig/pig_saddle";
+
+/// Pig saddle overlay parts (Wave-5 spec §8.4): the pig body box
+/// duplicated on [`TEX_PIG_SADDLE`] with `layer=2`. Per the I2 layer
+/// contract (spec §5), `layer>=2` ⇒ geometry identical to layer 0 with
+/// UVs from the stored size — so the saddle seat/straps paint exactly
+/// onto the body box and the transparent texels are discarded by the
+/// entity alpha test. Pixel evidence: module-doc derivation table
+/// (all 106 saddle px unfold-mapped onto the body box, HIGH).
+/// Emit these parts only when the pig is saddled (render-side state);
+/// the parts are derived from [`pig_model`] so geometry cannot drift.
+pub fn pig_saddle_parts() -> Vec<PartBox> {
+    let body = pig_model()
+        .into_iter()
+        .find(|p| p.id == PART_BODY)
+        .expect("pig_model carries a body part");
+    vec![PartBox {
+        layer: 2,
+        texture: TEX_PIG_SADDLE,
+        ..body
+    }]
 }
 
 #[cfg(test)]
@@ -601,5 +627,37 @@ mod tests {
             (d_fr - d_bl).abs() < 1e-4,
             "FR/BL diagonal pair: {d_fr} vs {d_bl}"
         );
+    }
+
+    #[test]
+    fn pig_saddle_overlay_is_body_box_layer2() {
+        // Wave-5 §8.4: one overlay part, body geometry, layer 2.
+        let saddle = pig_saddle_parts();
+        assert_eq!(saddle.len(), 1);
+        let s = saddle[0];
+        assert_eq!(s.id, PART_BODY);
+        assert_eq!(s.layer, 2);
+        assert_eq!(s.texture, "entity/pig/pig_saddle");
+        assert_eq!(s.texture, TEX_PIG_SADDLE);
+        assert!(
+            crate::atlas::ENTITY_ATLAS_ALLOWLIST.contains(&TEX_PIG_SADDLE),
+            "pig_saddle resolves in the entity atlas allowlist (I1)"
+        );
+        assert!(fits_in_texture(&s, 64, 32), "saddle unfold must fit 64x32");
+        // Geometry identical to the core body box (layer>=2 contract):
+        // every vertex position matches the layer-0 body part; only
+        // layer/texture differ.
+        let body = only(&pig_model(), PART_BODY)[0];
+        assert_eq!(s.offset, body.offset);
+        assert_eq!(s.size, body.size);
+        assert_eq!(s.tex_offset, body.tex_offset);
+        assert_eq!(s.pivot, body.pivot);
+        assert_eq!(s.rotation, body.rotation);
+        let ms = build(&saddle, &PartPose::default());
+        let mb = build(std::slice::from_ref(&body), &PartPose::default());
+        assert_eq!(ms.vertices.len(), 24);
+        for (a, b) in ms.vertices.iter().zip(mb.vertices.iter()) {
+            assert_eq!(a.pos, b.pos, "layer-2 geometry == layer-0 geometry");
+        }
     }
 }
