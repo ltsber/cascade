@@ -897,6 +897,12 @@ pub struct AiContext<'a> {
     pub damage_dealt: f32,
     pub arrows_fired: u32,
     pub rng: Option<&'a mut JavaRandom>,
+    // Additive Wave-4 animal probes/pose (spec §5; bridge in animals.rs
+    // copies probes in before the scheduler and pose outputs back after).
+    pub ahead_blocked: bool,
+    pub standing_on_grass: bool,
+    pub head_yaw_add: f32,
+    pub head_pitch: f32,
 }
 
 impl<'a> AiContext<'a> {
@@ -916,6 +922,10 @@ impl<'a> AiContext<'a> {
             damage_dealt: 0.0,
             arrows_fired: 0,
             rng: None,
+            ahead_blocked: false,
+            standing_on_grass: false,
+            head_yaw_add: 0.0,
+            head_pitch: 0.0,
         }
     }
 

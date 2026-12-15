@@ -11,3 +11,6 @@ mc189-core = { path = "../mc189-core" }
 mc189-nbt = { path = "../mc189-nbt" }
 mc189-world = { path = "../mc189-world" }
 flate2 = "1.1"
+
+[dev-dependencies]
+mc189-worldgen = { path = "../mc189-worldgen" }

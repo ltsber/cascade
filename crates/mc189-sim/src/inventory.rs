@@ -625,6 +625,97 @@ impl Inventory {
     ) -> ClickOutcome {
         self.click(mode, button, slot_index, hotbar_key, |_| 64, |_, _| true)
     }
+
+    /// Consume one item from storage slot `index` (0..36): decrements
+    /// the stack, clearing the slot when it empties. Returns the
+    /// consumed single item, or `None` if the slot was empty/out of
+    /// range. This is the inventory side of eating one food
+    /// (`survival::tick_eating` decrements the held stack it is
+    /// handed directly; integrators that keep the stack in `slots`
+    /// can pass `&mut inv.slots[inv.selected]` instead).
+    pub fn consume_from_slot(&mut self, index: usize) -> Option<ItemStack> {
+        if index >= 36 {
+            return None;
+        }
+        let mut stack = self.slot_get(InvRef::Slot(index))?;
+        if stack.count <= 1 {
+            self.slot_set(InvRef::Slot(index), None);
+        } else {
+            stack.count -= 1;
+            self.slot_set(InvRef::Slot(index), Some(stack.clone()));
+        }
+        let mut one = stack;
+        one.count = 1;
+        Some(one)
+    }
+
+    /// [`Inventory::consume_from_slot`] on the selected hotbar slot.
+    pub fn consume_selected(&mut self) -> Option<ItemStack> {
+        self.consume_from_slot(self.selected)
+    }
+
+    /// Insert `stack` into the 36 storage slots (vanilla
+    /// `addItemStackToInventory`): merge into existing mergeable
+    /// stacks first, then fill empty slots. Returns whatever does
+    /// not fit (`None` when everything was inserted, or the input
+    /// was empty).
+    pub fn insert_stack_into_inventory<F>(
+        &mut self,
+        stack: ItemStack,
+        max_stack_for: F,
+    ) -> Option<ItemStack>
+    where
+        F: Fn(u16) -> u8,
+    {
+        let max_stack = max_stack_for(stack.id);
+        let mut remaining = stack;
+        // Pass 1: merge into existing stacks.
+        for index in 0..36 {
+            if remaining.count == 0 {
+                break;
+            }
+            let mut slot = self.slots[index].clone();
+            if slot
+                .as_ref()
+                .is_some_and(|existing| remaining.can_merge_with(existing))
+            {
+                match remaining.merge_into(&mut slot, max_stack) {
+                    None => {
+                        self.slots[index] = normalized(slot);
+                        remaining.count = 0;
+                    }
+                    Some(rest) => {
+                        self.slots[index] = normalized(slot);
+                        remaining = rest;
+                    }
+                }
+            }
+        }
+        // Pass 2: fill empty slots.
+        for index in 0..36 {
+            if remaining.count == 0 {
+                break;
+            }
+            if self.slots[index].is_none() {
+                let mut slot = None;
+                match remaining.merge_into(&mut slot, max_stack) {
+                    None => {
+                        self.slots[index] = normalized(slot);
+                        remaining.count = 0;
+                    }
+                    Some(rest) => {
+                        self.slots[index] = normalized(slot);
+                        remaining = rest;
+                    }
+                }
+            }
+        }
+        if remaining.count == 0 {
+            None
+        } else {
+            Some(remaining)
+        }
+    }
 }
 
 /// Recipe ingredient damage matching: -1 and the vanilla 32767 are both
@@ -1549,5 +1640,54 @@ mod tests {
         furnace.burn_time_left = 0;
         furnace.tick();
         assert_eq!(furnace.cook_time, 8);
+    }
+
+    #[test]
+    fn consume_from_slot_and_selected_decrements_then_clears() {
+        let mut inv = Inventory::new();
+        inv.set_slot(0, stack(260, 3, 0)); // apples in hotbar 0
+        inv.selected = 0;
+        let eaten = inv.consume_selected().expect("one apple");
+        assert_eq!((eaten.id, eaten.count), (260, 1));
+        assert_eq!(count_of(&inv.slots[0]), 2);
+        let _ = inv.consume_from_slot(0);
+        let _ = inv.consume_selected();
+        assert_eq!(inv.get_slot(0), None); // emptied slot cleared
+        assert_eq!(inv.consume_selected(), None);
+        assert_eq!(inv.consume_from_slot(36), None); // out of range
+    }
+
+    #[test]
+    fn insert_stack_merges_existing_first_then_empty_slots() {
+        // Bowl return flavour: existing bowls merge before empties fill.
+        let mut inv = Inventory::new();
+        inv.set_slot(5, stack(281, 60, 0)); // bowls (281; bucket is 325)
+        let leftover = inv.insert_stack_into_inventory(ItemStack::new(281, 10, 0), |_| 64);
+        assert_eq!(leftover, None);
+        assert_eq!(count_of(&inv.slots[5]), 64); // topped up first
+        assert_eq!(count_of(&inv.slots[0]), 6); // remainder in first empty
+        // max_stack respected via the lookup
+        let mut inv2 = Inventory::new();
+        let leftover2 = inv2.insert_stack_into_inventory(ItemStack::new(281, 20, 0), |_| 16);
+        assert_eq!(leftover2, None);
+        assert_eq!(count_of(&inv2.slots[0]), 16);
+        assert_eq!(count_of(&inv2.slots[1]), 4);
+    }
+
+    #[test]
+    fn insert_stack_full_inventory_returns_remainder() {
+        let mut inv = Inventory::new();
+        for i in 0..36 {
+            inv.set_slot(i, stack(1, 64, 0)); // stone everywhere
+        }
+        let leftover = inv
+            .insert_stack_into_inventory(ItemStack::new(260, 1, 0), |_| 64)
+            .expect("apple does not fit");
+        assert_eq!((leftover.id, leftover.count), (260, 1));
+        // Empty/low inserts are no-ops.
+        assert_eq!(
+            inv.insert_stack_into_inventory(ItemStack::new(0, 0, 0), |_| 64),
+            None
+        );
     }
 }

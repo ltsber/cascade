@@ -54,14 +54,25 @@ concurrency cap §4). Roles:
 
 ## Phases (100 waves)
 
-### Waves 1–5 — Foundation & safety (105 agents)
+### Waves 4–6 — Animals, all of them (63 agents) *(user directive 2026-12-14)*
+All 1.8.9 animals in Rust with vanilla AI + original models/textures loaded
+at runtime from the user's own assets: pig, sheep, cow, mooshroom, chicken,
+rabbit, horse, donkey, mule, skeleton/zombie horse, ocelot, wolf, squid, bat.
+Wave 4: entity framework + model renderer (entity texture boxes) + pig/sheep/
+cow/chicken wander AI. Wave 5: rabbit/horse family/wolf/ocelot/squid/bat,
+breeding (love mode, babies), feeding/shearing/milking/egg interactions,
+tempt/follow/panic goals. Wave 6: mooshroom + variants polish, natural
+spawning rules, screenshot-compare per animal. Mechanics Wave 39+ keeps
+non-animal entities (hostiles, projectiles, villagers).
+
+### Waves 1–3 + 7–8 — Foundation & safety (105 agents)
 Workspace unification (all crates into root members, TEMP tables removed),
 clippy-zero sweep, fmt, shared test harness + golden-capture tooling,
 release-build FPS baseline with the FPS probe, CI-style gate scripts,
 `check_public_tree.py --history` in the gate. Exit: one command builds/tests
 the whole repo clean.
 
-### Waves 6–15 — Renderer quality (210 agents)
+### Waves 9–18 — Renderer quality (210 agents)
 Per-chunk GPU buffers hardening, registry/model join (real block models:
 slabs, stairs, fences, plants, torches, doors…), cullface-correct meshing,
 transparency sorting, liquid corner heights, sky/sun/moon/stars, clouds,
@@ -69,7 +80,7 @@ fog curves, particle system, block-highlight box, hand/item rendering,
 mipmap policy, screenshot-diff harness vs original-equivalent scenes.
 Exit: screenshot diffs on a fixed scene set reviewed wave by wave.
 
-### Waves 16–25 — Worldgen exactness (210 agents)
+### Waves 19–28 — Worldgen exactness (210 agents)
 P0: permutation-shuffle variant + octave seeding fit against fresh original
 golden worlds. P1: density constants, selector blend, biome kernel/weights,
 heightmap semantics. Then: caves/carve fidelity, ores, trees/decorate,
@@ -78,7 +89,7 @@ consumption order, spawn-point selection, slime chunks. Each feature lands
 with a golden chunk diff (bit-identical hash per chunk for test seeds).
 Exit: golden hash suite green for the golden seeds.
 
-### Waves 26–35 — GUI & home screen (210 agents)
+### Waves 29–38 — GUI & home screen (210 agents)
 Main menu same-to-same from `docs/HOME_SCREEN_SPEC.md`: panorama cube draw,
 logo halves, splash (yellow, tilt, pulse) from real `texts/splashes.txt`,
 exact 5-row layout, button states from `widgets.png`. Then: options screens,
@@ -87,7 +98,7 @@ death screen, loading/progress screens, font rendering parity (mc189-gui
 font vs vanilla glyphs), accessibility contrast. Exit: menu screenshot-diff
 checklist signed per element.
 
-### Waves 36–50 — Gameplay mechanics (315 agents)
+### Waves 39–51 — Gameplay mechanics, non-animal (273 agents)
 Gamemode wiring (creative flight/immunity/insta-break/reach, survival damage/
 hunger/starve/regen/eat, adventure, spectator) into the real game loop;
 break/place timing + highlight; inventory/hotbar mechanics; crafting;
@@ -97,14 +108,14 @@ fluids (water/lava flow); ladders/vines; doors/trapdoors/fences collision;
 fall damage, swimming, sprint FOV; day cycle + sleeping; weather hooks.
 Exit: scripted mechanic test suite (headless sim scenarios) green.
 
-### Waves 51–60 — World persistence (210 agents)
+### Waves 52–61 — World persistence (210 agents)
 Anvil writer↔reader roundtrip byte tests, save-slot creation in singleplayer,
 player data save/load, chunk streaming with unload + dirty tracking,
 existing-save loading (user's Flatpak saves read-only → copies in tests),
 autosave, crash-safety (atomic writes). Exit: save → edit → reload → identical
 world hash; real save opens in engine.
 
-### Waves 61–70 — Multiplayer (210 agents)
+### Waves 62–71 — Multiplayer (210 agents)
 Protocol 47 client completion: login sequence polish, chunk column packets,
 block-change packets, entity spawn/move, chat, keepalive/compression edge
 cases, disconnect handling; join flow from the home/multiplayer screens;
@@ -112,21 +123,21 @@ local offline-mode 1.8.9 server integration tests (server jar stays outside
 repo); latency/FPS under network load. Exit: joins a real offline 1.8.9
 server, walks around, breaks/places, chat visible.
 
-### Waves 71–80 — Audio (210 agents)
+### Waves 72–81 — Audio (210 agents)
 Sound registry from prepared assets (sounds.json mapping), playback backend
 (device output behind feature flag), positional mixing, footsteps/break/place
 hooks into mechanics, entity sounds, music menu/world tracks, volume options
 wiring. Exit: audible events match actions in a scripted test; silent-safe
 when no device.
 
-### Waves 81–90 — Modding (210 agents)
+### Waves 82–91 — Modding (210 agents)
 Frozen mod API traits (blocks/items/recipes/loot registries), data-driven
 mods (JSON) loading, Wasm component mods with sandbox + capability limits,
 example mods (one data, one Wasm), mod-loader errors surfaced in UI,
 compatibility documentation (honest Java/Forge boundary — never claimed).
 Exit: example mods load, alter a block/recipe, and unload cleanly.
 
-### Waves 91–97 — Optimization sweeps (147 agents)
+### Waves 92–97 — Optimization sweeps (126 agents)
 One wave per crate hot path (render upload/mesher, worldgen noise/terrain,
 sim collision/redstone, protocol buffers, assets atlas/patch, launcher
 prepare, binary size/startup). Every change bit-identical; bench evidence

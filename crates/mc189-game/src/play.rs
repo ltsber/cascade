@@ -6,28 +6,54 @@
 //! raycast) lives in the sibling `voxel` module (`VoxelWorld`);
 //! this file owns only the client shell and streaming pump.
 
+use crate::hand::HandState;
+use crate::screens_ui::{
+    CloudsMode, Difficulty as SettingsDifficulty, GameSettings, GraphicsMode as SettingsGraphics,
+    GuiScaleSetting, KeyBind, ParticlesMode, ScreenBackground, ScreensUi, SmoothLighting,
+    SoundVolumes, UiAction, UiScreen,
+};
 use crate::voxel::VoxelWorld;
 use eframe::egui::{
     vec2, Align2, Area, Color32, Context, CursorGrab, CursorIcon, Frame, Id, Key, LayerId, Margin,
     Order, PointerButton, RichText, Stroke, Vec2, ViewportBuilder, ViewportCommand,
 };
 use mc189_core::{BlockId, BlockPos, BlockState, ChunkPos};
-use mc189_render::atlas::{AtlasBuilder, AtlasIndex, TooLargePolicy};
-use mc189_render::{
-    AtlasImage, Camera, Environment, GlowRenderer, Lightmap16, RenderOpts, Renderer,
+use mc189_java_math::JavaRandom;
+use mc189_render::atlas::{build_entity_atlas, AtlasBuilder, AtlasIndex, TooLargePolicy};
+use mc189_render::model::build_part_mesh;
+use mc189_render::model_cow_chicken::{
+    chicken_model, chicken_pose, cow_model, cow_pose, species_scale,
 };
+use mc189_render::model_pig_sheep::{pig_model, pig_sheep_pose_for_state, sheep_model};
+use mc189_render::{
+    AtlasImage, Camera, Environment, GlowRenderer, GraphicsMode as RenderGraphics, Lightmap16,
+    Mesh, RenderLayer, RenderOpts, Renderer,
+};
+use mc189_sim::animal_goals::species_scheduler;
+use mc189_sim::animal_sounds::sound_name;
+use mc189_sim::animals::{AnimalEvent, AnimalKind, AnimalRenderState, AnimalWorld};
 use mc189_sim::collision::move_entity;
-use mc189_sim::player::{Input, PlayerBody};
+use mc189_sim::gamemode::GameMode;
+use mc189_sim::inventory::ItemStack;
+use mc189_sim::player::{BlockWorld, Input, PlayerBody};
+use mc189_sim::survival::{Difficulty, EatCompletion, EatingState, FoodState, HealthState};
 use mc189_world::WorldAccess;
 use mc189_worldgen::terrain::TerrainGenerator;
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const TITLE: &str = "Cascade (1.8.9 playable slice)";
+/// Legacy default streaming radius (7x7 square), kept for the
+/// `desired_chunks` shape tests; live radius comes from
+/// [`effective_stream_radius`] (settings render distance, capped).
+#[cfg(test)]
 const LOAD_RADIUS: i32 = 3;
+/// Documented live cap on the streaming radius (chunks): the
+/// settings render distance is clamped to 2..=32, but on this
+/// machine streaming is capped at radius 6 (13x13) for perf.
+const MAX_STREAM_RADIUS: i32 = 6;
 const TICK_SECS: f64 = 0.05;
-const REACH: f64 = 6.0;
 /// Scripted-walk teleport targets (`CASCADE_STREAM_WALK=1`, PERF2 §5.6.2):
 /// straight, straight, diagonal-ish, multi-chunk jump.
 const STREAM_WALK_TARGETS: [ChunkPos; 4] = [
@@ -36,8 +62,11 @@ const STREAM_WALK_TARGETS: [ChunkPos; 4] = [
     ChunkPos::new(3, 3),
     ChunkPos::new(6, 3),
 ];
-/// (display name, block id) for slots 1..=10 (digits 1-9 + scroll).
-const HOTBAR: [(&str, u8); 10] = [
+/// (display name, item id) for the selection cycle: blocks in
+/// slots 1..=10 (digits 1-9 + scroll), then the three test foods
+/// (scroll only: slots 11..=13). Blocks are ids <= 255; foods use
+/// their numeric item ids (bread 297, apple 260, cooked steak 364).
+const HOTBAR: [(&str, u16); 13] = [
     ("Stone", 1),
     ("Cobblestone", 4),
     ("Oak Planks", 5),
@@ -48,18 +77,818 @@ const HOTBAR: [(&str, u8); 10] = [
     ("Oak Leaves", 18),
     ("Glass", 20),
     ("Bricks", 45),
+    ("Bread", 297),
+    ("Apple", 260),
+    ("Cooked Steak", 364),
 ];
-const DIGIT_KEYS: [Key; 9] = [
-    Key::Num1,
-    Key::Num2,
-    Key::Num3,
-    Key::Num4,
-    Key::Num5,
-    Key::Num6,
-    Key::Num7,
-    Key::Num8,
-    Key::Num9,
+
+/// Test-stack counts parallel to [`HOTBAR`]: blocks stay 1
+/// (placement never decrements — the pre-existing slice behaviour,
+/// counts are display-only for them); foods are finite test stacks
+/// — bread 3, apple 1, steak 2. Eating decrements; a count of 0
+/// makes the slot empty (eat refused, HUD row blank).
+const HOTBAR_INITIAL_COUNTS: [u32; HOTBAR.len()] = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 3, 1, 2];
+
+/// Spawn food state. Vanilla default is full (20 / sat 5.0);
+/// `CASCADE_START_FOOD=<0..=20>` is a test affordance so the eat
+/// cycle is reachable without a hunger-drain source (vanilla
+/// refuses eating at 20, so a full spawn could never eat).
+fn starting_food(raw: Option<&str>) -> FoodState {
+    match raw.and_then(|v| v.trim().parse::<i32>().ok()) {
+        Some(v) if (0..=20).contains(&v) => FoodState::new(v, 5.0_f32.min(v as f32)),
+        _ => FoodState::default(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Settings persistence (`~/.config/cascade/settings.json`)
+// ---------------------------------------------------------------------------
+//
+// `GameSettings` (screens_ui) has no serde derives and egui `Key`
+// serde is feature-gated off, so this module persists through a
+// local DTO: flat numbers/enum-raws/bools/strings via serde_json,
+// keybinds as a string map (`key:W`, `mouse:0`, `shift`, `ctrl`,
+// `unbound`; `Key` round-trips via its `Debug` name + `Key::from_name`).
+
+/// Settings file path for a given `$HOME` value: `$HOME/.config/
+/// cascade/settings.json`, or `./cascade-settings.json` when HOME
+/// is unset/empty/unwritable-shaped (save falls back there too).
+fn settings_path_from_home(home: Option<&str>) -> PathBuf {
+    match home {
+        Some(h) if !h.trim().is_empty() => PathBuf::from(h).join(".config/cascade/settings.json"),
+        _ => PathBuf::from("cascade-settings.json"),
+    }
+}
+
+fn default_settings_path() -> PathBuf {
+    settings_path_from_home(std::env::var("HOME").ok().as_deref())
+}
+
+fn encode_bind(bind: KeyBind) -> String {
+    match bind {
+        KeyBind::Unbound => "unbound".to_string(),
+        KeyBind::Shift => "shift".to_string(),
+        KeyBind::Ctrl => "ctrl".to_string(),
+        KeyBind::Mouse(n) => format!("mouse:{n}"),
+        KeyBind::Key(k) => format!("key:{k:?}"),
+    }
+}
+
+fn decode_bind(text: &str) -> Option<KeyBind> {
+    let text = text.trim();
+    match text {
+        "unbound" => Some(KeyBind::Unbound),
+        "shift" => Some(KeyBind::Shift),
+        "ctrl" => Some(KeyBind::Ctrl),
+        _ => {
+            if let Some(n) = text.strip_prefix("mouse:") {
+                n.parse::<u8>().ok().map(KeyBind::Mouse)
+            } else if let Some(k) = text.strip_prefix("key:") {
+                // `Debug` names digits `Num1`; `from_name` wants `1`.
+                Key::from_name(k)
+                    .or_else(|| k.strip_prefix("Num").and_then(Key::from_name))
+                    .map(KeyBind::Key)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn chat_visibility_raw(v: crate::screens_ui::ChatVisibility) -> u8 {
+    use crate::screens_ui::ChatVisibility as V;
+    match v {
+        V::Shown => 0,
+        V::CommandsOnly => 1,
+        V::Hidden => 2,
+    }
+}
+
+/// On-disk settings DTO (see module note above). All fields default
+/// so partial/older files still load; conversion clamps via
+/// `GameSettings::clamp`.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct SettingsFile {
+    #[serde(default)]
+    fov: f32,
+    #[serde(default)]
+    render_distance: i32,
+    #[serde(default)]
+    graphics: u8,
+    #[serde(default)]
+    smooth_lighting: u8,
+    #[serde(default)]
+    clouds: u8,
+    #[serde(default)]
+    particles: u8,
+    #[serde(default)]
+    mipmap_levels: u8,
+    #[serde(default)]
+    gui_scale: u8,
+    #[serde(default)]
+    view_bobbing: bool,
+    #[serde(default)]
+    invert_mouse_y: bool,
+    #[serde(default)]
+    mouse_sensitivity: f32,
+    #[serde(default)]
+    difficulty: u8,
+    #[serde(default)]
+    fullscreen: bool,
+    #[serde(default)]
+    use_vsync: bool,
+    #[serde(default)]
+    max_framerate: i32,
+    #[serde(default)]
+    use_vbo: bool,
+    #[serde(default)]
+    advanced_opengl: bool,
+    #[serde(default)]
+    enable_fbo: bool,
+    #[serde(default)]
+    alternate_blocks: bool,
+    #[serde(default)]
+    entity_shadows: bool,
+    #[serde(default)]
+    brightness: f32,
+    #[serde(default)]
+    saturation: f32,
+    #[serde(default)]
+    anaglyph_3d: bool,
+    #[serde(default)]
+    touchscreen: bool,
+    #[serde(default)]
+    reduced_debug_info: bool,
+    #[serde(default)]
+    force_unicode_font: bool,
+    #[serde(default)]
+    language: String,
+    #[serde(default)]
+    snooper: bool,
+    /// Nine sound volumes in `SOUND_CATEGORIES` index order.
+    #[serde(default)]
+    sounds: [f32; 9],
+    #[serde(default)]
+    chat_visibility: u8,
+    #[serde(default)]
+    chat_scale: f32,
+    #[serde(default)]
+    chat_width: f32,
+    #[serde(default)]
+    chat_opacity: f32,
+    #[serde(default)]
+    chat_height_focused: f32,
+    #[serde(default)]
+    chat_height_unfocused: f32,
+    #[serde(default)]
+    chat_colors: bool,
+    #[serde(default)]
+    chat_links: bool,
+    #[serde(default)]
+    chat_links_prompt: bool,
+    #[serde(default)]
+    keybinds: BTreeMap<String, String>,
+    /// Persisted gamemode id (0..=3); absent/invalid loads as None.
+    #[serde(default)]
+    gamemode: Option<i8>,
+}
+
+fn settings_to_file(s: &GameSettings, gamemode: GameMode) -> SettingsFile {
+    let mut keybinds = BTreeMap::new();
+    let kb = &s.keybinds;
+    let binds: [(&str, KeyBind); 18] = [
+        ("attack", kb.attack),
+        ("use", kb.use_item),
+        ("pick", kb.pick_item),
+        ("forward", kb.forward),
+        ("back", kb.back),
+        ("left", kb.left),
+        ("right", kb.right),
+        ("jump", kb.jump),
+        ("sneak", kb.sneak),
+        ("sprint", kb.sprint),
+        ("drop", kb.drop),
+        ("inventory", kb.inventory),
+        ("chat", kb.chat),
+        ("command", kb.command),
+        ("player_list", kb.player_list),
+        ("screenshot", kb.screenshot),
+        ("toggle_perspective", kb.toggle_perspective),
+        ("fullscreen", kb.fullscreen),
+    ];
+    for (name, bind) in binds {
+        keybinds.insert(name.to_string(), encode_bind(bind));
+    }
+    for (i, bind) in kb.hotbar.iter().enumerate() {
+        keybinds.insert(format!("hotbar{}", i + 1), encode_bind(*bind));
+    }
+    SettingsFile {
+        fov: s.fov,
+        render_distance: s.render_distance,
+        graphics: s.graphics.raw(),
+        smooth_lighting: s.smooth_lighting.raw(),
+        clouds: s.clouds.raw(),
+        particles: s.particles.raw(),
+        mipmap_levels: s.mipmap_levels,
+        gui_scale: s.gui_scale.raw(),
+        view_bobbing: s.view_bobbing,
+        invert_mouse_y: s.invert_mouse_y,
+        mouse_sensitivity: s.mouse_sensitivity,
+        difficulty: s.difficulty.raw(),
+        fullscreen: s.fullscreen,
+        use_vsync: s.use_vsync,
+        max_framerate: s.max_framerate,
+        use_vbo: s.use_vbo,
+        advanced_opengl: s.advanced_opengl,
+        enable_fbo: s.enable_fbo,
+        alternate_blocks: s.alternate_blocks,
+        entity_shadows: s.entity_shadows,
+        brightness: s.brightness,
+        saturation: s.saturation,
+        anaglyph_3d: s.anaglyph_3d,
+        touchscreen: s.touchscreen,
+        reduced_debug_info: s.reduced_debug_info,
+        force_unicode_font: s.force_unicode_font,
+        language: s.language.clone(),
+        snooper: s.snooper,
+        sounds: std::array::from_fn(|i| s.sounds.get(i)),
+        chat_visibility: chat_visibility_raw(s.chat.visibility),
+        chat_scale: s.chat.scale,
+        chat_width: s.chat.width,
+        chat_opacity: s.chat.opacity,
+        chat_height_focused: s.chat.height_focused,
+        chat_height_unfocused: s.chat.height_unfocused,
+        chat_colors: s.chat.colors,
+        chat_links: s.chat.links,
+        chat_links_prompt: s.chat.links_prompt,
+        keybinds,
+        gamemode: Some(gamemode.id()),
+    }
+}
+
+#[allow(clippy::field_reassign_with_default)]
+fn settings_from_file(f: &SettingsFile) -> (GameSettings, Option<GameMode>) {
+    let mut s = GameSettings::default();
+    // Only overwrite fields the file actually carries a sane value
+    // for is unnecessary: defaults above mean a missing key yields
+    // 0/false, which clamp() then fixes for ranged fields; bools
+    // defaulting false in an older partial file is acceptable v1
+    // behaviour (our own writes always emit every field).
+    s.fov = f.fov;
+    s.render_distance = f.render_distance;
+    s.graphics = SettingsGraphics::from_raw(f.graphics);
+    s.smooth_lighting = SmoothLighting::from_raw(f.smooth_lighting);
+    s.clouds = CloudsMode::from_raw(f.clouds);
+    s.particles = ParticlesMode::from_raw(f.particles);
+    s.mipmap_levels = f.mipmap_levels;
+    s.gui_scale = GuiScaleSetting::from_raw(f.gui_scale);
+    s.view_bobbing = f.view_bobbing;
+    s.invert_mouse_y = f.invert_mouse_y;
+    s.mouse_sensitivity = f.mouse_sensitivity;
+    s.difficulty = SettingsDifficulty::from_raw(f.difficulty);
+    s.fullscreen = f.fullscreen;
+    s.use_vsync = f.use_vsync;
+    s.max_framerate = f.max_framerate;
+    s.use_vbo = f.use_vbo;
+    s.advanced_opengl = f.advanced_opengl;
+    s.enable_fbo = f.enable_fbo;
+    s.alternate_blocks = f.alternate_blocks;
+    s.entity_shadows = f.entity_shadows;
+    s.brightness = f.brightness;
+    s.saturation = f.saturation;
+    s.anaglyph_3d = f.anaglyph_3d;
+    s.touchscreen = f.touchscreen;
+    s.reduced_debug_info = f.reduced_debug_info;
+    s.force_unicode_font = f.force_unicode_font;
+    if !f.language.trim().is_empty() {
+        s.language = f.language.clone();
+    }
+    s.snooper = f.snooper;
+    s.sounds = SoundVolumes {
+        master: f.sounds[0],
+        music: f.sounds[1],
+        records: f.sounds[8],
+        weather: f.sounds[7],
+        blocks: f.sounds[2],
+        hostile: f.sounds[3],
+        friendly: f.sounds[4],
+        players: f.sounds[5],
+        ambient: f.sounds[6],
+    };
+    s.chat.visibility = match f.chat_visibility.min(2) {
+        1 => crate::screens_ui::ChatVisibility::CommandsOnly,
+        2 => crate::screens_ui::ChatVisibility::Hidden,
+        _ => crate::screens_ui::ChatVisibility::Shown,
+    };
+    s.chat.scale = f.chat_scale;
+    s.chat.width = f.chat_width;
+    s.chat.opacity = f.chat_opacity;
+    s.chat.height_focused = f.chat_height_focused;
+    s.chat.height_unfocused = f.chat_height_unfocused;
+    s.chat.colors = f.chat_colors;
+    s.chat.links = f.chat_links;
+    s.chat.links_prompt = f.chat_links_prompt;
+    let bind = |name: &str| f.keybinds.get(name).and_then(|v| decode_bind(v));
+    if let Some(b) = bind("attack") {
+        s.keybinds.attack = b;
+    }
+    if let Some(b) = bind("use") {
+        s.keybinds.use_item = b;
+    }
+    if let Some(b) = bind("pick") {
+        s.keybinds.pick_item = b;
+    }
+    if let Some(b) = bind("forward") {
+        s.keybinds.forward = b;
+    }
+    if let Some(b) = bind("back") {
+        s.keybinds.back = b;
+    }
+    if let Some(b) = bind("left") {
+        s.keybinds.left = b;
+    }
+    if let Some(b) = bind("right") {
+        s.keybinds.right = b;
+    }
+    if let Some(b) = bind("jump") {
+        s.keybinds.jump = b;
+    }
+    if let Some(b) = bind("sneak") {
+        s.keybinds.sneak = b;
+    }
+    if let Some(b) = bind("sprint") {
+        s.keybinds.sprint = b;
+    }
+    if let Some(b) = bind("drop") {
+        s.keybinds.drop = b;
+    }
+    if let Some(b) = bind("inventory") {
+        s.keybinds.inventory = b;
+    }
+    if let Some(b) = bind("chat") {
+        s.keybinds.chat = b;
+    }
+    if let Some(b) = bind("command") {
+        s.keybinds.command = b;
+    }
+    if let Some(b) = bind("player_list") {
+        s.keybinds.player_list = b;
+    }
+    if let Some(b) = bind("screenshot") {
+        s.keybinds.screenshot = b;
+    }
+    if let Some(b) = bind("toggle_perspective") {
+        s.keybinds.toggle_perspective = b;
+    }
+    if let Some(b) = bind("fullscreen") {
+        s.keybinds.fullscreen = b;
+    }
+    for i in 0..9 {
+        if let Some(b) = bind(&format!("hotbar{}", i + 1)) {
+            s.keybinds.hotbar[i] = b;
+        }
+    }
+    s.clamp();
+    let gamemode = f
+        .gamemode
+        .filter(|id| (0..=3).contains(id))
+        .map(GameMode::from_id);
+    (s, gamemode)
+}
+
+/// Load settings from `primary`, falling back to
+/// `./cascade-settings.json` when the primary is missing/invalid
+/// and the fallback differs. Returns defaults on any failure.
+fn load_settings(primary: &Path) -> (GameSettings, Option<GameMode>) {
+    let fallback = PathBuf::from("cascade-settings.json");
+    let mut candidates = vec![primary.to_path_buf()];
+    if fallback != primary {
+        candidates.push(fallback);
+    }
+    for path in &candidates {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if let Ok(file) = serde_json::from_str::<SettingsFile>(&text) {
+                eprintln!("cascade play: settings loaded from {}", path.display());
+                return settings_from_file(&file);
+            }
+        }
+    }
+    (GameSettings::default(), None)
+}
+
+/// Save settings to `primary` (creating parent dirs); on failure
+/// fall back to `./cascade-settings.json`. Returns true on success.
+fn save_settings_file(primary: &Path, settings: &GameSettings, gamemode: GameMode) -> bool {
+    let text = match serde_json::to_string_pretty(&settings_to_file(settings, gamemode)) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("cascade play: settings serialize failed: {e}");
+            return false;
+        }
+    };
+    let write_to = |path: &Path| -> bool {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() && std::fs::create_dir_all(parent).is_err() {
+                return false;
+            }
+        }
+        std::fs::write(path, &text).is_ok()
+    };
+    if write_to(primary) {
+        return true;
+    }
+    let fallback = PathBuf::from("cascade-settings.json");
+    if fallback != primary && write_to(&fallback) {
+        eprintln!(
+            "cascade play: settings saved to fallback {} (primary {} unwritable)",
+            fallback.display(),
+            primary.display()
+        );
+        return true;
+    }
+    eprintln!(
+        "cascade play: settings save failed (primary {})",
+        primary.display()
+    );
+    false
+}
+
+/// Effective streaming radius (chunks) for a settings render
+/// distance: clamped to the vanilla 2..=32 range, then capped at
+/// [`MAX_STREAM_RADIUS`] for perf on this machine (documented cap).
+fn effective_stream_radius(render_distance: i32) -> i32 {
+    render_distance.clamp(2, 32).min(MAX_STREAM_RADIUS)
+}
+
+/// Vanilla mouse-sensitivity multiplier on top of the nominal
+/// `look_delta` base: `((v*0.2+0.6)^3) / (0.7^3)`, so the default
+/// `v = 0.5` yields exactly 1.0.
+fn sensitivity_multiplier(v: f32) -> f32 {
+    let f = |x: f32| (x.clamp(0.0, 1.0) * 0.2 + 0.6).powi(3);
+    f(v) / f(0.5)
+}
+
+/// Pitch after applying a look delta (invert flips the sign;
+/// clamp matches the existing ±1.55 rad call-site clamp).
+fn pitch_after(pitch: f32, dpitch: f32, invert: bool) -> f32 {
+    let d = if invert { -dpitch } else { dpitch };
+    (pitch + d).clamp(-1.55, 1.55)
+}
+
+/// Map screens settings difficulty onto the sim survival difficulty.
+fn sim_difficulty(d: SettingsDifficulty) -> Difficulty {
+    match d {
+        SettingsDifficulty::Peaceful => Difficulty::Peaceful,
+        SettingsDifficulty::Easy => Difficulty::Easy,
+        SettingsDifficulty::Normal => Difficulty::Normal,
+        SettingsDifficulty::Hard => Difficulty::Hard,
+    }
+}
+
+/// Render options for chunk meshing from live settings. The render
+/// crate's smooth lighting is a bool, so Minimum and Maximum both
+/// map to on (documented limitation; Off is off).
+fn render_opts_for(s: &GameSettings) -> RenderOpts {
+    RenderOpts {
+        graphics: match s.graphics {
+            SettingsGraphics::Fast => RenderGraphics::Fast,
+            SettingsGraphics::Fancy => RenderGraphics::Fancy,
+        },
+        smooth_lighting: !matches!(s.smooth_lighting, SmoothLighting::Off),
+        mipmap_levels: s.mipmap_levels,
+    }
+}
+
+/// `G` dev-toggle cycle: Creative <-> Survival; Adventure/Spectator
+/// (launch-arg modes) toggle back to Creative.
+fn gamemode_after_toggle(m: GameMode) -> GameMode {
+    match m {
+        GameMode::Creative => GameMode::Survival,
+        _ => GameMode::Creative,
+    }
+}
+
+/// One frame of egui input, snapshotted once per update so keybind
+/// resolution is a pure function of this struct (testable).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct InputSnapshot {
+    keys_down: HashSet<Key>,
+    keys_pressed: HashSet<Key>,
+    shift: bool,
+    ctrl: bool,
+    /// Pointer buttons 0=Primary, 1=Secondary, 2=Middle, 3=Extra1, 4=Extra2.
+    buttons_down: [bool; 5],
+    buttons_pressed: [bool; 5],
+}
+
+fn pointer_button_index(b: PointerButton) -> usize {
+    match b {
+        PointerButton::Primary => 0,
+        PointerButton::Secondary => 1,
+        PointerButton::Middle => 2,
+        PointerButton::Extra1 => 3,
+        PointerButton::Extra2 => 4,
+    }
+}
+
+/// Is `bind` currently held? `Shift`/`Ctrl` read the modifiers,
+/// `Mouse(n)` the n-th pointer button (mirrors screens_ui).
+fn bind_down(bind: KeyBind, snap: &InputSnapshot) -> bool {
+    match bind {
+        KeyBind::Unbound => false,
+        KeyBind::Key(k) => snap.keys_down.contains(&k),
+        KeyBind::Shift => snap.shift,
+        KeyBind::Ctrl => snap.ctrl,
+        KeyBind::Mouse(n) => snap
+            .buttons_down
+            .get(usize::from(n))
+            .copied()
+            .unwrap_or(false),
+    }
+}
+
+/// Edge-triggered "just pressed this frame" version of [`bind_down`]
+/// (break/place clicks, hotbar selection).
+fn bind_pressed(bind: KeyBind, snap: &InputSnapshot) -> bool {
+    match bind {
+        KeyBind::Unbound => false,
+        KeyBind::Key(k) => snap.keys_pressed.contains(&k),
+        KeyBind::Shift => false,
+        KeyBind::Ctrl => false,
+        KeyBind::Mouse(n) => snap
+            .buttons_pressed
+            .get(usize::from(n))
+            .copied()
+            .unwrap_or(false),
+    }
+}
+
+/// Position fed to `HandState::observe_tick` for view bobbing:
+/// when bobbing is off the anchor is fed back unchanged (zero
+/// delta accumulates nothing) while the tick still advances the
+/// swing countdown inside `observe_tick`; when on, the anchor
+/// tracks the player. (hand.rs exposes no bob enable flag.)
+fn bob_observe_pos(enabled: bool, pos: [f64; 3], anchor: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    if enabled {
+        (pos, pos)
+    } else {
+        (anchor, anchor)
+    }
+}
+
+/// One game tick of the eat action for `selected` (pure w.r.t. the
+/// app struct: `play.rs` owns the state fields and calls this from
+/// its 20 Hz accumulator). Starts eating when `use_held` (RMB held)
+/// and the selected slot is a food with count > 0 that
+/// `survival::can_eat` allows; cancels when `use_held` drops; ticks
+/// `survival::tick_eating` against a temporary stack built from the
+/// slot count and writes the remaining count back (a slot switch
+/// mid-eat therefore cancels via the held-stack mismatch, and
+/// completion decrements — reaching 0 clears the slot). Returns the
+/// completion report on the finishing (32nd) tick.
+fn drive_eating_tick(
+    eating: &mut Option<EatingState>,
+    hotbar_counts: &mut [u32; HOTBAR.len()],
+    selected: usize,
+    food: &mut FoodState,
+    rng: &mut JavaRandom,
+    use_held: bool,
+) -> Option<EatCompletion> {
+    if eating.is_none() {
+        if !use_held {
+            return None;
+        }
+        let count = hotbar_counts[selected];
+        if count == 0 {
+            return None;
+        }
+        let held = Some(ItemStack::new(
+            HOTBAR[selected].1,
+            count.min(u32::from(u8::MAX)) as u8,
+            0,
+        ));
+        match mc189_sim::survival::start_eating(&held, food) {
+            Ok(state) => *eating = Some(state),
+            Err(_) => return None,
+        }
+    } else if !use_held {
+        mc189_sim::survival::cancel_eating(eating);
+        return None;
+    }
+    let count = hotbar_counts[selected];
+    let mut held = (count > 0)
+        .then(|| ItemStack::new(HOTBAR[selected].1, count.min(u32::from(u8::MAX)) as u8, 0));
+    let outcome = mc189_sim::survival::tick_eating(eating, &mut held, food, rng);
+    hotbar_counts[selected] = held.map_or(0, |s| u32::from(s.count));
+    match outcome {
+        mc189_sim::survival::EatOutcome::Completed(done) => Some(done),
+        _ => None,
+    }
+}
+
+/// Is the cycle entry at `selected` an edible food (drives the
+/// eat action on RMB instead of block placement)?
+fn selected_is_food(selected: usize) -> bool {
+    mc189_sim::survival::food_def_for_id(HOTBAR[selected].1).is_some()
+}
+
+/// First 9 [`HOTBAR`] entries as HUD stacks (`hud.rs` draws 9
+/// slots); entries beyond slot 9 (bricks + foods) are scroll-only
+/// and not drawn. Count 0 = empty slot.
+fn hud_hotbar_rows(hotbar_counts: &[u32; HOTBAR.len()]) -> [Option<(u16, u32)>; 9] {
+    let mut rows = [None; 9];
+    for (i, row) in rows.iter_mut().enumerate() {
+        let count = hotbar_counts[i];
+        if count > 0 {
+            *row = Some((HOTBAR[i].1, count));
+        }
+    }
+    rows
+}
+
+// ---------------------------------------------------------------------------
+// Wave-4 animals (spec §9): env hooks, showcase spawn, surface scan.
+// Integration owned here only; simulation stays in mc189-sim
+// (`AnimalWorld`), part tables/poses in mc189-render (`model*`).
+// ---------------------------------------------------------------------------
+
+/// `CASCADE_*=1` flag parse: exact `"1"` only (existing inline pattern
+/// for the stream flags, factored so the animal flags are testable).
+fn env_is_one(raw: Option<String>) -> bool {
+    raw.is_some_and(|v| v == "1")
+}
+
+/// `CASCADE_TEMPT_ITEM=<id>` parse: trimmed decimal u16; absent,
+/// empty, garbage, negative or overflowing input yields `None`
+/// (debug showcase affordance — the hotbar has no wheat, spec §1.4).
+fn parse_tempt_item(raw: Option<&str>) -> Option<u16> {
+    raw.and_then(|v| v.trim().parse::<u16>().ok())
+}
+
+/// Held item fed to the animal tempt check each tick: the
+/// `CASCADE_TEMPT_ITEM` override wins; otherwise the selected hotbar
+/// item when it is a food with a non-empty stack (the sim still
+/// applies the per-species tempt-food membership test).
+fn tempt_item_for(
+    override_item: Option<u16>,
+    selected: usize,
+    counts: &[u32; HOTBAR.len()],
+) -> Option<u16> {
+    if let Some(id) = override_item {
+        return Some(id);
+    }
+    if counts[selected] > 0 && selected_is_food(selected) {
+        Some(HOTBAR[selected].1)
+    } else {
+        None
+    }
+}
+
+/// Y (feet) of the first solid block in the column at (`x`, `z`),
+/// scanning top-down (`BlockWorld::is_solid`, whose default is
+/// non-air). Falls back to the player-spawn fallback height (72)
+/// when the column has no solid cell (unloaded chunk / all air).
+const ANIMAL_SURFACE_FALLBACK_Y: f64 = 72.0;
+
+fn surface_y(world: &VoxelWorld, x: f64, z: f64) -> f64 {
+    let bx = x.floor() as i32;
+    let bz = z.floor() as i32;
+    for y in (0..=255_i32).rev() {
+        if BlockWorld::is_solid(world, bx, y, bz) {
+            return y as f64 + 1.0;
+        }
+    }
+    ANIMAL_SURFACE_FALLBACK_Y
+}
+
+/// Showcase spawn plan (spec §9): adult pig/sheep/cow/chicken plus a
+/// baby pig, at (±2.5 / ±5-block) offsets in the x/z plane. Staying
+/// within ±5 of the spawn centre `[8.5, _, 8.5]` keeps every animal
+/// inside the synchronously loaded centre chunk at startup.
+const ANIMAL_SPAWNS: [(AnimalKind, [f64; 2], bool); 5] = [
+    (AnimalKind::Pig, [2.5, 2.5], false),
+    (AnimalKind::Sheep, [-2.5, 2.5], false),
+    (AnimalKind::Cow, [2.5, 5.0], false),
+    (AnimalKind::Chicken, [-2.5, 5.0], false),
+    (AnimalKind::Pig, [0.0, 5.0], true),
 ];
+
+/// Minecraft yaw degrees (0 = +z/south, 90 = -x/west) facing from
+/// `from` toward `to` in the x/z plane.
+fn yaw_deg_facing(from: [f64; 2], to: [f64; 2]) -> f32 {
+    let dx = to[0] - from[0];
+    let dz = to[1] - from[1];
+    (-dx).atan2(dz).to_degrees() as f32
+}
+
+/// Spawn the [`ANIMAL_SPAWNS`] showcase into `animals` around
+/// `centre` (the player spawn point): feet Y per animal from
+/// [`surface_y`], species scheduler installed via `get_mut` (a
+/// freshly spawned animal has an empty scheduler and would
+/// otherwise idle in place — I4 note), persistence required so the
+/// showcase never despawns (spec §5 step 7), yaw facing `centre`.
+/// Returns the spawned ids in plan order.
+fn spawn_showcase_animals(
+    animals: &mut AnimalWorld,
+    world: &VoxelWorld,
+    centre: [f64; 3],
+) -> Vec<u32> {
+    let mut ids = Vec::with_capacity(ANIMAL_SPAWNS.len());
+    for &(kind, offset, baby) in &ANIMAL_SPAWNS {
+        let x = centre[0] + offset[0];
+        let z = centre[2] + offset[1];
+        let params = kind.params();
+        let id = animals.spawn(params, [x, surface_y(world, x, z), z], baby);
+        if let Some(state) = animals.get_mut(id) {
+            state.scheduler = species_scheduler(state.params);
+            state.entity.persistence_required = true;
+            state.entity.yaw = yaw_deg_facing([x, z], [centre[0], centre[2]]);
+        }
+        ids.push(id);
+    }
+    ids
+}
+
+/// Build the separate Wave-4 entity atlas (pitch 64) from the
+/// resolved prepared-assets root ([`load_atlas`] result). `None` on
+/// any build error (logged once by the caller context): animals are
+/// then simply not built/drawn, the world still boots (spec §9).
+fn load_entity_atlas(dir: &std::path::Path) -> Option<(AtlasImage, AtlasIndex)> {
+    match build_entity_atlas(dir, 64) {
+        Ok(pair) => Some(pair),
+        Err(e) => {
+            eprintln!(
+                "cascade play: entity atlas build from {} failed ({e})",
+                dir.display()
+            );
+            None
+        }
+    }
+}
+
+/// One animal's render mesh from its snapshot: species part table
+/// (I5/I6 canonical files) + pose helper (walk-phase leg swing,
+/// head yaw/pitch — sheep graze arrives folded into `head_pitch`
+/// from the sim Graze goal, so `graze_pitch` stays 0 and cannot
+/// double-apply; chicken wing flap only while `falling`, peck from
+/// the deterministic tick cycle), baby uniform scale (0.5), hurt
+/// red tint while `hurt_ticks > 0`, entity yaw passed to the
+/// builder for world rotation. Texture dims are the Wave-4
+/// allowlist's uniform 64x32 (spec §1.5).
+fn build_animal_mesh(state: &AnimalRenderState, atlas: &AtlasImage, index: &AtlasIndex) -> Mesh {
+    let (parts, pose) = match state.kind {
+        AnimalKind::Pig => (
+            pig_model(),
+            pig_sheep_pose_for_state(
+                state.walk_phase,
+                state.head_yaw,
+                state.head_pitch,
+                state.is_baby,
+            ),
+        ),
+        AnimalKind::Sheep => (
+            sheep_model(state.sheared),
+            pig_sheep_pose_for_state(
+                state.walk_phase,
+                state.head_yaw,
+                state.head_pitch,
+                state.is_baby,
+            ),
+        ),
+        AnimalKind::Cow => (
+            cow_model(),
+            cow_pose(
+                state.walk_phase,
+                state.head_yaw,
+                state.head_pitch,
+                species_scale(state.is_baby),
+            ),
+        ),
+        AnimalKind::Chicken => (
+            chicken_model(),
+            chicken_pose(
+                state.walk_phase,
+                state.head_yaw,
+                state.head_pitch,
+                state.falling,
+                state.tick,
+                species_scale(state.is_baby),
+            ),
+        ),
+    };
+    build_part_mesh(
+        &parts,
+        &pose,
+        &|name| index.get(name),
+        atlas.width,
+        atlas.height,
+        64,
+        32,
+        state.pos,
+        state.yaw_deg,
+        state.hurt_ticks > 0,
+    )
+}
 
 fn block_intersects_player(player: &PlayerBody, pos: BlockPos) -> bool {
     let (min, max) = player.bounding_box();
@@ -184,7 +1013,35 @@ fn procedural_atlas() -> (AtlasImage, AtlasIndex) {
     )
 }
 
-fn load_atlas() -> (AtlasImage, AtlasIndex) {
+/// Append the Steve right-arm faces to a freshly built atlas
+/// (hand module), before the `set_atlas` upload in `PlayApp::new`.
+/// `dir` is the resolved assets root from the candidate loop in
+/// [`load_atlas`]; the skin is tried at the standard prepared-tree
+/// layouts, then synthetic arm texels (`hand` fallback) when absent.
+fn extend_atlas_with_steve(
+    pair: (AtlasImage, AtlasIndex),
+    dir: Option<&std::path::Path>,
+) -> (AtlasImage, AtlasIndex) {
+    let (image, index) = &pair;
+    if let Some(dir) = dir {
+        for rel in [
+            "assets/minecraft/textures/entity/steve.png",
+            "minecraft/textures/entity/steve.png",
+            "textures/entity/steve.png",
+        ] {
+            if let Ok(bytes) = std::fs::read(dir.join(rel)) {
+                eprintln!(
+                    "cascade play: first-person arm from {}",
+                    dir.join(rel).display()
+                );
+                return crate::hand::extend_atlas_with_arm(image, index, &bytes);
+            }
+        }
+    }
+    crate::hand::extend_atlas_with_arm(image, index, &[])
+}
+
+fn load_atlas() -> (AtlasImage, AtlasIndex, Option<PathBuf>) {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(dir) = std::env::var("CASCADE_ASSETS") {
         if !dir.is_empty() {
@@ -201,11 +1058,19 @@ fn load_atlas() -> (AtlasImage, AtlasIndex) {
         .map(PathBuf::from),
     );
     for dir in candidates.iter().filter(|p| p.exists()) {
-        let builder = AtlasBuilder::new(16, 4).with_too_large_policy(TooLargePolicy::Skip);
+        // FirstFrame (not Skip): vanilla animated strips (water_still
+        // 16x512, water_flow 32x1024, lava, sea lantern, ...) exceed the
+        // 16px tile, and Skip omitted them entirely, so every fluid
+        // meshed to the missingno checkerboard. FirstFrame keeps the
+        // top-left 16x16 = first animation frame as a usable still.
+        let builder = AtlasBuilder::new(16, 4).with_too_large_policy(TooLargePolicy::FirstFrame);
         match builder.build(dir) {
             Ok(pair) => {
                 eprintln!("cascade play: atlas built from {}", dir.display());
-                return pair;
+                let (image, index) = extend_atlas_with_steve(pair, Some(dir));
+                // The resolved prepared root (first candidate that
+                // built) — the HUD sheet loader resolves under it.
+                return (image, index, Some(dir.clone()));
             }
             Err(e) => eprintln!(
                 "cascade play: atlas build from {} failed ({e}); trying next",
@@ -214,7 +1079,8 @@ fn load_atlas() -> (AtlasImage, AtlasIndex) {
         }
     }
     eprintln!("cascade play: no usable asset tree; using procedural tiles");
-    procedural_atlas()
+    let (image, index) = extend_atlas_with_steve(procedural_atlas(), None);
+    (image, index, None)
 }
 
 // ---------------------------------------------------------------------------
@@ -222,11 +1088,12 @@ fn load_atlas() -> (AtlasImage, AtlasIndex) {
 // `VoxelWorld::load_chunk`, voxel module — Wave 2 dedupe)
 // ---------------------------------------------------------------------------
 
-/// The `LOAD_RADIUS` square (7x7) of chunk positions around `center`.
-fn desired_chunks(center: ChunkPos) -> Vec<ChunkPos> {
+/// The `(2*radius+1)^2` square of chunk positions around `center`
+/// (live radius from [`effective_stream_radius`]).
+fn desired_chunks(center: ChunkPos, radius: i32) -> Vec<ChunkPos> {
     let mut desired = Vec::new();
-    for dz in -LOAD_RADIUS..=LOAD_RADIUS {
-        for dx in -LOAD_RADIUS..=LOAD_RADIUS {
+    for dz in -radius..=radius {
+        for dx in -radius..=radius {
             desired.push(ChunkPos::new(center.x + dx, center.z + dz));
         }
     }
@@ -470,6 +1337,10 @@ struct PlayApp {
     pending_prepare: Vec<ChunkPos>,
     pending_reprepare: Vec<ChunkPos>,
     stream_center: ChunkPos,
+    /// Effective streaming radius last rebuilt for (chunks, from
+    /// settings render distance via [`effective_stream_radius`]).
+    /// A radius change rebuilds the queues like a centre change.
+    stream_radius: i32,
     /// Per-update streaming job budget (`CASCADE_STREAM_JOBS`, C2);
     /// 0 = legacy unlimited drain in a single update.
     stream_jobs: usize,
@@ -501,7 +1372,75 @@ struct PlayApp {
     wayland: bool,
     fly: bool,
     f_down_prev: bool,
+    /// Live client settings (screens_ui), mutated by the pause /
+    /// options screens and read every frame (fov, render distance,
+    /// gui scale, look, keybinds, ...). Persisted to `settings_path`.
+    settings: GameSettings,
+    /// Pause/options screen state (screens_ui unified draw).
+    screens: ScreensUi,
+    /// Settings file loaded at startup / saved on change.
+    settings_path: PathBuf,
+    /// Last-saved settings snapshot (change-detect saves while a
+    /// slider drags; also covers window-close without Done).
+    last_saved_settings: GameSettings,
+    /// Current gamemode (launch arg > persisted > Creative default;
+    /// `G` toggles Creative <-> Survival at runtime).
+    gamemode: GameMode,
+    /// Edge-detect for the `G` gamemode dev toggle.
+    g_down_prev: bool,
+    /// Render opts last applied to prepared chunks; a change
+    /// re-prepares every prepared chunk (graphics/smooth/mipmap).
+    applied_render_opts: RenderOpts,
+    /// Last egui zoom factor applied for the settings GUI scale
+    /// (0 = never; re-applied only on change).
+    last_gui_zoom: f32,
+    /// Anchor position fed to the hand bob while view bobbing is
+    /// off (see [`bob_observe_pos`]).
+    hand_bob_anchor: [f64; 3],
     selected: usize,
+    /// First-person hand animation (bob/swing/eat; `hand.eating`
+    /// mirrors `eating.is_some()` while RMB is held).
+    hand: HandState,
+    /// HUD sprite/icon cache (hud module; lazy NEAREST loads,
+    /// failures cached as coloured-rect fallbacks).
+    hud_icons: crate::hud::HudIcons,
+    /// Resolved prepared-assets root from [`load_atlas`] (the
+    /// first candidate tree that built); the default tree path
+    /// when the procedural fallback atlas is in use.
+    assets_root: PathBuf,
+    /// Stack counts parallel to [`HOTBAR`] (blocks stay 1; the
+    /// food test stacks decrement on eat completion).
+    hotbar_counts: [u32; HOTBAR.len()],
+    /// Survival food stats (vanilla spawn 20/5.0, or the
+    /// `CASCADE_START_FOOD` test override in [`starting_food`]).
+    food: FoodState,
+    /// Health pool, 20.0 max; `tick_survival` drives regen/starve.
+    /// No damage sources are wired yet (singleplayer slice), so
+    /// health only moves via food ticks.
+    health: HealthState,
+    /// In-progress eat action (RMB hold over 32 ticks), if any.
+    eating: Option<EatingState>,
+    /// Deterministic RNG for eat effect rolls (the hotbar test
+    /// foods roll no chance effects; kept for API parity with
+    /// `survival::tick_eating`).
+    eat_rng: JavaRandom,
+    /// Wave-4 animals (spec §9): one world seeded from the run seed
+    /// (F5 determinism source is `AnimalWorld::new(seed)`); empty
+    /// unless the showcase env spawned animals into it.
+    animals: AnimalWorld,
+    /// Separate entity atlas (pitch 64); `None` when the prepared
+    /// tree has no usable entity textures (animals not drawn).
+    entity_atlas: Option<(AtlasImage, AtlasIndex)>,
+    /// `CASCADE_SPAWN_ANIMALS=1` showcase enable.
+    spawn_animals: bool,
+    /// `CASCADE_ANIMALS_LOG=1`: log animal events + 120-frame probe.
+    animals_log: bool,
+    /// `CASCADE_TEMPT_ITEM=<id>` held-item override for tempt.
+    tempt_item: Option<u16>,
+    /// Id of the first (adult pig) showcase animal, for the probe.
+    animal_first_pig: Option<u32>,
+    /// Frames since the last `cascade-animals:` probe line.
+    animals_probe_frames: u32,
     accumulator: f64,
     last_instant: Instant,
     fps: f32,
@@ -513,7 +1452,11 @@ struct PlayApp {
 }
 
 impl PlayApp {
-    fn new(cc: &eframe::CreationContext<'_>, seed: i64) -> Result<Self, mc189_render::RenderError> {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        seed: i64,
+        gamemode_arg: Option<GameMode>,
+    ) -> Result<Self, mc189_render::RenderError> {
         // Pre-frame wake kick (Wave 2 I5): schedule a repaint
         // before any frame exists. `update` already calls
         // `request_repaint` every frame, but that cannot fire
@@ -529,7 +1472,7 @@ impl PlayApp {
         // cursor grab (capture still happens only on click).
         cc.egui_ctx.request_repaint();
         let mut renderer = GlowRenderer::new_from_eframe(cc)?;
-        let (atlas_image, atlas_index) = load_atlas();
+        let (atlas_image, atlas_index, assets_root) = load_atlas();
         renderer.set_atlas(&atlas_image);
         renderer.set_atlas_index(atlas_index);
         renderer.set_lightmap(&Lightmap16::generate(1.0, 1.0));
@@ -546,8 +1489,18 @@ impl PlayApp {
         // module; Wave 2 dedupe — former local light fill deleted).
         let center = ChunkPos::new(0, 0);
         world.load_chunk(&generator, center);
+        // Persisted settings + gamemode (`~/.config/cascade/settings.json`,
+        // fallback `./cascade-settings.json`): launch `--gamemode` wins,
+        // then the persisted mode, then Creative (preserves the slice's
+        // long-standing insta-break/fly feel).
+        let settings_path = default_settings_path();
+        let (settings, persisted_gamemode) = load_settings(&settings_path);
+        let gamemode = gamemode_arg
+            .or(persisted_gamemode)
+            .unwrap_or(GameMode::Creative);
+        let stream_radius = effective_stream_radius(settings.render_distance);
         let mut pending_gen: Vec<ChunkPos> = Vec::new();
-        for &p in &desired_chunks(center) {
+        for &p in &desired_chunks(center, stream_radius) {
             if p != center && !world.is_loaded(p) {
                 push_unique(&mut pending_gen, p);
             }
@@ -560,6 +1513,54 @@ impl PlayApp {
         } else {
             height as f64 + 1.0
         };
+
+        // Wave-4 animals (spec §9): env hooks, entity atlas beside
+        // `load_atlas()` (same resolved prepared root), seeded world
+        // (`seed` is the run/world seed also feeding terrain), and
+        // the showcase spawn on the synchronously loaded centre
+        // chunk columns. Env-off: empty `AnimalWorld` only.
+        let spawn_animals = env_is_one(std::env::var("CASCADE_SPAWN_ANIMALS").ok());
+        let animals_log = env_is_one(std::env::var("CASCADE_ANIMALS_LOG").ok());
+        let tempt_item = parse_tempt_item(std::env::var("CASCADE_TEMPT_ITEM").ok().as_deref());
+        let entity_atlas = match assets_root.as_deref() {
+            Some(dir) => load_entity_atlas(dir),
+            None => {
+                if spawn_animals {
+                    eprintln!("cascade play: no asset tree for entity atlas; animals not drawn");
+                }
+                None
+            }
+        };
+        let mut animals = AnimalWorld::new(seed);
+        let mut animal_first_pig: Option<u32> = None;
+        if spawn_animals {
+            let ids = spawn_showcase_animals(&mut animals, &world, [8.5, spawn_y, 8.5]);
+            animal_first_pig = ids.first().copied();
+            eprintln!(
+                "cascade play: spawned {} showcase animals (ids {ids:?}, entity_atlas={})",
+                animals.len(),
+                entity_atlas.is_some()
+            );
+            if entity_atlas.is_some() {
+                // BLOCKED-ON-I2 (STOP-report per I7 brief): the
+                // renderer entity-atlas binding has NOT landed —
+                // there is no `Renderer::set_entity_atlas` default
+                // method in mc189-render lib.rs and no
+                // `GlowRenderer` entity texture / TEXTURE0 rebind
+                // for `RenderLayer::Entity` in glow_renderer.rs.
+                // Animal meshes are built per frame (see
+                // `build_animal_meshes`) but deliberately NOT
+                // submitted: `draw_mesh` would bind the block atlas
+                // on TEXTURE0 and sample it with entity-atlas UVs.
+                // One-line follow-up once I2 lands: call
+                // `renderer.set_entity_atlas(&img)` here once at
+                // load and `draw_mesh(&mesh, RenderLayer::Entity)`
+                // in `build_animal_meshes`.
+                eprintln!(
+                    "cascade play: BLOCKED-ON-I2 renderer set_entity_atlas binding not landed; animal meshes built but not drawn"
+                );
+            }
+        }
         Ok(Self {
             renderer,
             world,
@@ -568,6 +1569,7 @@ impl PlayApp {
             pending_prepare: vec![center],
             pending_reprepare: Vec::new(),
             stream_center: center,
+            stream_radius,
             stream_jobs: parse_stream_jobs(std::env::var("CASCADE_STREAM_JOBS").ok()),
             stream_log: std::env::var("CASCADE_STREAM_BUDGET").is_ok_and(|v| v == "1"),
             stream_walk: std::env::var("CASCADE_STREAM_WALK").is_ok_and(|v| v == "1"),
@@ -586,7 +1588,31 @@ impl PlayApp {
             wayland: wayland_backend(),
             fly: false,
             f_down_prev: false,
+            applied_render_opts: render_opts_for(&settings),
+            last_saved_settings: settings.clone(),
+            settings,
+            screens: ScreensUi::new(),
+            settings_path,
+            gamemode,
+            g_down_prev: false,
+            last_gui_zoom: 0.0,
+            hand_bob_anchor: [8.5, spawn_y, 8.5],
             selected: 0,
+            hand: HandState::new(),
+            hud_icons: crate::hud::HudIcons::new(),
+            assets_root: assets_root.unwrap_or_else(|| PathBuf::from("local-assets/vanilla-1.8.9")),
+            hotbar_counts: HOTBAR_INITIAL_COUNTS,
+            food: starting_food(std::env::var("CASCADE_START_FOOD").ok().as_deref()),
+            health: HealthState::new(20.0),
+            eating: None,
+            eat_rng: JavaRandom::new(seed ^ 0x0005_DEEC_E66D),
+            animals,
+            entity_atlas,
+            spawn_animals,
+            animals_log,
+            tempt_item,
+            animal_first_pig,
+            animals_probe_frames: 0,
             accumulator: 0.0,
             last_instant: Instant::now(),
             fps: 0.0,
@@ -600,9 +1626,9 @@ impl PlayApp {
         let Some(chunk) = self.world.store.chunk_if_loaded(pos) else {
             return;
         };
-        if let Err(e) = self
-            .renderer
-            .prepare_chunk(chunk, &self.world.store, RenderOpts::default())
+        if let Err(e) =
+            self.renderer
+                .prepare_chunk(chunk, &self.world.store, render_opts_for(&self.settings))
         {
             eprintln!("cascade play: prepare chunk {pos:?} failed: {e}");
         }
@@ -628,10 +1654,14 @@ impl PlayApp {
     /// `retain_pending_reprepare`). Only runs when `pc` changed;
     /// pumping itself runs every frame.
     fn rebuild_stream_queues(&mut self, pc: ChunkPos) {
-        if pc == self.stream_center {
+        // Radius-aware (settings-wire): rebuild on centre change OR
+        // when the effective radius changed (render-distance slider).
+        let radius = effective_stream_radius(self.settings.render_distance);
+        if pc == self.stream_center && radius == self.stream_radius {
             return;
         }
-        let desired = desired_chunks(pc);
+        self.stream_radius = radius;
+        let desired = desired_chunks(pc, radius);
         // Generation queue: drop no-longer-desired, add missing, sort.
         self.pending_gen.retain(|p| desired.contains(p));
         for &p in &desired {
@@ -721,11 +1751,11 @@ impl PlayApp {
         jobs_done
     }
 
-    /// Vertex sum over the current desired 7x7 square only (the
+    /// Vertex sum over the current desired square only (the
     /// settled-probe metric; unlike `cascade-fps` `vertices~`, which
     /// sums every prepared chunk ever meshed).
     fn desired_vertices(&self) -> usize {
-        desired_chunks(self.stream_center)
+        desired_chunks(self.stream_center, self.stream_radius)
             .iter()
             .filter_map(|&pos| self.renderer.chunk_meshes(pos))
             .map(|m| {
@@ -739,8 +1769,16 @@ impl PlayApp {
 
     /// Re-prepare the chunk holding `pos` plus adjacent chunks when
     /// the block sits on a chunk border.
+    ///
+    /// Sky light is recomputed from the edited blocks BEFORE any
+    /// meshing (the mesher samples stored light): the edited chunk
+    /// first, then any border neighbours, so a neighbour re-seeds its
+    /// border columns from the edited chunk's fresh values. The block
+    /// itself was already set by the caller (`set_block` at the
+    /// break/place sites), so this is recompute-after-set.
     fn reprepare_block(&mut self, pos: BlockPos) {
         let cp = pos.chunk_pos();
+        self.world.recompute_sky_light(cp);
         let mut targets = vec![cp];
         for (on_border, n) in [
             ((pos.x & 15) == 0, ChunkPos::new(cp.x - 1, cp.z)),
@@ -752,6 +1790,11 @@ impl PlayApp {
                 targets.push(n);
             }
         }
+        // Border neighbours next (no-op for unloaded chunks), still
+        // before meshing, so their stored light matches the edit.
+        for t in &targets[1..] {
+            self.world.recompute_sky_light(*t);
+        }
         for t in targets {
             if self.world.is_loaded(t) {
                 // Immediate and unbudgeted (PERF2 §5.4.6): edits show
@@ -761,8 +1804,79 @@ impl PlayApp {
         }
     }
 
-    fn step_player(&mut self, forward: f32, strafe: f32, jump: bool, sneak: bool) {
-        if self.fly {
+    /// Persist settings (+gamemode) now; refreshes the change-detect
+    /// snapshot so the per-frame save does not rewrite the file.
+    fn save_settings_now(&mut self) {
+        if save_settings_file(&self.settings_path, &self.settings, self.gamemode) {
+            self.last_saved_settings = self.settings.clone();
+        }
+    }
+
+    /// Switch gamemode, applying immediate movement side effects:
+    /// leaving Creative/Spectator clears the fly flag (so a stale
+    /// fly wish cannot leak into survival gravity), and velocity is
+    /// zeroed on every switch (vanilla ability resync feel).
+    fn set_gamemode(&mut self, mode: GameMode) {
+        if mode == self.gamemode {
+            return;
+        }
+        self.gamemode = mode;
+        if !mode.allows_flight() {
+            self.fly = false;
+        }
+        self.player.vel = [0.0, 0.0, 0.0];
+        eprintln!("cascade play: gamemode -> {mode:?} (G toggles Creative<->Survival)");
+        self.save_settings_now();
+    }
+
+    /// Re-prepare every prepared chunk when the live graphics /
+    /// smooth-lighting / mipmap opts changed since last frame.
+    fn apply_render_opts_change(&mut self) {
+        let opts = render_opts_for(&self.settings);
+        if opts == self.applied_render_opts {
+            return;
+        }
+        self.applied_render_opts = opts;
+        let prepared = self.prepared.clone();
+        eprintln!(
+            "cascade play: render opts changed -> {opts:?}; re-preparing {} chunks",
+            prepared.len()
+        );
+        for pos in prepared {
+            self.prepare_chunk_now(pos);
+        }
+    }
+
+    fn step_player(&mut self, forward: f32, strafe: f32, jump: bool, sneak: bool, sprint: bool) {
+        if self.gamemode.spectator_noclip() {
+            // Spectator noclip (gamemode.rs integrator note 2): same
+            // fly wish math, but displacement is applied directly —
+            // no collision sweep, no gravity.
+            let look = self.player.look_dir();
+            let (sin_yaw, cos_yaw) = f64::from(self.player.yaw).sin_cos();
+            let left = [cos_yaw, 0.0, sin_yaw];
+            let f = f64::from(forward);
+            let s = f64::from(strafe);
+            let mut wish = [
+                look[0] * f + left[0] * s,
+                look[1] * f,
+                look[2] * f + left[2] * s,
+            ];
+            if jump {
+                wish[1] += 1.0;
+            }
+            if sneak {
+                wish[1] -= 1.0;
+            }
+            let len = (wish[0] * wish[0] + wish[1] * wish[1] + wish[2] * wish[2]).sqrt();
+            let speed = if sprint { 1.1 } else { 0.55 };
+            let scale = if len > 1e-6 { speed / len } else { 0.0 };
+            self.player.vel = [wish[0] * scale, wish[1] * scale, wish[2] * scale];
+            for axis in 0..3 {
+                self.player.pos[axis] += self.player.vel[axis];
+            }
+            self.player.on_ground = false;
+        } else if self.fly {
             // Wish direction: full look vector for forward/back,
             // horizontal left vector for strafe, jump/sneak as direct
             // vertical input; normalised to 0.55 blocks/tick, then
@@ -784,7 +1898,9 @@ impl PlayApp {
                 wish[1] -= 1.0;
             }
             let len = (wish[0] * wish[0] + wish[1] * wish[1] + wish[2] * wish[2]).sqrt();
-            let scale = if len > 1e-6 { 0.55 / len } else { 0.0 };
+            // Sprint doubles creative-flight speed (vanilla fly sprint).
+            let speed = if sprint { 1.1 } else { 0.55 };
+            let scale = if len > 1e-6 { speed / len } else { 0.0 };
             self.player.vel = [wish[0] * scale, wish[1] * scale, wish[2] * scale];
             // VoxelWorld itself impls BlockWorld (voxel module;
             // Wave 2 dedupe — former local adapter deleted).
@@ -794,11 +1910,80 @@ impl PlayApp {
                 forward,
                 strafe,
                 jump,
-                sprint: false,
+                sprint,
                 sneak,
             };
             self.player.tick(&input, &self.world);
         }
+    }
+
+    /// One animal sim tick (spec §9): inside the existing 20 Hz
+    /// accumulator, after player/hand ticks. `VoxelWorld` already
+    /// impls `BlockWorld`. Events: `Died` always logs one line
+    /// (with the I8 sound-event name, log-only — no audio);
+    /// everything else logs only under `CASCADE_ANIMALS_LOG=1`.
+    /// An empty world (env off) returns no events.
+    fn tick_animals(&mut self) {
+        let held = tempt_item_for(self.tempt_item, self.selected, &self.hotbar_counts);
+        let events = self.animals.tick(&self.world, self.player.pos, held);
+        for ev in events {
+            let id = match ev {
+                AnimalEvent::Hurt { id, .. }
+                | AnimalEvent::Died { id, .. }
+                | AnimalEvent::Ambient { id }
+                | AnimalEvent::LayEgg { id, .. }
+                | AnimalEvent::Shear { id } => id,
+            };
+            match ev {
+                AnimalEvent::Died { kind, .. } => {
+                    eprintln!(
+                        "cascade-animals: died id={id} kind={kind:?} sound={:?}",
+                        sound_name(kind, &ev)
+                    );
+                }
+                _ if self.animals_log => {
+                    let kind = self.animals.get(id).map(|s| s.kind());
+                    eprintln!(
+                        "cascade-animals: event id={id} kind={kind:?} sound={:?} {ev:?}",
+                        kind.and_then(|k| sound_name(k, &ev).map(|s| s.to_string()))
+                            .unwrap_or_else(|| "<none>".to_string())
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Build (but see the BLOCKED note in `new`) one mesh per
+    /// animal render state within the 64-block render-distance
+    /// cull, returning `(states, vertices)`. The cull is inside
+    /// `render_states`, so animals beyond 64 blocks cost no mesh
+    /// build. Skips all work when the entity atlas is absent or
+    /// no animals exist (spec §9).
+    fn build_animal_meshes(&self, cam: [f64; 3]) -> (usize, usize) {
+        if !self.spawn_animals {
+            return (0, 0);
+        }
+        let Some((atlas, index)) = &self.entity_atlas else {
+            return (0, 0);
+        };
+        if self.animals.is_empty() {
+            return (0, 0);
+        }
+        let states = self.animals.render_states(cam, 64.0);
+        let mut verts = 0usize;
+        for state in &states {
+            let mesh = build_animal_mesh(state, atlas, index);
+            verts += mesh.vertices.len();
+            // BLOCKED-ON-I2: submit point once the renderer entity
+            // binding lands, i.e.
+            // `self.renderer.draw_mesh(&mesh, RenderLayer::Entity);`
+            // (needs `&mut self`; callers currently only build).
+            // Until then the mesh is intentionally dropped unused
+            // beyond the vertex accounting above.
+            drop(mesh);
+        }
+        (states.len(), verts)
     }
 }
 
@@ -814,6 +1999,8 @@ impl eframe::App for PlayApp {
         if dt > 0.0 {
             self.fps += ((1.0 / dt) - self.fps) * 0.05;
         }
+        // Hand eat-blend easing runs per rendered frame.
+        self.hand.update_frame(dt);
         if self.stream_log {
             // Per-frame hitch accounting over raw frame intervals
             // (PERF2 §5.6.1); the interval ending now contains the
@@ -886,37 +2073,113 @@ impl eframe::App for PlayApp {
             (rect.height() * ppp).max(1.0) as u32,
         );
 
+        // GUI scale: apply the settings zoom (Auto resolved against
+        // the physical framebuffer) only when it changed. Physical
+        // size is zoom-invariant (points * pixels_per_point).
+        {
+            let phys_w = (rect.width() * ppp).max(1.0) as u32;
+            let phys_h = (rect.height() * ppp).max(1.0) as u32;
+            let zoom = self.settings.gui_scale.effective(phys_w, phys_h) as f32;
+            if (zoom - self.last_gui_zoom).abs() > f32::EPSILON {
+                self.last_gui_zoom = zoom;
+                ctx.set_zoom_factor(zoom);
+            }
+        }
+
         let was_captured = self.captured;
         let motion = ctx.input(|i| i.pointer.motion());
         let scroll_y = ctx.input(|i| i.raw_scroll_delta.y);
-        let primary = ctx.input(|i| i.pointer.button_pressed(PointerButton::Primary));
-        let secondary = ctx.input(|i| i.pointer.button_pressed(PointerButton::Secondary));
-        let w_down = ctx.input(|i| i.key_down(Key::W));
-        let s_down = ctx.input(|i| i.key_down(Key::S));
-        let a_down = ctx.input(|i| i.key_down(Key::A));
-        let d_down = ctx.input(|i| i.key_down(Key::D));
-        let jump = ctx.input(|i| i.key_down(Key::Space));
-        let sneak = ctx.input(|i| i.modifiers.shift);
-        let escape = ctx.input(|i| i.key_pressed(Key::Escape));
+        // Single snapshot for all keybind resolution (see InputSnapshot).
+        let snap = ctx.input(|i| {
+            let mut buttons_down = [false; 5];
+            let mut buttons_pressed = [false; 5];
+            for b in [
+                PointerButton::Primary,
+                PointerButton::Secondary,
+                PointerButton::Middle,
+                PointerButton::Extra1,
+                PointerButton::Extra2,
+            ] {
+                let idx = pointer_button_index(b);
+                buttons_down[idx] = i.pointer.button_down(b);
+                buttons_pressed[idx] = i.pointer.button_pressed(b);
+            }
+            let keys_pressed = i
+                .events
+                .iter()
+                .filter_map(|e| match e {
+                    eframe::egui::Event::Key {
+                        key,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    } => Some(*key),
+                    _ => None,
+                })
+                .collect();
+            InputSnapshot {
+                keys_down: i.keys_down.clone(),
+                keys_pressed,
+                shift: i.modifiers.shift,
+                ctrl: i.modifiers.ctrl,
+                buttons_down,
+                buttons_pressed,
+            }
+        });
+        let primary = snap.buttons_pressed[0];
+        // Break/place clicks ride the configured binds (defaults:
+        // Mouse0 attack / Mouse1 use); the eat action is the use
+        // bind *held* (not edge) over 32 ticks.
+        let attack_pressed = bind_pressed(self.settings.keybinds.attack, &snap);
+        let use_pressed = bind_pressed(self.settings.keybinds.use_item, &snap);
+        let use_down = bind_down(self.settings.keybinds.use_item, &snap);
+        let w_down = bind_down(self.settings.keybinds.forward, &snap);
+        let s_down = bind_down(self.settings.keybinds.back, &snap);
+        let a_down = bind_down(self.settings.keybinds.left, &snap);
+        let d_down = bind_down(self.settings.keybinds.right, &snap);
+        let jump = bind_down(self.settings.keybinds.jump, &snap);
+        let sneak = bind_down(self.settings.keybinds.sneak, &snap);
+        let sprint = bind_down(self.settings.keybinds.sprint, &snap);
+        let escape = snap.keys_pressed.contains(&Key::Escape);
         let focused = ctx.input(|i| i.focused);
-        let f_down = ctx.input(|i| i.key_down(Key::F));
-        let digit = ctx.input(|i| DIGIT_KEYS.iter().position(|key| i.key_pressed(*key)));
+        let f_down = snap.keys_down.contains(&Key::F);
+        let g_down = snap.keys_down.contains(&Key::G);
+        let digit = (0..9).find(|&idx| bind_pressed(self.settings.keybinds.hotbar[idx], &snap));
 
         let focus_regained = focused && !self.was_focused;
         self.was_focused = focused;
-        if escape && self.captured {
+        // Screens (pause/options/...): while open, gameplay input is
+        // skipped below (`screens_active`) but the world still
+        // renders and streams. Esc while captured opens Pause and
+        // releases the grab (instead of a bare uncapture); the draw
+        // at the end of this frame is skipped via `opened_this_frame`
+        // because screens_ui would otherwise see this same Escape
+        // edge and immediately close the pause it just opened.
+        let mut screens_active = self.screens.is_open();
+        let mut opened_this_frame = false;
+        if escape && self.captured && !screens_active {
+            // Opening the pause cancels any in-progress eat.
+            if mc189_sim::survival::cancel_eating(&mut self.eating) {
+                self.hand.eating = false;
+            }
             self.captured = false;
             ctx.send_viewport_cmd(ViewportCommand::CursorGrab(CursorGrab::None));
             ctx.send_viewport_cmd(ViewportCommand::CursorVisible(true));
-        } else if primary && !was_captured {
+            // In-game menus dim the live world (vanilla pause look),
+            // rather than the no-world dirt-tile background.
+            self.screens.background = ScreenBackground::DimGradient;
+            self.screens.open(UiScreen::Pause);
+            screens_active = true;
+            opened_this_frame = true;
+        } else if primary && !was_captured && !screens_active {
             self.captured = true;
             grab_cursor(ctx);
-        } else if self.captured && focus_regained {
+        } else if self.captured && focus_regained && !screens_active {
             // Focus regain (alt-tab back): the server may have dropped
             // the X11 grab while unfocused; re-assert capture.
             grab_cursor(ctx);
         }
-        if self.captured && !self.wayland {
+        if self.captured && !screens_active && !self.wayland {
             // X11 has no true lock (see `wayland_backend`), so warp back
             // to the centre every captured frame. Safe: mouselook below
             // uses `pointer.motion()`, fed by `DeviceEvent::MouseMotion`
@@ -924,32 +2187,57 @@ impl eframe::App for PlayApp {
             // absolute `CursorMoved` - it cannot inject spurious look.
             ctx.send_viewport_cmd(ViewportCommand::CursorPosition(rect.center()));
         }
-        if was_captured && self.captured {
+        if was_captured && self.captured && !screens_active {
             if let Some(m) = motion {
-                let (dyaw, dpitch) = look_delta(m.x, m.y, self.wayland);
+                // Vanilla sensitivity curve on top of the nominal
+                // look_delta base (v=0.5 => multiplier 1.0); invert
+                // flips pitch only.
+                let mult = sensitivity_multiplier(self.settings.mouse_sensitivity);
+                let (dyaw, dpitch) = look_delta(m.x * mult, m.y * mult, self.wayland);
                 self.player.yaw += dyaw;
-                self.player.pitch = (self.player.pitch + dpitch).clamp(-1.55, 1.55);
+                self.player.pitch =
+                    pitch_after(self.player.pitch, dpitch, self.settings.invert_mouse_y);
             }
         }
 
-        if f_down && !self.f_down_prev {
+        // F toggles creative flight (Creative only; no-op in
+        // Survival/Adventure/Spectator — spectator noclip is always
+        // on in `step_player` and needs no toggle).
+        if !screens_active && f_down && !self.f_down_prev && self.gamemode.allows_flight() {
             self.fly = !self.fly;
             self.player.vel = [0.0, 0.0, 0.0];
         }
         self.f_down_prev = f_down;
 
-        if let Some(idx) = digit {
-            if idx < HOTBAR.len() {
-                self.selected = idx;
+        // G dev-toggle: Creative <-> Survival (see `gamemode_after_toggle`).
+        if !screens_active && g_down && !self.g_down_prev {
+            let next = gamemode_after_toggle(self.gamemode);
+            self.set_gamemode(next);
+        }
+        self.g_down_prev = g_down;
+
+        let prev_selected = self.selected;
+        if !screens_active {
+            if let Some(idx) = digit {
+                if idx < HOTBAR.len() {
+                    self.selected = idx;
+                }
+            }
+            if scroll_y > 0.0 {
+                self.selected = (self.selected + 1) % HOTBAR.len();
+            } else if scroll_y < 0.0 {
+                self.selected = (self.selected + HOTBAR.len() - 1) % HOTBAR.len();
             }
         }
-        if scroll_y > 0.0 {
-            self.selected = (self.selected + 1) % HOTBAR.len();
-        } else if scroll_y < 0.0 {
-            self.selected = (self.selected + HOTBAR.len() - 1) % HOTBAR.len();
+        if self.selected != prev_selected {
+            // Vanilla cancels item use on a held-slot switch (wheel
+            // or digit); nothing is consumed.
+            if mc189_sim::survival::cancel_eating(&mut self.eating) {
+                self.hand.eating = false;
+            }
         }
 
-        if self.stream_walk {
+        if self.stream_walk && !screens_active {
             // Scripted teleports (PERF2 §5.6.2 + C4), before the
             // player tick: frames 180/420/660/900 jump to
             // (1,0)/(2,0)/(3,3)/(6,3) in fly mode with zero velocity.
@@ -966,16 +2254,87 @@ impl eframe::App for PlayApp {
             }
         }
 
-        let forward = (w_down as i32 - s_down as i32) as f32;
-        let strafe = (a_down as i32 - d_down as i32) as f32;
+        // While a screen is open the sim is frozen (vanilla
+        // singleplayer pause): no player tick, no survival/eat tick,
+        // no animal tick. The accumulator is drained so resuming
+        // does not burst through stale ticks; streaming + rendering
+        // continue below.
+        let forward = if screens_active {
+            0.0
+        } else {
+            (w_down as i32 - s_down as i32) as f32
+        };
+        let strafe = if screens_active {
+            0.0
+        } else {
+            (a_down as i32 - d_down as i32) as f32
+        };
         self.accumulator += f64::from(dt);
         let mut ticks = 0;
-        while self.accumulator >= TICK_SECS && ticks < 8 {
-            self.step_player(forward, strafe, jump, sneak);
+        while !screens_active && self.accumulator >= TICK_SECS && ticks < 8 {
+            self.step_player(forward, strafe, jump, sneak, sprint);
+            // Hand walk-bob + swing countdown advance per tick.
+            // View bobbing off: feed the frozen anchor (zero delta,
+            // swing still advances — see `bob_observe_pos`).
+            let (bob_pos, anchor) = bob_observe_pos(
+                self.settings.view_bobbing,
+                self.player.pos,
+                self.hand_bob_anchor,
+            );
+            self.hand_bob_anchor = anchor;
+            self.hand.observe_tick(bob_pos, self.player.on_ground);
+            // Survival per-tick: food regen/starve against the
+            // health pool (settings difficulty, natural regen on),
+            // then the eat action driven by this frame's use-bind
+            // held state (only while captured — the capturing click
+            // never starts an eat). `tick_eating` applies the food
+            // stats itself on completion; the returned report is
+            // logged so live verification can attribute the change.
+            // The hotbar test foods have no container/effect
+            // payloads (bread/apple/steak), so nothing else applies.
+            // Gamemode gate: Creative/Spectator freeze hunger/health
+            // entirely (vanilla; `hunger_affects`), so neither the
+            // survival tick nor eating runs there. LIMIT: survival
+            // block breaking is still instant-click (timed cracking
+            // is queued mechanics work) — see the break gate below.
+            if self.gamemode.hunger_affects() {
+                mc189_sim::survival::tick_survival(
+                    &mut self.food,
+                    &mut self.health,
+                    sim_difficulty(self.settings.difficulty),
+                    true,
+                );
+            }
+            if was_captured && self.gamemode.hunger_affects() {
+                if let Some(done) = drive_eating_tick(
+                    &mut self.eating,
+                    &mut self.hotbar_counts,
+                    self.selected,
+                    &mut self.food,
+                    &mut self.eat_rng,
+                    use_down,
+                ) {
+                    eprintln!(
+                        "cascade play: ate {} (id {}): +{} food, +{:.1} sat -> food {}/20 sat {:.1}, {} left in slot {}",
+                        HOTBAR[self.selected].0,
+                        done.eaten_item,
+                        done.heal,
+                        done.sat,
+                        self.food.food,
+                        self.food.saturation,
+                        done.remaining_count,
+                        self.selected + 1,
+                    );
+                }
+                self.hand.eating = self.eating.is_some();
+            }
+            // Wave-4 animals per sim tick (spec §9, same
+            // accumulator — no second timer).
+            self.tick_animals();
             self.accumulator -= TICK_SECS;
             ticks += 1;
         }
-        if ticks == 8 {
+        if ticks == 8 || screens_active {
             self.accumulator = 0.0;
         }
 
@@ -998,29 +2357,51 @@ impl eframe::App for PlayApp {
         }
 
         // Break / place, only if the pointer was already captured
-        // before this frame (the capturing click must not edit).
-        let can_act = was_captured && !escape;
+        // before this frame (the capturing click must not edit) and
+        // no screen is open. Clicks ride the attack/use binds;
+        // reach and break/place permission come from the gamemode.
+        // LIMIT: survival/adventure breaking is still instant-click
+        // here (no timed cracking progress yet); drops are not
+        // spawned in any mode (no drop entities in this slice).
+        let can_act = was_captured && !escape && !screens_active;
         // Voxel raycast (voxel module; Wave 2 dedupe). `RayHit`
         // carries `dist`, which the edit path ignores; call-site
         // guards below are unchanged. Degenerate start-inside
         // normal differs deliberately (see voxel parity tests).
-        let hit = if can_act && (primary || secondary) {
+        let hit = if can_act && (attack_pressed || use_pressed) {
             crate::voxel::raycast(
                 &self.world,
                 self.player.eye_pos(),
                 self.player.look_dir(),
-                REACH,
+                self.gamemode.reach(),
             )
         } else {
             None
         };
-        if primary {
-            if let Some(hit) = hit {
-                if self.world.set_block(hit.pos, BlockState::AIR).is_ok() {
-                    self.reprepare_block(hit.pos);
+        if attack_pressed {
+            // Hand swing on attack click (vanilla swings even on a
+            // miss); gated on the pre-frame capture like the edit.
+            if can_act {
+                self.hand.trigger_swing();
+            }
+            if self.gamemode.can_break_blocks() {
+                if let Some(hit) = hit {
+                    if self.world.set_block(hit.pos, BlockState::AIR).is_ok() {
+                        self.reprepare_block(hit.pos);
+                    }
                 }
             }
-        } else if secondary {
+        } else if use_pressed
+            && self.gamemode.can_place_blocks()
+            && !selected_is_food(self.selected)
+        {
+            // Use bind with a food selected drives eating instead
+            // (tick loop above) — no place, no swing. Blocks place
+            // as before (ids <= 45, always valid BlockIds). Adventure
+            // / Spectator deny placement via `can_place_blocks`.
+            if can_act {
+                self.hand.trigger_swing();
+            }
             if let Some(hit) = hit {
                 let target = BlockPos::new(
                     hit.pos.x + hit.normal[0],
@@ -1028,16 +2409,18 @@ impl eframe::App for PlayApp {
                     hit.pos.z + hit.normal[2],
                 );
                 let id = HOTBAR[self.selected].1;
-                if (0..256).contains(&target.y)
-                    && self.world.is_loaded(target.chunk_pos())
-                    && self.world.block(target).is_air()
-                    && !block_intersects_player(&self.player, target)
-                    && self
-                        .world
-                        .set_block(target, BlockState::new(BlockId(id), 0))
-                        .is_ok()
-                {
-                    self.reprepare_block(target);
+                if let Ok(block_id) = u8::try_from(id) {
+                    if (0..256).contains(&target.y)
+                        && self.world.is_loaded(target.chunk_pos())
+                        && self.world.block(target).is_air()
+                        && !block_intersects_player(&self.player, target)
+                        && self
+                            .world
+                            .set_block(target, BlockState::new(BlockId(block_id), 0))
+                            .is_ok()
+                    {
+                        self.reprepare_block(target);
+                    }
                 }
             }
         }
@@ -1066,7 +2449,7 @@ impl eframe::App for PlayApp {
             // at settle so a legacy-vs-budgeted diff names the culprit
             // chunk/layer. Unmeshed desired chunks emit zero counts.
             if std::env::var("CASCADE_STREAM_DEBUG_VERTS").is_ok_and(|v| v == "1") {
-                for pos in desired_chunks(self.stream_center) {
+                for pos in desired_chunks(self.stream_center, self.stream_radius) {
                     let (solid, cutout_mipped, cutout, translucent) =
                         match self.renderer.chunk_meshes(pos) {
                             Some(m) => (
@@ -1095,11 +2478,15 @@ impl eframe::App for PlayApp {
         }
         self.stream_was_pending = pending_now;
 
+        // Graphics/smooth/mipmap toggles from settings (mutated by
+        // last frame's screens draw) re-prepare all prepared chunks.
+        self.apply_render_opts_change();
+
         let cam = Camera {
             pos: self.player.eye_pos(),
             yaw: self.player.yaw_degrees(),
             pitch: self.player.pitch.to_degrees(),
-            fov: 75.0,
+            fov: self.settings.fov,
         };
         let env = Environment {
             fog_color: [0.47, 0.65, 1.0],
@@ -1112,6 +2499,55 @@ impl eframe::App for PlayApp {
             let pos = self.prepared[i];
             self.renderer.draw_chunk(pos);
         }
+        // Wave-4 animals (spec §9 probe): meshes are built here
+        // (64-block cull inside `render_states`); submission is
+        // BLOCKED-ON-I2 — see the note in `new`. The probe line is
+        // the T2 evidence of live wandering while blocked.
+        {
+            let _animal_mesh_stats = self.build_animal_meshes(cam.pos);
+        }
+        if self.animals_log {
+            self.animals_probe_frames += 1;
+            if self.animals_probe_frames >= 120 {
+                self.animals_probe_frames = 0;
+                let pig0 = self
+                    .animal_first_pig
+                    .and_then(|id| self.animals.get(id))
+                    .map(|s| {
+                        format!(
+                            "[{:.1}, {:.1}, {:.1}]",
+                            s.entity.pos[0], s.entity.pos[1], s.entity.pos[2]
+                        )
+                    })
+                    .unwrap_or_else(|| "none".to_string());
+                eprintln!(
+                    "cascade-animals: n={} tick={} pig0={}",
+                    self.animals.len(),
+                    self.animals.tick_count(),
+                    pig0
+                );
+            }
+        }
+        // First-person hand (held item + Steve arm), rebuilt per
+        // frame from the eye pose. Depth-tested against the world
+        // in this pass (Cutout layer) — no separate hand depth
+        // clear, so a wall closer than the hand occludes it.
+        let held_id = HOTBAR[self.selected].1;
+        let held_uvs = if let Ok(block_id) = u8::try_from(held_id) {
+            crate::hand::held_item_uvs(block_id, self.renderer.atlas_index())
+        } else {
+            // Flat item (food): sprite rect on every cube face.
+            crate::hand::held_item_uvs_for_item(held_id, self.renderer.atlas_index())
+        };
+        let hand_mesh = crate::hand::build_hand_mesh(
+            self.player.eye_pos(),
+            self.player.yaw,
+            self.player.pitch,
+            &self.hand,
+            &held_uvs,
+            &crate::hand::arm_uvs(self.renderer.atlas_index()),
+        );
+        self.renderer.draw_mesh(&hand_mesh, RenderLayer::Cutout);
         self.renderer.present();
 
         // --- HUD (egui paints after our GL draws) ---------------------
@@ -1129,28 +2565,40 @@ impl eframe::App for PlayApp {
         let yaw_deg = ((self.player.yaw_degrees() % 360.0) + 360.0) % 360.0;
         let (sel_name, sel_id) = HOTBAR[self.selected];
         let status = format!(
-            "Cascade (1.8.9 playable slice)\npos: {:.1} {:.1} {:.1}\nyaw {:.1} pitch {:.1} | fly: {}\nblock: {} (id {}, slot {})\nchunks: {} | fps: {:.0}",
+            "Cascade (1.8.9 playable slice)\npos: {:.1} {:.1} {:.1}\nyaw {:.1} pitch {:.1} | fly: {} | mode: {:?}\nblock: {} (id {}, slot {}, count {})\nfood: {}/20 sat: {:.1} health: {:.0} eating: {}\nchunks: {} (rd {} r{}) fov {:.0} | fps: {:.0}",
             self.player.pos[0],
             self.player.pos[1],
             self.player.pos[2],
             yaw_deg,
             self.player.pitch.to_degrees(),
             if self.fly { "ON" } else { "OFF" },
+            self.gamemode,
             sel_name,
             sel_id,
             self.selected + 1,
+            self.hotbar_counts[self.selected],
+            self.food.food,
+            self.food.saturation,
+            self.health.health,
+            if self.eating.is_some() { "YES" } else { "no" },
             self.world.store.len(),
+            self.settings.render_distance,
+            self.stream_radius,
+            self.settings.fov,
             self.fps,
         );
+        // Debug boxes keep their pre-zoom physical size (the egui
+        // zoom for GUI scale would otherwise blow them up 2-4x).
+        let ui_scale = self.last_gui_zoom.max(1.0);
         hud_box(
             ctx,
             "cascade-hud-status",
             Align2::LEFT_TOP,
-            vec2(8.0, 8.0),
+            vec2(8.0 / ui_scale, 8.0 / ui_scale),
             &status,
-            14.0,
+            14.0 / ui_scale,
             150,
-            6.0,
+            6.0 / ui_scale,
             true,
         );
 
@@ -1158,26 +2606,111 @@ impl eframe::App for PlayApp {
             ctx,
             "cascade-hud-help",
             Align2::CENTER_BOTTOM,
-            vec2(0.0, -8.0),
-            "WASD move | Space jump/fly-up | Shift sneak/fly-down | F fly | LMB break | RMB place | 1-9/scroll block | Esc release mouse",
-            14.0,
+            vec2(0.0, -8.0 / ui_scale),
+            "WASD move | Space jump/fly-up | Shift sneak/fly-down | F fly (creative) | G gamemode | LMB break | RMB place/eat-hold | 1-9/scroll select | Esc pause menu",
+            14.0 / ui_scale,
             150,
-            6.0,
+            6.0 / ui_scale,
             true,
         );
 
-        if !self.captured {
+        if !self.captured && !self.screens.is_open() {
             hud_box(
                 ctx,
                 "cascade-hud-overlay",
                 Align2::CENTER_CENTER,
                 vec2(0.0, 0.0),
-                "CLICK TO CAPTURE MOUSE\nLeft-click locks the pointer. Esc releases it.",
-                18.0,
+                "CLICK TO CAPTURE MOUSE\nLeft-click locks the pointer. Esc opens the pause menu.",
+                18.0 / ui_scale,
                 190,
-                12.0,
+                12.0 / ui_scale,
                 false,
             );
+        }
+
+        // Vanilla HUD (hotbar + hearts + hunger + XP; egui paints
+        // after the GL draws): over the debug boxes above, still
+        // before the cursor-hide word below. XP has no source in
+        // this slice yet (level 0). Selected slots past 9 (bricks +
+        // foods, scroll-only) clamp to the last HUD slot.
+        let hud_state = crate::hud::HudState {
+            health: self.health.health,
+            hunger: self.food.food.clamp(0, 20) as u32,
+            xp_level: 0,
+            xp_progress: 0.0,
+            selected_slot: self.selected.min(8),
+            hotbar: hud_hotbar_rows(&self.hotbar_counts),
+            poison: false,
+            // Vanilla hides hearts/hunger in Creative/Spectator.
+            show_vitals: self.gamemode.hunger_affects(),
+        };
+        crate::hud::draw(ctx, &hud_state, &self.assets_root, &mut self.hud_icons);
+
+        // --- Pause/options screens (last, over everything) ----------
+        if self.screens.is_open() && !opened_this_frame {
+            let action = self
+                .screens
+                .draw(ctx, &mut self.settings, &self.assets_root);
+            // Persist on any change (slider drags mutate settings
+            // without returning an action); Done/BackToGame below
+            // save explicitly too, covering close-without-change.
+            if self.settings != self.last_saved_settings {
+                self.save_settings_now();
+            }
+            match action {
+                Some(UiAction::BackToGame) => {
+                    self.save_settings_now();
+                    self.captured = true;
+                    grab_cursor(ctx);
+                }
+                Some(UiAction::Done) => {
+                    self.save_settings_now();
+                    if !self.screens.is_open() {
+                        self.captured = true;
+                        grab_cursor(ctx);
+                    }
+                }
+                Some(UiAction::ToggleFullscreen(on)) => {
+                    eprintln!("cascade play: screens ToggleFullscreen({on})");
+                    ctx.send_viewport_cmd(ViewportCommand::Fullscreen(on));
+                    self.save_settings_now();
+                }
+                Some(UiAction::LanguageChanged(code)) => {
+                    // LangMap inside screens_ui already reloaded;
+                    // every screen re-renders in the new locale.
+                    eprintln!("cascade play: screens LanguageChanged({code})");
+                    self.save_settings_now();
+                }
+                Some(UiAction::OpenToLan) => {
+                    eprintln!(
+                        "cascade play: screens OpenToLan (stub: no LAN hosting in this slice)"
+                    );
+                }
+                Some(UiAction::SaveAndQuitToTitle) => {
+                    eprintln!(
+                        "cascade play: screens SaveAndQuitToTitle (stub: title screen not wired; staying in game)"
+                    );
+                }
+                Some(UiAction::SuperSecretSettings) => {
+                    eprintln!("cascade play: screens SuperSecretSettings (stub: no post shaders in this slice)");
+                }
+                Some(UiAction::OpenResourcePacks) => {
+                    eprintln!("cascade play: screens OpenResourcePacks (stub: no resource-pack screen in this slice)");
+                }
+                Some(
+                    UiAction::OpenOptions
+                    | UiAction::OpenVideoSettings
+                    | UiAction::OpenControls
+                    | UiAction::OpenMouseSettings
+                    | UiAction::OpenLanguage
+                    | UiAction::OpenMusicSounds
+                    | UiAction::OpenChatSettings
+                    | UiAction::OpenSnooperSettings,
+                ) => {
+                    // Informational: unified draw already navigated.
+                }
+                None => {}
+            }
         }
 
         if self.captured {
@@ -1196,7 +2729,7 @@ impl eframe::App for PlayApp {
 
 /// Run the playable slice. Returns a process exit code: 0 on clean
 /// shutdown, 1 if renderer/window creation fails.
-pub fn run(seed: i64) -> i32 {
+pub fn run(seed: i64, gamemode: Option<GameMode>) -> i32 {
     // Initially active/visible, best-effort (Wave 2 I5): on X11
     // winit documents `active` as Unsupported (egui-winit already
     // defaults it to true) and eframe's glow integration forces
@@ -1219,7 +2752,7 @@ pub fn run(seed: i64) -> i32 {
     let result = eframe::run_native(
         TITLE,
         options,
-        Box::new(move |cc| match PlayApp::new(cc, seed) {
+        Box::new(move |cc| match PlayApp::new(cc, seed, gamemode) {
             Ok(app) => Ok(Box::new(app) as Box<dyn eframe::App>),
             Err(e) => {
                 eprintln!("cascade play: renderer creation failed: {e}");
@@ -1302,7 +2835,7 @@ mod tests {
 
     #[test]
     fn desired_chunks_is_7x7_square_around_centre() {
-        let desired = desired_chunks(cp(2, -1));
+        let desired = desired_chunks(cp(2, -1), LOAD_RADIUS);
         assert_eq!(desired.len(), 49);
         assert!(desired.contains(&cp(2, -1)));
         assert!(desired.contains(&cp(-1, -4)));
@@ -1312,6 +2845,228 @@ mod tests {
         sorted.sort();
         sorted.dedup();
         assert_eq!(sorted.len(), 49);
+    }
+
+    #[test]
+    fn effective_stream_radius_clamps_and_caps_at_six() {
+        // Vanilla range 2..=32, live cap 6 (documented perf cap).
+        assert_eq!(effective_stream_radius(2), 2);
+        assert_eq!(effective_stream_radius(3), 3);
+        assert_eq!(effective_stream_radius(6), 6);
+        assert_eq!(effective_stream_radius(12), 6);
+        assert_eq!(effective_stream_radius(32), 6);
+        assert_eq!(effective_stream_radius(0), 2);
+        assert_eq!(effective_stream_radius(999), 6);
+        // Radius drives the desired square size.
+        assert_eq!(
+            desired_chunks(cp(0, 0), effective_stream_radius(2)).len(),
+            25
+        );
+        assert_eq!(
+            desired_chunks(cp(0, 0), effective_stream_radius(12)).len(),
+            169
+        );
+    }
+
+    #[test]
+    fn sensitivity_multiplier_vanilla_curve() {
+        assert!((sensitivity_multiplier(0.5) - 1.0).abs() < 1e-6);
+        assert!((sensitivity_multiplier(0.0) - 0.629_738).abs() < 1e-5);
+        assert!((sensitivity_multiplier(1.0) - 1.492_712).abs() < 1e-5);
+        // Out-of-range clamps to the endpoints.
+        assert!((sensitivity_multiplier(-1.0) - sensitivity_multiplier(0.0)).abs() < 1e-9);
+        assert!((sensitivity_multiplier(2.0) - sensitivity_multiplier(1.0)).abs() < 1e-9);
+        // Monotonic.
+        assert!(sensitivity_multiplier(0.25) < 1.0);
+        assert!(sensitivity_multiplier(0.75) > 1.0);
+    }
+
+    #[test]
+    fn pitch_after_invert_and_clamp() {
+        assert!((pitch_after(0.0, 0.3, false) - 0.3).abs() < 1e-9);
+        assert!((pitch_after(0.0, 0.3, true) + 0.3).abs() < 1e-9);
+        assert!((pitch_after(1.5, 0.3, false) - 1.55).abs() < 1e-9);
+        assert!((pitch_after(-1.5, 0.3, true) + 1.55).abs() < 1e-9);
+    }
+
+    #[test]
+    fn bind_down_and_pressed_resolution() {
+        let mut snap = InputSnapshot::default();
+        snap.keys_down.insert(Key::W);
+        snap.keys_pressed.insert(Key::K);
+        snap.shift = true;
+        snap.buttons_down[0] = true;
+        snap.buttons_pressed[1] = true;
+        assert!(bind_down(KeyBind::Key(Key::W), &snap));
+        assert!(!bind_down(KeyBind::Key(Key::K), &snap));
+        assert!(bind_pressed(KeyBind::Key(Key::K), &snap));
+        assert!(bind_down(KeyBind::Shift, &snap));
+        assert!(!bind_down(KeyBind::Ctrl, &snap));
+        assert!(bind_down(KeyBind::Mouse(0), &snap));
+        assert!(bind_pressed(KeyBind::Mouse(1), &snap));
+        assert!(!bind_pressed(KeyBind::Mouse(0), &snap));
+        assert!(!bind_down(KeyBind::Unbound, &snap));
+        assert!(!bind_pressed(KeyBind::Unbound, &snap));
+        assert!(!bind_down(KeyBind::Mouse(9), &snap));
+        // Modifier binds never edge-fire (no key event for Shift/Ctrl alone).
+        assert!(!bind_pressed(KeyBind::Shift, &snap));
+        assert!(!bind_pressed(KeyBind::Ctrl, &snap));
+    }
+
+    #[test]
+    fn bind_encode_decode_roundtrip_defaults() {
+        for bind in [
+            KeyBind::Unbound,
+            KeyBind::Shift,
+            KeyBind::Ctrl,
+            KeyBind::Mouse(0),
+            KeyBind::Mouse(2),
+            KeyBind::Key(Key::W),
+            KeyBind::Key(Key::Space),
+            KeyBind::Key(Key::Num1),
+            KeyBind::Key(Key::F11),
+            KeyBind::Key(Key::Slash),
+            KeyBind::Key(Key::ArrowUp),
+        ] {
+            assert_eq!(decode_bind(&encode_bind(bind)), Some(bind), "{bind:?}");
+        }
+        assert_eq!(decode_bind("key:K"), Some(KeyBind::Key(Key::K)));
+        assert_eq!(decode_bind("garbage"), None);
+        assert_eq!(decode_bind("mouse:x"), None);
+        assert_eq!(decode_bind("key:NoSuchKey"), None);
+    }
+
+    #[test]
+    fn gamemode_toggle_cycle_and_rules() {
+        assert_eq!(
+            gamemode_after_toggle(GameMode::Creative),
+            GameMode::Survival
+        );
+        assert_eq!(
+            gamemode_after_toggle(GameMode::Survival),
+            GameMode::Creative
+        );
+        assert_eq!(
+            gamemode_after_toggle(GameMode::Adventure),
+            GameMode::Creative
+        );
+        assert_eq!(
+            gamemode_after_toggle(GameMode::Spectator),
+            GameMode::Creative
+        );
+        // Rule wiring used by update(): fly/vitals/reach per mode.
+        assert!(GameMode::Creative.allows_flight());
+        assert!(!GameMode::Survival.allows_flight());
+        assert!(!GameMode::Creative.hunger_affects());
+        assert!(GameMode::Survival.hunger_affects());
+        assert!(GameMode::Adventure.hunger_affects());
+        assert!(!GameMode::Spectator.hunger_affects());
+        assert_eq!(GameMode::Creative.reach(), 5.0);
+        assert_eq!(GameMode::Survival.reach(), 4.5);
+        assert!(!GameMode::Adventure.can_break_blocks());
+        assert!(!GameMode::Spectator.can_place_blocks());
+        assert!(GameMode::Survival.can_break_blocks());
+    }
+
+    #[test]
+    fn render_opts_and_difficulty_mapping() {
+        let mut s = GameSettings::default();
+        let opts = render_opts_for(&s);
+        assert_eq!(opts.graphics, RenderGraphics::Fancy);
+        assert!(opts.smooth_lighting);
+        assert_eq!(opts.mipmap_levels, s.mipmap_levels);
+        s.graphics = SettingsGraphics::Fast;
+        s.smooth_lighting = SmoothLighting::Off;
+        s.mipmap_levels = 2;
+        let opts = render_opts_for(&s);
+        assert_eq!(opts.graphics, RenderGraphics::Fast);
+        assert!(!opts.smooth_lighting);
+        assert_eq!(opts.mipmap_levels, 2);
+        // Minimum smooth lighting maps to on (render opts is a bool).
+        s.smooth_lighting = SmoothLighting::Minimum;
+        assert!(render_opts_for(&s).smooth_lighting);
+        assert_eq!(
+            sim_difficulty(SettingsDifficulty::Peaceful),
+            Difficulty::Peaceful
+        );
+        assert_eq!(sim_difficulty(SettingsDifficulty::Easy), Difficulty::Easy);
+        assert_eq!(
+            sim_difficulty(SettingsDifficulty::Normal),
+            Difficulty::Normal
+        );
+        assert_eq!(sim_difficulty(SettingsDifficulty::Hard), Difficulty::Hard);
+    }
+
+    #[test]
+    fn settings_path_from_home_table() {
+        assert_eq!(
+            settings_path_from_home(Some("/home/tester")),
+            PathBuf::from("/home/tester/.config/cascade/settings.json")
+        );
+        assert_eq!(
+            settings_path_from_home(None),
+            PathBuf::from("cascade-settings.json")
+        );
+        assert_eq!(
+            settings_path_from_home(Some("")),
+            PathBuf::from("cascade-settings.json")
+        );
+        assert_eq!(
+            settings_path_from_home(Some("  ")),
+            PathBuf::from("cascade-settings.json")
+        );
+    }
+
+    #[allow(clippy::field_reassign_with_default)]
+    #[test]
+    fn settings_file_roundtrip_retains_binds_and_clamps() {
+        let dir = std::env::temp_dir().join("cascade-settings-wire-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("settings.json");
+        let mut settings = GameSettings::default();
+        settings.fov = 95.0;
+        settings.render_distance = 4;
+        settings.mouse_sensitivity = 0.25;
+        settings.invert_mouse_y = true;
+        settings.view_bobbing = false;
+        settings.keybinds.jump = KeyBind::Key(Key::K);
+        settings.keybinds.sprint = KeyBind::Key(Key::R);
+        settings.sounds.set(0, 0.5);
+        assert!(save_settings_file(&path, &settings, GameMode::Survival));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"jump\": \"key:K\""), "file: {text}");
+        assert!(text.contains("\"fov\": 95.0"), "file: {text}");
+        let (loaded, gamemode) = load_settings(&path);
+        assert_eq!(gamemode, Some(GameMode::Survival));
+        assert_eq!(loaded.fov, 95.0);
+        assert_eq!(loaded.render_distance, 4);
+        assert_eq!(loaded.mouse_sensitivity, 0.25);
+        assert!(loaded.invert_mouse_y);
+        assert!(!loaded.view_bobbing);
+        assert_eq!(loaded.keybinds.jump, KeyBind::Key(Key::K));
+        assert_eq!(loaded.keybinds.sprint, KeyBind::Key(Key::R));
+        assert_eq!(loaded.keybinds.forward, KeyBind::Key(Key::W));
+        assert!((loaded.sounds.master - 0.5).abs() < 1e-6);
+        // Clamps on load: out-of-range file values are pulled in.
+        std::fs::write(
+            &path,
+            r#"{"fov": 999.0, "render_distance": 999, "mouse_sensitivity": 9.0, "max_framerate": 9999}"#,
+        )
+        .unwrap();
+        let (loaded, _) = load_settings(&path);
+        assert_eq!(loaded.fov, 110.0);
+        assert_eq!(loaded.render_distance, 32);
+        assert_eq!(loaded.mouse_sensitivity, 1.0);
+        assert!(loaded.max_framerate <= 260);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bob_observe_pos_freezes_when_disabled() {
+        let pos = [10.0, 64.0, 3.0];
+        let anchor = [8.5, 64.0, 8.5];
+        assert_eq!(bob_observe_pos(true, pos, anchor), (pos, pos));
+        assert_eq!(bob_observe_pos(false, pos, anchor), (anchor, anchor));
     }
 
     #[test]
@@ -1446,5 +3201,448 @@ mod tests {
         let (dx, dy) = look_delta(0.0, 100_000.0, false);
         assert_eq!(dx, 0.0);
         assert!((dy - 115.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn hotbar_cycle_appends_foods_with_test_counts() {
+        assert_eq!(HOTBAR.len(), 13);
+        // Blocks first (ids fit BlockId), foods appended in order.
+        assert!(HOTBAR[..10].iter().all(|&(_, id)| id <= u16::from(u8::MAX)));
+        assert_eq!(HOTBAR[10], ("Bread", 297));
+        assert_eq!(HOTBAR[11], ("Apple", 260));
+        assert_eq!(HOTBAR[12], ("Cooked Steak", 364));
+        for (i, entry) in HOTBAR.iter().enumerate().skip(10) {
+            assert!(selected_is_food(i), "slot {i} must be food");
+            assert!(mc189_sim::survival::food_def_for_id(entry.1).is_some());
+        }
+        for i in 0..10 {
+            assert!(!selected_is_food(i), "slot {i} must not be food");
+        }
+        // Documented finite test stacks: bread 3, apple 1, steak 2.
+        assert_eq!(HOTBAR_INITIAL_COUNTS[10], 3);
+        assert_eq!(HOTBAR_INITIAL_COUNTS[11], 1);
+        assert_eq!(HOTBAR_INITIAL_COUNTS[12], 2);
+        assert!(HOTBAR_INITIAL_COUNTS[..10].iter().all(|&c| c == 1));
+    }
+
+    #[test]
+    fn starting_food_defaults_and_override() {
+        // Vanilla default: full.
+        assert_eq!(starting_food(None), FoodState::default());
+        assert_eq!(starting_food(Some("")), FoodState::default());
+        assert_eq!(starting_food(Some("abc")), FoodState::default());
+        assert_eq!(starting_food(Some("21")), FoodState::default());
+        assert_eq!(starting_food(Some("-1")), FoodState::default());
+        // Valid overrides clamp saturation to the food level.
+        let f = starting_food(Some("12"));
+        assert_eq!(f.food, 12);
+        assert_eq!(f.saturation, 5.0);
+        let f = starting_food(Some("3"));
+        assert_eq!(f.food, 3);
+        assert_eq!(f.saturation, 3.0);
+        assert_eq!(starting_food(Some(" 0 ")).food, 0);
+    }
+
+    #[test]
+    fn eat_completes_after_32_held_ticks_and_decrements() {
+        let steak = 12usize;
+        let mut counts = HOTBAR_INITIAL_COUNTS;
+        let mut food = FoodState::new(12, 0.0);
+        let mut eating = None;
+        let mut rng = JavaRandom::new(42);
+        // 31 held ticks: still eating, nothing consumed/applied.
+        for t in 0..31 {
+            let done =
+                drive_eating_tick(&mut eating, &mut counts, steak, &mut food, &mut rng, true);
+            assert!(done.is_none(), "completed early at tick {}", t + 1);
+            assert!(eating.is_some(), "eat dropped at tick {}", t + 1);
+            assert_eq!(counts[steak], 2);
+            assert_eq!(food.food, 12);
+        }
+        // 32nd tick: completes, stats applied by tick_eating,
+        // stack decremented 2 -> 1.
+        let done = drive_eating_tick(&mut eating, &mut counts, steak, &mut food, &mut rng, true)
+            .expect("32nd held tick must complete");
+        assert_eq!(done.eaten_item, 364);
+        assert_eq!(done.heal, 8);
+        assert!((done.sat - 12.8).abs() < 1e-4);
+        assert_eq!(done.container, None);
+        assert!(done.effects.is_empty());
+        assert_eq!(done.remaining_count, 1);
+        assert!(eating.is_none());
+        assert_eq!(counts[steak], 1);
+        assert_eq!(food.food, 20);
+        assert!((food.saturation - 12.8).abs() < 1e-4);
+    }
+
+    #[test]
+    fn eat_refusals_and_cancels() {
+        let steak = 12usize;
+        let mut rng = JavaRandom::new(7);
+
+        // Too full (20): refused, nothing changes.
+        let mut counts = HOTBAR_INITIAL_COUNTS;
+        let mut food = FoodState::default();
+        let mut eating = None;
+        assert!(
+            drive_eating_tick(&mut eating, &mut counts, steak, &mut food, &mut rng, true).is_none()
+        );
+        assert!(eating.is_none());
+        assert_eq!(counts[steak], 2);
+
+        // Empty slot (count 0): refused.
+        let mut counts = HOTBAR_INITIAL_COUNTS;
+        counts[steak] = 0;
+        let mut food = FoodState::new(10, 0.0);
+        let mut eating = None;
+        assert!(
+            drive_eating_tick(&mut eating, &mut counts, steak, &mut food, &mut rng, true).is_none()
+        );
+        assert!(eating.is_none());
+
+        // Non-food slot (stone): refused.
+        let mut counts = HOTBAR_INITIAL_COUNTS;
+        let mut eating = None;
+        assert!(
+            drive_eating_tick(&mut eating, &mut counts, 0, &mut food, &mut rng, true).is_none()
+        );
+        assert!(eating.is_none());
+
+        // Release mid-eat cancels: no consumption, no stats.
+        let mut counts = HOTBAR_INITIAL_COUNTS;
+        let mut food = FoodState::new(10, 0.0);
+        let mut eating = None;
+        for _ in 0..10 {
+            drive_eating_tick(&mut eating, &mut counts, steak, &mut food, &mut rng, true);
+        }
+        assert!(eating.is_some());
+        assert!(
+            drive_eating_tick(&mut eating, &mut counts, steak, &mut food, &mut rng, false)
+                .is_none()
+        );
+        assert!(eating.is_none());
+        assert_eq!(counts[steak], 2);
+        assert_eq!(food.food, 10);
+
+        // Slot switch mid-eat cancels (held-stack mismatch):
+        // steak count untouched, no stats applied.
+        let mut counts = HOTBAR_INITIAL_COUNTS;
+        let mut food = FoodState::new(10, 0.0);
+        let mut eating = None;
+        for _ in 0..10 {
+            drive_eating_tick(&mut eating, &mut counts, steak, &mut food, &mut rng, true);
+        }
+        assert!(eating.is_some());
+        assert!(
+            drive_eating_tick(&mut eating, &mut counts, 0, &mut food, &mut rng, true).is_none()
+        );
+        assert!(eating.is_none());
+        assert_eq!(counts[steak], 2);
+        assert_eq!(counts[0], 1);
+        assert_eq!(food.food, 10);
+
+        // Depleting the last item clears the slot to 0 and then
+        // refuses further eats (apple stack starts at 1).
+        let apple = 11usize;
+        let mut counts = HOTBAR_INITIAL_COUNTS;
+        let mut food = FoodState::new(10, 0.0);
+        let mut eating = None;
+        let mut done = None;
+        for _ in 0..32 {
+            done = drive_eating_tick(&mut eating, &mut counts, apple, &mut food, &mut rng, true);
+        }
+        let done = done.expect("apple eat must complete");
+        assert_eq!(done.remaining_count, 0);
+        assert_eq!(counts[apple], 0);
+        assert_eq!(food.food, 14); // apple heal 4
+        assert!(
+            drive_eating_tick(&mut eating, &mut counts, apple, &mut food, &mut rng, true).is_none()
+        );
+        assert!(eating.is_none());
+    }
+
+    #[test]
+    fn hud_rows_map_first_nine_slots_with_counts() {
+        let rows = hud_hotbar_rows(&HOTBAR_INITIAL_COUNTS);
+        assert_eq!(rows[0], Some((1, 1))); // stone
+        assert_eq!(rows[8], Some((20, 1))); // glass
+                                            // Depleted slot renders empty; counts pass through.
+        let mut counts = HOTBAR_INITIAL_COUNTS;
+        counts[0] = 0;
+        counts[4] = 7;
+        let rows = hud_hotbar_rows(&counts);
+        assert_eq!(rows[0], None);
+        assert_eq!(rows[4], Some((2, 7)));
+    }
+
+    #[test]
+    fn animal_env_flag_and_tempt_item_parse_table() {
+        // `env_is_one`: exact "1" only.
+        assert!(!env_is_one(None));
+        assert!(env_is_one(Some("1".to_string())));
+        assert!(!env_is_one(Some("0".to_string())));
+        assert!(!env_is_one(Some("true".to_string())));
+        assert!(!env_is_one(Some(" 1".to_string())));
+        // `parse_tempt_item`: garbage/negative/overflow ⇒ None.
+        assert_eq!(parse_tempt_item(None), None);
+        assert_eq!(parse_tempt_item(Some("")), None);
+        assert_eq!(parse_tempt_item(Some("abc")), None);
+        assert_eq!(parse_tempt_item(Some("-1")), None);
+        assert_eq!(parse_tempt_item(Some("99999")), None);
+        assert_eq!(parse_tempt_item(Some("296")), Some(296));
+        assert_eq!(parse_tempt_item(Some(" 295 ")), Some(295));
+        assert_eq!(parse_tempt_item(Some("0")), Some(0));
+    }
+
+    #[test]
+    fn tempt_item_for_override_then_selected_food() {
+        let counts = HOTBAR_INITIAL_COUNTS;
+        // Override wins regardless of selection.
+        assert_eq!(tempt_item_for(Some(296), 0, &counts), Some(296));
+        assert_eq!(tempt_item_for(Some(295), 12, &counts), Some(295));
+        // No override: selected food slot with a stack ⇒ its id.
+        assert_eq!(tempt_item_for(None, 10, &counts), Some(297)); // bread
+        assert_eq!(tempt_item_for(None, 12, &counts), Some(364)); // steak
+                                                                  // Block slot ⇒ None even with a stack.
+        assert_eq!(tempt_item_for(None, 0, &counts), None);
+        // Depleted food slot ⇒ None.
+        let mut empty = HOTBAR_INITIAL_COUNTS;
+        empty[10] = 0;
+        assert_eq!(tempt_item_for(None, 10, &empty), None);
+    }
+
+    /// Hand-built world: chunk (0,0) stone for y < 64, air above
+    /// (mirrors voxel.rs test fixtures).
+    fn animal_test_world() -> VoxelWorld {
+        use mc189_world::{Chunk, ChunkStorage};
+        const STONE: BlockState = BlockState::new(BlockId(1), 0);
+        let mut chunk = Chunk::new(ChunkPos::new(0, 0));
+        for z in 0..16u8 {
+            for x in 0..16u8 {
+                for y in 0..64u16 {
+                    chunk.set(x, y, z, STONE).unwrap();
+                }
+            }
+        }
+        let mut world = VoxelWorld::new();
+        let _ = world.store.insert_chunk(chunk);
+        world
+    }
+
+    #[test]
+    fn surface_y_first_solid_and_fallback() {
+        let world = animal_test_world();
+        // Stone top at y=63 ⇒ feet at 64.0 anywhere in the chunk.
+        assert_eq!(surface_y(&world, 8.5, 8.5), 64.0);
+        assert_eq!(surface_y(&world, 0.0, 0.0), 64.0);
+        assert_eq!(surface_y(&world, 15.9, 15.9), 64.0);
+        // Unloaded column: no solid cell ⇒ fallback height.
+        assert_eq!(surface_y(&world, 100.5, 100.5), ANIMAL_SURFACE_FALLBACK_Y);
+        assert_eq!(surface_y(&world, -50.0, 8.5), ANIMAL_SURFACE_FALLBACK_Y);
+    }
+
+    #[test]
+    fn animal_spawn_plan_shape_and_centre_chunk() {
+        assert_eq!(ANIMAL_SPAWNS.len(), 5);
+        let kinds: Vec<AnimalKind> = ANIMAL_SPAWNS.iter().map(|(k, _, _)| *k).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                AnimalKind::Pig,
+                AnimalKind::Sheep,
+                AnimalKind::Cow,
+                AnimalKind::Chicken,
+                AnimalKind::Pig,
+            ]
+        );
+        let babies: Vec<bool> = ANIMAL_SPAWNS.iter().map(|(_, _, b)| *b).collect();
+        assert_eq!(babies, vec![false, false, false, false, true]);
+        // ±2.5/±5 offsets, all inside the centre chunk from [8.5, 8.5].
+        for (_, off, _) in &ANIMAL_SPAWNS {
+            assert!(off[0].abs() <= 5.0 && off[1].abs() <= 5.0, "{off:?}");
+            assert!((8.5 + off[0]) >= 0.0 && (8.5 + off[0]) < 16.0);
+            assert!((8.5 + off[1]) >= 0.0 && (8.5 + off[1]) < 16.0);
+        }
+        // Yaw helper: facing +z is 0, facing -x (west) is 90.
+        assert_eq!(yaw_deg_facing([0.0, 0.0], [0.0, 5.0]), 0.0);
+        assert!((yaw_deg_facing([0.0, 0.0], [-5.0, 0.0]) - 90.0).abs() < 1e-4);
+        assert!((yaw_deg_facing([0.0, 0.0], [5.0, 0.0]) + 90.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn showcase_spawn_installs_schedulers_persistence_and_wanders() {
+        let world = animal_test_world();
+        let mut animals = AnimalWorld::new(1234);
+        let ids = spawn_showcase_animals(&mut animals, &world, [8.5, 64.0, 8.5]);
+        assert_eq!(ids.len(), 5);
+        assert_eq!(animals.len(), 5);
+        for &id in &ids {
+            let s = animals.get(id).expect("spawned animal present");
+            assert!(
+                !s.scheduler.goals.is_empty(),
+                "scheduler installed for {id}"
+            );
+            assert!(
+                s.entity.persistence_required,
+                "persistent showcase animal {id}"
+            );
+            assert!(s.entity.is_persistent());
+            // Feet on the stone surface (y=64 column top).
+            assert_eq!(s.entity.pos[1], 64.0, "animal {id} surface spawn");
+        }
+        assert!(animals.get(ids[4]).expect("baby pig").is_baby);
+        // With schedulers installed the showcase animals actually
+        // move within 200 ticks (an empty scheduler would only
+        // settle in place). Deterministic: fixed seed above.
+        let start: Vec<[f64; 3]> = ids
+            .iter()
+            .map(|&id| animals.get(id).unwrap().entity.pos)
+            .collect();
+        for _ in 0..200 {
+            let _ = animals.tick(&world, [8.5, 64.0, 8.5], None);
+        }
+        assert_eq!(animals.tick_count(), 200);
+        let moved = ids.iter().zip(&start).any(|(&id, p0)| {
+            let p = animals.get(id).unwrap().entity.pos;
+            ((p[0] - p0[0]).powi(2) + (p[2] - p0[2]).powi(2)).sqrt() > 1.0
+        });
+        assert!(
+            moved,
+            "at least one showcase animal must wander >1 block in 200 ticks"
+        );
+    }
+
+    #[test]
+    fn showcase_tempt_moves_cow_toward_player_with_wheat() {
+        let world = animal_test_world();
+        let mut animals = AnimalWorld::new(7);
+        let ids = spawn_showcase_animals(&mut animals, &world, [8.5, 64.0, 8.5]);
+        let cow = ids[2];
+        let player = [8.5, 64.0, 8.5];
+        let dist = |a: &AnimalWorld| {
+            let p = a.get(cow).unwrap().entity.pos;
+            ((p[0] - player[0]).powi(2) + (p[2] - player[2]).powi(2)).sqrt()
+        };
+        let before = dist(&animals);
+        for _ in 0..100 {
+            let _ = animals.tick(&world, player, Some(296)); // wheat
+        }
+        assert!(
+            dist(&animals) < before - 0.5,
+            "cow must approach the wheat-holding player: {before} -> {}",
+            dist(&animals)
+        );
+    }
+
+    #[test]
+    fn build_animal_mesh_counts_hurt_tint_and_baby_scale() {
+        use std::collections::BTreeMap;
+        let mut rects = BTreeMap::new();
+        for name in [
+            "entity/pig/pig",
+            "entity/sheep/sheep",
+            "entity/sheep/sheep_fur",
+            "entity/cow/cow",
+            "entity/chicken",
+        ] {
+            rects.insert(name.to_string(), [0u16, 0, 64, 64]);
+        }
+        let image = AtlasImage {
+            width: 256,
+            height: 256,
+            pixels: vec![0u8; 256 * 256 * 4],
+        };
+        let index = AtlasIndex {
+            rects,
+            width: 256,
+            height: 256,
+            skipped: Vec::new(),
+        };
+        let base = AnimalRenderState {
+            kind: AnimalKind::Pig,
+            pos: [0.0, 64.0, 0.0],
+            yaw_deg: 0.0,
+            walk_phase: 0.0,
+            head_yaw: 0.0,
+            head_pitch: 0.0,
+            is_baby: false,
+            hurt_ticks: 0,
+            falling: false,
+            tick: 0,
+            sheared: false,
+        };
+        let adult = build_animal_mesh(&base, &image, &index);
+        assert_eq!(adult.vertices.len(), 7 * 24, "pig: 7 parts x 24 verts");
+        assert_eq!(adult.indices.len(), 7 * 36);
+        // Unhurt shading is grey (r == g == b).
+        assert!(adult
+            .vertices
+            .iter()
+            .all(|v| v.color[0] == v.color[1] && v.color[1] == v.color[2]));
+        // Hurt: red tint (r > g) on every vertex.
+        let hurt = build_animal_mesh(
+            &AnimalRenderState {
+                hurt_ticks: 5,
+                ..base
+            },
+            &image,
+            &index,
+        );
+        assert!(hurt.vertices.iter().all(|v| v.color[0] > v.color[1]));
+        // Baby: uniform 0.5 scale ⇒ strictly lower top.
+        let baby = build_animal_mesh(
+            &AnimalRenderState {
+                is_baby: true,
+                ..base
+            },
+            &image,
+            &index,
+        );
+        let top = |m: &Mesh| m.vertices.iter().map(|v| v.pos[1]).fold(f32::MIN, f32::max);
+        assert!(
+            top(&baby) < top(&adult),
+            "baby top {} < adult top {}",
+            top(&baby),
+            top(&adult)
+        );
+        // Sheep sheared vs wool: 6 vs 8 parts.
+        let sheep = AnimalRenderState {
+            kind: AnimalKind::Sheep,
+            ..base
+        };
+        assert_eq!(
+            build_animal_mesh(&sheep, &image, &index).vertices.len(),
+            8 * 24
+        );
+        assert_eq!(
+            build_animal_mesh(
+                &AnimalRenderState {
+                    sheared: true,
+                    ..sheep
+                },
+                &image,
+                &index,
+            )
+            .vertices
+            .len(),
+            6 * 24
+        );
+        // Cow 9 parts, chicken 8 parts.
+        let cow = AnimalRenderState {
+            kind: AnimalKind::Cow,
+            ..base
+        };
+        assert_eq!(
+            build_animal_mesh(&cow, &image, &index).vertices.len(),
+            9 * 24
+        );
+        let chicken = AnimalRenderState {
+            kind: AnimalKind::Chicken,
+            ..base
+        };
+        assert_eq!(
+            build_animal_mesh(&chicken, &image, &index).vertices.len(),
+            8 * 24
+        );
     }
 }

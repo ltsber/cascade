@@ -20,12 +20,30 @@
 // `voxel` needs no allow: it is live code since the Wave-2 `play.rs`
 // dedupe onto `VoxelWorld`, and its former `manual_range_contains`
 // allow was removed with the dedupe (clippy stays clean without it).
+// `screens_ui` is live (called from `play.rs`), so it needs no
+// `dead_code` allow for its wired surface; the scoped allows below
+// cover only pre-existing lints owned by `screens_ui.rs` itself
+// (unused pub helpers/accessors kept as its API, `pub` per-screen
+// draw fns over the private `FrameInput`, one 8-arg slider helper,
+// doc-list + `map_or` style) — drop each when that file's owner
+// fixes it, rather than adding allows inside `screens_ui.rs`.
+mod hand;
+mod hud;
 #[allow(dead_code)]
 mod panorama;
 #[allow(dead_code)]
 #[allow(clippy::needless_range_loop, clippy::field_reassign_with_default)]
 mod panorama_gl;
 mod play;
+#[allow(dead_code)]
+#[allow(private_interfaces)]
+#[allow(
+    clippy::doc_lazy_continuation,
+    clippy::field_reassign_with_default,
+    clippy::too_many_arguments,
+    clippy::unnecessary_map_or
+)]
+mod screens_ui;
 mod voxel;
 
 use mc189_protocol47::offline::OfflineClient;
@@ -42,8 +60,11 @@ Usage: cascade <command> [args]
 
 Commands:
   (no args)                       Launch the playable singleplayer window
-  --play [--seed <n>]             Launch the playable singleplayer window
-                                  (default seed 3364116392406593341)
+  --play [--seed <n>] [--gamemode <mode>]
+                                  Launch the playable singleplayer window
+                                  (default seed 3364116392406593341;
+                                  mode: survival|creative|adventure|spectator,
+                                  default creative / G toggles creative<->survival)
   --help, -h                      Show this help and exit 0
   --version, -V                   Print version and exit 0
   --status <host[:port]>          Status-ping a server (default port 25565)
@@ -295,9 +316,31 @@ fn run_offline_login(args: &[String]) -> i32 {
 /// `fps test cr` Creative world seed from their Flatpak saves).
 const DEFAULT_PLAY_SEED: i64 = 3364116392406593341;
 
-/// Parse `--play` arguments: optional `--seed <n>` / `--seed=<n>`.
-fn parse_play_args(args: &[String]) -> Result<i64, String> {
+/// Parse a `--gamemode` value (`survival|creative|adventure|spectator`,
+/// case-insensitive) via `mc189_sim::gamemode::GameMode::from_id`.
+fn parse_gamemode_arg(value: &str) -> Result<mc189_sim::gamemode::GameMode, String> {
+    use mc189_sim::gamemode::GameMode;
+    match value.trim().to_ascii_lowercase().as_str() {
+        "survival" => Ok(GameMode::from_id(0)),
+        "creative" => Ok(GameMode::from_id(1)),
+        "adventure" => Ok(GameMode::from_id(2)),
+        "spectator" => Ok(GameMode::from_id(3)),
+        other => Err(format!(
+            "invalid --gamemode value '{other}' (expected survival|creative|adventure|spectator)"
+        )),
+    }
+}
+
+/// Parse `--play` arguments: optional `--seed <n>` / `--seed=<n>` and
+/// `--gamemode <mode>` / `--gamemode=<mode>` (seconds form mirrors
+/// `--seed`). Returns `(seed, gamemode)`; `gamemode` is `None` when
+/// the flag is absent (play falls back to the persisted mode, then
+/// Creative).
+fn parse_play_args(
+    args: &[String],
+) -> Result<(i64, Option<mc189_sim::gamemode::GameMode>), String> {
     let mut seed = DEFAULT_PLAY_SEED;
+    let mut gamemode = None;
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
@@ -314,16 +357,25 @@ fn parse_play_args(args: &[String]) -> Result<i64, String> {
                 .parse::<i64>()
                 .map_err(|e| format!("invalid --seed value '{value}': {e}"))?;
             i += 1;
+        } else if arg == "--gamemode" {
+            let value = args
+                .get(i + 1)
+                .ok_or_else(|| "--gamemode requires a value".to_string())?;
+            gamemode = Some(parse_gamemode_arg(value)?);
+            i += 2;
+        } else if let Some(value) = arg.strip_prefix("--gamemode=") {
+            gamemode = Some(parse_gamemode_arg(value)?);
+            i += 1;
         } else {
             return Err(format!("unexpected argument '{arg}'"));
         }
     }
-    Ok(seed)
+    Ok((seed, gamemode))
 }
 
 fn run_play(args: &[String]) -> i32 {
     match parse_play_args(args) {
-        Ok(seed) => play::run(seed),
+        Ok((seed, gamemode)) => play::run(seed, gamemode),
         Err(e) => usage_error(Some(&e)),
     }
 }
@@ -499,6 +551,33 @@ mod tests {
         assert!(!is_help_flag("--version"));
         assert!(!is_version_flag("-h"));
         assert!(!is_version_flag("--help"));
+    }
+
+    #[test]
+    fn play_args_seed_and_gamemode_parsing() {
+        use mc189_sim::gamemode::GameMode;
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_play_args(&a(&[])).unwrap(), (DEFAULT_PLAY_SEED, None));
+        assert_eq!(
+            parse_play_args(&a(&["--seed", "42", "--gamemode", "survival"])).unwrap(),
+            (42, Some(GameMode::Survival))
+        );
+        assert_eq!(
+            parse_play_args(&a(&["--gamemode=Creative"])).unwrap(),
+            (DEFAULT_PLAY_SEED, Some(GameMode::Creative))
+        );
+        assert_eq!(
+            parse_play_args(&a(&["--seed=-7", "--gamemode", "ADVENTURE"])).unwrap(),
+            (-7, Some(GameMode::Adventure))
+        );
+        assert_eq!(
+            parse_play_args(&a(&["--gamemode", "spectator"])).unwrap().1,
+            Some(GameMode::Spectator)
+        );
+        assert!(parse_play_args(&a(&["--gamemode"])).is_err());
+        assert!(parse_play_args(&a(&["--gamemode", "hardcore"])).is_err());
+        assert!(parse_play_args(&a(&["--gamemode="])).is_err());
+        assert!(parse_play_args(&a(&["--bogus"])).is_err());
     }
 
     #[test]

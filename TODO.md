@@ -6,6 +6,80 @@ Status vocabulary (only these): `Not started` · `Researching` ·
 `Implementing` · `Implemented` · `Tested` · `Verified against original` ·
 `Incomplete` · `Blocked`.
 
+## HIGH PRIORITY — stopped-agent completion queue (2026-12-14, user directive)
+
+Cap: **max 10 subagents concurrent**. Server restarts repeatedly killed agents
+after code landed but before reports/wiring finished. Complete these FIRST,
+in order, before new wave work beyond Wave 4 Batch A:
+
+- [ ] **HUD wiring**: `crates/mc189-game/src/hud.rs` exists (D2, pixel-verified
+  sprites) but is undeclared/unwired. Wire per D2 report: `mod hud;` in
+  main.rs, `hud_icons` field + assets_root in PlayApp, `hud::draw(...)` call
+  after crosshair block in update() (before cursor-hide block). Verify live:
+  hotbar + hearts + hunger visible bottom of window.
+- [ ] **Eat hook**: sim eating landed (`survival.rs` EatingState/tick_eating,
+  FOOD_TABLE). Wire in play.rs: add food items (bread/apple/steak) to hotbar
+  cycle, RMB-hold drives EatingState over 32 ticks, applies outcome
+  (hunger/sat, stack decrement), feeds hand eating pose + HUD hunger.
+- [ ] **Hand live verify**: `hand.rs` landed (C2); verify captures (held item
+  bottom-right, swing on break) on current build; fix if invisible/misplaced.
+- [ ] **Swim live verify**: FIXA2 swim code + tests landed (completer live
+  check pending at write time). Confirm in-window: enter water, hold Space
+  rises/bobs at surface, release sinks slowly. User bug: "walks in water".
+- [ ] **Rotten-flesh test**: `rotten_flesh_hunger_roll_seeded_and_rng_discipline`
+  fails sweep-coverage assertion (completer: 114/115 sim). Fix test design
+  (vary RNG stream position per completer interim note).
+- [ ] **W4-I1 entity atlas** (killed twice): `atlas.rs` currently compiles;
+  verify/complete entity collection per wave-04-spec §I1 (second atlas,
+  pitch 64, allowlist pig/sheep/sheep_fur/cow/chicken).
+- [ ] **W4-I2 model.rs** (killed before creating): PartBox + box→mesh builder
+  + pig/sheep/cow/chicken part tables per wave-04-spec §I2.
+- [ ] **Pause menu + Options/Video/Controls/Language/Music&Sounds/Chat
+  screens, fully wired, pixel-faithful looks** (user directive 2026-12-14):
+  REBUILD (not copy) vanilla 1.8.9 screens in Rust — pause (Esc), options
+  (FOV/render distance/graphics/GUI scale/particles/bobbing/difficulty),
+  video settings, mouse settings (sensitivity/invert), keybinds screen with
+  click-to-rebind, language list from assets with locale string resolution,
+  music & sounds + chat settings sliders. Looks: dirt-tile darkened
+  background, widgets.png button textures (normal/hover/disabled), textured
+  sliders, text shadow/tint per vanilla. Persist settings to disk; apply
+  live (FOV, render distance -> streaming radius, graphics/smooth ->
+  re-prepare, GUI scale -> zoom, sensitivity/invert -> look, bobbing).
+- [ ] **Gamemode toggle + HUD visibility** (user report 2026-12-14: "no hunger
+  and health, don't know how to switch to survival"): survival/creative
+  toggle key in play.rs using sim GameMode rules (M1 module exists);
+  hearts/hunger shown only in Survival/Adventure (vanilla), hotbar always;
+  hunger/health actually tick in survival (starve/regen via tick_survival).
+- [ ] **Fluid flow simulation** (user report: "water not spreading"): 1.8.9
+  flowing liquids in voxel tick — downward priority, spread 7, level meta,
+  falling state, lava slow + obsidian interaction note. Raycast-through-
+  fluids + underwater light owned by WATERFIX agent (running).
+- [ ] **Exact seed world generation** (user directive 2026-12-14, after current
+  agents finish): make chunk generation EXACTLY like the original for the
+  same seed — fit in SEEDCHECK order: GenLayer biome sequence first (0%
+  biome match measured: ours Forest/Savanna land vs original Deep Ocean),
+  then noise primitives (shuffle/octave seeding), then density constants,
+  surface rules, heightmap. Golden-chunk diffs per stage; no hand-waving.
+- [ ] **Trees/grass/decoration spawning**: decorate stage wired into the game
+  (trees, grass, flowers, lakes) with vanilla per-chunk RNG consumption order.
+- [ ] **All structures from Java 1.8.9, exactly**: villages, mineshafts,
+  ocean monuments, strongholds, desert/jungle temples, witch huts, dungeons,
+  spawner rooms — placement + piece generation identical for seed, verified
+  per structure against original saves.
+- [ ] **100+ seed verification sweep**: generate 100+ seeds in Rust vs
+  original (fresh original chunks per seed via local install, read-only),
+  compare biome/heightmap/block hashes; fix every mismatch class found;
+  re-run until exact. (Existing 11-seed candidate baselines are NOT the
+  oracle — original-generated chunks are.)
+- [ ] **Certification reruns** (blocked by open windows): bare-wake certifying
+  run + restated-bound walks when no Cascade window is open (close windows,
+  then `tools/bare_wake_check.py` strict + stream_classify walks).
+- [ ] **Water distance streaks** (FIXINV2 ticket #1): NEAREST minification +
+  double-blended fluid sides — renderer wave (atlas gutter/mip policy).
+- [ ] **Wave 4 Batch B/C**: I3 (entity texture binding+pose), I4 (sim
+  framework), I5 (goals), I6 (headless scenarios), I7 (play integration,
+  gated on hand wiring), I8 doc done. Then R/T/PERF/D/Safety/Verifier.
+
 ## Standing rules (apply to every task below)
 
 - [ ] **Exact 1.8.9 parity is priority #1**, then correctness/completeness,

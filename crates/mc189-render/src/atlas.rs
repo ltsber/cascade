@@ -19,7 +19,32 @@
 //! `"items/<…>"`. `.png.mcmeta` sidecars are excluded by extension;
 //! animation metadata parsing is **v1-skipped** (an animated strip is
 //! just a tall PNG, see the oversize policy). Other texture areas
-//! (`entity/`, `gui/`, `particle/`, …) are not collected in v1.
+//! (`entity/`, `gui/`, `particle/`, …) are not collected by the block/item atlas in v1 (see Entity atlas below).
+//!
+//! # Entity atlas (Wave 4)
+//!
+//! [`build_entity_atlas`] stitches a **separate** entity atlas canvas
+//! (never the block/item canvas: entity textures are 64x32 in Wave 4
+//! and cannot share the production block pitch of 16 without breaking
+//! every block UV/layout invariant). It accepts the same prepared-dir
+//! layouts as [`build_atlas`], collects `entity/**/*.png` recursively,
+//! and filters to the Wave-4 allowlist
+//! ([`ENTITY_ATLAS_ALLOWLIST`]: pig, sheep + sheep fur, cow, chicken),
+//! naming sprites `"entity/<relative path without .png>"` exactly.
+//! Oversize sprites are `Skip`ped + recorded (never `Error` /
+//! `FirstFrame`); a missing allowlisted file -- including a wholly
+//! missing entity/textures/prepared dir -- is recorded in
+//! [`AtlasIndex::skipped`] and never errors, so partial prepared
+//! trees still boot (lookups fall back to the synthesized
+//! `missingno` via [`uv_rect`]). Production callers pass
+//! `tile_size = 64`.
+//!
+//! Sampling policy (documented deviation from the block atlas):
+//! entity textures are sampled **NEAREST with no mip chain**. This
+//! module only produces the base-level RGBA [`crate::AtlasImage`]
+//! (which has no mip-chain field); the renderer must upload the
+//! entity atlas with NEAREST min/mag filtering and must not call
+//! `generate_mipmap` for it (block-atlas mipmaps are unaffected).
 //!
 //! # Packing
 //!
@@ -225,6 +250,77 @@ pub fn build_atlas(
 ) -> Result<(crate::AtlasImage, AtlasIndex), AtlasError> {
     let _ = mipmaps; // carried by AtlasBuilder; not baked into AtlasImage.
     AtlasBuilder::new(tile_size, mipmaps).build(prepared_assets_dir)
+}
+
+/// Wave-4 entity sprite allowlist (spec wave-04 §1.5/§3), sorted.
+/// Sprite names are `"entity/<relative path without .png>"` under the
+/// textures root; on disk they are e.g. `entity/pig/pig.png` (64x32,
+/// IHDR-verified) and `entity/chicken.png` (64x32). `pig_saddle` and
+/// every other entity texture are deliberately excluded in Wave 4.
+pub const ENTITY_ATLAS_ALLOWLIST: &[&str] = &[
+    "entity/chicken",
+    "entity/cow/cow",
+    "entity/pig/pig",
+    "entity/sheep/sheep",
+    "entity/sheep/sheep_fur",
+];
+
+/// Stitch the separate Wave-4 entity atlas from a prepared local-assets
+/// tree (same accepted layouts as [`build_atlas`]; see module docs).
+///
+/// Collects `entity/**/*.png` recursively under the textures root and
+/// filters to [`ENTITY_ATLAS_ALLOWLIST`] (5 sprites, all 64x32 in the
+/// vanilla 1.8.9 tree). Oversize policy is [`TooLargePolicy::Skip`]
+/// with recording -- never `Error`/`FirstFrame`, since a clipped entity
+/// texture is silently wrong while a missing one falls back to the
+/// synthesized `missingno` via [`uv_rect`]. A missing allowlisted
+/// file, missing `entity/` dir, or missing textures/prepared dir is
+/// soft-skipped the same way (recorded in [`AtlasIndex::skipped`],
+/// sorted) and never errors, so partial prepared trees still boot;
+/// only a bad `tile_size` argument or a corrupt/unreadable PNG that
+/// *is* present errors. Production callers pass `tile_size = 64`.
+///
+/// Sampling: NEAREST, no mip chain (see module docs) -- the renderer
+/// uploads this base level accordingly; the block/item atlas path
+/// ([`AtlasBuilder`]) is untouched by this function.
+pub fn build_entity_atlas(
+    dir: &Path,
+    tile_size: u32,
+) -> Result<(crate::AtlasImage, AtlasIndex), AtlasError> {
+    if tile_size == 0 {
+        return Err(AtlasError::InvalidArgument(
+            "tile_size must be at least 1".into(),
+        ));
+    }
+    if tile_size > u16::MAX as u32 {
+        return Err(AtlasError::InvalidArgument(format!(
+            "tile_size {tile_size} exceeds u16 atlas rect range"
+        )));
+    }
+    // Soft-skip: no textures root (or no entity dir under it) still
+    // yields a bootable missingno-only atlas with every allowlisted
+    // sprite recorded as skipped.
+    let Some(textures_root) = find_entity_textures_root(dir)? else {
+        let mut skipped: Vec<String> = ENTITY_ATLAS_ALLOWLIST
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        skipped.sort();
+        return pack_tiles(Vec::new(), tile_size, skipped);
+    };
+    // Collect recursively under `entity/`, filtered to the allowlist.
+    let mut sources = collect_category(&textures_root, "entity")?;
+    sources.retain(|s| ENTITY_ATLAS_ALLOWLIST.contains(&s.name.as_str()));
+    let mut skipped: Vec<String> = ENTITY_ATLAS_ALLOWLIST
+        .iter()
+        .filter(|name| !sources.iter().any(|s| s.name == **name))
+        .map(|s| (*s).to_string())
+        .collect();
+    let (tiles, oversize_skipped) = decode_sources(&sources, tile_size, TooLargePolicy::Skip)?;
+    skipped.extend(oversize_skipped);
+    skipped.sort();
+    skipped.dedup();
+    pack_tiles(tiles, tile_size, skipped)
 }
 
 // ---------------------------------------------------------------------
@@ -591,14 +687,55 @@ struct TileSource {
     path: PathBuf,
 }
 
+/// Textures root for the entity atlas, or `None` for the soft-skip
+/// path (prepared/textures/entity dir absent). Reuses
+/// [`find_textures_root`]; additionally accepts `dir` itself (or its
+/// `entity/` parent) holding `entity/`, since an entity-only tree
+/// has no `blocks/`/`items/` for the block root-finder to recognise.
+/// A non-directory `dir` that exists is a caller error, not a skip.
+fn find_entity_textures_root(prepared: &Path) -> Result<Option<PathBuf>, AtlasError> {
+    if prepared.exists() && !prepared.is_dir() {
+        return Err(AtlasError::InvalidArgument(format!(
+            "prepared assets dir is not a directory: {}",
+            prepared.display()
+        )));
+    }
+    if let Ok(root) = find_textures_root(prepared) {
+        return Ok(Some(root));
+    }
+    if prepared.join("entity").is_dir() {
+        return Ok(Some(prepared.to_path_buf()));
+    }
+    // `dir` is the entity dir itself: its parent is the root.
+    if prepared.is_dir() && prepared.file_name().is_some_and(|n| n == "entity") {
+        if let Some(parent) = prepared.parent() {
+            if parent.is_dir() {
+                return Ok(Some(parent.to_path_buf()));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Collect `blocks/**/*.png` + `items/**/*.png` under `textures_root`,
 /// sorted by sprite name. Non-PNG files (incl. `.png.mcmeta`) skipped.
 fn collect_tiles(textures_root: &Path) -> Result<Vec<TileSource>, AtlasError> {
+    let mut out = collect_category(textures_root, "blocks")?;
+    out.extend(collect_category(textures_root, "items")?);
+    out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.path.cmp(&b.path)));
+    out.dedup_by(|a, b| a.name == b.name);
+    Ok(out)
+}
+
+/// Collect `<category>/**/*.png` under `textures_root`, sorted by
+/// sprite name. Empty when the category dir is absent (soft-skip,
+/// used by the entity atlas); non-PNG files skipped.
+fn collect_category(textures_root: &Path, category: &str) -> Result<Vec<TileSource>, AtlasError> {
     let mut out: Vec<TileSource> = Vec::new();
-    for category in ["blocks", "items"] {
+    {
         let dir = textures_root.join(category);
         if !dir.is_dir() {
-            continue;
+            return Ok(out);
         }
         let mut stack = vec![dir.clone()];
         while let Some(current) = stack.pop() {
@@ -688,22 +825,33 @@ fn build_atlas_inner(
     }
     let textures_root = find_textures_root(prepared_assets_dir)?;
     let sources = collect_tiles(&textures_root)?;
+    let (tiles, skipped) = decode_sources(&sources, tile_size, on_too_large)?;
+    pack_tiles(tiles, tile_size, skipped)
+}
 
-    // Decode everything up front; keep sprites (name + RGBA) in
-    // sorted order. The oversize policy is applied here.
-    struct Tile {
-        name: String,
-        /// Copied width (clipped under `FirstFrame`).
-        width: u32,
-        /// Copied height (clipped under `FirstFrame`).
-        height: u32,
-        /// Width of the decoded sprite; row stride in `pixels`.
-        full_width: u32,
-        pixels: Vec<u8>,
-    }
-    let mut tiles: Vec<Tile> = Vec::new();
+/// A decoded sprite awaiting packing (shared by block/item and
+/// entity atlases so both pack bit-identically).
+struct PackTile {
+    name: String,
+    /// Copied width (clipped under `FirstFrame`).
+    width: u32,
+    /// Copied height (clipped under `FirstFrame`).
+    height: u32,
+    /// Width of the decoded sprite; row stride in `pixels`.
+    full_width: u32,
+    pixels: Vec<u8>,
+}
+
+/// Decode every source up front, in source (sorted) order, applying
+/// the oversize policy. Returns (tiles, skipped names in source order).
+fn decode_sources(
+    sources: &[TileSource],
+    tile_size: u32,
+    on_too_large: TooLargePolicy,
+) -> Result<(Vec<PackTile>, Vec<String>), AtlasError> {
+    let mut tiles: Vec<PackTile> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
-    for source in &sources {
+    for source in sources {
         let bytes = std::fs::read(&source.path)
             .map_err(|e| io_context(format!("failed to read {}", source.path.display()), e))?;
         let decoded = decode_png(&bytes).map_err(|e| with_path_context(e, &source.path))?;
@@ -721,7 +869,7 @@ fn build_atlas_inner(
                     skipped.push(source.name.clone());
                     continue;
                 }
-                TooLargePolicy::FirstFrame => tiles.push(Tile {
+                TooLargePolicy::FirstFrame => tiles.push(PackTile {
                     name: source.name.clone(),
                     width: decoded.width.min(tile_size),
                     height: decoded.height.min(tile_size),
@@ -730,7 +878,7 @@ fn build_atlas_inner(
                 }),
             }
         } else {
-            tiles.push(Tile {
+            tiles.push(PackTile {
                 name: source.name.clone(),
                 width: decoded.width,
                 height: decoded.height,
@@ -740,6 +888,17 @@ fn build_atlas_inner(
         }
     }
 
+    Ok((tiles, skipped))
+}
+
+/// Grid-pack decoded tiles at fixed `tile_size` pitch plus the
+/// synthesized `missingno` last (pow2 canvas; see module docs).
+/// This is the exact packing the block/item atlas has always used.
+fn pack_tiles(
+    tiles: Vec<PackTile>,
+    tile_size: u32,
+    skipped: Vec<String>,
+) -> Result<(crate::AtlasImage, AtlasIndex), AtlasError> {
     // +1 cell for the synthesized missingno tile, packed last.
     let cells = tiles.len() + 1;
     let cols = ceil_sqrt(cells).max(1);
@@ -1223,5 +1382,213 @@ mod tests {
             build_atlas(&tree.base.join("does-not-exist"), 16, 0),
             Err(AtlasError::NotFound(_))
         ));
+    }
+
+    // --- Entity atlas tests (Wave 4, spec section 3) ---------------------
+
+    fn write_entity_sprite(tree: &TempTree, rel_no_ext: &str, w: u32, h: u32, px: [u8; 4]) {
+        tree.write_png(
+            &tree.texture_rel(&format!("entity/{rel_no_ext}.png")),
+            &solid_rgba_png(w, h, px),
+        );
+    }
+
+    #[test]
+    fn entity_atlas_collects_allowlist_only_at_64x32() {
+        let tree = TempTree::new("entity-allowlist");
+        // Exactly the Wave-4 allowlist, on disk as entity/<name>.png.
+        write_entity_sprite(&tree, "chicken", 64, 32, [255, 200, 0, 255]);
+        write_entity_sprite(&tree, "pig/pig", 64, 32, [255, 150, 180, 255]);
+        write_entity_sprite(&tree, "sheep/sheep", 64, 32, [240, 240, 240, 255]);
+        write_entity_sprite(&tree, "sheep/sheep_fur", 64, 32, [200, 200, 200, 255]);
+        write_entity_sprite(&tree, "cow/cow", 64, 32, [140, 90, 50, 255]);
+        // Non-allowlisted entity textures must be filtered out.
+        write_entity_sprite(&tree, "pig/pig_saddle", 64, 32, [1, 2, 3, 255]);
+        write_entity_sprite(&tree, "wolf/wolf", 64, 32, [4, 5, 6, 255]);
+        write_entity_sprite(&tree, "squid", 64, 32, [7, 8, 9, 255]);
+        // A block sprite proves the two atlases stay separate.
+        tree.write_png(
+            &tree.texture_rel("blocks/a.png"),
+            &solid_rgba_png(16, 16, [9, 9, 9, 255]),
+        );
+
+        assert_eq!(
+            ENTITY_ATLAS_ALLOWLIST,
+            &[
+                "entity/chicken",
+                "entity/cow/cow",
+                "entity/pig/pig",
+                "entity/sheep/sheep",
+                "entity/sheep/sheep_fur",
+            ][..]
+        );
+
+        let (atlas, index) = build_entity_atlas(&tree.base, 64).unwrap();
+        assert!(index.skipped.is_empty(), "skipped={:?}", index.skipped);
+        assert_eq!(index.rects.len(), 6, "5 allowlisted + missingno");
+        for name in ENTITY_ATLAS_ALLOWLIST {
+            let rect = index
+                .get(name)
+                .unwrap_or_else(|| panic!("missing entity sprite {name}"));
+            assert_eq!(&rect[2..], &[64u16, 32][..], "rect for {name}");
+        }
+        for absent in [
+            "entity/pig/pig_saddle",
+            "entity/wolf/wolf",
+            "entity/squid",
+            "blocks/a",
+        ] {
+            assert!(!index.rects.contains_key(absent), "{absent} leaked in");
+        }
+        // No two rects overlap.
+        let rects: Vec<[u16; 4]> = index.rects.values().copied().collect();
+        for i in 0..rects.len() {
+            for j in i + 1..rects.len() {
+                let (a, b) = (rects[i], rects[j]);
+                let overlap = a[0] < b[0] + b[2]
+                    && b[0] < a[0] + a[2]
+                    && a[1] < b[1] + b[3]
+                    && b[1] < a[1] + a[3];
+                assert!(!overlap, "rects {a:?} and {b:?} overlap");
+            }
+        }
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let at = (((y * atlas.width) + x) * 4) as usize;
+            atlas.pixels[at..at + 4].try_into().unwrap()
+        };
+        let [px0, py0, _, _] = index.get("entity/pig/pig").unwrap();
+        assert_eq!(px(px0 as u32, py0 as u32), [255, 150, 180, 255]);
+        assert_eq!(px(px0 as u32 + 63, py0 as u32 + 31), [255, 150, 180, 255]);
+        // Transparent padding below the 32-tall sprite in its 64 cell.
+        assert_eq!(px(px0 as u32, py0 as u32 + 32), [0, 0, 0, 0]);
+        assert_eq!(px(px0 as u32 + 63, py0 as u32 + 63), [0, 0, 0, 0]);
+
+        // Blocks/items path unchanged on the same tree: only blocks/a.
+        let (_block_atlas, block_index) = build_atlas(&tree.base, 16, 0).unwrap();
+        assert_eq!(block_index.rects.len(), 2, "blocks/a + missingno");
+        assert!(block_index.rects.contains_key("blocks/a"));
+        assert!(block_index.skipped.is_empty());
+    }
+
+    #[test]
+    fn entity_atlas_missing_files_and_missing_dir_soft_skip() {
+        let tree = TempTree::new("entity-missing");
+        write_entity_sprite(&tree, "chicken", 64, 32, [1, 1, 1, 255]);
+        write_entity_sprite(&tree, "pig/pig", 64, 32, [2, 2, 2, 255]);
+        let (_atlas, index) = build_entity_atlas(&tree.base, 64).unwrap();
+        assert_eq!(
+            index.skipped,
+            vec![
+                "entity/cow/cow".to_string(),
+                "entity/sheep/sheep".to_string(),
+                "entity/sheep/sheep_fur".to_string(),
+            ]
+        );
+        assert_eq!(index.rects.len(), 3, "2 present + missingno");
+        // Missing sprite falls back to missingno; strict lookup is None.
+        assert_eq!(
+            uv_rect(&index, "entity/cow/cow"),
+            uv_rect(&index, "missingno")
+        );
+        assert_eq!(index.try_uv_rect("entity/cow/cow"), None);
+        assert!(index.try_uv_rect("entity/pig/pig").is_some());
+
+        // Wholly missing prepared dir: soft-skip, missingno only.
+        let missing = tree.base.join("no-such-dir");
+        let (atlas, index) = build_entity_atlas(&missing, 64).unwrap();
+        assert_eq!(atlas.width, 64);
+        assert_eq!(atlas.height, 64);
+        assert_eq!(index.rects.len(), 1);
+        assert_eq!(index.get("missingno"), Some([0, 0, 16, 16]));
+        assert_eq!(index.skipped.len(), ENTITY_ATLAS_ALLOWLIST.len());
+
+        // Empty tree (exists, but no textures/entity at all): same.
+        let empty = TempTree::new("entity-empty");
+        let (_atlas, index) = build_entity_atlas(&empty.base, 64).unwrap();
+        assert_eq!(index.rects.len(), 1);
+        assert_eq!(index.skipped.len(), ENTITY_ATLAS_ALLOWLIST.len());
+
+        assert!(matches!(
+            build_entity_atlas(&tree.base, 0),
+            Err(AtlasError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn entity_atlas_oversize_is_skipped_never_an_error() {
+        let tree = TempTree::new("entity-oversize");
+        // 128 wide > tile 64: Skip+record, not Error/FirstFrame.
+        write_entity_sprite(&tree, "pig/pig", 128, 32, [3, 3, 3, 255]);
+        // Smaller-than-tile sprite keeps its real dims.
+        write_entity_sprite(&tree, "sheep/sheep", 32, 16, [4, 4, 4, 255]);
+        write_entity_sprite(&tree, "chicken", 64, 32, [5, 5, 5, 255]);
+        let (_atlas, index) = build_entity_atlas(&tree.base, 64).unwrap();
+        assert!(!index.rects.contains_key("entity/pig/pig"));
+        assert_eq!(
+            index.skipped,
+            vec![
+                "entity/cow/cow".to_string(),
+                "entity/pig/pig".to_string(),
+                "entity/sheep/sheep_fur".to_string(),
+            ]
+        );
+        assert_eq!(
+            index.get("entity/sheep/sheep").unwrap()[2..],
+            [32u16, 16][..]
+        );
+        assert_eq!(
+            uv_rect(&index, "entity/pig/pig"),
+            uv_rect(&index, "missingno")
+        );
+    }
+
+    #[test]
+    fn entity_atlas_real_tree_soft_skips_when_absent() {
+        // CASCADE_ASSETS overrides the prepared root (same env the
+        // game reads); default is the in-repo vanilla 1.8.9 tree
+        // relative to this crate's manifest dir.
+        let root: PathBuf = match std::env::var_os("CASCADE_ASSETS") {
+            Some(v) if !v.is_empty() => PathBuf::from(v),
+            _ => Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local-assets/vanilla-1.8.9"),
+        };
+        // Probe every layout the builders accept (prepared root,
+        // textures root, ...), mirroring `find_textures_root`.
+        let entity_present = [
+            "assets/minecraft/textures/entity",
+            "minecraft/textures/entity",
+            "textures/entity",
+            "entity",
+        ]
+        .iter()
+        .any(|rel| root.join(rel).is_dir())
+            || (root.is_dir() && root.file_name().is_some_and(|n| n == "entity"));
+        if !entity_present {
+            // Soft-skip: no runtime assets on this machine. The
+            // builder itself must still boot (missingno-only, every
+            // allowlisted sprite recorded as skipped).
+            let (_atlas, index) = build_entity_atlas(&root, 64).unwrap();
+            assert_eq!(index.rects.len(), 1);
+            assert!(index.rects.contains_key("missingno"));
+            assert_eq!(
+                index.skipped,
+                ENTITY_ATLAS_ALLOWLIST
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect::<Vec<_>>()
+            );
+            return;
+        }
+        let (_atlas, index) = build_entity_atlas(&root, 64).unwrap();
+        assert!(
+            index.skipped.is_empty(),
+            "real tree should carry all 5 allowlisted sprites, skipped={:?}",
+            index.skipped
+        );
+        for name in ENTITY_ATLAS_ALLOWLIST {
+            let rect = index
+                .get(name)
+                .unwrap_or_else(|| panic!("missing real entity sprite {name}"));
+            assert_eq!(&rect[2..], &[64u16, 32][..], "real rect for {name}");
+        }
     }
 }

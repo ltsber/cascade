@@ -37,6 +37,9 @@
 pub mod atlas;
 pub mod glow_renderer;
 pub mod mesher;
+pub mod model;
+pub mod model_cow_chicken;
+pub mod model_pig_sheep;
 
 pub use glow_renderer::GlowRenderer;
 pub use mc189_core::ChunkPos;

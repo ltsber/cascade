@@ -58,8 +58,61 @@
 //!   `+6.0` exhaustion per HP regenerated; Agent 45's bytecode-level read
 //!   of `FoodStats` says `+3.0`. **DISCREPANCY TO VERIFY** — this module
 //!   implements the Agent 45 value (`3.0`) as instructed.
+//!
+//! # Eating (1.8.9 `ItemFood` + `EntityPlayer` use timer)
+//!
+//! Food data lives here because the registry crate has no food fields yet
+//! (`mc189-registry` `ItemDef` is only `{id, name, lang_key}` and its
+//! `ITEMS` table is an empty stub — gap noted for a later wave; do not
+//! edit the registry from this agent). [`FOOD_TABLE`] / [`food_def_for`]
+//! are the authoritative 1.8.9 `Item`/`ItemFood` constructor values
+//! (`heal_amount`, `saturation_modifier`, `is_wolf_food`) with
+//! per-effect rolls; saturation *points* gained on eating are
+//! `heal * saturation_modifier * 2` (see [`FoodState::eat`]).
+//!
+//! Eating action: [`start_eat`] / [`start_eating`] begin a 32-tick use
+//! (vanilla `ItemFood.onItemRightClick` sets the in-use timer to 32 via
+//! `getMaxItemUseDuration` when `always_edible || food_level < 20`).
+//! [`tick_eating`] advances it one tick per call and returns an
+//! [`EatOutcome`]; on the 32nd tick it applies stats via
+//! [`FoodState::eat`] (reused exactly), rolls on-eaten effects (one
+//! `JavaRandom::next_float` per chance < 1.0 effect, in table order —
+//! the same injected-RNG convention as [`apply_damage`]), decrements
+//! the held stack by one (empty → slot cleared) and reports any
+//! container item (bowl 281 for soups — NOT bucket 325). Switching the
+//! held stack (different id/damage or empty) cancels with no
+//! consumption; releasing use cancels via [`cancel_eating`].
+//! **Damage does not cancel eating in 1.8.9** — `apply_damage` never
+//! touches [`EatingState`], so an integrator may interleave damage and
+//! eating ticks freely (pinned by test).
+//!
+//! Integrator (`play.rs`, NOT this agent) touchpoints: track RMB hold;
+//! on press edge call [`can_start_eat`] then [`start_eat`] (or the
+//! damage-aware [`start_eating`] with the selected stack); each tick
+//! while held call `tick_eating` with `&mut inventory.slots[selected]`;
+//! on release / hotbar switch call [`cancel_eating`] (tick_eating also
+//! auto-cancels if the held-stack identity changed under it); on
+//! `EatOutcome::Completed(c)` insert `c.container_return` through
+//! `crate::inventory::Inventory::insert_stack_into_inventory` (vanilla
+//! `addItemStackToInventory`: merge into existing stacks first, then
+//! empty slots) and apply `c.effects` to the player's potion effect
+//! list (no effect system exists in this crate yet — effects are data
+//! out, not state in). Creative mode: eating still runs the timer in
+//! vanilla but consumption is the caller's concern
+//! (`gamemode::GameMode::hunger_affects` is false there); gate with it.
+//!
+//! Cake (block 92 / item 354) is deliberately NOT in [`FOOD_TABLE`]: it
+//! is a block interaction (`BlockCake.onBlockActivated`, +2 hunger /
+//! 0.2 saturation modifier per slice, 7 slices, instant — no 32-tick
+//! use timer). Beetroot (1.9) and dried kelp (1.14) do not exist in
+//! 1.8.9 and are excluded. Rabbit ids are 413 (raw) / 414 (cooked) and
+//! mutton ids are 423 (raw) / 424 (cooked) — per vanilla and this
+//! repo's smelt map (`inventory::SMELT_MAP`); a brief listing
+//! 411/412 and 424/425 for these is off by one/two and not followed.
 
 use mc189_java_math::JavaRandom;
+
+use crate::inventory::ItemStack;
 
 // ---------------------------------------------------------------------------
 // Health / damage
@@ -483,6 +536,438 @@ impl FoodState {
         self.food_timer = 0;
         None
     }
+}
+
+// ---------------------------------------------------------------------------
+// Food data (1.8.9 ItemFood table) + eating action state machine
+// ---------------------------------------------------------------------------
+
+/// Vanilla 1.8.9 use duration for food, in ticks (`ItemFood` /
+/// `Item.getMaxItemUseDuration` default use = 32 ticks = 1.6 s).
+/// Confidence: **HIGH**.
+pub const EAT_DURATION_TICKS: u32 = 32;
+
+/// Potion-effect kinds a food can apply on being eaten. There is no
+/// effect-duration system in this crate yet, so eating *reports* the
+/// rolled effects ([`AppliedFoodEffect`]) and the integrator stores
+/// them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FoodEffectKind {
+    Hunger,
+    Poison,
+    Nausea,
+    Regeneration,
+    Absorption,
+    Resistance,
+    FireResistance,
+}
+
+/// One on-eaten effect definition: what is applied, with what
+/// `chance` (0.0..=1.0; >= 1.0 always applies and consumes no RNG),
+/// for `duration_ticks` at vanilla amplifier (0 = level I).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FoodEffectDef {
+    pub kind: FoodEffectKind,
+    pub chance: f32,
+    pub duration_ticks: u32,
+    pub amplifier: u8,
+}
+
+/// An effect that actually rolled on completion of eating.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AppliedFoodEffect {
+    pub kind: FoodEffectKind,
+    pub duration_ticks: u32,
+    pub amplifier: u8,
+}
+
+/// One authoritative 1.8.9 food row (`ItemFood(heal, saturation_mod,
+/// is_wolf_food)` registration + `setAlwaysEdible()` where present).
+/// Ids are numeric `u16` item ids, matching `inventory::ItemStack::id`.
+///
+/// `damage: None` matches any stack damage; `Some(d)` matches only
+/// that damage (fish variants 349/350, golden apple 322). Saturation
+/// *points* gained are `heal * saturation_modifier * 2.0`
+/// ([`FoodDef::saturation_gain`]) — the table is stored in vanilla
+/// `(heal, saturation_modifier)` form, so the `(heal, saturation_abs)`
+/// pairs are e.g. steak `(8, 12.8)` and apple `(4, 2.4)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FoodDef {
+    pub id: u16,
+    pub damage: Option<u16>,
+    pub name: &'static str,
+    /// Hunger/food levels restored (vanilla `heal_amount`).
+    pub heal: i32,
+    pub saturation_modifier: f32,
+    pub wolf_food: bool,
+    /// Vanilla `setAlwaysEdible()`: may be eaten at food level 20.
+    pub always_eat: bool,
+    /// Container item returned after eating (bowl 281 for soups).
+    pub container: Option<u16>,
+    pub effects: &'static [FoodEffectDef],
+}
+
+impl FoodDef {
+    /// Saturation points restored by [`FoodState::eat`]:
+    /// `heal * saturation_modifier * 2` (before the food-level cap).
+    pub const fn saturation_gain(&self) -> f32 {
+        self.heal as f32 * self.saturation_modifier * 2.0
+    }
+
+    /// Alias for [`FoodDef::saturation_gain`] in `(heal, sat_abs)`
+    /// table-reading terms.
+    pub const fn saturation_restored(&self) -> f32 {
+        self.saturation_gain()
+    }
+}
+
+const fn fx(kind: FoodEffectKind, chance: f32, duration_ticks: u32, amplifier: u8) -> FoodEffectDef {
+    FoodEffectDef {
+        kind,
+        chance,
+        duration_ticks,
+        amplifier,
+    }
+}
+
+// Raw-meat hunger rolls: 80% / 30 s (600 ticks). Confidence: MEDIUM
+// (values from 1.8.9-era wiki/registrations; table is the single
+// place to correct if a byte-level read disagrees).
+const FX_RAW_MEAT_HUNGER: &[FoodEffectDef] =
+    &[fx(FoodEffectKind::Hunger, 0.8, 600, 0)];
+const FX_ROTTEN_FLESH: &[FoodEffectDef] = &[fx(FoodEffectKind::Hunger, 0.8, 600, 0)];
+const FX_RAW_CHICKEN: &[FoodEffectDef] = &[fx(FoodEffectKind::Hunger, 0.3, 600, 0)];
+const FX_POISON_60: &[FoodEffectDef] = &[fx(FoodEffectKind::Poison, 0.6, 100, 0)];
+const FX_SPIDER_EYE: &[FoodEffectDef] = &[fx(FoodEffectKind::Poison, 1.0, 100, 0)];
+const FX_PUFFERFISH: &[FoodEffectDef] = &[
+    // Poison III (amplifier 2) 60 ticks; hunger/nausea 300 ticks.
+    fx(FoodEffectKind::Poison, 1.0, 60, 2),
+    fx(FoodEffectKind::Hunger, 1.0, 300, 0),
+    fx(FoodEffectKind::Nausea, 1.0, 300, 0),
+];
+const FX_GOLDEN_APPLE: &[FoodEffectDef] = &[
+    fx(FoodEffectKind::Regeneration, 1.0, 100, 1),
+    fx(FoodEffectKind::Absorption, 1.0, 2400, 0),
+];
+const FX_ENCHANTED_GOLDEN_APPLE: &[FoodEffectDef] = &[
+    fx(FoodEffectKind::Regeneration, 1.0, 600, 1),
+    fx(FoodEffectKind::Resistance, 1.0, 6000, 0),
+    fx(FoodEffectKind::FireResistance, 1.0, 6000, 0),
+    fx(FoodEffectKind::Absorption, 1.0, 2400, 3),
+];
+const FX_NONE: &[FoodEffectDef] = &[];
+
+/// Authoritative 1.8.9 food table. Confidence per row group:
+/// **HIGH** for the classic rows (apple 260: 4/0.3; bread 297: 5/0.6;
+/// mushroom stew 282: 6/0.6 + bowl; raw porkchop 319: 3/0.3 wolf,
+/// cooked 320: 8/0.8; steak 364: 8/0.8; cookie 357: 2/0.1; melon
+/// slice 360: 2/0.3; carrot 391: 3/0.6; potato 392: 1/0.6, baked 393:
+/// 5/0.6; golden carrot 396: 6/1.2; pumpkin pie 400: 8/0.3; rotten
+/// flesh 367: 4/0.8 wolf; golden apples 322 always-edible 4/1.2).
+/// **MEDIUM** for fish damage variants (349/350), poisonous potato
+/// 394 presence/values, raw-meat hunger rolls (0.8/600), cooked
+/// mutton/rabbit rows, and rabbit stew's id 713 (heal 10/0.6 + bowl
+/// is the confident part). **LOW** for pufferfish effect durations.
+/// Saturation pairs `(heal, saturation_abs)` implied by the
+/// `(heal, saturation_modifier)` rows below: apple (4,2.4), stew
+/// (6,7.2), bread (5,6.0), raw pork/beef (3,1.8), cooked pork/steak
+/// (8,12.8), raw chicken (2,1.2), cooked chicken (6,7.2), rotten
+/// flesh (4,6.4), melon (2,1.2), carrot (3,3.6), potato (1,1.2),
+/// baked potato (5,6.0), cookie (2,0.4), golden apple (4,9.6),
+/// pumpkin pie (8,4.8), raw rabbit (3,1.8), cooked rabbit (5,6.0),
+/// raw mutton (2,1.2), cooked mutton (6,9.6). Cake 354 is excluded
+/// (see module docs); there is no beetroot/dried-kelp row in 1.8.9.
+pub const FOOD_TABLE: &[FoodDef] = &[
+    FoodDef { id: 260, damage: None, name: "apple", heal: 4, saturation_modifier: 0.3, wolf_food: false, always_eat: false, container: None, effects: FX_NONE },
+    FoodDef { id: 282, damage: None, name: "mushroom_stew", heal: 6, saturation_modifier: 0.6, wolf_food: false, always_eat: false, container: Some(281), effects: FX_NONE },
+    FoodDef { id: 297, damage: None, name: "bread", heal: 5, saturation_modifier: 0.6, wolf_food: false, always_eat: false, container: None, effects: FX_NONE },
+    FoodDef { id: 319, damage: None, name: "porkchop", heal: 3, saturation_modifier: 0.3, wolf_food: true, always_eat: false, container: None, effects: FX_RAW_MEAT_HUNGER },
+    FoodDef { id: 320, damage: None, name: "cooked_porkchop", heal: 8, saturation_modifier: 0.8, wolf_food: false, always_eat: false, container: None, effects: FX_NONE },
+    FoodDef { id: 322, damage: Some(0), name: "golden_apple", heal: 4, saturation_modifier: 1.2, wolf_food: false, always_eat: true, container: None, effects: FX_GOLDEN_APPLE },
+    FoodDef { id: 322, damage: Some(1), name: "golden_apple_enchanted", heal: 4, saturation_modifier: 1.2, wolf_food: false, always_eat: true, container: None, effects: FX_ENCHANTED_GOLDEN_APPLE },
+    FoodDef { id: 349, damage: Some(0), name: "fish_cod_raw", heal: 2, saturation_modifier: 0.3, wolf_food: true, always_eat: false, container: None, effects: FX_NONE },
+    FoodDef { id: 349, damage: Some(1), name: "fish_salmon_raw", heal: 2, saturation_modifier: 0.3, wolf_food: true, always_eat: false, container: None, effects: FX_NONE },
+    FoodDef { id: 349, damage: Some(2), name: "fish_clownfish_raw", heal: 2, saturation_modifier: 0.3, wolf_food: true, always_eat: false, container: None, effects: FX_NONE },
+    FoodDef { id: 349, damage: Some(3), name: "fish_pufferfish_raw", heal: 1, saturation_modifier: 0.1, wolf_food: true, always_eat: false, container: None, effects: FX_PUFFERFISH },
+    FoodDef { id: 350, damage: Some(0), name: "fish_cod_cooked", heal: 5, saturation_modifier: 0.6, wolf_food: false, always_eat: false, container: None, effects: FX_NONE },
+    FoodDef { id: 350, damage: Some(1), name: "fish_salmon_cooked", heal: 5, saturation_modifier: 0.6, wolf_food: false, always_eat: false, container: None, effects: FX_NONE },
+    FoodDef { id: 357, damage: None, name: "cookie", heal: 2, saturation_modifier: 0.1, wolf_food: false, always_eat: false, container: None, effects: FX_NONE },
+    FoodDef { id: 360, damage: None, name: "melon_slice", heal: 2, saturation_modifier: 0.3, wolf_food: false, always_eat: false, container: None, effects: FX_NONE },
+    FoodDef { id: 363, damage: None, name: "beef_raw", heal: 3, saturation_modifier: 0.3, wolf_food: true, always_eat: false, container: None, effects: FX_RAW_MEAT_HUNGER },
+    FoodDef { id: 364, damage: None, name: "steak_cooked_beef", heal: 8, saturation_modifier: 0.8, wolf_food: false, always_eat: false, container: None, effects: FX_NONE },
+    FoodDef { id: 365, damage: None, name: "chicken_raw", heal: 2, saturation_modifier: 0.3, wolf_food: true, always_eat: false, container: None, effects: FX_RAW_CHICKEN },
+    FoodDef { id: 366, damage: None, name: "chicken_cooked", heal: 6, saturation_modifier: 0.6, wolf_food: false, always_eat: false, container: None, effects: FX_NONE },
+    FoodDef { id: 367, damage: None, name: "rotten_flesh", heal: 4, saturation_modifier: 0.8, wolf_food: true, always_eat: false, container: None, effects: FX_ROTTEN_FLESH },
+    FoodDef { id: 375, damage: None, name: "spider_eye", heal: 2, saturation_modifier: 0.8, wolf_food: false, always_eat: false, container: None, effects: FX_SPIDER_EYE },
+    FoodDef { id: 391, damage: None, name: "carrot", heal: 3, saturation_modifier: 0.6, wolf_food: false, always_eat: false, container: None, effects: FX_NONE },
+    FoodDef { id: 392, damage: None, name: "potato", heal: 1, saturation_modifier: 0.6, wolf_food: false, always_eat: false, container: None, effects: FX_POISON_60 },
+    FoodDef { id: 393, damage: None, name: "baked_potato", heal: 5, saturation_modifier: 0.6, wolf_food: false, always_eat: false, container: None, effects: FX_NONE },
+    FoodDef { id: 394, damage: None, name: "poisonous_potato", heal: 2, saturation_modifier: 0.3, wolf_food: false, always_eat: false, container: None, effects: FX_POISON_60 },
+    FoodDef { id: 396, damage: None, name: "golden_carrot", heal: 6, saturation_modifier: 1.2, wolf_food: false, always_eat: false, container: None, effects: FX_NONE },
+    FoodDef { id: 400, damage: None, name: "pumpkin_pie", heal: 8, saturation_modifier: 0.3, wolf_food: false, always_eat: false, container: None, effects: FX_NONE },
+    FoodDef { id: 413, damage: None, name: "rabbit_raw", heal: 3, saturation_modifier: 0.3, wolf_food: true, always_eat: false, container: None, effects: FX_RAW_MEAT_HUNGER },
+    FoodDef { id: 414, damage: None, name: "rabbit_cooked", heal: 5, saturation_modifier: 0.6, wolf_food: false, always_eat: false, container: None, effects: FX_NONE },
+    FoodDef { id: 423, damage: None, name: "mutton_raw", heal: 2, saturation_modifier: 0.3, wolf_food: true, always_eat: false, container: None, effects: FX_RAW_MEAT_HUNGER },
+    FoodDef { id: 424, damage: None, name: "mutton_cooked", heal: 6, saturation_modifier: 0.8, wolf_food: false, always_eat: false, container: None, effects: FX_NONE },
+    FoodDef { id: 713, damage: None, name: "rabbit_stew", heal: 10, saturation_modifier: 0.6, wolf_food: false, always_eat: false, container: Some(281), effects: FX_NONE },
+];
+
+/// Food row for `(id, damage)`: an exact-damage row wins over a
+/// wildcard (`damage: None`) row. Unknown ids (and unknown damages
+/// of damage-only items such as 322/349) return `None`.
+pub fn food_def_for(id: u16, damage: u16) -> Option<&'static FoodDef> {
+    FOOD_TABLE
+        .iter()
+        .find(|d| d.id == id && d.damage == Some(damage))
+        .or_else(|| FOOD_TABLE.iter().find(|d| d.id == id && d.damage.is_none()))
+}
+
+/// Food row by id alone (damage 0 semantics — the common case).
+pub fn food_def_for_id(id: u16) -> Option<&'static FoodDef> {
+    food_def_for(id, 0)
+}
+
+/// Vanilla gate (`ItemFood.onItemRightClick`): eating may start iff
+/// the food is always-edible or the food level is below 20.
+pub fn can_eat(def: &FoodDef, food: &FoodState) -> bool {
+    def.always_eat || food.food < 20
+}
+
+/// Spec entry point: may eating start for `item_id` (damage 0 row)?
+/// True iff the item is a known food and (`always_eat` or hunger < 20).
+/// For damage-variant items (349 fish, 322 enchanted golden apple)
+/// use [`can_start_eat_with_damage`] or [`start_eating`] on the stack.
+pub fn can_start_eat(food: &FoodState, item_id: u16) -> bool {
+    can_start_eat_with_damage(food, item_id, 0)
+}
+
+/// Damage-aware form of [`can_start_eat`].
+pub fn can_start_eat_with_damage(food: &FoodState, item_id: u16, damage: u16) -> bool {
+    match food_def_for(item_id, damage) {
+        Some(def) => can_eat(def, food),
+        None => false,
+    }
+}
+
+/// Why eating could not start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EatError {
+    /// Held stack is empty (`None`, count 0, or id 0).
+    EmptyHeldStack,
+    /// Held item is not a food in [`FOOD_TABLE`].
+    NotFood(u16),
+    /// Food level is 20 and the food is not always-edible.
+    TooFull,
+}
+
+/// In-progress eating action: which item is being eaten and for how
+/// many ticks so far (`ticks` counts up to [`EAT_DURATION_TICKS`]).
+/// `damage` records the stack damage the eat started with — needed
+/// for the damage-variant foods (349 fish types, 322 enchanted golden
+/// apple) and to detect a held-stack switch in [`tick_eating`]. The
+/// integrator holds this in an `Option` and clears it on
+/// completion/cancel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EatingState {
+    pub item_id: u16,
+    pub ticks: u32,
+    pub damage: u16,
+}
+
+impl EatingState {
+    pub fn new(item_id: u16, damage: u16) -> Self {
+        Self {
+            item_id,
+            ticks: 0,
+            damage,
+        }
+    }
+
+    /// `ticks / 32`, clamped to 1.0 (use-progress for the eat
+    /// animation).
+    pub fn progress(&self) -> f32 {
+        (self.ticks as f32 / EAT_DURATION_TICKS as f32).min(1.0)
+    }
+
+    pub fn remaining_ticks(&self) -> u32 {
+        EAT_DURATION_TICKS.saturating_sub(self.ticks)
+    }
+}
+
+/// Spec entry point: begin eating `item_id` (damage 0 row) if
+/// [`can_start_eat`] allows it; `None` otherwise (not food, or too
+/// full). Pure validation — no state changes; the integrator stores
+/// the returned [`EatingState`] in an `Option`.
+pub fn start_eat(food: &FoodState, item_id: u16) -> Option<EatingState> {
+    start_eat_with_damage(food, item_id, 0)
+}
+
+/// Damage-aware form of [`start_eat`].
+pub fn start_eat_with_damage(food: &FoodState, item_id: u16, damage: u16) -> Option<EatingState> {
+    if can_start_eat_with_damage(food, item_id, damage) {
+        Some(EatingState::new(item_id, damage))
+    } else {
+        None
+    }
+}
+
+/// Begin eating the held stack (damage-aware, with a typed error).
+/// Pure validation — no state changes; the integrator stores the
+/// returned [`EatingState`].
+pub fn start_eating(
+    held: &Option<ItemStack>,
+    food: &FoodState,
+) -> Result<EatingState, EatError> {
+    let Some(stack) = held.as_ref().filter(|s| !s.is_empty()) else {
+        return Err(EatError::EmptyHeldStack);
+    };
+    let id = stack.id;
+    let Some(def) = food_def_for(id, stack.damage) else {
+        return Err(EatError::NotFood(id));
+    };
+    if !can_eat(def, food) {
+        return Err(EatError::TooFull);
+    }
+    Ok(EatingState::new(id, stack.damage))
+}
+
+/// Cancel any in-progress eating (use released / slot switched by the
+/// integrator's own bookkeeping). Returns true if eating was active.
+/// The held stack and food stats are untouched: no consumption.
+pub fn cancel_eating(state: &mut Option<EatingState>) -> bool {
+    state.take().is_some()
+}
+
+/// Why an in-progress eat was aborted (stack untouched, no stats).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EatCancelReason {
+    HeldStackChanged,
+    HeldStackEmpty,
+    StackNoLongerFood,
+}
+
+/// Result payload of a completed eat (31 ticks = nothing, tick 32 =
+/// this). `heal`/`sat`/`container` are the completed-eat report:
+/// `sat` is the saturation points gained before the food-level cap
+/// in [`FoodState::eat`] (`heal * saturation_modifier * 2`), and
+/// `container` is the container item id (bowl 281 for soups).
+/// Applying `container_return` (insert into inventory) and `effects`
+/// (potion list) is the integrator's job.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EatCompletion {
+    pub eaten_item: u16,
+    pub eaten_damage: u16,
+    /// Hunger restored by this food (before the level-20 cap).
+    pub heal: i32,
+    /// Saturation points gained (before the food-level cap).
+    pub sat: f32,
+    /// Container item id returned (e.g. bowl 281), if any.
+    pub container: Option<u16>,
+    /// `container` as a ready-to-insert stack of 1.
+    pub container_return: Option<ItemStack>,
+    pub effects: Vec<AppliedFoodEffect>,
+    /// Count left in the held stack after consuming one (0 = slot
+    /// cleared to `None`).
+    pub remaining_count: u8,
+}
+
+/// One outcome per [`tick_eating`] call.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EatOutcome {
+    /// No eat in progress (`state` was `None`).
+    NotEating,
+    /// Still eating; stats/stack unchanged.
+    InProgress,
+    /// Aborted (see reason); `state` cleared, nothing consumed.
+    Cancelled(EatCancelReason),
+    /// 32nd tick reached: stats applied, one item consumed, effects
+    /// rolled (chance effects consume exactly one `next_float` each,
+    /// in table order; chance >= 1.0 consumes no RNG).
+    Completed(EatCompletion),
+}
+
+/// Back-compatible alias for the per-tick outcome enum.
+pub type EatingTick = EatOutcome;
+
+/// Advance eating by one tick. `held` is the stack selected for
+/// eating (integrator passes `&mut inventory.slots[selected]`).
+/// If `held` no longer matches the started item the eat cancels —
+/// this is how a hotbar switch mid-eat aborts. Damage taken between
+/// ticks never cancels (1.8.9 has no damage interrupt for eating).
+pub fn tick_eating(
+    state: &mut Option<EatingState>,
+    held: &mut Option<ItemStack>,
+    food: &mut FoodState,
+    rng: &mut JavaRandom,
+) -> EatOutcome {
+    let Some(mut current) = *state else {
+        return EatOutcome::NotEating;
+    };
+    let Some(stack) = held.as_ref().filter(|s| !s.is_empty()) else {
+        *state = None;
+        return EatOutcome::Cancelled(EatCancelReason::HeldStackEmpty);
+    };
+    if stack.id != current.item_id || stack.damage != current.damage {
+        *state = None;
+        return EatOutcome::Cancelled(EatCancelReason::HeldStackChanged);
+    }
+    current.ticks += 1;
+    if current.ticks < EAT_DURATION_TICKS {
+        *state = Some(current);
+        return EatOutcome::InProgress;
+    }
+    let Some(def) = food_def_for(current.item_id, current.damage) else {
+        *state = None;
+        return EatOutcome::Cancelled(EatCancelReason::StackNoLongerFood);
+    };
+    food.eat(def.heal, def.saturation_modifier);
+    let mut effects = Vec::new();
+    for effect in def.effects {
+        if effect.chance >= 1.0 || rng.next_float() < effect.chance {
+            effects.push(AppliedFoodEffect {
+                kind: effect.kind,
+                duration_ticks: effect.duration_ticks,
+                amplifier: effect.amplifier,
+            });
+        }
+    }
+    let remaining_count = match held.as_mut() {
+        Some(stack) if stack.count > 1 => {
+            stack.count -= 1;
+            stack.count
+        }
+        _ => {
+            *held = None;
+            0
+        }
+    };
+    *state = None;
+    EatOutcome::Completed(EatCompletion {
+        eaten_item: current.item_id,
+        eaten_damage: current.damage,
+        heal: def.heal,
+        sat: def.saturation_gain(),
+        container: def.container,
+        container_return: def.container.map(|c| ItemStack::new(c, 1, 0)),
+        effects,
+        remaining_count,
+    })
+}
+
+/// One survival tick against the structured [`HealthState`]: thin
+/// adapter over [`FoodState::on_update_tick`] (80-tick regen at
+/// food >= 18 with +3.0 exhaustion — Agent 45 bytecode; 80-tick
+/// starve at food 0 floored by difficulty; Peaceful refill/heal).
+/// Health changes are already applied to `health.health`. Hurt
+/// timers are NOT ticked here (the player tick owns them). Gate with
+/// `gamemode::GameMode::hunger_affects` / `should_starve` upstream.
+pub fn tick_survival(
+    food: &mut FoodState,
+    health: &mut HealthState,
+    difficulty: Difficulty,
+    natural_regen: bool,
+) -> Option<FoodTickEvent> {
+    food.on_update_tick(difficulty, &mut health.health, health.max_health, natural_regen)
 }
 
 // ---------------------------------------------------------------------------
@@ -1169,5 +1654,432 @@ mod tests {
         assert_eq!(death_drop_points(14), 98);
         assert_eq!(death_drop_points(15), 100); // 105 capped
         assert_eq!(death_drop_points(100), 100);
+    }
+
+    // -- Food table + eating --------------------------------------------------
+
+    fn held(id: u16, count: u8, damage: u16) -> Option<ItemStack> {
+        Some(ItemStack::new(id, count, damage))
+    }
+
+    /// Drive a fresh eat to completion through `tick_eating`.
+    fn eat_fully(
+        held_stack: &mut Option<ItemStack>,
+        food: &mut FoodState,
+        rng: &mut JavaRandom,
+    ) -> EatOutcome {
+        let mut state = Some(start_eating(held_stack, food).expect("eat starts"));
+        let mut last = EatOutcome::NotEating;
+        for _ in 0..EAT_DURATION_TICKS {
+            last = tick_eating(&mut state, held_stack, food, rng);
+        }
+        last
+    }
+
+    #[test]
+    fn food_table_spot_values_and_lookup() {
+        let d = |id: u16, dmg: u16| food_def_for(id, dmg).expect("food");
+        let apple = d(260, 0);
+        assert_eq!((apple.heal, apple.name), (4, "apple"));
+        assert!(close(apple.saturation_gain(), 2.4)); // 4 * 0.3 * 2
+        let bread = d(297, 0);
+        assert_eq!(bread.heal, 5);
+        assert!(close(bread.saturation_gain(), 6.0)); // 5 * 0.6 * 2
+        let steak = d(364, 0);
+        assert_eq!(steak.heal, 8);
+        assert!(close(steak.saturation_gain(), 12.8)); // 8 * 0.8 * 2
+        let stew = d(282, 0);
+        assert_eq!(stew.heal, 6);
+        assert_eq!(stew.container, Some(281)); // bowl 281 (bucket is 325)
+        let flesh = d(367, 0);
+        assert!(flesh.wolf_food && close(flesh.saturation_gain(), 6.4));
+        assert_eq!(flesh.effects.len(), 1);
+        assert_eq!(flesh.effects[0].kind, FoodEffectKind::Hunger);
+        assert!(close(flesh.effects[0].chance, 0.8));
+        assert_eq!(flesh.effects[0].duration_ticks, 600);
+        assert!(d(322, 0).always_eat && d(322, 1).always_eat);
+        assert_eq!(d(322, 0).effects[0].kind, FoodEffectKind::Regeneration);
+        assert!(d(319, 0).wolf_food && d(363, 0).wolf_food);
+        assert!(!d(320, 0).wolf_food && !d(364, 0).wolf_food);
+        assert_eq!(d(391, 0).name, "carrot");
+        assert_eq!(d(396, 0).heal, 6); // golden carrot
+        // Exact-damage rows beat wildcards; unknown damage/id -> None.
+        assert_eq!(d(349, 3).name, "fish_pufferfish_raw");
+        assert_eq!(d(349, 3).heal, 1);
+        assert!(food_def_for(322, 2).is_none());
+        assert!(food_def_for(1, 0).is_none()); // stone: not food
+        assert!(food_def_for_id(260).is_some());
+    }
+
+    #[test]
+    fn eat_apple_at_hunger_10_hand_computed() {
+        let mut food = FoodState::new(10, 0.0);
+        let mut stack = held(260, 3, 0);
+        let mut rng = JavaRandom::new(7);
+        let mut state = Some(start_eating(&stack, &food).expect("starts"));
+        // 31 ticks: no stats, no consumption.
+        for _ in 0..31 {
+            assert_eq!(
+                tick_eating(&mut state, &mut stack, &mut food, &mut rng),
+                EatOutcome::InProgress
+            );
+        }
+        assert_eq!(food.food, 10);
+        assert!(close(food.saturation, 0.0));
+        assert_eq!(stack.as_ref().map(|s| s.count), Some(3));
+        // 32nd tick completes: food 10+4=14, sat += 4*0.3*2 = 2.4.
+        match tick_eating(&mut state, &mut stack, &mut food, &mut rng) {
+            EatOutcome::Completed(out) => {
+                assert_eq!(out.eaten_item, 260);
+                assert_eq!(out.remaining_count, 2);
+                assert_eq!(out.container_return, None);
+                assert!(out.effects.is_empty());
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+        assert_eq!(food.food, 14);
+        assert!(close(food.saturation, 2.4));
+        assert_eq!(stack.as_ref().map(|s| s.count), Some(2));
+        assert!(state.is_none());
+    }
+
+    #[test]
+    fn full_hunger_refusal_unless_always_edible() {
+        let full = FoodState::new(20, 0.0);
+        let apples = held(260, 1, 0);
+        assert_eq!(start_eating(&apples, &full), Err(EatError::TooFull));
+        // Golden apple is always-edible: starts at 20, completes,
+        // food clamps at 20 and sat = 4*1.2*2 = 9.6 (start sat 0).
+        let mut food = FoodState::new(20, 0.0);
+        let mut ga = held(322, 1, 0);
+        let mut rng = JavaRandom::new(3);
+        match eat_fully(&mut ga, &mut food, &mut rng) {
+            EatOutcome::Completed(out) => {
+                assert_eq!(out.effects.len(), 2);
+                assert_eq!(out.effects[0].kind, FoodEffectKind::Regeneration);
+                assert_eq!(out.effects[0].amplifier, 1);
+                assert_eq!(out.effects[1].kind, FoodEffectKind::Absorption);
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+        assert_eq!(food.food, 20);
+        assert!(close(food.saturation, 9.6));
+        // 19 is below full: ordinary food starts again.
+        let almost = FoodState::new(19, 0.0);
+        assert!(start_eating(&apples, &almost).is_ok());
+    }
+
+    #[test]
+    fn eat_last_item_removes_stack_and_stew_returns_bowl() {
+        let mut food = FoodState::new(10, 0.0);
+        let mut rng = JavaRandom::new(11);
+        let mut stew = held(282, 1, 0);
+        match eat_fully(&mut stew, &mut food, &mut rng) {
+            EatOutcome::Completed(out) => {
+                assert_eq!(out.remaining_count, 0);
+                assert_eq!(out.container_return, held(281, 1, 0));
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+        assert_eq!(stew, None); // emptied slot cleared
+        assert_eq!(food.food, 16); // 10 + 6
+        assert!(close(food.saturation, 7.2)); // 6 * 0.6 * 2
+
+        // Stack of 2: one remains, bowl still returned.
+        let mut food2 = FoodState::new(0, 0.0);
+        let mut stew2 = held(282, 2, 0);
+        match eat_fully(&mut stew2, &mut food2, &mut rng) {
+            EatOutcome::Completed(out) => {
+                assert_eq!(out.remaining_count, 1);
+                assert_eq!(out.container_return, held(281, 1, 0));
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+        assert_eq!(stew2.as_ref().map(|s| s.count), Some(1));
+    }
+
+    #[test]
+    fn rotten_flesh_hunger_roll_seeded_and_rng_discipline() {
+        // Sweep seeds: effect iff the single rolled float < 0.8, and
+        // exactly one next_float is consumed by the roll.
+        let mut saw_hit = false;
+        let mut saw_miss = false;
+        for seed in 0..200i64 {
+            // Vary stream position too: the first next_float of
+            // sequential small JavaRandom seeds clusters below 0.8
+            // (the LCG's top bits barely move with the low seed bits).
+            let skip = (seed % 23) as usize;
+            let mut probe = JavaRandom::new(seed);
+            for _ in 0..skip {
+                probe.next_int();
+            }
+            let expected_hit = probe.next_float() < 0.8;
+            let mut reference = JavaRandom::new(seed);
+            for _ in 0..skip {
+                reference.next_int();
+            }
+            let _ = reference.next_float();
+            let expected_next = reference.next_int();
+
+            let mut food = FoodState::new(10, 0.0);
+            let mut stack = held(367, 1, 0);
+            let mut rng = JavaRandom::new(seed);
+            for _ in 0..skip {
+                rng.next_int();
+            }
+            match eat_fully(&mut stack, &mut food, &mut rng) {
+                EatOutcome::Completed(out) => {
+                    assert_eq!(!out.effects.is_empty(), expected_hit, "seed {seed}");
+                    if expected_hit {
+                        saw_hit = true;
+                        assert_eq!(out.effects[0].kind, FoodEffectKind::Hunger);
+                        assert_eq!(out.effects[0].duration_ticks, 600);
+                    } else {
+                        saw_miss = true;
+                    }
+                }
+                other => panic!("seed {seed}: expected Completed, got {other:?}"),
+            }
+            assert_eq!(rng.next_int(), expected_next, "seed {seed}");
+            assert_eq!(food.food, 14);
+            assert!(close(food.saturation, 6.4)); // 4 * 0.8 * 2
+        }
+        assert!(saw_hit && saw_miss, "sweep must cover both branches");
+    }
+
+    #[test]
+    fn slot_switch_cancels_but_damage_does_not() {
+        // Slot switch: held stack identity changes mid-eat.
+        let mut food = FoodState::new(10, 0.0);
+        let mut rng = JavaRandom::new(5);
+        let mut stack = held(260, 2, 0);
+        let mut state = Some(start_eating(&stack, &food).expect("starts"));
+        for _ in 0..10 {
+            assert_eq!(
+                tick_eating(&mut state, &mut stack, &mut food, &mut rng),
+                EatOutcome::InProgress
+            );
+        }
+        stack = held(297, 2, 0); // switched to bread
+        assert_eq!(
+            tick_eating(&mut state, &mut stack, &mut food, &mut rng),
+            EatOutcome::Cancelled(EatCancelReason::HeldStackChanged)
+        );
+        assert_eq!(food.food, 10);
+        assert_eq!(stack.as_ref().map(|s| s.count), Some(2));
+
+        // Damage mid-eat (1.8.9: no interrupt) still completes.
+        let mut health = HealthState::new(20.0);
+        let mut food2 = FoodState::new(10, 0.0);
+        let mut stack2 = held(260, 1, 0);
+        let mut state2 = Some(start_eating(&stack2, &food2).expect("starts"));
+        for _ in 0..5 {
+            let _ = tick_eating(&mut state2, &mut stack2, &mut food2, &mut rng);
+        }
+        let _ = apply_damage(
+            &mut health,
+            5.0,
+            &DamageSource::Mob,
+            &DamageContext::default(),
+            &mut rng,
+        );
+        assert!(close(health.health, 15.0));
+        for _ in 0..26 {
+            let _ = tick_eating(&mut state2, &mut stack2, &mut food2, &mut rng);
+        }
+        assert!(state2.is_some()); // 31 ticks in, still eating
+        assert!(matches!(
+            tick_eating(&mut state2, &mut stack2, &mut food2, &mut rng),
+            EatOutcome::Completed(_)
+        ));
+        assert_eq!(food2.food, 14);
+    }
+
+    #[test]
+    fn cancel_eating_and_start_errors() {
+        let mut food = FoodState::new(10, 0.0);
+        let mut rng = JavaRandom::new(9);
+        let mut stack = held(260, 1, 0);
+        let mut state = Some(start_eating(&stack, &food).expect("starts"));
+        for _ in 0..31 {
+            let _ = tick_eating(&mut state, &mut stack, &mut food, &mut rng);
+        }
+        assert!(cancel_eating(&mut state));
+        assert!(!cancel_eating(&mut state));
+        // Release at tick 31: nothing consumed, later ticks inert.
+        assert_eq!(
+            tick_eating(&mut state, &mut stack, &mut food, &mut rng),
+            EatOutcome::NotEating
+        );
+        assert_eq!(stack.as_ref().map(|s| s.count), Some(1));
+        assert_eq!(food.food, 10);
+
+        assert_eq!(
+            start_eating(&None, &food),
+            Err(EatError::EmptyHeldStack)
+        );
+        assert_eq!(
+            start_eating(&held(1, 1, 0), &food),
+            Err(EatError::NotFood(1))
+        );
+        // Held stack emptied mid-eat cancels as empty.
+        let mut state2 = Some(start_eating(&stack, &food).expect("starts"));
+        let mut gone: Option<ItemStack> = None;
+        assert_eq!(
+            tick_eating(&mut state2, &mut gone, &mut food, &mut rng),
+            EatOutcome::Cancelled(EatCancelReason::HeldStackEmpty)
+        );
+    }
+
+    #[test]
+    fn food_table_heal_saturation_pairs_cover_task_list() {
+        // (id, damage, heal, saturation_abs) — saturation_abs =
+        // heal * saturation_modifier * 2.
+        let cases: [(u16, u16, i32, f32); 21] = [
+            (260, 0, 4, 2.4),   // apple
+            (282, 0, 6, 7.2),   // mushroom stew
+            (297, 0, 5, 6.0),   // bread
+            (319, 0, 3, 1.8),   // raw porkchop
+            (320, 0, 8, 12.8),  // cooked porkchop
+            (363, 0, 3, 1.8),   // raw beef
+            (364, 0, 8, 12.8),  // steak
+            (365, 0, 2, 1.2),   // raw chicken
+            (366, 0, 6, 7.2),   // cooked chicken
+            (367, 0, 4, 6.4),   // rotten flesh (mod 0.8)
+            (360, 0, 2, 1.2),   // melon slice
+            (391, 0, 3, 3.6),   // carrot
+            (392, 0, 1, 1.2),   // potato (mod 0.6)
+            (393, 0, 5, 6.0),   // baked potato
+            (357, 0, 2, 0.4),   // cookie
+            (322, 0, 4, 9.6),   // golden apple
+            (400, 0, 8, 4.8),   // pumpkin pie
+            (413, 0, 3, 1.8),   // raw rabbit (vanilla id; not 411)
+            (414, 0, 5, 6.0),   // cooked rabbit (not 412)
+            (423, 0, 2, 1.2),   // raw mutton (vanilla id; not 424)
+            (424, 0, 6, 9.6),   // cooked mutton (not 425)
+        ];
+        for (id, dmg, heal, sat) in cases {
+            let def = food_def_for(id, dmg).unwrap_or_else(|| panic!("id {id} must be food"));
+            assert_eq!(def.heal, heal, "id {id}");
+            assert!(close(def.saturation_gain(), sat), "id {id}");
+            assert!(close(def.saturation_restored(), sat), "id {id}");
+        }
+        // Cake item 354 is a placed block, not held-eaten in 1.8.9.
+        assert!(food_def_for_id(354).is_none());
+        // Only golden apples are always-eat in the table.
+        for def in FOOD_TABLE {
+            assert_eq!(def.always_eat, def.id == 322, "{}", def.name);
+        }
+        // Raw chicken hunger chance is 30% (not the 80% raw-meat roll).
+        let chicken = food_def_for_id(365).expect("raw chicken");
+        assert_eq!(chicken.effects.len(), 1);
+        assert!(close(chicken.effects[0].chance, 0.3));
+        assert_eq!(chicken.effects[0].kind, FoodEffectKind::Hunger);
+        // Golden apple effect hook: regen II + absorption I.
+        let ga = food_def_for_id(322).expect("golden apple");
+        assert_eq!(ga.effects[0].kind, FoodEffectKind::Regeneration);
+        assert_eq!(ga.effects[0].amplifier, 1);
+        assert_eq!(ga.effects[0].duration_ticks, 100);
+        assert_eq!(ga.effects[1].kind, FoodEffectKind::Absorption);
+        assert_eq!(ga.effects[1].duration_ticks, 2400);
+    }
+
+    #[test]
+    fn spec_can_start_eat_and_start_eat_api() {
+        let hungry = FoodState::new(10, 0.0);
+        assert!(can_start_eat(&hungry, 260));
+        assert!(!can_start_eat(&hungry, 1)); // stone is not food
+        let full = FoodState::default(); // food 20
+        assert!(!can_start_eat(&full, 260));
+        assert_eq!(start_eat(&full, 260), None);
+        // Always-eat golden apple starts at 20.
+        assert!(can_start_eat(&full, 322));
+        let state = start_eat(&full, 322).expect("golden apple always edible");
+        assert_eq!(state.item_id, 322);
+        assert_eq!(state.ticks, 0);
+        assert_eq!(state.damage, 0);
+        // Damage-aware start for the enchanted variant.
+        assert!(can_start_eat_with_damage(&full, 322, 1));
+        assert_eq!(
+            start_eat_with_damage(&full, 322, 1).expect("enchanted ga").damage,
+            1
+        );
+        // Ordinary start at hunger 10 records ticks=0/item_id.
+        let s2 = start_eat(&hungry, 260).expect("apple at 10");
+        assert_eq!((s2.item_id, s2.ticks, s2.damage), (260, 0, 0));
+        assert!(close(s2.progress(), 0.0));
+        assert_eq!(s2.remaining_ticks(), EAT_DURATION_TICKS);
+    }
+
+    #[test]
+    fn eat_saturation_caps_at_food_level() {
+        // Food 19 + apple (+4 -> 20 clamped): sat 18 + 2.4 clamped to 20.
+        let mut food = FoodState::new(19, 18.0);
+        let mut stack = held(260, 2, 0);
+        let mut rng = JavaRandom::new(1);
+        match eat_fully(&mut stack, &mut food, &mut rng) {
+            EatOutcome::Completed(c) => {
+                assert_eq!(c.heal, 4);
+                assert!(close(c.sat, 2.4)); // gained before cap
+                assert_eq!(c.container, None);
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+        assert_eq!(food.food, 20);
+        assert!(close(food.saturation, 20.0));
+        // Steak at food 18, sat 15: food clamps 20, sat 15+12.8 -> 20.
+        let mut food2 = FoodState::new(18, 15.0);
+        let mut steak = held(364, 1, 0);
+        match eat_fully(&mut steak, &mut food2, &mut rng) {
+            EatOutcome::Completed(c) => assert!(close(c.sat, 12.8)),
+            other => panic!("expected Completed, got {other:?}"),
+        }
+        assert_eq!(food2.food, 20);
+        assert!(close(food2.saturation, 20.0));
+        assert_eq!(steak, None);
+    }
+
+    #[test]
+    fn tick_survival_regen_starve_cadence_via_health_state() {
+        // Regen: 1 HP per 80 ticks at food 20 (existing Agent45 model).
+        let mut food = FoodState::new(20, 5.0);
+        let mut health = HealthState::new(20.0);
+        health.health = 10.0;
+        for _ in 0..79 {
+            assert_eq!(
+                tick_survival(&mut food, &mut health, Difficulty::Normal, true),
+                None
+            );
+        }
+        assert_eq!(
+            tick_survival(&mut food, &mut health, Difficulty::Normal, true),
+            Some(FoodTickEvent::Healed(1.0))
+        );
+        assert!(close(health.health, 11.0));
+
+        // Starve: 1 HP per 80 ticks at food 0; Normal floors at 1 HP.
+        let mut food = FoodState::new(0, 0.0);
+        let mut health = HealthState::new(20.0);
+        health.health = 10.0;
+        for _ in 0..79 {
+            assert_eq!(
+                tick_survival(&mut food, &mut health, Difficulty::Normal, true),
+                None
+            );
+        }
+        assert_eq!(
+            tick_survival(&mut food, &mut health, Difficulty::Normal, true),
+            Some(FoodTickEvent::Starved(1.0))
+        );
+        assert!(close(health.health, 9.0));
+
+        // Hard: starve can kill (floor 0).
+        let mut food = FoodState::new(0, 0.0);
+        let mut health = HealthState::new(20.0);
+        health.health = 1.0;
+        for _ in 0..80 {
+            let _ = tick_survival(&mut food, &mut health, Difficulty::Hard, true);
+        }
+        assert!(health.is_dead());
     }
 }

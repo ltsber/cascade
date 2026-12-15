@@ -1363,6 +1363,7 @@ dependencies = [
  "mc189-core",
  "mc189-nbt",
  "mc189-world",
+ "mc189-worldgen",
 ]
 
 [[package]]
@@ -1401,6 +1402,8 @@ dependencies = [
  "mc189-sim",
  "mc189-world",
  "mc189-worldgen",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

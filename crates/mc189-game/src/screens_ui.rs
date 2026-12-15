@@ -1,0 +1,3467 @@
+//! Vanilla 1.8.9 pause / options / video / controls / mouse / language /
+//! music-&-sounds / chat / snooper screens, rebuilt in original Rust on
+//! egui 0.29. **Not wired yet**: the integrator declares
+//! `mod screens_ui;` in `main.rs` after the WIRE agent's `play.rs` work
+//! lands (see "Integrator wiring" at the bottom of this doc).
+//!
+//! All rendering/layout/interaction code here is original. The only
+//! vanilla data used is (a) short English UI strings and lang keys
+//! read from the user's own `en_US.lang` at runtime (with a built-in
+//! English fallback table containing the same short labels), and
+//! (b) at most two runtime-loaded PNGs decoded with the sanctioned
+//! `mc189_render::atlas::decode_png` (never committed):
+//! `textures/gui/widgets.png` (buttons/sliders) and
+//! `textures/blocks/dirt.png` (screen background tiles).
+//!
+//! # Evidence (measured in the prepared asset tree, 2026-12)
+//!
+//! - `widgets.png` is 256x256 RGBA (colour type 6). Button rows are
+//!   exactly 200x20 at `y=46` (disabled, mean interior ~42),
+//!   `y=66` (normal, ~110), `y=86` (hover, pale blue-grey) — matching
+//!   `docs/HOME_SCREEN_SPEC.md` §4.1 and `RESEARCH.md` Agent 22.
+//!   Buttons are drawn in two halves (`(0,row,w/2,20)` +
+//!   `(200-w/2,row,w/2,20)`), so 98px and 150px buttons sample the
+//!   texture edges correctly. Text colours (Agent 22, measured):
+//!   normal `0xE0E0E0`, hover `0xFFFFA0`, disabled `0xA0A0A0`, drawn
+//!   with a `(c & 0xFCFCFC) >> 2` shadow offset (+1,+1).
+//! - Sliders: `RESEARCH.md` Agent 22 measured the drag mapping
+//!   `value = clamp((mx - (x+4)) / (w-8))`, i.e. an 8px travel inset.
+//!   Implemented as: dark track = two halves of the y=46 row, knob =
+//!   8x20 slice `(0,66,8,20)` (normal) / `(0,86,8,20)` (hover/drag).
+//!   Confidence MED (Agent 22 lists "thumb sprite" as an open
+//!   differential; the 20x20 sprites at `(0,106)`/`(0,126)` are a
+//!   globe icon button, unrelated, and bands at y=146+ are 40x20
+//!   icon/check sprites, also unused here).
+//! - Background: `textures/gui/options_background.png` exists (16x16)
+//!   but is colour-type 3 (palette), which `decode_png` rejects, so
+//!   the decodable `textures/blocks/dirt.png` (16x16 RGBA) is tiled
+//!   at 32 GUI px with a `0x40` (64/255) tint — the vanilla
+//!   `drawDefaultBackground` look (confidence MED-HIGH). Over a live
+//!   world vanilla instead dims the world with a translucent
+//!   gradient (`0xC0101010` -> `0xD0101010`); that is
+//!   [`ScreenBackground::DimGradient`], selectable in
+//!   [`ScreensUi::background`]. Default is `DirtTiles` per brief.
+//! - Lang keys were extracted from
+//!   `local-assets/vanilla-1.8.9/assets/minecraft/lang/en_US.lang`
+//!   (75 locale files present). Notable corrections to earlier
+//!   assumptions: pause title is `menu.game` = "Game menu";
+//!   singleplayer quit is `menu.returnToMenu` = "Save and Quit to
+//!   Title" (`menu.disconnect` = "Disconnect" is the multiplayer
+//!   label); smooth lighting is `options.ao` (+ `.off/.min/.max`,
+//!   three states) and clouds is `options.renderClouds` with **no**
+//!   subkeys in en_US (values shown via `options.off` /
+//!   `options.graphics.fast|fancy`); sound volumes are the nine
+//!   `soundCategory.*` keys; there is **no** "Mouse Settings" or
+//!   "Super Secret Settings" lang key (hardcoded strings in vanilla;
+//!   absence verified by grep) and **no** resolution picker
+//!   (`RESEARCH.md` Agents 21+23: window drag-resize is never
+//!   persisted, startup size comes from CLI/`overrideWidth`).
+//! - Keybind defaults are vanilla LWJGL codes from `RESEARCH.md`
+//!   Agents 21+23 (WASD 17/30/31/32, jump 57/Space, sneak 42/LShift,
+//!   sprint 29/LCtrl, attack/use/pick = mouse, hotbar 2-10, chat 20/T,
+//!   command 53/`/`, screenshot F2, perspective F5, fullscreen F11).
+//!   egui's `Key` has no modifier variants, hence the [`KeyBind`]
+//!   `Shift`/`Ctrl`/`Mouse` special cases.
+//!
+//! # Text rendering limitation (documented, v1)
+//!
+//! egui's proportional font is used at 10 GUI points (vanilla bitmap
+//! glyphs are 8 GUI px tall). TODO (later wave): draw with the
+//! Minecraft bitmap font (`mc189-gui` `font.rs`) for exact glyphs.
+//!
+//! # Integrator wiring
+//!
+//! 1. `main.rs`: add `mod screens_ui;` next to `mod play;`. Until the
+//!    call sites below land, mirror the `panorama` precedent with
+//!    `#[allow(dead_code)]` on the declaration, and remove that allow
+//!    once `draw` is called from `play.rs`.
+//! 2. `PlayApp` fields: `settings: crate::screens_ui::GameSettings`
+//!    (`GameSettings::new()`), `screens: crate::screens_ui::ScreensUi`
+//!    (`ScreensUi::new()`), plus the resolved assets root already used
+//!    by `load_atlas` (thread it through or recompute the same
+//!    candidate list: `$CASCADE_ASSETS`, `local-assets/vanilla-1.8.9`,
+//!    `../local-assets/vanilla-1.8.9`).
+//! 3. In `update`, when `self.screens.is_open()`: skip gameplay input
+//!    (movement, break/place, capture-click) and call
+//!    `let action = self.screens.draw(ctx, &mut self.settings, &assets_root);`
+//!    then match the returned [`UiAction`]:
+//!    - `BackToGame`: re-grab the cursor (`grab_cursor`),
+//!      `self.captured = true`.
+//!    - `SaveAndQuitToTitle` / `OpenToLan`: v1 no-ops (log a line);
+//!      screen stays open unless you call `self.screens.close()`.
+//!    - `SuperSecretSettings`: toggle your post-effect later; v1 no-op.
+//!    - `ToggleFullscreen(on)`: send
+//!      `ViewportCommand::Fullscreen(on)`.
+//!    - `LanguageChanged(code)`: persist/log; the [`LangMap`] inside
+//!      `ScreensUi` has already reloaded, all screens re-render in the
+//!      new locale next frame.
+//!    Navigation actions (`OpenOptions`, …) are informational: the
+//!    unified `draw` has already switched screens internally.
+//! 4. When closed and Escape is pressed (replace the current
+//!    escape-releases-mouse branch): `self.screens.open(UiScreen::Pause)`
+//!    and release the grab (`CursorGrab::None`, `CursorVisible(true)`,
+//!    `self.captured = false`). While open, the unified `draw` handles
+//!    Escape itself (cancel capture / Done / back-to-game).
+//! 5. Apply settings live each frame (they are mutated during draw):
+//!    `fov` -> `Camera.fov`; `render_distance` -> clamp your streaming
+//!    radius to it; `graphics`/`smooth_lighting` -> reprepare chunks;
+//!    `gui_scale` -> `ctx.set_zoom_factor(effective_gui_scale(..) as f32)`
+//!    (this module assumes the caller sets egui zoom so 1 GUI px = 1
+//!    egui point *before* zoom; all layout below is in GUI pixels);
+//!    `invert_mouse_y`/`mouse_sensitivity` -> look (note play.rs
+//!    currently hardcodes 0.0023 rad/count: sens=1.0 maps to that);
+//!    `view_bobbing` -> hand bob enable; `keybinds` -> read movement
+//!    keys from these binds instead of hardcoded W/A/S/D/Space
+//!    (`KeyBind::Shift` sneak = `modifiers.shift`, `KeyBind::Ctrl`
+//!    sprint = `modifiers.ctrl`); `max_framerate`/`use_vsync` ->
+//!    frame pacing later (stored only in v1).
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use eframe::egui::{
+    pos2, vec2, Align2, Color32, ColorImage, Context, Event, FontId, Id, Key, LayerId, Order,
+    Painter, Pos2, Rect, Rounding, TextureHandle, TextureOptions,
+};
+use mc189_render::atlas::decode_png;
+
+// ---------------------------------------------------------------------------
+// Constants (GUI pixels; the caller applies egui zoom — see module doc)
+// ---------------------------------------------------------------------------
+
+pub const BUTTON_W: f32 = 200.0;
+pub const BUTTON_H: f32 = 20.0;
+/// Row pitch: 20px button + 4px gap (vanilla).
+pub const BUTTON_PITCH: f32 = 24.0;
+/// Half-width column button (two-column options/video grid).
+pub const HALF_BUTTON_W: f32 = 150.0;
+/// egui proportional size used for all screen text (see limitation note).
+pub const GUI_FONT_SIZE: f32 = 10.0;
+
+const SHEET: f32 = 256.0;
+/// widgets.png button rows (texel y): disabled / normal / hover.
+const ROW_DISABLED: f32 = 46.0;
+const ROW_NORMAL: f32 = 66.0;
+const ROW_HOVER: f32 = 86.0;
+/// Slider knob slice width (texels), matching the measured w-8 travel.
+const KNOB_W: f32 = 8.0;
+
+const TEXT_NORMAL: (u8, u8, u8) = (224, 224, 224);
+const TEXT_HOVER: (u8, u8, u8) = (255, 255, 160);
+const TEXT_DISABLED: (u8, u8, u8) = (160, 160, 160);
+
+// ---------------------------------------------------------------------------
+// LangMap: runtime locale loading with en_US + built-in fallbacks
+// ---------------------------------------------------------------------------
+
+/// Locale string table. Resolution order in [`LangMap::get`]:
+/// selected locale -> en_US file -> built-in English defaults ->
+/// the key itself. Loaded once per selection from the prepared
+/// assets (`assets/minecraft/lang/<locale>.lang`); `%%` sequences in
+/// values are kept raw (callers composing labels do not `%`-format
+/// these UI strings, matching how vanilla renders them).
+#[derive(Clone, Debug)]
+pub struct LangMap {
+    locale: String,
+    primary: HashMap<String, String>,
+    english: HashMap<String, String>,
+}
+
+impl LangMap {
+    /// Empty map (built-in English defaults only).
+    pub fn new(locale: &str) -> LangMap {
+        LangMap {
+            locale: locale.to_string(),
+            primary: HashMap::new(),
+            english: HashMap::new(),
+        }
+    }
+
+    /// Map from already-parsed tables (tests / custom asset sources).
+    pub fn with_maps(
+        locale: &str,
+        primary: HashMap<String, String>,
+        english: HashMap<String, String>,
+    ) -> LangMap {
+        LangMap {
+            locale: locale.to_string(),
+            primary,
+            english,
+        }
+    }
+
+    /// Load `locale` (+ en_US fallback) from `lang_dir`
+    /// (`…/assets/minecraft/lang`). Missing files leave the maps
+    /// empty; lookups still resolve through the built-in defaults.
+    pub fn load(locale: &str, lang_dir: Option<&Path>) -> LangMap {
+        let mut map = LangMap::new(locale);
+        if let Some(dir) = lang_dir {
+            map.english = read_lang_file(&dir.join("en_US.lang"));
+            if locale != "en_US" {
+                map.primary = read_lang_file(&dir.join(format!("{locale}.lang")));
+            }
+        }
+        map
+    }
+
+    pub fn locale(&self) -> &str {
+        &self.locale
+    }
+
+    /// Look up `key`, falling back to `fallback` before the key itself.
+    pub fn get_or<'a>(&'a self, key: &'a str, fallback: &'a str) -> &'a str {
+        if let Some(v) = self.primary.get(key) {
+            return v.as_str();
+        }
+        if let Some(v) = self.english.get(key) {
+            return v.as_str();
+        }
+        if let Some(v) = default_en(key) {
+            return v;
+        }
+        fallback
+    }
+
+    /// Look up `key`; returns the key itself when unknown everywhere.
+    pub fn get<'a>(&'a self, key: &'a str) -> &'a str {
+        self.get_or(key, key)
+    }
+}
+
+impl Default for LangMap {
+    fn default() -> LangMap {
+        LangMap::new("en_US")
+    }
+}
+
+fn read_lang_file(path: &Path) -> HashMap<String, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => parse_lang_text(&text),
+        Err(_) => HashMap::new(),
+    }
+}
+
+/// Parse `.lang` text: `key=value` lines, `#` comments and blank
+/// lines skipped, both sides trimmed, later duplicates win.
+pub fn parse_lang_text(text: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            out.insert(key.trim().to_string(), value.trim().to_string());
+        }
+    }
+    out
+}
+
+/// Built-in English defaults: the exact en_US values for every key
+/// these screens use (extracted from the user's lang file). Keeps
+/// the screens readable when no asset tree is present.
+pub fn default_en(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "menu.game" => "Game menu",
+        "menu.returnToGame" => "Back to Game",
+        "menu.returnToMenu" => "Save and Quit to Title",
+        "menu.disconnect" => "Disconnect",
+        "menu.shareToLan" => "Open to LAN",
+        "menu.options" => "Options...",
+        "gui.done" => "Done",
+        "gui.cancel" => "Cancel",
+        "gui.none" => "None",
+        "options.title" => "Options",
+        "options.fov" => "FOV",
+        "options.difficulty" => "Difficulty",
+        "options.difficulty.peaceful" => "Peaceful",
+        "options.difficulty.easy" => "Easy",
+        "options.difficulty.normal" => "Normal",
+        "options.difficulty.hard" => "Hard",
+        "options.difficulty.hardcore" => "Hardcore",
+        "options.controls" => "Controls...",
+        "options.video" => "Video Settings...",
+        "options.videoTitle" => "Video Settings",
+        "options.language" => "Language...",
+        "options.languageWarning" => "Language translations may not be 100%% accurate",
+        "options.sounds" => "Music & Sounds...",
+        "options.sounds.title" => "Music & Sound Options",
+        "options.chat.title" => "Chat Settings...",
+        "options.skinCustomisation" => "Skin Customization...",
+        "options.resourcepack" => "Resource Packs...",
+        "options.stream" => "Broadcast Settings...",
+        "options.snooper" => "Allow Snooper",
+        "options.snooper.view" => "Snooper Settings...",
+        "options.snooper.title" => "Machine Specs Collection",
+        "options.snooper.desc" => "We want to collect information about your machine to help improve Minecraft by knowing what we can support and where the biggest problems are. All of this information is completely anonymous and viewable below. We promise we won't do anything bad with this data, but if you want to opt out then feel free to toggle it off!",
+        "options.renderDistance" => "Render Distance",
+        "options.graphics" => "Graphics",
+        "options.graphics.fast" => "Fast",
+        "options.graphics.fancy" => "Fancy",
+        "options.guiScale" => "GUI Scale",
+        "options.guiScale.auto" => "Auto",
+        "options.guiScale.small" => "Small",
+        "options.guiScale.normal" => "Normal",
+        "options.guiScale.large" => "Large",
+        "options.particles" => "Particles",
+        "options.particles.all" => "All",
+        "options.particles.decreased" => "Decreased",
+        "options.particles.minimal" => "Minimal",
+        "options.viewBobbing" => "View Bobbing",
+        "options.invertMouse" => "Invert Mouse",
+        "options.sensitivity" => "Sensitivity",
+        "options.ao" => "Smooth Lighting",
+        "options.ao.off" => "OFF",
+        "options.ao.min" => "Minimum",
+        "options.ao.max" => "Maximum",
+        "options.renderClouds" => "Clouds",
+        "options.advancedOpengl" => "Advanced OpenGL",
+        "options.fboEnable" => "Enable FBOs",
+        "options.postProcessEnable" => "Enable Post-Processing",
+        "options.vbo" => "Use VBOs",
+        "options.vsync" => "Use VSync",
+        "options.fullscreen" => "Fullscreen",
+        "options.framerateLimit" => "Max Framerate",
+        "options.framerateLimit.max" => "Unlimited",
+        "options.blockAlternatives" => "Alternate Blocks",
+        "options.mipmapLevels" => "Mipmap Levels",
+        "options.entityShadows" => "Entity Shadows",
+        "options.anaglyph" => "3D Anaglyph",
+        "options.touchscreen" => "Touchscreen Mode",
+        "options.reducedDebugInfo" => "Reduced Debug Info",
+        "options.forceUnicodeFont" => "Force Unicode Font",
+        "options.gamma" => "Brightness",
+        "options.saturation" => "Saturation",
+        "options.on" => "ON",
+        "options.off" => "OFF",
+        "options.chat.visibility" => "Chat",
+        "options.chat.visibility.full" => "Shown",
+        "options.chat.visibility.system" => "Commands Only",
+        "options.chat.visibility.hidden" => "Hidden",
+        "options.chat.color" => "Colors",
+        "options.chat.opacity" => "Opacity",
+        "options.chat.links" => "Web Links",
+        "options.chat.links.prompt" => "Prompt on Links",
+        "options.chat.scale" => "Scale",
+        "options.chat.width" => "Width",
+        "options.chat.height.focused" => "Focused Height",
+        "options.chat.height.unfocused" => "Unfocused Height",
+        "soundCategory.master" => "Master Volume",
+        "soundCategory.music" => "Music",
+        "soundCategory.record" => "Jukebox/Noteblocks",
+        "soundCategory.weather" => "Weather",
+        "soundCategory.block" => "Blocks",
+        "soundCategory.hostile" => "Hostile Creatures",
+        "soundCategory.neutral" => "Friendly Creatures",
+        "soundCategory.player" => "Players",
+        "soundCategory.ambient" => "Ambient/Environment",
+        "controls.title" => "Controls",
+        "controls.reset" => "Reset",
+        "controls.resetAll" => "Reset Keys",
+        "key.mouseButton" => "Button %1$s",
+        "key.attack" => "Attack/Destroy",
+        "key.use" => "Use Item/Place Block",
+        "key.pickItem" => "Pick Block",
+        "key.forward" => "Walk Forwards",
+        "key.back" => "Walk Backwards",
+        "key.left" => "Strafe Left",
+        "key.right" => "Strafe Right",
+        "key.jump" => "Jump",
+        "key.sneak" => "Sneak",
+        "key.sprint" => "Sprint",
+        "key.drop" => "Drop Item",
+        "key.inventory" => "Inventory",
+        "key.chat" => "Open Chat",
+        "key.command" => "Open Command",
+        "key.playerlist" => "List Players",
+        "key.screenshot" => "Take Screenshot",
+        "key.togglePerspective" => "Toggle Perspective",
+        "key.fullscreen" => "Toggle Fullscreen",
+        "key.hotbar.1" => "Hotbar Slot 1",
+        "key.hotbar.2" => "Hotbar Slot 2",
+        "key.hotbar.3" => "Hotbar Slot 3",
+        "key.hotbar.4" => "Hotbar Slot 4",
+        "key.hotbar.5" => "Hotbar Slot 5",
+        "key.hotbar.6" => "Hotbar Slot 6",
+        "key.hotbar.7" => "Hotbar Slot 7",
+        "key.hotbar.8" => "Hotbar Slot 8",
+        "key.hotbar.9" => "Hotbar Slot 9",
+        _ => return None,
+    })
+}
+
+/// One discoverable locale in the prepared assets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LanguageInfo {
+    /// Locale code = lang filename stem (e.g. `de_DE`). The file's
+    /// own `language.code` is *not* trusted for loading (en_GB.lang
+    /// claims `en_UK`); the stem is what vanilla loads by.
+    pub code: String,
+    pub name: String,
+    pub region: String,
+}
+
+impl LanguageInfo {
+    /// Vanilla-style row label: `English (US)`.
+    pub fn display(&self) -> String {
+        if self.region.is_empty() {
+            self.code.clone()
+        } else {
+            format!("{} ({})", self.name, self.region)
+        }
+    }
+}
+
+/// Candidate lang directories under an assets root.
+fn lang_dir_candidates(assets_root: &Path) -> Vec<PathBuf> {
+    [
+        "assets/minecraft/lang",
+        "minecraft/lang",
+        "lang",
+        "assets/minecraft/lang",
+    ]
+    .iter()
+    .map(|r| assets_root.join(r))
+    .collect()
+}
+
+fn find_lang_dir(assets_root: &Path) -> Option<PathBuf> {
+    lang_dir_candidates(assets_root)
+        .into_iter()
+        .find(|p| p.is_dir())
+}
+
+/// Enumerate `*.lang` files in the prepared assets (75 in the
+/// bundled tree), reading only `language.name/region` per file.
+/// Sorted by display name, then code.
+pub fn discover_languages(assets_root: &Path) -> Vec<LanguageInfo> {
+    let Some(dir) = find_lang_dir(assets_root) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("lang") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let table = read_lang_file(&path);
+        let name = table
+            .get("language.name")
+            .cloned()
+            .unwrap_or_else(|| stem.to_string());
+        let region = table.get("language.region").cloned().unwrap_or_default();
+        out.push(LanguageInfo {
+            code: stem.to_string(),
+            name,
+            region,
+        });
+    }
+    out.sort_by(|a, b| {
+        a.display()
+            .to_lowercase()
+            .cmp(&b.display().to_lowercase())
+            .then_with(|| a.code.cmp(&b.code))
+    });
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Setting enums (raw values match options.txt; cycles rebuild labels)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GraphicsMode {
+    Fast,
+    #[default]
+    Fancy,
+}
+
+impl GraphicsMode {
+    pub const ALL: [GraphicsMode; 2] = [GraphicsMode::Fast, GraphicsMode::Fancy];
+
+    pub fn from_raw(raw: u8) -> GraphicsMode {
+        match raw {
+            0 => GraphicsMode::Fast,
+            _ => GraphicsMode::Fancy,
+        }
+    }
+    pub fn raw(self) -> u8 {
+        match self {
+            GraphicsMode::Fast => 0,
+            GraphicsMode::Fancy => 1,
+        }
+    }
+    pub fn cycle(self) -> GraphicsMode {
+        match self {
+            GraphicsMode::Fast => GraphicsMode::Fancy,
+            GraphicsMode::Fancy => GraphicsMode::Fast,
+        }
+    }
+    pub fn label_key(self) -> &'static str {
+        match self {
+            GraphicsMode::Fast => "options.graphics.fast",
+            GraphicsMode::Fancy => "options.graphics.fancy",
+        }
+    }
+}
+
+/// Smooth lighting, `options.ao.*` (OFF / Minimum / Maximum).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SmoothLighting {
+    Off,
+    Minimum,
+    #[default]
+    Maximum,
+}
+
+impl SmoothLighting {
+    pub const ALL: [SmoothLighting; 3] = [
+        SmoothLighting::Off,
+        SmoothLighting::Minimum,
+        SmoothLighting::Maximum,
+    ];
+
+    pub fn from_raw(raw: u8) -> SmoothLighting {
+        match raw {
+            0 => SmoothLighting::Off,
+            1 => SmoothLighting::Minimum,
+            _ => SmoothLighting::Maximum,
+        }
+    }
+    pub fn raw(self) -> u8 {
+        self as u8
+    }
+    pub fn cycle(self) -> SmoothLighting {
+        let i = Self::ALL.iter().position(|&m| m == self).unwrap_or(2);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+    pub fn label_key(self) -> &'static str {
+        match self {
+            SmoothLighting::Off => "options.ao.off",
+            SmoothLighting::Minimum => "options.ao.min",
+            SmoothLighting::Maximum => "options.ao.max",
+        }
+    }
+}
+
+/// Clouds (`options.renderClouds`; values reuse off/fast/fancy keys —
+/// en_US has no `options.renderClouds.*` subkeys, verified).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CloudsMode {
+    Off,
+    Fast,
+    #[default]
+    Fancy,
+}
+
+impl CloudsMode {
+    pub const ALL: [CloudsMode; 3] = [CloudsMode::Off, CloudsMode::Fast, CloudsMode::Fancy];
+
+    pub fn from_raw(raw: u8) -> CloudsMode {
+        match raw {
+            0 => CloudsMode::Off,
+            1 => CloudsMode::Fast,
+            _ => CloudsMode::Fancy,
+        }
+    }
+    pub fn raw(self) -> u8 {
+        self as u8
+    }
+    pub fn cycle(self) -> CloudsMode {
+        let i = Self::ALL.iter().position(|&m| m == self).unwrap_or(2);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+    pub fn label_key(self) -> &'static str {
+        match self {
+            CloudsMode::Off => "options.off",
+            CloudsMode::Fast => "options.graphics.fast",
+            CloudsMode::Fancy => "options.graphics.fancy",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ParticlesMode {
+    #[default]
+    All,
+    Decreased,
+    Minimal,
+}
+
+impl ParticlesMode {
+    pub const ALL: [ParticlesMode; 3] = [
+        ParticlesMode::All,
+        ParticlesMode::Decreased,
+        ParticlesMode::Minimal,
+    ];
+
+    pub fn from_raw(raw: u8) -> ParticlesMode {
+        match raw {
+            0 => ParticlesMode::All,
+            1 => ParticlesMode::Decreased,
+            _ => ParticlesMode::Minimal,
+        }
+    }
+    pub fn raw(self) -> u8 {
+        self as u8
+    }
+    pub fn cycle(self) -> ParticlesMode {
+        let i = Self::ALL.iter().position(|&m| m == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+    pub fn label_key(self) -> &'static str {
+        match self {
+            ParticlesMode::All => "options.particles.all",
+            ParticlesMode::Decreased => "options.particles.decreased",
+            ParticlesMode::Minimal => "options.particles.minimal",
+        }
+    }
+}
+
+/// GUI scale setting, raw 0..=3 (0 = Auto). Effective scale follows
+/// [`auto_gui_scale`] / the literal value, as in `mc189-gui` screens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GuiScaleSetting {
+    #[default]
+    Auto,
+    Small,
+    Normal,
+    Large,
+}
+
+impl GuiScaleSetting {
+    pub const ALL: [GuiScaleSetting; 4] = [
+        GuiScaleSetting::Auto,
+        GuiScaleSetting::Small,
+        GuiScaleSetting::Normal,
+        GuiScaleSetting::Large,
+    ];
+
+    pub fn from_raw(raw: u8) -> GuiScaleSetting {
+        match raw.min(3) {
+            0 => GuiScaleSetting::Auto,
+            1 => GuiScaleSetting::Small,
+            2 => GuiScaleSetting::Normal,
+            _ => GuiScaleSetting::Large,
+        }
+    }
+    pub fn raw(self) -> u8 {
+        self as u8
+    }
+    pub fn cycle(self) -> GuiScaleSetting {
+        let i = Self::ALL.iter().position(|&m| m == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+    pub fn label_key(self) -> &'static str {
+        match self {
+            GuiScaleSetting::Auto => "options.guiScale.auto",
+            GuiScaleSetting::Small => "options.guiScale.small",
+            GuiScaleSetting::Normal => "options.guiScale.normal",
+            GuiScaleSetting::Large => "options.guiScale.large",
+        }
+    }
+    /// Effective integer scale for a framebuffer size.
+    pub fn effective(self, fb_w: u32, fb_h: u32) -> u32 {
+        match self {
+            GuiScaleSetting::Auto => auto_gui_scale(fb_w, fb_h),
+            GuiScaleSetting::Small => 1,
+            GuiScaleSetting::Normal => 2,
+            GuiScaleSetting::Large => 3,
+        }
+    }
+}
+
+/// Largest scale keeping the scaled size at least 320x240 (vanilla
+/// Auto rule; ceiling division like `mc189-gui::scaled_width`).
+pub fn auto_gui_scale(framebuffer_w: u32, framebuffer_h: u32) -> u32 {
+    if framebuffer_w == 0 || framebuffer_h == 0 {
+        return 1;
+    }
+    let mut scale = 1u32;
+    loop {
+        let next = scale + 1;
+        if framebuffer_w.div_ceil(next) >= 320 && framebuffer_h.div_ceil(next) >= 240 {
+            scale = next;
+        } else {
+            break;
+        }
+    }
+    scale
+}
+
+/// Options difficulty (Hardcore is a world-type flag, not cycled here).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Difficulty {
+    Peaceful,
+    Easy,
+    #[default]
+    Normal,
+    Hard,
+}
+
+impl Difficulty {
+    pub const ALL: [Difficulty; 4] = [
+        Difficulty::Peaceful,
+        Difficulty::Easy,
+        Difficulty::Normal,
+        Difficulty::Hard,
+    ];
+
+    pub fn from_raw(raw: u8) -> Difficulty {
+        match raw.min(3) {
+            0 => Difficulty::Peaceful,
+            1 => Difficulty::Easy,
+            2 => Difficulty::Normal,
+            _ => Difficulty::Hard,
+        }
+    }
+    pub fn raw(self) -> u8 {
+        self as u8
+    }
+    pub fn cycle(self) -> Difficulty {
+        let i = Self::ALL.iter().position(|&m| m == self).unwrap_or(2);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Difficulty::Peaceful => "options.difficulty.peaceful",
+            Difficulty::Easy => "options.difficulty.easy",
+            Difficulty::Normal => "options.difficulty.normal",
+            Difficulty::Hard => "options.difficulty.hard",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChatVisibility {
+    #[default]
+    Shown,
+    CommandsOnly,
+    Hidden,
+}
+
+impl ChatVisibility {
+    pub const ALL: [ChatVisibility; 3] = [
+        ChatVisibility::Shown,
+        ChatVisibility::CommandsOnly,
+        ChatVisibility::Hidden,
+    ];
+
+    pub fn cycle(self) -> ChatVisibility {
+        let i = Self::ALL.iter().position(|&m| m == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+    pub fn label_key(self) -> &'static str {
+        match self {
+            ChatVisibility::Shown => "options.chat.visibility.full",
+            ChatVisibility::CommandsOnly => "options.chat.visibility.system",
+            ChatVisibility::Hidden => "options.chat.visibility.hidden",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sound volumes + chat settings (stored; audio/chat waves consume later)
+// ---------------------------------------------------------------------------
+
+/// The nine `soundCategory.*` volumes, each 0..=1 (shown as %).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SoundVolumes {
+    pub master: f32,
+    pub music: f32,
+    pub records: f32,
+    pub weather: f32,
+    pub blocks: f32,
+    pub hostile: f32,
+    pub friendly: f32,
+    pub players: f32,
+    pub ambient: f32,
+}
+
+/// (lang key, row order) for [`SoundVolumes`]: vanilla screen order.
+pub const SOUND_CATEGORIES: [&str; 9] = [
+    "soundCategory.master",
+    "soundCategory.music",
+    "soundCategory.block",
+    "soundCategory.hostile",
+    "soundCategory.neutral",
+    "soundCategory.player",
+    "soundCategory.ambient",
+    "soundCategory.weather",
+    "soundCategory.record",
+];
+
+impl Default for SoundVolumes {
+    fn default() -> SoundVolumes {
+        SoundVolumes {
+            master: 1.0,
+            music: 1.0,
+            records: 1.0,
+            weather: 1.0,
+            blocks: 1.0,
+            hostile: 1.0,
+            friendly: 1.0,
+            players: 1.0,
+            ambient: 1.0,
+        }
+    }
+}
+
+impl SoundVolumes {
+    pub fn get(&self, index: usize) -> f32 {
+        match index {
+            0 => self.master,
+            1 => self.music,
+            2 => self.blocks,
+            3 => self.hostile,
+            4 => self.friendly,
+            5 => self.players,
+            6 => self.ambient,
+            7 => self.weather,
+            _ => self.records,
+        }
+    }
+    pub fn set(&mut self, index: usize, value: f32) {
+        let v = value.clamp(0.0, 1.0);
+        match index {
+            0 => self.master = v,
+            1 => self.music = v,
+            2 => self.blocks = v,
+            3 => self.hostile = v,
+            4 => self.friendly = v,
+            5 => self.players = v,
+            6 => self.ambient = v,
+            7 => self.weather = v,
+            _ => self.records = v,
+        }
+    }
+    pub fn clamp(&mut self) {
+        for i in 0..9 {
+            let v = self.get(i).clamp(0.0, 1.0);
+            self.set(i, v);
+        }
+    }
+}
+
+/// Chat settings (`options.chat.*`), stored only in v1. Sliders are
+/// 0..=1 (vanilla stores normalised values; display shows %).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ChatSettings {
+    pub visibility: ChatVisibility,
+    pub scale: f32,
+    pub width: f32,
+    pub opacity: f32,
+    pub height_focused: f32,
+    pub height_unfocused: f32,
+    pub colors: bool,
+    pub links: bool,
+    pub links_prompt: bool,
+}
+
+impl Default for ChatSettings {
+    fn default() -> ChatSettings {
+        ChatSettings {
+            visibility: ChatVisibility::Shown,
+            scale: 1.0,
+            width: 1.0,
+            opacity: 1.0,
+            height_focused: 1.0,
+            height_unfocused: 1.0,
+            colors: true,
+            links: true,
+            links_prompt: true,
+        }
+    }
+}
+
+impl ChatSettings {
+    pub fn clamp(&mut self) {
+        self.scale = self.scale.clamp(0.0, 1.0);
+        self.width = self.width.clamp(0.0, 1.0);
+        self.opacity = self.opacity.clamp(0.0, 1.0);
+        self.height_focused = self.height_focused.clamp(0.0, 1.0);
+        self.height_unfocused = self.height_unfocused.clamp(0.0, 1.0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Keybinds
+// ---------------------------------------------------------------------------
+
+/// One binding. egui `Key` has no modifier variants and no mouse
+/// buttons, hence the special cases: `Shift`/`Ctrl` are read by the
+/// integrator from egui modifiers, `Mouse(n)` is the n-th pointer
+/// button (0=primary/attack, 1=secondary/use, 2=middle/pick).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyBind {
+    Unbound,
+    Key(Key),
+    Shift,
+    Ctrl,
+    Mouse(u8),
+}
+
+/// A rebindable action (controls-screen rows, in vanilla order).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BindTarget {
+    Attack,
+    Use,
+    PickItem,
+    Forward,
+    Back,
+    Left,
+    Right,
+    Jump,
+    Sneak,
+    Sprint,
+    Drop,
+    Inventory,
+    Chat,
+    Command,
+    PlayerList,
+    Screenshot,
+    TogglePerspective,
+    Fullscreen,
+    Hotbar(usize),
+}
+
+impl BindTarget {
+    /// Keyboard-rebindable rows in display order (mouse rows are
+    /// shown fixed in v1). Hotbar slots expand to 1..=9.
+    pub const KEYBOARD_ROWS: [BindTarget; 15] = [
+        BindTarget::Forward,
+        BindTarget::Back,
+        BindTarget::Left,
+        BindTarget::Right,
+        BindTarget::Jump,
+        BindTarget::Sneak,
+        BindTarget::Sprint,
+        BindTarget::Drop,
+        BindTarget::Inventory,
+        BindTarget::Chat,
+        BindTarget::Command,
+        BindTarget::PlayerList,
+        BindTarget::Screenshot,
+        BindTarget::TogglePerspective,
+        BindTarget::Fullscreen,
+    ];
+
+    pub fn is_mouse_fixed(self) -> bool {
+        matches!(
+            self,
+            BindTarget::Attack | BindTarget::Use | BindTarget::PickItem
+        )
+    }
+
+    /// Lang key for the action name (`key.*`; hotbar from index).
+    pub fn label_key(self) -> String {
+        match self {
+            BindTarget::Attack => "key.attack".to_string(),
+            BindTarget::Use => "key.use".to_string(),
+            BindTarget::PickItem => "key.pickItem".to_string(),
+            BindTarget::Forward => "key.forward".to_string(),
+            BindTarget::Back => "key.back".to_string(),
+            BindTarget::Left => "key.left".to_string(),
+            BindTarget::Right => "key.right".to_string(),
+            BindTarget::Jump => "key.jump".to_string(),
+            BindTarget::Sneak => "key.sneak".to_string(),
+            BindTarget::Sprint => "key.sprint".to_string(),
+            BindTarget::Drop => "key.drop".to_string(),
+            BindTarget::Inventory => "key.inventory".to_string(),
+            BindTarget::Chat => "key.chat".to_string(),
+            BindTarget::Command => "key.command".to_string(),
+            BindTarget::PlayerList => "key.playerlist".to_string(),
+            BindTarget::Screenshot => "key.screenshot".to_string(),
+            BindTarget::TogglePerspective => "key.togglePerspective".to_string(),
+            BindTarget::Fullscreen => "key.fullscreen".to_string(),
+            BindTarget::Hotbar(i) => format!("key.hotbar.{}", i + 1),
+        }
+    }
+}
+
+/// All keybinds with vanilla defaults (see module evidence).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Keybinds {
+    pub attack: KeyBind,
+    pub use_item: KeyBind,
+    pub pick_item: KeyBind,
+    pub forward: KeyBind,
+    pub back: KeyBind,
+    pub left: KeyBind,
+    pub right: KeyBind,
+    pub jump: KeyBind,
+    pub sneak: KeyBind,
+    pub sprint: KeyBind,
+    pub drop: KeyBind,
+    pub inventory: KeyBind,
+    pub chat: KeyBind,
+    pub command: KeyBind,
+    pub player_list: KeyBind,
+    pub screenshot: KeyBind,
+    pub toggle_perspective: KeyBind,
+    pub fullscreen: KeyBind,
+    pub hotbar: [KeyBind; 9],
+}
+
+impl Default for Keybinds {
+    fn default() -> Keybinds {
+        Keybinds {
+            attack: KeyBind::Mouse(0),
+            use_item: KeyBind::Mouse(1),
+            pick_item: KeyBind::Mouse(2),
+            forward: KeyBind::Key(Key::W),
+            back: KeyBind::Key(Key::S),
+            left: KeyBind::Key(Key::A),
+            right: KeyBind::Key(Key::D),
+            jump: KeyBind::Key(Key::Space),
+            sneak: KeyBind::Shift,
+            sprint: KeyBind::Ctrl,
+            drop: KeyBind::Key(Key::Q),
+            inventory: KeyBind::Key(Key::E),
+            chat: KeyBind::Key(Key::T),
+            command: KeyBind::Key(Key::Slash),
+            player_list: KeyBind::Key(Key::Tab),
+            screenshot: KeyBind::Key(Key::F2),
+            toggle_perspective: KeyBind::Key(Key::F5),
+            fullscreen: KeyBind::Key(Key::F11),
+            hotbar: [
+                KeyBind::Key(Key::Num1),
+                KeyBind::Key(Key::Num2),
+                KeyBind::Key(Key::Num3),
+                KeyBind::Key(Key::Num4),
+                KeyBind::Key(Key::Num5),
+                KeyBind::Key(Key::Num6),
+                KeyBind::Key(Key::Num7),
+                KeyBind::Key(Key::Num8),
+                KeyBind::Key(Key::Num9),
+            ],
+        }
+    }
+}
+
+impl Keybinds {
+    pub fn new() -> Keybinds {
+        Keybinds::default()
+    }
+
+    pub fn reset(&mut self) {
+        *self = Keybinds::default();
+    }
+
+    pub fn get(&self, target: BindTarget) -> KeyBind {
+        match target {
+            BindTarget::Attack => self.attack,
+            BindTarget::Use => self.use_item,
+            BindTarget::PickItem => self.pick_item,
+            BindTarget::Forward => self.forward,
+            BindTarget::Back => self.back,
+            BindTarget::Left => self.left,
+            BindTarget::Right => self.right,
+            BindTarget::Jump => self.jump,
+            BindTarget::Sneak => self.sneak,
+            BindTarget::Sprint => self.sprint,
+            BindTarget::Drop => self.drop,
+            BindTarget::Inventory => self.inventory,
+            BindTarget::Chat => self.chat,
+            BindTarget::Command => self.command,
+            BindTarget::PlayerList => self.player_list,
+            BindTarget::Screenshot => self.screenshot,
+            BindTarget::TogglePerspective => self.toggle_perspective,
+            BindTarget::Fullscreen => self.fullscreen,
+            BindTarget::Hotbar(i) => self.hotbar.get(i).copied().unwrap_or(KeyBind::Unbound),
+        }
+    }
+
+    pub fn set(&mut self, target: BindTarget, bind: KeyBind) {
+        match target {
+            BindTarget::Attack => self.attack = bind,
+            BindTarget::Use => self.use_item = bind,
+            BindTarget::PickItem => self.pick_item = bind,
+            BindTarget::Forward => self.forward = bind,
+            BindTarget::Back => self.back = bind,
+            BindTarget::Left => self.left = bind,
+            BindTarget::Right => self.right = bind,
+            BindTarget::Jump => self.jump = bind,
+            BindTarget::Sneak => self.sneak = bind,
+            BindTarget::Sprint => self.sprint = bind,
+            BindTarget::Drop => self.drop = bind,
+            BindTarget::Inventory => self.inventory = bind,
+            BindTarget::Chat => self.chat = bind,
+            BindTarget::Command => self.command = bind,
+            BindTarget::PlayerList => self.player_list = bind,
+            BindTarget::Screenshot => self.screenshot = bind,
+            BindTarget::TogglePerspective => self.toggle_perspective = bind,
+            BindTarget::Fullscreen => self.fullscreen = bind,
+            BindTarget::Hotbar(i) => {
+                if i < self.hotbar.len() {
+                    self.hotbar[i] = bind;
+                }
+            }
+        }
+    }
+
+    pub fn is_default(&self, target: BindTarget) -> bool {
+        self.get(target) == Keybinds::default().get(target)
+    }
+}
+
+/// Display name for one bind, vanilla-style (`LShift`, `LCtrl`,
+/// `Button 1` via `key.mouseButton`, `None` via `gui.none`).
+pub fn key_display(bind: KeyBind, lang: &LangMap) -> String {
+    match bind {
+        KeyBind::Unbound => lang.get("gui.none").to_string(),
+        KeyBind::Shift => "LShift".to_string(),
+        KeyBind::Ctrl => "LCtrl".to_string(),
+        KeyBind::Mouse(n) => lang
+            .get("key.mouseButton")
+            .replace("%1$s", &(n as u32 + 1).to_string()),
+        KeyBind::Key(key) => key_name(key),
+    }
+}
+
+fn key_name(key: Key) -> String {
+    match key {
+        Key::Space => "Space".to_string(),
+        Key::Escape => "Escape".to_string(),
+        Key::Tab => "Tab".to_string(),
+        Key::Backspace => "Backspace".to_string(),
+        Key::Enter => "Enter".to_string(),
+        Key::Delete => "Delete".to_string(),
+        Key::Insert => "Insert".to_string(),
+        Key::Home => "Home".to_string(),
+        Key::End => "End".to_string(),
+        Key::PageUp => "PageUp".to_string(),
+        Key::PageDown => "PageDown".to_string(),
+        Key::ArrowUp => "Up".to_string(),
+        Key::ArrowDown => "Down".to_string(),
+        Key::ArrowLeft => "Left".to_string(),
+        Key::ArrowRight => "Right".to_string(),
+        Key::Colon => ":".to_string(),
+        Key::Comma => ",".to_string(),
+        Key::Minus => "-".to_string(),
+        Key::Period => ".".to_string(),
+        Key::Slash => "/".to_string(),
+        Key::Backslash => "\\".to_string(),
+        Key::Semicolon => ";".to_string(),
+        Key::Quote => "'".to_string(),
+        Key::OpenBracket => "[".to_string(),
+        Key::CloseBracket => "]".to_string(),
+        Key::Backtick => "`".to_string(),
+        Key::Equals => "=".to_string(),
+        Key::Plus => "+".to_string(),
+        Key::Pipe => "|".to_string(),
+        Key::Questionmark => "?".to_string(),
+        Key::Num0 => "0".to_string(),
+        Key::Num1 => "1".to_string(),
+        Key::Num2 => "2".to_string(),
+        Key::Num3 => "3".to_string(),
+        Key::Num4 => "4".to_string(),
+        Key::Num5 => "5".to_string(),
+        Key::Num6 => "6".to_string(),
+        Key::Num7 => "7".to_string(),
+        Key::Num8 => "8".to_string(),
+        Key::Num9 => "9".to_string(),
+        // Letters and F-keys: Debug names match ("A", "F5", ...).
+        _ => format!("{key:?}"),
+    }
+}
+
+/// Outcome of scanning captured key events while listening for a bind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureOutcome {
+    /// Bind this key (first non-repeat key-down wins).
+    Bind(KeyBind),
+    /// Escape pressed: cancel, keep the old bind.
+    Cancel,
+    /// Nothing usable yet.
+    None,
+}
+
+/// Pure event scan (integrator may also feed caller-collected events;
+/// key-repeat events are ignored, Escape cancels). Note egui emits
+/// no `Key` event for Shift/Ctrl alone, so modifiers cannot be
+/// (re)bound by capture — the `Shift`/`Ctrl` defaults stand.
+pub fn capture_from_events(events: &[Event]) -> CaptureOutcome {
+    for event in events {
+        if let Event::Key {
+            key,
+            pressed: true,
+            repeat: false,
+            ..
+        } = event
+        {
+            if *key == Key::Escape {
+                return CaptureOutcome::Cancel;
+            }
+            return CaptureOutcome::Bind(KeyBind::Key(*key));
+        }
+    }
+    CaptureOutcome::None
+}
+
+// ---------------------------------------------------------------------------
+// GameSettings
+// ---------------------------------------------------------------------------
+
+pub const FOV_MIN: f32 = 70.0;
+pub const FOV_MAX: f32 = 110.0;
+pub const FOV_DEFAULT: f32 = 70.0;
+pub const MIN_RENDER_DISTANCE: i32 = 2;
+pub const MAX_RENDER_DISTANCE: i32 = 32;
+pub const MAX_MIPMAP_LEVELS: u8 = 4;
+/// Max-framerate range/step; 260 displays as Unlimited.
+pub const MIN_FRAMERATE: i32 = 10;
+pub const MAX_FRAMERATE: i32 = 260;
+
+/// All persisted client settings mutated live by these screens.
+/// Vanilla applies options immediately (Done has no Cancel), so the
+/// integrator reads this struct every frame — see module doc.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GameSettings {
+    /// Internal FOV degrees, 70..=110 (options.txt stores normalised
+    /// `(fov-70)/40`; conversion helpers keep the same file math as
+    /// `mc189-gui::screens`).
+    pub fov: f32,
+    pub render_distance: i32,
+    pub graphics: GraphicsMode,
+    pub smooth_lighting: SmoothLighting,
+    pub clouds: CloudsMode,
+    pub particles: ParticlesMode,
+    pub mipmap_levels: u8,
+    pub gui_scale: GuiScaleSetting,
+    pub view_bobbing: bool,
+    pub invert_mouse_y: bool,
+    /// 0..=1 (options.txt `mouseSensitivity`).
+    pub mouse_sensitivity: f32,
+    pub difficulty: Difficulty,
+    pub fullscreen: bool,
+    pub use_vsync: bool,
+    /// 10..=260 step 10; 260 = Unlimited.
+    pub max_framerate: i32,
+    pub use_vbo: bool,
+    pub advanced_opengl: bool,
+    pub enable_fbo: bool,
+    pub alternate_blocks: bool,
+    pub entity_shadows: bool,
+    /// 0..=1 (`options.gamma`, "Brightness").
+    pub brightness: f32,
+    /// 0..=1 (`options.saturation`; default 1).
+    pub saturation: f32,
+    pub anaglyph_3d: bool,
+    pub touchscreen: bool,
+    pub reduced_debug_info: bool,
+    pub force_unicode_font: bool,
+    /// Locale code (lang filename stem), default `en_US`.
+    pub language: String,
+    pub snooper: bool,
+    pub sounds: SoundVolumes,
+    pub chat: ChatSettings,
+    pub keybinds: Keybinds,
+}
+
+impl Default for GameSettings {
+    fn default() -> GameSettings {
+        GameSettings {
+            fov: FOV_DEFAULT,
+            render_distance: 12,
+            graphics: GraphicsMode::Fancy,
+            smooth_lighting: SmoothLighting::Maximum,
+            clouds: CloudsMode::Fancy,
+            particles: ParticlesMode::All,
+            mipmap_levels: MAX_MIPMAP_LEVELS,
+            gui_scale: GuiScaleSetting::Auto,
+            view_bobbing: true,
+            invert_mouse_y: false,
+            mouse_sensitivity: 0.5,
+            difficulty: Difficulty::Normal,
+            fullscreen: false,
+            use_vsync: true,
+            max_framerate: MAX_FRAMERATE,
+            use_vbo: true,
+            advanced_opengl: false,
+            enable_fbo: true,
+            alternate_blocks: true,
+            entity_shadows: true,
+            brightness: 0.5,
+            saturation: 1.0,
+            anaglyph_3d: false,
+            touchscreen: false,
+            reduced_debug_info: false,
+            force_unicode_font: false,
+            language: "en_US".to_string(),
+            snooper: true,
+            sounds: SoundVolumes::default(),
+            chat: ChatSettings::default(),
+            keybinds: Keybinds::default(),
+        }
+    }
+}
+
+impl GameSettings {
+    pub fn new() -> GameSettings {
+        GameSettings::default()
+    }
+
+    /// Enforce every range (also called at the top of each draw, so
+    /// direct field writes by the integrator stay safe).
+    pub fn clamp(&mut self) {
+        self.fov = self.fov.clamp(FOV_MIN, FOV_MAX);
+        self.render_distance = self
+            .render_distance
+            .clamp(MIN_RENDER_DISTANCE, MAX_RENDER_DISTANCE);
+        self.clamp_mipmap();
+        self.mouse_sensitivity = self.mouse_sensitivity.clamp(0.0, 1.0);
+        self.brightness = self.brightness.clamp(0.0, 1.0);
+        self.saturation = self.saturation.clamp(0.0, 1.0);
+        self.max_framerate = framerate_clamped(self.max_framerate);
+        self.sounds.clamp();
+        self.chat.clamp();
+    }
+
+    fn clamp_mipmap(&mut self) {
+        self.mipmap_levels = self.mipmap_levels.min(MAX_MIPMAP_LEVELS);
+    }
+
+    pub fn set_fov(&mut self, value: f32) {
+        self.fov = value.clamp(FOV_MIN, FOV_MAX);
+    }
+
+    /// options.txt normalised FOV: 70 -> 0.0, 110 -> 1.0.
+    pub fn fov_file(&self) -> f32 {
+        (self.fov.clamp(FOV_MIN, FOV_MAX) - 70.0) / 40.0
+    }
+
+    pub fn set_fov_file(&mut self, file: f32) {
+        self.fov = (file * 40.0 + 70.0).clamp(FOV_MIN, FOV_MAX);
+    }
+
+    pub fn set_render_distance(&mut self, value: i32) {
+        self.render_distance = value.clamp(MIN_RENDER_DISTANCE, MAX_RENDER_DISTANCE);
+    }
+
+    pub fn set_mouse_sensitivity(&mut self, value: f32) {
+        self.mouse_sensitivity = value.clamp(0.0, 1.0);
+    }
+
+    pub fn set_max_framerate(&mut self, value: i32) {
+        self.max_framerate = framerate_clamped(value);
+    }
+
+    pub fn framerate_unlimited(&self) -> bool {
+        self.max_framerate >= MAX_FRAMERATE
+    }
+
+    pub fn cycle_graphics(&mut self) {
+        self.graphics = self.graphics.cycle();
+    }
+    pub fn cycle_smooth_lighting(&mut self) {
+        self.smooth_lighting = self.smooth_lighting.cycle();
+    }
+    pub fn cycle_clouds(&mut self) {
+        self.clouds = self.clouds.cycle();
+    }
+    pub fn cycle_particles(&mut self) {
+        self.particles = self.particles.cycle();
+    }
+    pub fn cycle_gui_scale(&mut self) {
+        self.gui_scale = self.gui_scale.cycle();
+    }
+    pub fn cycle_difficulty(&mut self) {
+        self.difficulty = self.difficulty.cycle();
+    }
+    pub fn cycle_mipmap(&mut self) {
+        self.mipmap_levels = if self.mipmap_levels >= MAX_MIPMAP_LEVELS {
+            0
+        } else {
+            self.mipmap_levels + 1
+        };
+    }
+}
+
+/// Snap to the vanilla 10..=260 step-10 ladder.
+pub fn framerate_clamped(value: i32) -> i32 {
+    let snapped = MIN_FRAMERATE + ((value - MIN_FRAMERATE) / 10).max(0) * 10;
+    snapped.clamp(MIN_FRAMERATE, MAX_FRAMERATE)
+}
+
+pub fn framerate_from_frac(frac: f32) -> i32 {
+    let step = (frac.clamp(0.0, 1.0) * 25.0).round() as i32;
+    (MIN_FRAMERATE + step * 10).clamp(MIN_FRAMERATE, MAX_FRAMERATE)
+}
+
+pub fn frac_from_framerate(value: i32) -> f32 {
+    ((value - MIN_FRAMERATE) as f32 / (MAX_FRAMERATE - MIN_FRAMERATE) as f32).clamp(0.0, 1.0)
+}
+
+// ---------------------------------------------------------------------------
+// Screen state + actions
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UiScreen {
+    #[default]
+    None,
+    Pause,
+    Options,
+    Video,
+    Controls,
+    MouseSettings,
+    Language,
+    MusicSounds,
+    Chat,
+    Snooper,
+}
+
+/// Intent returned to the integrator. Navigation variants are
+/// informational (unified `draw` already switched screens); the rest
+/// need integrator action (see wiring note).
+#[derive(Clone, Debug, PartialEq)]
+pub enum UiAction {
+    BackToGame,
+    SaveAndQuitToTitle,
+    OpenToLan,
+    OpenOptions,
+    OpenVideoSettings,
+    OpenControls,
+    OpenMouseSettings,
+    OpenLanguage,
+    OpenMusicSounds,
+    OpenChatSettings,
+    OpenSnooperSettings,
+    /// Super Secret Settings button (shader-cycle easter egg; v1 no-op).
+    SuperSecretSettings,
+    /// Resource Packs... button (no pack screen in this wave; v1 no-op,
+    /// screen stays on Options).
+    OpenResourcePacks,
+    /// Fullscreen toggle clicked (integrator applies the viewport cmd).
+    ToggleFullscreen(bool),
+    /// A language row was selected (`LangMap` already reloaded).
+    LanguageChanged(String),
+    /// Done / Escape-back was activated (screen already popped).
+    Done,
+}
+
+/// Screen background (see module evidence).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScreenBackground {
+    /// Tiled dirt darkened by 0x40 (vanilla no-world menus).
+    #[default]
+    DirtTiles,
+    /// Translucent dark gradient over the live world (vanilla pause).
+    DimGradient,
+}
+
+/// Screen state + lazily loaded textures/lang. Own one in the app.
+pub struct ScreensUi {
+    pub screen: UiScreen,
+    /// Screen background mode (default `DirtTiles`).
+    pub background: ScreenBackground,
+    back_stack: Vec<UiScreen>,
+    listening: Option<BindTarget>,
+    dragging: Option<&'static str>,
+    scroll_controls: f32,
+    scroll_language: f32,
+    // Runtime-loaded textures (hud.rs load-once pattern).
+    widgets: Option<TextureHandle>,
+    widgets_tried: bool,
+    dirt: Option<TextureHandle>,
+    dirt_tried: bool,
+    // Runtime-loaded locale.
+    lang: LangMap,
+    lang_loaded_locale: String,
+    lang_tried: bool,
+    languages: Vec<LanguageInfo>,
+    languages_tried: bool,
+}
+
+impl Default for ScreensUi {
+    fn default() -> ScreensUi {
+        ScreensUi::new()
+    }
+}
+
+impl ScreensUi {
+    pub fn new() -> ScreensUi {
+        ScreensUi {
+            screen: UiScreen::None,
+            background: ScreenBackground::DirtTiles,
+            back_stack: Vec::new(),
+            listening: None,
+            dragging: None,
+            scroll_controls: 0.0,
+            scroll_language: 0.0,
+            widgets: None,
+            widgets_tried: false,
+            dirt: None,
+            dirt_tried: false,
+            lang: LangMap::new("en_US"),
+            lang_loaded_locale: String::new(),
+            lang_tried: false,
+            languages: Vec::new(),
+            languages_tried: false,
+        }
+    }
+
+    pub fn screen(&self) -> UiScreen {
+        self.screen
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.screen != UiScreen::None
+    }
+
+    pub fn listening(&self) -> Option<BindTarget> {
+        self.listening
+    }
+
+    pub fn lang(&self) -> &LangMap {
+        &self.lang
+    }
+
+    /// Show `screen` (pushes the current screen for Done/Escape-back).
+    pub fn open(&mut self, screen: UiScreen) {
+        if screen == self.screen {
+            return;
+        }
+        if self.screen != UiScreen::None {
+            self.back_stack.push(self.screen);
+        }
+        self.screen = screen;
+        self.listening = None;
+        self.dragging = None;
+    }
+
+    /// Close all screens (no action returned).
+    pub fn close(&mut self) {
+        self.screen = UiScreen::None;
+        self.back_stack.clear();
+        self.listening = None;
+        self.dragging = None;
+    }
+
+    /// Pop to the previous screen; closes when the stack is empty.
+    /// Pure transition (tested); draw paths call this on Done/Escape.
+    pub fn done_target(&mut self) -> UiScreen {
+        self.listening = None;
+        self.dragging = None;
+        self.screen = self.back_stack.pop().unwrap_or(UiScreen::None);
+        self.screen
+    }
+
+    // -- asset loading -----------------------------------------------------
+
+    fn ensure_assets(&mut self, ctx: &Context, assets_root: &Path, locale: &str) {
+        if !self.widgets_tried {
+            self.widgets_tried = true;
+            self.widgets =
+                load_texture_from(ctx, "mc189-screens-widgets", assets_root, "gui/widgets.png");
+        }
+        if !self.dirt_tried {
+            self.dirt_tried = true;
+            self.dirt =
+                load_texture_from(ctx, "mc189-screens-dirt", assets_root, "blocks/dirt.png");
+        }
+        if !self.lang_tried || self.lang_loaded_locale != locale {
+            self.lang_tried = true;
+            self.lang_loaded_locale = locale.to_string();
+            self.lang = LangMap::load(locale, find_lang_dir(assets_root).as_deref());
+        }
+        if !self.languages_tried {
+            self.languages_tried = true;
+            self.languages = discover_languages(assets_root);
+        }
+    }
+}
+
+/// Candidate roots under an assets root (mirrors `hud.rs` discovery).
+fn texture_candidates(assets_root: &Path, rel: &str) -> Vec<PathBuf> {
+    [
+        format!("assets/minecraft/textures/{rel}"),
+        format!("minecraft/textures/{rel}"),
+        format!("textures/{rel}"),
+        rel.to_string(),
+    ]
+    .iter()
+    .map(|r| assets_root.join(r))
+    .collect()
+}
+
+fn load_texture_from(
+    ctx: &Context,
+    name: &str,
+    assets_root: &Path,
+    rel: &str,
+) -> Option<TextureHandle> {
+    for path in texture_candidates(assets_root, rel) {
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        let Ok(png) = decode_png(&bytes) else {
+            continue;
+        };
+        let image = ColorImage::from_rgba_unmultiplied(
+            [png.width as usize, png.height as usize],
+            &png.pixels,
+        );
+        return Some(ctx.load_texture(name, image, TextureOptions::NEAREST));
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Pure draw helpers
+// ---------------------------------------------------------------------------
+
+/// Measured slider mapping: `clamp((mx - (x+4)) / (w-8), 0, 1)`.
+pub fn slider_frac_from_x(rect: Rect, mouse_x: f32) -> f32 {
+    let travel = (rect.width() - KNOB_W).max(1.0);
+    ((mouse_x - (rect.min.x + KNOB_W / 2.0)) / travel).clamp(0.0, 1.0)
+}
+
+/// Vanilla text shadow colour: `(c & 0xFCFCFC) >> 2` per channel.
+pub fn shadow_color(rgb: (u8, u8, u8)) -> Color32 {
+    Color32::from_rgb(
+        (rgb.0 & 0xFC) >> 2,
+        (rgb.1 & 0xFC) >> 2,
+        (rgb.2 & 0xFC) >> 2,
+    )
+}
+
+fn uv(x: f32, y: f32, w: f32, h: f32) -> Rect {
+    Rect::from_min_max(
+        pos2(x / SHEET, y / SHEET),
+        pos2((x + w) / SHEET, (y + h) / SHEET),
+    )
+}
+
+fn shadowed_text(painter: &Painter, center: Pos2, text: &str, size: f32, rgb: (u8, u8, u8)) {
+    let font = FontId::proportional(size);
+    painter.text(
+        center + vec2(1.0, 1.0),
+        Align2::CENTER_CENTER,
+        text,
+        font.clone(),
+        shadow_color(rgb),
+    );
+    painter.text(
+        center,
+        Align2::CENTER_CENTER,
+        text,
+        font,
+        Color32::from_rgb(rgb.0, rgb.1, rgb.2),
+    );
+}
+
+/// Naive word wrap for the snooper description (painter text does
+/// not wrap; width is estimated at ~0.55 * font size per char).
+fn wrap_text(text: &str, max_chars: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        if current.is_empty() {
+            current.push_str(word);
+        } else if current.chars().count() + 1 + word.chars().count() <= max_chars {
+            current.push(' ');
+            current.push_str(word);
+        } else {
+            lines.push(std::mem::take(&mut current));
+            current.push_str(word);
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+#[derive(Clone, Copy)]
+struct FrameInput {
+    pointer: Option<Pos2>,
+    primary_pressed: bool,
+    primary_down: bool,
+}
+
+fn frame_input(ctx: &Context) -> FrameInput {
+    ctx.input(|i| FrameInput {
+        pointer: i.pointer.latest_pos(),
+        primary_pressed: i.pointer.primary_pressed(),
+        primary_down: i.pointer.primary_down(),
+    })
+}
+
+fn hovered(input: &FrameInput, rect: Rect) -> bool {
+    input.pointer.map_or(false, |p| rect.contains(p))
+}
+
+/// Mouse-down click (vanilla GuiButton fires on press, not release).
+fn clicked(input: &FrameInput, rect: Rect, enabled: bool) -> bool {
+    enabled && input.primary_pressed && hovered(input, rect)
+}
+
+/// Draw one textured button face in two halves (edge-correct at any
+/// width); flat fallback rects when no texture is loaded.
+fn draw_button_face(
+    painter: &Painter,
+    tex: Option<&TextureHandle>,
+    rect: Rect,
+    row_y: f32,
+    fallback: Color32,
+) {
+    match tex {
+        Some(tex) => {
+            let half = rect.width() / 2.0;
+            let left = Rect::from_min_size(rect.min, vec2(half, rect.height()));
+            let right = Rect::from_min_size(
+                pos2(rect.min.x + half, rect.min.y),
+                vec2(rect.width() - half, rect.height()),
+            );
+            painter.image(
+                tex.id(),
+                left,
+                uv(0.0, row_y, half, BUTTON_H),
+                Color32::WHITE,
+            );
+            painter.image(
+                tex.id(),
+                right,
+                uv(
+                    BUTTON_W - rect.width() + half,
+                    row_y,
+                    rect.width() - half,
+                    BUTTON_H,
+                ),
+                Color32::WHITE,
+            );
+        }
+        None => {
+            painter.rect_filled(rect, Rounding::ZERO, fallback);
+        }
+    }
+}
+
+/// Button with centred shadowed label. Returns true on mouse-down
+/// click while enabled. `id` is diagnostic (layout parity with the
+/// `mc189-gui` widget ids); hit-testing uses `rect` directly.
+fn widget_button(
+    painter: &Painter,
+    tex: Option<&TextureHandle>,
+    input: &FrameInput,
+    _id: &str,
+    rect: Rect,
+    label: &str,
+    enabled: bool,
+) -> bool {
+    let is_hover = enabled && hovered(input, rect);
+    let (row, rgb, fallback) = if !enabled {
+        (ROW_DISABLED, TEXT_DISABLED, Color32::from_rgb(43, 43, 43))
+    } else if is_hover {
+        (ROW_HOVER, TEXT_HOVER, Color32::from_rgb(110, 110, 110))
+    } else {
+        (ROW_NORMAL, TEXT_NORMAL, Color32::from_rgb(80, 80, 80))
+    };
+    draw_button_face(painter, tex, rect, row, fallback);
+    shadowed_text(painter, rect.center(), label, GUI_FONT_SIZE, rgb);
+    clicked(input, rect, enabled)
+}
+
+/// Draw track+knob+label slider; returns the new fraction.
+/// Dragging state lives in `ui.dragging` (vanilla sliders grab on
+/// press anywhere in the rect and follow until release).
+fn widget_slider(
+    painter: &Painter,
+    tex: Option<&TextureHandle>,
+    input: &FrameInput,
+    ui: &mut ScreensUi,
+    id: &'static str,
+    rect: Rect,
+    frac: f32,
+    label: &str,
+) -> f32 {
+    let mut value = frac.clamp(0.0, 1.0);
+    if ui.dragging.is_none() && input.primary_pressed && hovered(input, rect) {
+        ui.dragging = Some(id);
+    }
+    if ui.dragging == Some(id) {
+        if let Some(p) = input.pointer {
+            value = slider_frac_from_x(rect, p.x);
+        }
+        if !input.primary_down {
+            ui.dragging = None;
+        }
+    }
+    let active = ui.dragging == Some(id) || hovered(input, rect);
+    // Track: dark y=46 row in two halves. Knob: 8px y=66/y=86 slice.
+    draw_button_face(
+        painter,
+        tex,
+        rect,
+        ROW_DISABLED,
+        Color32::from_rgb(43, 43, 43),
+    );
+    let knob_x = rect.min.x + value * (rect.width() - KNOB_W);
+    let knob = Rect::from_min_size(pos2(knob_x, rect.min.y), vec2(KNOB_W, rect.height()));
+    match tex {
+        Some(tex) => {
+            let row = if active { ROW_HOVER } else { ROW_NORMAL };
+            painter.image(
+                tex.id(),
+                knob,
+                uv(0.0, row, KNOB_W, BUTTON_H),
+                Color32::WHITE,
+            );
+        }
+        None => {
+            painter.rect_filled(
+                knob,
+                Rounding::ZERO,
+                if active {
+                    Color32::from_rgb(170, 170, 170)
+                } else {
+                    Color32::from_rgb(120, 120, 120)
+                },
+            );
+        }
+    }
+    shadowed_text(painter, rect.center(), label, GUI_FONT_SIZE, TEXT_NORMAL);
+    value
+}
+
+fn draw_background(
+    painter: &Painter,
+    dirt: Option<&TextureHandle>,
+    mode: ScreenBackground,
+    screen: Rect,
+) {
+    match mode {
+        ScreenBackground::DirtTiles => match dirt {
+            Some(tex) => {
+                // 32px tiles tinted 0x40 (64/255), nearest-sampled.
+                let tint = Color32::from_rgb(64, 64, 64);
+                let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                let mut y = screen.min.y;
+                while y < screen.max.y {
+                    let mut x = screen.min.x;
+                    while x < screen.max.x {
+                        let tile = Rect::from_min_size(pos2(x, y), vec2(32.0, 32.0));
+                        painter.image(tex.id(), tile, full, tint);
+                        x += 32.0;
+                    }
+                    y += 32.0;
+                }
+            }
+            None => {
+                painter.rect_filled(screen, Rounding::ZERO, Color32::from_rgb(48, 48, 48));
+            }
+        },
+        ScreenBackground::DimGradient => {
+            // Translucent 0x10.. bands, alpha 192 -> 208 top to bottom.
+            let bands = 24;
+            let band_h = screen.height() / bands as f32;
+            for i in 0..bands {
+                let alpha = 192 + ((i as u32 * 16) / bands as u32).min(16);
+                let rect = Rect::from_min_size(
+                    pos2(screen.min.x, screen.min.y + band_h * i as f32),
+                    vec2(screen.width(), band_h + 1.0),
+                );
+                painter.rect_filled(
+                    rect,
+                    Rounding::ZERO,
+                    Color32::from_rgba_unmultiplied(16, 16, 16, alpha as u8),
+                );
+            }
+        }
+    }
+}
+
+fn title(painter: &Painter, screen: Rect, y: f32, text: &str) {
+    shadowed_text(
+        painter,
+        pos2(screen.center().x, y + GUI_FONT_SIZE / 2.0),
+        text,
+        GUI_FONT_SIZE,
+        TEXT_NORMAL,
+    );
+}
+
+fn cell(x: f32, y: f32, w: f32) -> Rect {
+    Rect::from_min_size(pos2(x, y), vec2(w, BUTTON_H))
+}
+
+/// Two-column grid anchors: 150px columns at `cx-155` / `cx+5`.
+fn half_cols(screen: Rect) -> (f32, f32) {
+    let cx = screen.center().x;
+    (cx - 155.0, cx + 5.0)
+}
+
+fn done_button(
+    painter: &Painter,
+    tex: Option<&TextureHandle>,
+    input: &FrameInput,
+    screen: Rect,
+    label: &str,
+) -> bool {
+    let rect = cell(screen.center().x - 100.0, screen.max.y - 29.0, BUTTON_W);
+    widget_button(painter, tex, input, "done", rect, label, true)
+}
+
+fn cycle_label(lang: &LangMap, base_key: &str, value_key: &str) -> String {
+    format!("{}: {}", lang.get(base_key), lang.get(value_key))
+}
+
+fn toggle_label(lang: &LangMap, base_key: &str, on: bool) -> String {
+    let v = lang.get(if on { "options.on" } else { "options.off" });
+    format!("{}: {}", lang.get(base_key), v)
+}
+
+// ---------------------------------------------------------------------------
+// Screens (each draw_* also performs its internal navigation)
+// ---------------------------------------------------------------------------
+
+impl ScreensUi {
+    /// Unified entry point: dispatch on [`ScreensUi::screen`], handle
+    /// Escape (cancel capture / back / close-from-pause), and return
+    /// at most one action. No-op (returns `None`) when closed.
+    pub fn draw(
+        &mut self,
+        ctx: &Context,
+        settings: &mut GameSettings,
+        assets_root: &Path,
+    ) -> Option<UiAction> {
+        if !self.is_open() {
+            return None;
+        }
+        self.ensure_assets(ctx, assets_root, &settings.language.clone());
+        settings.clamp();
+
+        let input = frame_input(ctx);
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            if self.listening.is_some() {
+                self.listening = None;
+                return None;
+            }
+            if self.screen == UiScreen::Pause {
+                self.close();
+                return Some(UiAction::BackToGame);
+            }
+            self.done_target();
+            return Some(UiAction::Done);
+        }
+
+        let screen_rect = ctx.screen_rect();
+        let painter =
+            ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("mc189-screens-ui")));
+        draw_background(&painter, self.dirt.as_ref(), self.background, screen_rect);
+        let tex = self.widgets.clone();
+
+        match self.screen {
+            UiScreen::None => None,
+            UiScreen::Pause => {
+                self.draw_pause(&painter, tex.as_ref(), &input, settings, screen_rect)
+            }
+            UiScreen::Options => {
+                self.draw_options(&painter, tex.as_ref(), &input, settings, screen_rect)
+            }
+            UiScreen::Video => {
+                self.draw_video(&painter, tex.as_ref(), &input, settings, screen_rect)
+            }
+            UiScreen::Controls => {
+                self.draw_controls(&painter, tex.as_ref(), &input, ctx, settings, screen_rect)
+            }
+            UiScreen::MouseSettings => {
+                self.draw_mouse_settings(&painter, tex.as_ref(), &input, settings, screen_rect)
+            }
+            UiScreen::Language => {
+                self.draw_language(&painter, tex.as_ref(), &input, ctx, settings, screen_rect)
+            }
+            UiScreen::MusicSounds => {
+                self.draw_music_sounds(&painter, tex.as_ref(), &input, settings, screen_rect)
+            }
+            UiScreen::Chat => self.draw_chat(&painter, tex.as_ref(), &input, settings, screen_rect),
+            UiScreen::Snooper => {
+                self.draw_snooper(&painter, tex.as_ref(), &input, settings, screen_rect)
+            }
+        }
+    }
+
+    /// Pause (GuiIngameMenu, singleplayer): Back to Game / Options... /
+    /// Open to LAN / Save and Quit to Title. Title = `menu.game`.
+    pub fn draw_pause(
+        &mut self,
+        painter: &Painter,
+        tex: Option<&TextureHandle>,
+        input: &FrameInput,
+        settings: &mut GameSettings,
+        screen: Rect,
+    ) -> Option<UiAction> {
+        settings.clamp();
+        let lang = self.lang.clone();
+        let total = BUTTON_PITCH * 4.0 - 4.0;
+        let start_y = ((screen.height() - total) / 2.0).max(28.0);
+        title(painter, screen, start_y - 26.0, lang.get("menu.game"));
+        let x = screen.center().x - 100.0;
+        let mut action = None;
+        let rows: [(&str, &str, bool); 4] = [
+            ("back_to_game", "menu.returnToGame", true),
+            ("options", "menu.options", true),
+            ("share_to_lan", "menu.shareToLan", true),
+            ("save_and_quit", "menu.returnToMenu", true),
+        ];
+        for (i, (id, key, enabled)) in rows.iter().enumerate() {
+            let rect = cell(x, start_y + BUTTON_PITCH * i as f32, BUTTON_W);
+            let label = lang.get(key).to_string();
+            if widget_button(painter, tex, input, id, rect, &label, *enabled) {
+                action = Some(match *id {
+                    "back_to_game" => UiAction::BackToGame,
+                    "options" => UiAction::OpenOptions,
+                    "share_to_lan" => UiAction::OpenToLan,
+                    _ => UiAction::SaveAndQuitToTitle,
+                });
+            }
+        }
+        if matches!(action, Some(UiAction::BackToGame)) {
+            self.close();
+        } else if matches!(action, Some(UiAction::OpenOptions)) {
+            self.open(UiScreen::Options);
+        }
+        action
+    }
+
+    /// Options (GuiOptions): two-column grid + Done at the bottom.
+    /// Row order/exact anchors are MED confidence (see module doc);
+    /// every control is lang-evidenced. At minimum GUI height the
+    /// last rows sit under the Done button (drawn last) — same
+    /// squeeze as vanilla's 240px minimum.
+    pub fn draw_options(
+        &mut self,
+        painter: &Painter,
+        tex: Option<&TextureHandle>,
+        input: &FrameInput,
+        settings: &mut GameSettings,
+        screen: Rect,
+    ) -> Option<UiAction> {
+        settings.clamp();
+        let lang = self.lang.clone();
+        title(painter, screen, 12.0, lang.get("options.title"));
+        let (lx, rx) = half_cols(screen);
+        let y0 = 30.0;
+        let row = |i: usize| y0 + BUTTON_PITCH * i as f32;
+        let mut action: Option<UiAction> = None;
+
+        // R1: FOV slider | Difficulty cycle
+        let fov_frac = (settings.fov - FOV_MIN) / (FOV_MAX - FOV_MIN);
+        let fov_label = format!(
+            "{}: {}",
+            lang.get("options.fov"),
+            settings.fov.round() as i32
+        );
+        let new_frac = widget_slider(
+            painter,
+            tex,
+            input,
+            self,
+            "fov",
+            cell(lx, row(0), HALF_BUTTON_W),
+            fov_frac,
+            &fov_label,
+        );
+        settings.set_fov(FOV_MIN + new_frac * (FOV_MAX - FOV_MIN));
+        let label = cycle_label(&lang, "options.difficulty", settings.difficulty.label_key());
+        if widget_button(
+            painter,
+            tex,
+            input,
+            "difficulty",
+            cell(rx, row(0), HALF_BUTTON_W),
+            &label,
+            true,
+        ) {
+            settings.cycle_difficulty();
+        }
+
+        // R2: Graphics cycle | Render Distance slider
+        let label = cycle_label(&lang, "options.graphics", settings.graphics.label_key());
+        if widget_button(
+            painter,
+            tex,
+            input,
+            "graphics",
+            cell(lx, row(1), HALF_BUTTON_W),
+            &label,
+            true,
+        ) {
+            settings.cycle_graphics();
+        }
+        let rd_frac = (settings.render_distance - MIN_RENDER_DISTANCE) as f32
+            / (MAX_RENDER_DISTANCE - MIN_RENDER_DISTANCE) as f32;
+        let rd_label = format!(
+            "{}: {} chunks",
+            lang.get("options.renderDistance"),
+            settings.render_distance
+        );
+        let new_frac = widget_slider(
+            painter,
+            tex,
+            input,
+            self,
+            "render_distance",
+            cell(rx, row(1), HALF_BUTTON_W),
+            rd_frac,
+            &rd_label,
+        );
+        settings.set_render_distance(
+            MIN_RENDER_DISTANCE
+                + (new_frac * (MAX_RENDER_DISTANCE - MIN_RENDER_DISTANCE) as f32).round() as i32,
+        );
+
+        // R3: Particles cycle | GUI Scale cycle
+        let label = cycle_label(&lang, "options.particles", settings.particles.label_key());
+        if widget_button(
+            painter,
+            tex,
+            input,
+            "particles",
+            cell(lx, row(2), HALF_BUTTON_W),
+            &label,
+            true,
+        ) {
+            settings.cycle_particles();
+        }
+        let label = cycle_label(&lang, "options.guiScale", settings.gui_scale.label_key());
+        if widget_button(
+            painter,
+            tex,
+            input,
+            "gui_scale",
+            cell(rx, row(2), HALF_BUTTON_W),
+            &label,
+            true,
+        ) {
+            settings.cycle_gui_scale();
+        }
+
+        // R4: View Bobbing | Mouse Settings...
+        let label = toggle_label(&lang, "options.viewBobbing", settings.view_bobbing);
+        if widget_button(
+            painter,
+            tex,
+            input,
+            "view_bobbing",
+            cell(lx, row(3), HALF_BUTTON_W),
+            &label,
+            true,
+        ) {
+            settings.view_bobbing = !settings.view_bobbing;
+        }
+        if widget_button(
+            painter,
+            tex,
+            input,
+            "mouse_settings",
+            cell(rx, row(3), HALF_BUTTON_W),
+            "Mouse Settings...",
+            true,
+        ) {
+            self.open(UiScreen::MouseSettings);
+            action = Some(UiAction::OpenMouseSettings);
+        }
+
+        // R5: Music & Sounds... | Video Settings...
+        if widget_button(
+            painter,
+            tex,
+            input,
+            "sounds",
+            cell(lx, row(4), HALF_BUTTON_W),
+            lang.get("options.sounds"),
+            true,
+        ) {
+            self.open(UiScreen::MusicSounds);
+            action = Some(UiAction::OpenMusicSounds);
+        }
+        if widget_button(
+            painter,
+            tex,
+            input,
+            "video",
+            cell(rx, row(4), HALF_BUTTON_W),
+            lang.get("options.video"),
+            true,
+        ) {
+            self.open(UiScreen::Video);
+            action = Some(UiAction::OpenVideoSettings);
+        }
+
+        // R6: Controls... | Language...
+        if widget_button(
+            painter,
+            tex,
+            input,
+            "controls",
+            cell(lx, row(5), HALF_BUTTON_W),
+            lang.get("options.controls"),
+            true,
+        ) {
+            self.open(UiScreen::Controls);
+            action = Some(UiAction::OpenControls);
+        }
+        if widget_button(
+            painter,
+            tex,
+            input,
+            "language",
+            cell(rx, row(5), HALF_BUTTON_W),
+            lang.get("options.language"),
+            true,
+        ) {
+            self.open(UiScreen::Language);
+            action = Some(UiAction::OpenLanguage);
+        }
+
+        // R7: Chat Settings... | Snooper Settings...
+        if widget_button(
+            painter,
+            tex,
+            input,
+            "chat",
+            cell(lx, row(6), HALF_BUTTON_W),
+            lang.get("options.chat.title"),
+            true,
+        ) {
+            self.open(UiScreen::Chat);
+            action = Some(UiAction::OpenChatSettings);
+        }
+        if widget_button(
+            painter,
+            tex,
+            input,
+            "snooper",
+            cell(rx, row(6), HALF_BUTTON_W),
+            lang.get("options.snooper.view"),
+            true,
+        ) {
+            self.open(UiScreen::Snooper);
+            action = Some(UiAction::OpenSnooperSettings);
+        }
+
+        // R8: Skin Customization... (stub, disabled) | Resource Packs... (stub action)
+        widget_button(
+            painter,
+            tex,
+            input,
+            "skin",
+            cell(lx, row(7), HALF_BUTTON_W),
+            lang.get("options.skinCustomisation"),
+            false,
+        );
+        if widget_button(
+            painter,
+            tex,
+            input,
+            "resource_packs",
+            cell(rx, row(7), HALF_BUTTON_W),
+            lang.get("options.resourcepack"),
+            true,
+        ) {
+            // No resource-pack screen in this wave (screen unchanged).
+            action = Some(UiAction::OpenResourcePacks);
+        }
+
+        // R9: Broadcast Settings... (stub, disabled) | Super Secret Settings
+        widget_button(
+            painter,
+            tex,
+            input,
+            "broadcast",
+            cell(lx, row(8), HALF_BUTTON_W),
+            lang.get("options.stream"),
+            false,
+        );
+        if widget_button(
+            painter,
+            tex,
+            input,
+            "super_secret",
+            cell(rx, row(8), HALF_BUTTON_W),
+            "Super Secret Settings",
+            true,
+        ) {
+            action = Some(UiAction::SuperSecretSettings);
+        }
+
+        if done_button(painter, tex, input, screen, lang.get("gui.done")) {
+            self.done_target();
+            return Some(UiAction::Done);
+        }
+        action
+    }
+
+    /// Video Settings (GuiVideoSettings). No resolution picker
+    /// (vanilla 1.8.9 has none — see module evidence); Fullscreen is
+    /// a cycle button returning [`UiAction::ToggleFullscreen`].
+    /// Smooth Lighting is the 3-state `options.ao` cycle.
+    pub fn draw_video(
+        &mut self,
+        painter: &Painter,
+        tex: Option<&TextureHandle>,
+        input: &FrameInput,
+        settings: &mut GameSettings,
+        screen: Rect,
+    ) -> Option<UiAction> {
+        settings.clamp();
+        let lang = self.lang.clone();
+        title(painter, screen, 12.0, lang.get("options.videoTitle"));
+        let (lx, rx) = half_cols(screen);
+        let y0 = 30.0;
+        let row = |i: usize| y0 + BUTTON_PITCH * i as f32;
+        let mut action: Option<UiAction> = None;
+
+        // R1: FOV | Render Distance
+        let fov_frac = (settings.fov - FOV_MIN) / (FOV_MAX - FOV_MIN);
+        let label = format!(
+            "{}: {}",
+            lang.get("options.fov"),
+            settings.fov.round() as i32
+        );
+        let v = widget_slider(
+            painter,
+            tex,
+            input,
+            self,
+            "v_fov",
+            cell(lx, row(0), HALF_BUTTON_W),
+            fov_frac,
+            &label,
+        );
+        settings.set_fov(FOV_MIN + v * (FOV_MAX - FOV_MIN));
+        let rd_frac = (settings.render_distance - MIN_RENDER_DISTANCE) as f32
+            / (MAX_RENDER_DISTANCE - MIN_RENDER_DISTANCE) as f32;
+        let label = format!(
+            "{}: {} chunks",
+            lang.get("options.renderDistance"),
+            settings.render_distance
+        );
+        let v = widget_slider(
+            painter,
+            tex,
+            input,
+            self,
+            "v_rd",
+            cell(rx, row(0), HALF_BUTTON_W),
+            rd_frac,
+            &label,
+        );
+        settings.set_render_distance(
+            MIN_RENDER_DISTANCE
+                + (v * (MAX_RENDER_DISTANCE - MIN_RENDER_DISTANCE) as f32).round() as i32,
+        );
+
+        // R2: Graphics | Smooth Lighting
+        let label = cycle_label(&lang, "options.graphics", settings.graphics.label_key());
+        if widget_button(
+            painter,
+            tex,
+            input,
+            "v_graphics",
+            cell(lx, row(1), HALF_BUTTON_W),
+            &label,
+            true,
+        ) {
+            settings.cycle_graphics();
+        }
+        let label = cycle_label(&lang, "options.ao", settings.smooth_lighting.label_key());
+        if widget_button(
+            painter,
+            tex,
+            input,
+            "v_smooth",
+            cell(rx, row(1), HALF_BUTTON_W),
+            &label,
+            true,
+        ) {
+            settings.cycle_smooth_lighting();
+        }
+
+        // R3: Clouds | Particles
+        let label = cycle_label(&lang, "options.renderClouds", settings.clouds.label_key());
+        if widget_button(
+            painter,
+            tex,
+            input,
+            "v_clouds",
+            cell(lx, row(2), HALF_BUTTON_W),
+            &label,
+            true,
+        ) {
+            settings.cycle_clouds();
+        }
+        let label = cycle_label(&lang, "options.particles", settings.particles.label_key());
+        if widget_button(
+            painter,
+            tex,
+            input,
+            "v_particles",
+            cell(rx, row(2), HALF_BUTTON_W),
+            &label,
+            true,
+        ) {
+            settings.cycle_particles();
+        }
+
+        // R4: GUI Scale | Mipmap Levels
+        let label = cycle_label(&lang, "options.guiScale", settings.gui_scale.label_key());
+        if widget_button(
+            painter,
+            tex,
+            input,
+            "v_gui_scale",
+            cell(lx, row(3), HALF_BUTTON_W),
+            &label,
+            true,
+        ) {
+            settings.cycle_gui_scale();
+        }
+        let label = format!(
+            "{}: {}",
+            lang.get("options.mipmapLevels"),
+            settings.mipmap_levels
+        );
+        if widget_button(
+            painter,
+            tex,
+            input,
+            "v_mipmap",
+            cell(rx, row(3), HALF_BUTTON_W),
+            &label,
+            true,
+        ) {
+            settings.cycle_mipmap();
+        }
+
+        // R5: Max Framerate slider | Brightness slider
+        let fr_frac = frac_from_framerate(settings.max_framerate);
+        let fr_label = if settings.framerate_unlimited() {
+            cycle_label(
+                &lang,
+                "options.framerateLimit",
+                "options.framerateLimit.max",
+            )
+        } else {
+            format!(
+                "{}: {}",
+                lang.get("options.framerateLimit"),
+                settings.max_framerate
+            )
+        };
+        let v = widget_slider(
+            painter,
+            tex,
+            input,
+            self,
+            "v_framerate",
+            cell(lx, row(4), HALF_BUTTON_W),
+            fr_frac,
+            &fr_label,
+        );
+        settings.set_max_framerate(framerate_from_frac(v));
+        let label = format!(
+            "{}: {}%",
+            lang.get("options.gamma"),
+            (settings.brightness * 100.0).round() as i32
+        );
+        let v = widget_slider(
+            painter,
+            tex,
+            input,
+            self,
+            "v_gamma",
+            cell(rx, row(4), HALF_BUTTON_W),
+            settings.brightness,
+            &label,
+        );
+        settings.brightness = v.clamp(0.0, 1.0);
+
+        // R6: Fullscreen | Use VSync
+        let label = toggle_label(&lang, "options.fullscreen", settings.fullscreen);
+        if widget_button(
+            painter,
+            tex,
+            input,
+            "v_fullscreen",
+            cell(lx, row(5), HALF_BUTTON_W),
+            &label,
+            true,
+        ) {
+            settings.fullscreen = !settings.fullscreen;
+            action = Some(UiAction::ToggleFullscreen(settings.fullscreen));
+        }
+        let label = toggle_label(&lang, "options.vsync", settings.use_vsync);
+        if widget_button(
+            painter,
+            tex,
+            input,
+            "v_vsync",
+            cell(rx, row(5), HALF_BUTTON_W),
+            &label,
+            true,
+        ) {
+            settings.use_vsync = !settings.use_vsync;
+        }
+
+        // R7: Use VBOs | Advanced OpenGL
+        let label = toggle_label(&lang, "options.vbo", settings.use_vbo);
+        if widget_button(
+            painter,
+            tex,
+            input,
+            "v_vbo",
+            cell(lx, row(6), HALF_BUTTON_W),
+            &label,
+            true,
+        ) {
+            settings.use_vbo = !settings.use_vbo;
+        }
+        let label = toggle_label(&lang, "options.advancedOpengl", settings.advanced_opengl);
+        if widget_button(
+            painter,
+            tex,
+            input,
+            "v_advgl",
+            cell(rx, row(6), HALF_BUTTON_W),
+            &label,
+            true,
+        ) {
+            settings.advanced_opengl = !settings.advanced_opengl;
+        }
+
+        // R8: Alternate Blocks | Entity Shadows
+        let label = toggle_label(
+            &lang,
+            "options.blockAlternatives",
+            settings.alternate_blocks,
+        );
+        if widget_button(
+            painter,
+            tex,
+            input,
+            "v_altblocks",
+            cell(lx, row(7), HALF_BUTTON_W),
+            &label,
+            true,
+        ) {
+            settings.alternate_blocks = !settings.alternate_blocks;
+        }
+        let label = toggle_label(&lang, "options.entityShadows", settings.entity_shadows);
+        if widget_button(
+            painter,
+            tex,
+            input,
+            "v_shadows",
+            cell(rx, row(7), HALF_BUTTON_W),
+            &label,
+            true,
+        ) {
+            settings.entity_shadows = !settings.entity_shadows;
+        }
+
+        // R9: View Bobbing | Saturation slider
+        let label = toggle_label(&lang, "options.viewBobbing", settings.view_bobbing);
+        if widget_button(
+            painter,
+            tex,
+            input,
+            "v_bobbing",
+            cell(lx, row(8), HALF_BUTTON_W),
+            &label,
+            true,
+        ) {
+            settings.view_bobbing = !settings.view_bobbing;
+        }
+        let label = format!(
+            "{}: {}%",
+            lang.get("options.saturation"),
+            (settings.saturation * 100.0).round() as i32
+        );
+        let v = widget_slider(
+            painter,
+            tex,
+            input,
+            self,
+            "v_sat",
+            cell(rx, row(8), HALF_BUTTON_W),
+            settings.saturation,
+            &label,
+        );
+        settings.saturation = v.clamp(0.0, 1.0);
+
+        // R10: Enable FBOs | 3D Anaglyph
+        let label = toggle_label(&lang, "options.fboEnable", settings.enable_fbo);
+        if widget_button(
+            painter,
+            tex,
+            input,
+            "v_fbo",
+            cell(lx, row(9), HALF_BUTTON_W),
+            &label,
+            true,
+        ) {
+            settings.enable_fbo = !settings.enable_fbo;
+        }
+        let label = toggle_label(&lang, "options.anaglyph", settings.anaglyph_3d);
+        if widget_button(
+            painter,
+            tex,
+            input,
+            "v_anaglyph",
+            cell(rx, row(9), HALF_BUTTON_W),
+            &label,
+            true,
+        ) {
+            settings.anaglyph_3d = !settings.anaglyph_3d;
+        }
+
+        // Bottom row: Super Secret Settings | Done (150px pair).
+        let bottom_y = screen.max.y - 29.0;
+        if widget_button(
+            painter,
+            tex,
+            input,
+            "v_super_secret",
+            cell(lx, bottom_y, HALF_BUTTON_W),
+            "Super Secret Settings",
+            true,
+        ) {
+            action = Some(UiAction::SuperSecretSettings);
+        }
+        if widget_button(
+            painter,
+            tex,
+            input,
+            "v_done",
+            cell(rx, bottom_y, HALF_BUTTON_W),
+            lang.get("gui.done"),
+            true,
+        ) {
+            self.done_target();
+            return Some(UiAction::Done);
+        }
+        action
+    }
+
+    /// Controls (GuiControls): scrollable bind table. Clicking a
+    /// keyboard row enters listening state ("Press a key..."); the
+    /// next key-down (via [`capture_from_events`] over this frame's
+    /// egui events) binds it, Escape cancels. Mouse rows are fixed
+    /// labels in v1 (disabled). A per-row Reset button appears when
+    /// the bind differs from its default.
+    pub fn draw_controls(
+        &mut self,
+        painter: &Painter,
+        tex: Option<&TextureHandle>,
+        input: &FrameInput,
+        ctx: &Context,
+        settings: &mut GameSettings,
+        screen: Rect,
+    ) -> Option<UiAction> {
+        settings.clamp();
+        let lang = self.lang.clone();
+        title(painter, screen, 12.0, lang.get("controls.title"));
+
+        // Capture scan first (events of this frame).
+        if let Some(target) = self.listening {
+            let events = ctx.input(|i| i.events.clone());
+            match capture_from_events(&events) {
+                CaptureOutcome::Bind(bind) => {
+                    settings.keybinds.set(target, bind);
+                    self.listening = None;
+                }
+                CaptureOutcome::Cancel => {
+                    self.listening = None;
+                }
+                CaptureOutcome::None => {}
+            }
+        }
+
+        let list_top = 36.0;
+        let footer_two = screen.max.y - 29.0 - BUTTON_PITCH; // Mouse Settings / Reset Keys row
+        let list_bottom = footer_two - 8.0;
+        let list_h = (list_bottom - list_top).max(0.0);
+
+        // Build row list: mouse-fixed first, then keyboard, then hotbar.
+        let mut rows: Vec<BindTarget> =
+            vec![BindTarget::Attack, BindTarget::Use, BindTarget::PickItem];
+        rows.extend(BindTarget::KEYBOARD_ROWS.iter().copied());
+        for i in 0..9 {
+            rows.push(BindTarget::Hotbar(i));
+        }
+        let total_h = BUTTON_PITCH * rows.len() as f32;
+        let max_scroll = (total_h - list_h).max(0.0);
+        let wheel = ctx.input(|i| i.raw_scroll_delta.y);
+        if hovered(
+            input,
+            Rect::from_min_size(pos2(screen.min.x, list_top), vec2(screen.width(), list_h)),
+        ) {
+            self.scroll_controls = (self.scroll_controls - wheel).clamp(0.0, max_scroll);
+        } else {
+            self.scroll_controls = self.scroll_controls.clamp(0.0, max_scroll);
+        }
+
+        let label_x = screen.center().x - 155.0;
+        let bind_x = screen.center().x + 5.0;
+        for (idx, target) in rows.iter().enumerate() {
+            let y = list_top + BUTTON_PITCH * idx as f32 - self.scroll_controls;
+            if y + BUTTON_H < list_top || y > list_bottom {
+                continue;
+            }
+            let name = lang.get(&target.label_key()).to_string();
+            let bind = settings.keybinds.get(*target);
+            let is_listening = self.listening == Some(*target);
+            // Action name, left-aligned in the left column.
+            painter.text(
+                pos2(label_x + 4.0, y + BUTTON_H / 2.0),
+                Align2::LEFT_CENTER,
+                &name,
+                FontId::proportional(GUI_FONT_SIZE),
+                Color32::from_rgb(224, 224, 224),
+            );
+            let fixed = target.is_mouse_fixed();
+            let bind_label = if is_listening {
+                "Press a key...".to_string()
+            } else {
+                key_display(bind, &lang)
+            };
+            let rect = cell(bind_x, y, HALF_BUTTON_W);
+            if widget_button(painter, tex, input, "bind", rect, &bind_label, !fixed) {
+                self.listening = Some(*target);
+            }
+            // Per-row reset when modified.
+            if !fixed && !settings.keybinds.is_default(*target) {
+                let reset_rect = cell(bind_x - 52.0, y, 48.0);
+                if widget_button(
+                    painter,
+                    tex,
+                    input,
+                    "bind_reset",
+                    reset_rect,
+                    lang.get("controls.reset"),
+                    true,
+                ) {
+                    let dflt = Keybinds::default().get(*target);
+                    settings.keybinds.set(*target, dflt);
+                }
+            }
+        }
+
+        // Footer: Mouse Settings... | Reset Keys, then Done.
+        let mut action = None;
+        if widget_button(
+            painter,
+            tex,
+            input,
+            "mouse_settings",
+            cell(label_x, footer_two, HALF_BUTTON_W),
+            "Mouse Settings...",
+            true,
+        ) {
+            self.open(UiScreen::MouseSettings);
+            action = Some(UiAction::OpenMouseSettings);
+        }
+        let reset_label = lang.get("controls.resetAll").to_string();
+        if widget_button(
+            painter,
+            tex,
+            input,
+            "reset_all",
+            cell(bind_x, footer_two, HALF_BUTTON_W),
+            &reset_label,
+            true,
+        ) {
+            settings.keybinds.reset();
+            self.listening = None;
+        }
+        if done_button(painter, tex, input, screen, lang.get("gui.done")) {
+            self.done_target();
+            return Some(UiAction::Done);
+        }
+        action
+    }
+
+    /// Mouse Settings (GuiMouseSettings): sensitivity + invert +
+    /// touchscreen. Title is a hardcoded vanilla string (no lang key).
+    pub fn draw_mouse_settings(
+        &mut self,
+        painter: &Painter,
+        tex: Option<&TextureHandle>,
+        input: &FrameInput,
+        settings: &mut GameSettings,
+        screen: Rect,
+    ) -> Option<UiAction> {
+        settings.clamp();
+        let lang = self.lang.clone();
+        title(painter, screen, 12.0, "Mouse Settings");
+        let (lx, rx) = half_cols(screen);
+        let y0 = 44.0;
+        let row = |i: usize| y0 + BUTTON_PITCH * i as f32;
+
+        let label = format!(
+            "{}: {}%",
+            lang.get("options.sensitivity"),
+            (settings.mouse_sensitivity * 100.0).round() as i32
+        );
+        let v = widget_slider(
+            painter,
+            tex,
+            input,
+            self,
+            "sens",
+            cell(lx, row(0), HALF_BUTTON_W),
+            settings.mouse_sensitivity,
+            &label,
+        );
+        settings.set_mouse_sensitivity(v);
+
+        let label = toggle_label(&lang, "options.invertMouse", settings.invert_mouse_y);
+        if widget_button(
+            painter,
+            tex,
+            input,
+            "invert",
+            cell(lx, row(1), HALF_BUTTON_W),
+            &label,
+            true,
+        ) {
+            settings.invert_mouse_y = !settings.invert_mouse_y;
+        }
+        let label = toggle_label(&lang, "options.touchscreen", settings.touchscreen);
+        if widget_button(
+            painter,
+            tex,
+            input,
+            "touchscreen",
+            cell(rx, row(1), HALF_BUTTON_W),
+            &label,
+            true,
+        ) {
+            settings.touchscreen = !settings.touchscreen;
+        }
+
+        if done_button(painter, tex, input, screen, lang.get("gui.done")) {
+            self.done_target();
+            return Some(UiAction::Done);
+        }
+        None
+    }
+
+    /// Language (GuiLanguage): scrollable locale list from the
+    /// prepared assets; click selects + reloads [`LangMap`].
+    pub fn draw_language(
+        &mut self,
+        painter: &Painter,
+        tex: Option<&TextureHandle>,
+        input: &FrameInput,
+        ctx: &Context,
+        settings: &mut GameSettings,
+        screen: Rect,
+    ) -> Option<UiAction> {
+        settings.clamp();
+        let lang = self.lang.clone();
+        title(painter, screen, 12.0, lang.get("options.language"));
+        let list_top = 36.0;
+        let list_bottom = screen.max.y - 29.0 - BUTTON_PITCH - 16.0;
+        let list_h = (list_bottom - list_top).max(0.0);
+        let row_h = 20.0;
+        let list_w = 310.0;
+        let list_x = screen.center().x - list_w / 2.0;
+        let list_rect = Rect::from_min_size(pos2(list_x, list_top), vec2(list_w, list_h));
+
+        let total_h = row_h * self.languages.len() as f32;
+        let max_scroll = (total_h - list_h).max(0.0);
+        let wheel = ctx.input(|i| i.raw_scroll_delta.y);
+        if hovered(input, list_rect) {
+            self.scroll_language = (self.scroll_language - wheel).clamp(0.0, max_scroll);
+        } else {
+            self.scroll_language = self.scroll_language.clamp(0.0, max_scroll);
+        }
+        let mut action = None;
+
+        // Selected row highlight + rows.
+        for (idx, info) in self.languages.iter().enumerate() {
+            let y = list_top + row_h * idx as f32 - self.scroll_language;
+            if y + row_h < list_top || y > list_bottom {
+                continue;
+            }
+            let rect = Rect::from_min_size(pos2(list_x, y), vec2(list_w, row_h));
+            let selected = info.code == settings.language;
+            if selected {
+                painter.rect_filled(rect, Rounding::ZERO, Color32::from_rgb(90, 90, 90));
+            } else if hovered(input, rect) {
+                painter.rect_filled(rect, Rounding::ZERO, Color32::from_rgb(60, 60, 60));
+            }
+            let rgb = if selected { TEXT_HOVER } else { TEXT_NORMAL };
+            shadowed_text(painter, rect.center(), &info.display(), GUI_FONT_SIZE, rgb);
+            if clicked(input, rect, true) && info.code != settings.language {
+                settings.language = info.code.clone();
+                action = Some(UiAction::LanguageChanged(info.code.clone()));
+            }
+        }
+        // Warning line above Done (options.languageWarning).
+        let warn_y = screen.max.y - 29.0 - 14.0;
+        shadowed_text(
+            painter,
+            pos2(screen.center().x, warn_y),
+            lang.get("options.languageWarning"),
+            GUI_FONT_SIZE,
+            TEXT_NORMAL,
+        );
+        if done_button(painter, tex, input, screen, lang.get("gui.done")) {
+            self.done_target();
+            return Some(UiAction::Done);
+        }
+        action
+    }
+
+    /// Music & Sound Options (GuiOptionsSounds): nine category
+    /// sliders (`soundCategory.*`), stored only.
+    pub fn draw_music_sounds(
+        &mut self,
+        painter: &Painter,
+        tex: Option<&TextureHandle>,
+        input: &FrameInput,
+        settings: &mut GameSettings,
+        screen: Rect,
+    ) -> Option<UiAction> {
+        settings.clamp();
+        let lang = self.lang.clone();
+        title(painter, screen, 12.0, lang.get("options.sounds.title"));
+        let (lx, rx) = half_cols(screen);
+        let y0 = 36.0;
+        let row = |i: usize| y0 + BUTTON_PITCH * i as f32;
+        let ids: [&'static str; 9] = [
+            "snd_master",
+            "snd_music",
+            "snd_block",
+            "snd_hostile",
+            "snd_neutral",
+            "snd_player",
+            "snd_ambient",
+            "snd_weather",
+            "snd_record",
+        ];
+        for (i, key) in SOUND_CATEGORIES.iter().enumerate() {
+            let col = if i % 2 == 0 { lx } else { rx };
+            let r = i / 2;
+            let value = settings.sounds.get(i);
+            let label = format!("{}: {}%", lang.get(key), (value * 100.0).round() as i32);
+            let v = widget_slider(
+                painter,
+                tex,
+                input,
+                self,
+                ids[i],
+                cell(col, row(r), HALF_BUTTON_W),
+                value,
+                &label,
+            );
+            settings.sounds.set(i, v);
+        }
+        if done_button(painter, tex, input, screen, lang.get("gui.done")) {
+            self.done_target();
+            return Some(UiAction::Done);
+        }
+        None
+    }
+
+    /// Chat Settings (GuiChatOptions): visibility cycle, five
+    /// sliders, three toggles. Stored only.
+    pub fn draw_chat(
+        &mut self,
+        painter: &Painter,
+        tex: Option<&TextureHandle>,
+        input: &FrameInput,
+        settings: &mut GameSettings,
+        screen: Rect,
+    ) -> Option<UiAction> {
+        settings.clamp();
+        let lang = self.lang.clone();
+        title(painter, screen, 12.0, lang.get("options.chat.title"));
+        let (lx, rx) = half_cols(screen);
+        let y0 = 36.0;
+        let row = |i: usize| y0 + BUTTON_PITCH * i as f32;
+
+        // R1: Chat visibility | Colors
+        let label = cycle_label(
+            &lang,
+            "options.chat.visibility",
+            settings.chat.visibility.label_key(),
+        );
+        if widget_button(
+            painter,
+            tex,
+            input,
+            "chat_vis",
+            cell(lx, row(0), HALF_BUTTON_W),
+            &label,
+            true,
+        ) {
+            settings.chat.visibility = settings.chat.visibility.cycle();
+        }
+        let label = toggle_label(&lang, "options.chat.color", settings.chat.colors);
+        if widget_button(
+            painter,
+            tex,
+            input,
+            "chat_color",
+            cell(rx, row(0), HALF_BUTTON_W),
+            &label,
+            true,
+        ) {
+            settings.chat.colors = !settings.chat.colors;
+        }
+        // R2: Scale | Width
+        let label = format!(
+            "{}: {}%",
+            lang.get("options.chat.scale"),
+            (settings.chat.scale * 100.0).round() as i32
+        );
+        let v = widget_slider(
+            painter,
+            tex,
+            input,
+            self,
+            "chat_scale",
+            cell(lx, row(1), HALF_BUTTON_W),
+            settings.chat.scale,
+            &label,
+        );
+        settings.chat.scale = v.clamp(0.0, 1.0);
+        let label = format!(
+            "{}: {}%",
+            lang.get("options.chat.width"),
+            (settings.chat.width * 100.0).round() as i32
+        );
+        let v = widget_slider(
+            painter,
+            tex,
+            input,
+            self,
+            "chat_width",
+            cell(rx, row(1), HALF_BUTTON_W),
+            settings.chat.width,
+            &label,
+        );
+        settings.chat.width = v.clamp(0.0, 1.0);
+        // R3: Opacity | Focused Height
+        let label = format!(
+            "{}: {}%",
+            lang.get("options.chat.opacity"),
+            (settings.chat.opacity * 100.0).round() as i32
+        );
+        let v = widget_slider(
+            painter,
+            tex,
+            input,
+            self,
+            "chat_opacity",
+            cell(lx, row(2), HALF_BUTTON_W),
+            settings.chat.opacity,
+            &label,
+        );
+        settings.chat.opacity = v.clamp(0.0, 1.0);
+        let label = format!(
+            "{}: {}%",
+            lang.get("options.chat.height.focused"),
+            (settings.chat.height_focused * 100.0).round() as i32
+        );
+        let v = widget_slider(
+            painter,
+            tex,
+            input,
+            self,
+            "chat_hf",
+            cell(rx, row(2), HALF_BUTTON_W),
+            settings.chat.height_focused,
+            &label,
+        );
+        settings.chat.height_focused = v.clamp(0.0, 1.0);
+        // R4: Unfocused Height | Web Links
+        let label = format!(
+            "{}: {}%",
+            lang.get("options.chat.height.unfocused"),
+            (settings.chat.height_unfocused * 100.0).round() as i32
+        );
+        let v = widget_slider(
+            painter,
+            tex,
+            input,
+            self,
+            "chat_hu",
+            cell(lx, row(3), HALF_BUTTON_W),
+            settings.chat.height_unfocused,
+            &label,
+        );
+        settings.chat.height_unfocused = v.clamp(0.0, 1.0);
+        let label = toggle_label(&lang, "options.chat.links", settings.chat.links);
+        if widget_button(
+            painter,
+            tex,
+            input,
+            "chat_links",
+            cell(rx, row(3), HALF_BUTTON_W),
+            &label,
+            true,
+        ) {
+            settings.chat.links = !settings.chat.links;
+        }
+        // R5: Prompt on Links
+        let label = toggle_label(
+            &lang,
+            "options.chat.links.prompt",
+            settings.chat.links_prompt,
+        );
+        if widget_button(
+            painter,
+            tex,
+            input,
+            "chat_prompt",
+            cell(lx, row(4), HALF_BUTTON_W),
+            &label,
+            true,
+        ) {
+            settings.chat.links_prompt = !settings.chat.links_prompt;
+        }
+
+        if done_button(painter, tex, input, screen, lang.get("gui.done")) {
+            self.done_target();
+            return Some(UiAction::Done);
+        }
+        None
+    }
+
+    /// Snooper Settings (GuiSnooper): allow-toggle + description.
+    /// The machine-spec list itself is not implemented (documented
+    /// stub); toggling `settings.snooper` is live.
+    pub fn draw_snooper(
+        &mut self,
+        painter: &Painter,
+        tex: Option<&TextureHandle>,
+        input: &FrameInput,
+        settings: &mut GameSettings,
+        screen: Rect,
+    ) -> Option<UiAction> {
+        settings.clamp();
+        let lang = self.lang.clone();
+        title(painter, screen, 12.0, lang.get("options.snooper.title"));
+        let x = screen.center().x - 100.0;
+        let label = toggle_label(&lang, "options.snooper", settings.snooper);
+        if widget_button(
+            painter,
+            tex,
+            input,
+            "snooper_toggle",
+            cell(x, 44.0, BUTTON_W),
+            &label,
+            true,
+        ) {
+            settings.snooper = !settings.snooper;
+        }
+        let desc = lang.get("options.snooper.desc").to_string();
+        let max_chars = ((screen.width() - 40.0) / (GUI_FONT_SIZE * 0.55)).max(20.0) as usize;
+        for (i, line) in wrap_text(&desc, max_chars).iter().enumerate() {
+            shadowed_text(
+                painter,
+                pos2(screen.center().x, 84.0 + BUTTON_PITCH * i as f32),
+                line,
+                GUI_FONT_SIZE,
+                TEXT_NORMAL,
+            );
+        }
+        if done_button(painter, tex, input, screen, lang.get("gui.done")) {
+            self.done_target();
+            return Some(UiAction::Done);
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn approx(a: f32, b: f32) {
+        assert!((a - b).abs() < 1e-4, "expected {a} ~= {b}");
+    }
+
+    #[test]
+    fn settings_clamping() {
+        let mut s = GameSettings::new();
+        s.set_fov(30.0);
+        approx(s.fov, 70.0);
+        s.set_fov(500.0);
+        approx(s.fov, 110.0);
+        s.set_render_distance(1);
+        assert_eq!(s.render_distance, 2);
+        s.set_render_distance(99);
+        assert_eq!(s.render_distance, 32);
+        s.set_mouse_sensitivity(2.0);
+        approx(s.mouse_sensitivity, 1.0);
+        s.set_mouse_sensitivity(-1.0);
+        approx(s.mouse_sensitivity, 0.0);
+        s.max_framerate = 7;
+        s.clamp_mipmap();
+        s.mipmap_levels = 99;
+        s.clamp();
+        assert_eq!(s.max_framerate, 10);
+        assert_eq!(s.mipmap_levels, 4);
+        // Direct field writes are clamped on draw/clamp too.
+        s.fov = 1000.0;
+        s.clamp();
+        approx(s.fov, 110.0);
+    }
+
+    #[test]
+    fn fov_file_round_trip() {
+        let mut s = GameSettings::new();
+        approx(s.fov_file(), 0.0);
+        s.set_fov_file(0.575);
+        approx(s.fov, 93.0);
+        approx(s.fov_file(), 0.575);
+        s.set_fov_file(5.0);
+        approx(s.fov, 110.0);
+    }
+
+    #[test]
+    fn framerate_ladder() {
+        assert_eq!(framerate_clamped(7), 10);
+        assert_eq!(framerate_clamped(10), 10);
+        assert_eq!(framerate_clamped(123), 120);
+        assert_eq!(framerate_clamped(999), 260);
+        assert_eq!(framerate_from_frac(0.0), 10);
+        assert_eq!(framerate_from_frac(1.0), 260);
+        assert_eq!(framerate_from_frac(0.5), 140);
+        approx(frac_from_framerate(260), 1.0);
+        approx(frac_from_framerate(10), 0.0);
+        for v in [10, 60, 120, 260] {
+            assert_eq!(framerate_from_frac(frac_from_framerate(v)), v);
+        }
+    }
+
+    #[test]
+    fn slider_mapping_matches_measured_formula() {
+        let rect = Rect::from_min_size(pos2(100.0, 0.0), vec2(200.0, 20.0));
+        // (mx-(x+4))/(w-8): x+4 -> 0, x+w-4 -> 1, beyond clamps.
+        approx(slider_frac_from_x(rect, 104.0), 0.0);
+        approx(slider_frac_from_x(rect, 296.0), 1.0);
+        approx(slider_frac_from_x(rect, 200.0), 0.5);
+        approx(slider_frac_from_x(rect, 0.0), 0.0);
+        approx(slider_frac_from_x(rect, 10000.0), 1.0);
+    }
+
+    #[test]
+    fn auto_gui_scale_examples() {
+        assert_eq!(auto_gui_scale(1920, 1080), 4);
+        assert_eq!(auto_gui_scale(1280, 720), 3);
+        assert_eq!(auto_gui_scale(427, 240), 1);
+        assert_eq!(auto_gui_scale(0, 0), 1);
+        assert_eq!(GuiScaleSetting::Auto.effective(1920, 1080), 4);
+        assert_eq!(GuiScaleSetting::Small.effective(1920, 1080), 1);
+        assert_eq!(GuiScaleSetting::Large.effective(1920, 1080), 3);
+    }
+
+    #[test]
+    fn keybind_defaults_are_vanilla() {
+        let k = Keybinds::default();
+        assert_eq!(k.forward, KeyBind::Key(Key::W));
+        assert_eq!(k.back, KeyBind::Key(Key::S));
+        assert_eq!(k.left, KeyBind::Key(Key::A));
+        assert_eq!(k.right, KeyBind::Key(Key::D));
+        assert_eq!(k.jump, KeyBind::Key(Key::Space));
+        assert_eq!(k.sneak, KeyBind::Shift);
+        assert_eq!(k.sprint, KeyBind::Ctrl);
+        assert_eq!(k.attack, KeyBind::Mouse(0));
+        assert_eq!(k.use_item, KeyBind::Mouse(1));
+        assert_eq!(k.pick_item, KeyBind::Mouse(2));
+        assert_eq!(k.inventory, KeyBind::Key(Key::E));
+        assert_eq!(k.drop, KeyBind::Key(Key::Q));
+        assert_eq!(k.chat, KeyBind::Key(Key::T));
+        assert_eq!(k.command, KeyBind::Key(Key::Slash));
+        assert_eq!(k.player_list, KeyBind::Key(Key::Tab));
+        assert_eq!(k.screenshot, KeyBind::Key(Key::F2));
+        assert_eq!(k.toggle_perspective, KeyBind::Key(Key::F5));
+        assert_eq!(k.fullscreen, KeyBind::Key(Key::F11));
+        assert_eq!(k.hotbar[0], KeyBind::Key(Key::Num1));
+        assert_eq!(k.hotbar[8], KeyBind::Key(Key::Num9));
+    }
+
+    #[test]
+    fn keybind_get_set_reset() {
+        let mut k = Keybinds::default();
+        k.set(BindTarget::Jump, KeyBind::Key(Key::J));
+        assert_eq!(k.get(BindTarget::Jump), KeyBind::Key(Key::J));
+        assert!(!k.is_default(BindTarget::Jump));
+        assert!(k.is_default(BindTarget::Forward));
+        k.set(BindTarget::Hotbar(4), KeyBind::Unbound);
+        assert_eq!(k.get(BindTarget::Hotbar(4)), KeyBind::Unbound);
+        k.reset();
+        assert!(k.is_default(BindTarget::Jump));
+        assert!(k.is_default(BindTarget::Hotbar(4)));
+    }
+
+    #[test]
+    fn lang_parse_and_fallback_chain() {
+        let text = "# comment\n a = b=c \n\nmenu.game=Game menu\ndup=one\ndup=two\nnoequals\n";
+        let parsed = parse_lang_text(text);
+        assert_eq!(parsed.get("a").map(String::as_str), Some("b=c"));
+        assert_eq!(parsed.get("dup").map(String::as_str), Some("two"));
+        assert!(!parsed.contains_key("noequals"));
+
+        let mut primary = HashMap::new();
+        primary.insert("menu.game".to_string(), "Spielmenü".to_string());
+        let mut english = HashMap::new();
+        english.insert("menu.options".to_string(), "Options...".to_string());
+        let lang = LangMap::with_maps("de_DE", primary, english);
+        assert_eq!(lang.get("menu.game"), "Spielmenü");
+        assert_eq!(lang.get("menu.options"), "Options...");
+        // Built-in defaults when absent from both files.
+        assert_eq!(lang.get("menu.returnToGame"), "Back to Game");
+        assert_eq!(lang.get("options.ao"), "Smooth Lighting");
+        // Unknown keys fall back to the key itself / caller fallback.
+        assert_eq!(lang.get("no.such.key"), "no.such.key");
+        assert_eq!(lang.get_or("no.such.key", "FB"), "FB");
+    }
+
+    #[test]
+    fn key_display_names() {
+        let lang = LangMap::new("en_US");
+        assert_eq!(key_display(KeyBind::Key(Key::W), &lang), "W");
+        assert_eq!(key_display(KeyBind::Key(Key::Space), &lang), "Space");
+        assert_eq!(key_display(KeyBind::Key(Key::F5), &lang), "F5");
+        assert_eq!(key_display(KeyBind::Key(Key::Num3), &lang), "3");
+        assert_eq!(key_display(KeyBind::Shift, &lang), "LShift");
+        assert_eq!(key_display(KeyBind::Ctrl, &lang), "LCtrl");
+        assert_eq!(key_display(KeyBind::Mouse(0), &lang), "Button 1");
+        assert_eq!(key_display(KeyBind::Mouse(2), &lang), "Button 3");
+        assert_eq!(key_display(KeyBind::Unbound, &lang), "None");
+    }
+
+    #[test]
+    fn capture_outcomes() {
+        let press = |key: Key, repeat: bool| Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat,
+            modifiers: Default::default(),
+        };
+        assert_eq!(
+            capture_from_events(&[press(Key::J, false)]),
+            CaptureOutcome::Bind(KeyBind::Key(Key::J))
+        );
+        assert_eq!(
+            capture_from_events(&[press(Key::J, true)]),
+            CaptureOutcome::None
+        );
+        assert_eq!(
+            capture_from_events(&[press(Key::Escape, false)]),
+            CaptureOutcome::Cancel
+        );
+        let release = Event::Key {
+            key: Key::J,
+            physical_key: Some(Key::J),
+            pressed: false,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        assert_eq!(capture_from_events(&[release]), CaptureOutcome::None);
+        assert_eq!(capture_from_events(&[]), CaptureOutcome::None);
+    }
+
+    #[test]
+    fn screen_transitions_done_pops_stack() {
+        let mut ui = ScreensUi::new();
+        assert_eq!(ui.screen(), UiScreen::None);
+        ui.open(UiScreen::Pause);
+        assert_eq!(ui.screen(), UiScreen::Pause);
+        ui.open(UiScreen::Options);
+        ui.open(UiScreen::Video);
+        assert_eq!(ui.done_target(), UiScreen::Options);
+        assert_eq!(ui.done_target(), UiScreen::Pause);
+        assert_eq!(ui.done_target(), UiScreen::None);
+        assert!(!ui.is_open());
+    }
+
+    #[test]
+    fn enum_cycles_and_raw_values() {
+        assert_eq!(Difficulty::Normal.cycle(), Difficulty::Hard);
+        assert_eq!(Difficulty::Hard.cycle(), Difficulty::Peaceful);
+        assert_eq!(Difficulty::from_raw(9), Difficulty::Hard);
+        assert_eq!(GraphicsMode::Fancy.cycle(), GraphicsMode::Fast);
+        assert_eq!(SmoothLighting::Maximum.raw(), 2);
+        assert_eq!(SmoothLighting::from_raw(1), SmoothLighting::Minimum);
+        assert_eq!(ParticlesMode::All.cycle(), ParticlesMode::Decreased);
+        assert_eq!(CloudsMode::Fancy.cycle(), CloudsMode::Off);
+        assert_eq!(GuiScaleSetting::Large.cycle(), GuiScaleSetting::Auto);
+        assert_eq!(ChatVisibility::Shown.cycle(), ChatVisibility::CommandsOnly);
+    }
+
+    #[test]
+    fn sound_and_chat_clamps() {
+        let mut s = SoundVolumes::default();
+        s.set(0, 2.0);
+        approx(s.master, 1.0);
+        s.set(0, -1.0);
+        approx(s.master, 0.0);
+        s.set(99, 0.25);
+        approx(s.records, 0.25);
+
+        let mut c = ChatSettings::default();
+        c.scale = 5.0;
+        c.opacity = -1.0;
+        c.clamp();
+        approx(c.scale, 1.0);
+        approx(c.opacity, 0.0);
+    }
+
+    #[test]
+    fn wrap_text_breaks_lines() {
+        let lines = wrap_text("one two three four five", 11);
+        assert_eq!(
+            lines,
+            vec![
+                "one two".to_string(),
+                "three four".to_string(),
+                "five".to_string()
+            ]
+        );
+        assert!(wrap_text("", 10).is_empty());
+        // A single over-long word stays on one line (no mid-word split).
+        assert_eq!(wrap_text("supercalifragilistic", 5).len(), 1);
+    }
+
+    #[test]
+    fn shadow_color_formula() {
+        // (0xE0 & 0xFC) >> 2 = 56; hover yellow (255,255,160) -> (63,63,40).
+        assert_eq!(shadow_color((224, 224, 224)), Color32::from_rgb(56, 56, 56));
+        assert_eq!(shadow_color((255, 255, 160)), Color32::from_rgb(63, 63, 40));
+    }
+
+    #[test]
+    fn language_display_format() {
+        let info = LanguageInfo {
+            code: "en_US".to_string(),
+            name: "English".to_string(),
+            region: "US".to_string(),
+        };
+        assert_eq!(info.display(), "English (US)");
+        let bare = LanguageInfo {
+            code: "tlh_AA".to_string(),
+            name: String::new(),
+            region: String::new(),
+        };
+        assert_eq!(bare.display(), "tlh_AA");
+    }
+}
