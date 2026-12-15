@@ -12,3 +12,19 @@ assets/
 # Never commit, never redistribute.
 /local-assets/
 /dist/
+
+# Agent-made tracking/spec markdown: local-only working files, NOT shipped in repo.
+# (Removed from tracking 2026-12-15 at user request; README.md stays public.)
+/ARCHITECTURE.md
+/COMPATIBILITY.md
+/INSTALLATION_INVENTORY.md
+/KNOWN_DIFFERENCES.md
+/MODDING.md
+/PROTOCOL.md
+/RESEARCH.md
+/ROADMAP.md
+/TESTING.md
+/TODO.md
+/WORLD_FORMAT.md
+/WORLDGEN.md
+/docs/
