@@ -7,7 +7,7 @@
 
 // Not-yet-wired modules (dead-code policy):
 // `panorama` and `panorama_gl` have no non-test caller yet — they
-// are consumed by the main-menu wiring in Waves 26-35 (`panorama`
+// are consumed by the main-menu wiring (`panorama`
 // is used only by `panorama_gl` and its own tests; `panorama_gl`
 // only by its own tests). Until that caller lands, `dead_code` is
 // allowed at these module declarations only — remove each allow
@@ -16,8 +16,8 @@
 // cover only pre-existing test-code warnings in `panorama_gl.rs`
 // tests (`needless_range_loop` + `field_reassign_with_default`);
 // drop those two allows when that file's owner fixes the test
-// code (the `dead_code` allow stays until the Waves 26-35 wiring).
-// `voxel` needs no allow: it is live code since the Wave-2 `play.rs`
+// code (the `dead_code` allow stays until the wiring).
+// `voxel` needs no allow: it is live code since the `play.rs`
 // dedupe onto `VoxelWorld`, and its former `manual_range_contains`
 // allow was removed with the dedupe (clippy stays clean without it).
 // `screens_ui` is live (called from `play.rs`), so it needs no

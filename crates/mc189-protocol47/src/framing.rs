@@ -1,4 +1,4 @@
-//! Frame codec: length-prefixed frames + zlib compression (Agent B owns).
+//! Frame codec: length-prefixed frames + zlib compression.
 
 use super::varint::{write_varint, PacketReader};
 use super::ProtoError;

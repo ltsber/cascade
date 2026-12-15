@@ -1,7 +1,7 @@
 //! Pure gain/pitch math and voice bookkeeping (no audio output yet).
 //!
 //! Vanilla 1.8.9 attenuation has two layers, reproduced here from the
-//! Agent20 audio spec:
+//! audio spec:
 //! * Minecraft layer: `maxDist = volume <= 1 ? 16 : 16 * volume`
 //!   (a floor of 16 blocks — *not* modern `16 * volume` for quiet
 //!   sounds, which would shrink quiet sounds' range).
@@ -370,7 +370,7 @@ mod tests {
     }
 
     #[test]
-    fn gain_table_agent20() {
+    fn gain_table_reference_values() {
         // dig.stone: caller vol 1, entry vol 1, at 8 blocks, maxDist 16
         // -> LINEAR factor 0.5.
         assert_near(

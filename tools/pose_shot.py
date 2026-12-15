@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
-"""Pose-shot harness (Wave 6 spec §11.2, I8): per-shot own-process
-launches of the release game binary with the §3.6 pose-shot envs,
+"""Pose-shot harness: per-shot own-process
+launches of the release game binary with the pose-shot envs,
 capturing the game's own window to
 /tmp/opencode/pose-shots/<kind>_<age>_<pose>_yaw<deg>.png.
 
 Method (fps_harness precedent, tools/fps_harness.py): each shot is
 spawned in its own session/process group; stderr is drained by a
 reader thread; the harness waits for the ready line
-`cascade-pose-shot: ready kind=.. pose=.. yaw=..` (spec §10.3),
-then sleeps `--present-delay` (default 1.6 s; Wave-7 spec §8 I5,
-from the Wave-6 T2 measurement: the ready line is printed in
-`PlayApp::new()` before the first present, so a ready-matched
-capture can race the first frame on a contended display — W6-T2
-measured ≥19/55 defective stock captures that a 1.5 s delay
-runner fixed to 55/55), resolves the window ONLY by pid match
+`cascade-pose-shot: ready kind=.. pose=.. yaw=..`,
+then sleeps `--present-delay` (default 1.6 s: the ready line
+is printed in `PlayApp::new()` before the first present, so a
+ready-matched capture can race the first frame on a contended
+display — measured ≥19/55 defective stock captures that a
+1.5 s delay runner fixed to 55/55), resolves the window ONLY
+by pid match
 (window pid == our child pid; foreign windows are never touched,
 activated or signalled), captures that one window with ImageMagick
 `import -window`, then awaits the game's natural exit
@@ -21,31 +21,32 @@ activated or signalled), captures that one window with ImageMagick
 process group (pgid == child pid verified before any killpg),
 TERM then KILL.
 
-Frozen shot set (spec §11.2): 15 kinds adult/idle/yaw{0,90} (30);
+Frozen shot set: 15 kinds adult/idle/yaw{0,90} (30);
 babies pig/sheep/cow/mooshroom/chicken/rabbit/horse idle/yaw90 (7);
 walk pig/cow/horse/wolf yaw90 (4); graze sheep/horse/rabbit yaw90
 (3); sit wolf/ocelot yaw90 (2); bat hang+fly yaw90 (2); squid swim
 yaw90 (1); cow+mooshroom extra adult/idle yaw{45,180,270} (6).
-Total 55 (the spec text says "approx 47"; the enumerated list is
+Total 55 (the text says "approx 47"; the enumerated list is
 normative and sums to 55).
 
-Status note: the §3.6 envs are LANDED in play.rs (I7, Wave-6
-Batch C, spec §10.3/§13; `CASCADE_POSE_SHOT`/`CASCADE_POSE`/
-`CASCADE_POSE_YAW_DEG`/`CASCADE_POSE_SHOT_EXIT_TICKS` parsed in
-`PlayApp::new()`, ready line printed there). Live shots against a
-stale (pre-I7) binary fail with NO-READY-LINE. `--self-test`
+Status note: the pose-shot envs live in play.rs
+(`CASCADE_POSE_SHOT`/`CASCADE_POSE`/`CASCADE_POSE_YAW_DEG`/
+`CASCADE_POSE_SHOT_EXIT_TICKS` parsed in `PlayApp::new()`,
+ready line printed there). Live shots against a stale binary
+fail with NO-READY-LINE. `--self-test`
 exercises the full pure surface (shot set, env construction,
 filenames, ready-line parsing, present-delay) without a binary
 or display.
 
-Kind tokens below are the harness-side spelling of the spec §3.6
+Kind tokens below are the harness-side spelling of the
 "<kind>:<adult|baby>" values (lowercase; multiword kinds in
-snake_case: skeleton_horse, zombie_horse). If I7's parser picks a
+snake_case: skeleton_horse, zombie_horse). If the parser in
+`play.rs` picks a
 different spelling for a kind, that shot reports NO-READY-LINE and
 the token is a one-line fix in KINDS.
 
 Exit codes: 0 all shots OK; 1 some shot FAIL/BLOCKED/TIMEOUT;
-2 BLOCKED (no display, or a required X tool missing — the §11.3b
+2 BLOCKED (no display, or a required X tool missing — the
 Rust-extent fallback is then the arbiter path, labelled as such);
 3 ERROR (binary missing/not executable, usage errors).
 """
@@ -61,7 +62,7 @@ import threading
 import time
 from pathlib import Path
 
-# 15 lowercase kind tokens (§3.6), spawn-id order of AnimalKind::all()
+# 15 lowercase kind tokens, spawn-id order of AnimalKind::all()
 # (animals.rs) with multiword kinds in snake_case.
 KINDS = [
     "bat", "pig", "sheep", "cow", "chicken", "squid", "wolf",
@@ -77,7 +78,7 @@ FILENAME_RE = re.compile(
     r"^(?P<kind>[a-z_]+)_(?P<age>adult|baby)_(?P<pose>[a-z]+)"
     r"_yaw(?P<yaw>[0-9]+(?:\.[0-9]+)?)\.png$")
 
-# Frozen §11.2 set fragments (kind lists per pose/age).
+# Frozen set fragments (kind lists per pose/age).
 BABY_IDLE_YAW90 = ("pig", "sheep", "cow", "mooshroom", "chicken",
                    "rabbit", "horse")
 WALK_YAW90 = ("pig", "cow", "horse", "wolf")
@@ -87,7 +88,7 @@ EXTRA_YAWS = (45.0, 180.0, 270.0)  # cow + mooshroom, adult/idle
 
 REQUIRED_TOOLS = ("xwininfo", "wmctrl", "import")
 
-# Post-ready present delay (Wave-7 spec §8 I5; W6-T2 measured): the
+# Post-ready present delay (measured): the
 # ready line precedes the first present on a contended display, so
 # the harness settles this long after the ready-match before
 # resolving/capturing the window.
@@ -128,7 +129,7 @@ def shot_filename(shot):
 
 
 def build_shot_set(only=None):
-    """The frozen §11.2 shot set (55 shots), optionally filtered to
+    """The frozen shot set (55 shots), optionally filtered to
     the given kind tokens."""
     shots = []
 
@@ -159,7 +160,7 @@ def build_shot_set(only=None):
 
 def shot_env(base_env, display, shot, exit_ticks):
     """Child env for one shot: parent env minus any inherited
-    CASCADE_POSE* leakage, plus the exact §3.6 envs for this shot."""
+    CASCADE_POSE* leakage, plus the exact envs for this shot."""
     env = dict(base_env)
     for key in list(env):
         if key.startswith("CASCADE_POSE"):
@@ -303,7 +304,7 @@ def terminate_our_group(proc, grace_s):
 
 
 def present_delay_sleep(proc, delay_s, deadline):
-    """Settle sleep after the ready-match (Wave-7 §8 I5): sleep
+    """Settle sleep after the ready-match: sleep
     `delay_s` in 0.1 s slices, stopping early if the child exits
     or the overall deadline passes. Returns seconds actually
     slept (monotonic). A delay <= 0 is a no-op (returns 0.0)."""
@@ -351,7 +352,7 @@ def take_shot(binary, repo_root, display, shot, out_path, args):
             th.start()
             threads.append(th)
 
-        # Phase 1: wait for the ready line (spec §10.3).
+        # Phase 1: wait for the ready line.
         ready = None
         lines = []
         while time.monotonic() < min(deadline, t0 + args.ready_timeout):
@@ -372,7 +373,7 @@ def take_shot(binary, repo_root, display, shot, out_path, args):
             result["detail"] = (
                 "no cascade-pose-shot ready line within "
                 f"{args.ready_timeout:g}s (child exit={proc.poll()}); "
-                "§3.6 envs are landed in play.rs since W6 I7 — check "
+                "the pose-shot envs live in play.rs — check "
                 "the binary is current and the kind token matches "
                 "play.rs POSE_KIND_TOKENS")
             result["tail"] = lines[-5:]
@@ -385,7 +386,7 @@ def take_shot(binary, repo_root, display, shot, out_path, args):
                                 f"requested {shot!r}")
             return result
 
-        # Phase 1b: present-delay settle (Wave-7 §8 I5) — the ready
+        # Phase 1b: present-delay settle — the ready
         # line precedes the first present on a contended display;
         # sleep before the winid phase so `import -window` sees our
         # child's own presented frame, not whatever was on screen.
@@ -457,7 +458,7 @@ def run_self_test():
             failures.append(label)
 
     shots = build_shot_set()
-    check("shot set size == 55 (§11.2 enumerated list)", len(shots) == 55,
+    check("shot set size == 55 (enumerated list)", len(shots) == 55,
           f"got {len(shots)}")
     keys = [s.key() for s in shots]
     check("shot set has no duplicates", len(set(keys)) == len(keys))
@@ -540,8 +541,8 @@ def run_self_test():
                    {"winid": "0x3a00008", "pid": 9999, "title": "Other"}],
           f"got {wins!r}")
 
-    # Present-delay (Wave-7 §8 I5): default 1.6 s, explicit 0 disables.
-    check("present-delay default == 1.6s (W6-T2)",
+    # Present-delay: default 1.6 s, explicit 0 disables.
+    check("present-delay default == 1.6s",
           build_parser().parse_args([]).present_delay == 1.6
           and DEFAULT_PRESENT_DELAY == 1.6)
     check("present-delay explicit 0 disables (legacy stock)",
@@ -572,8 +573,8 @@ def run_self_test():
 
 def build_parser():
     parser = argparse.ArgumentParser(
-        description=("Pose-shot harness (Wave 6 spec §11.2): launch the "
-                     "release binary per shot with §3.6 envs, wait for the "
+        description=("Pose-shot harness: launch the "
+                     "release binary per shot with the pose-shot envs, wait for the "
                      "cascade-pose-shot ready line, screenshot our own "
                      "pid's window only, await natural exit. "
                      "Exit: 0 all OK, 1 shot failures, 2 BLOCKED "
@@ -588,14 +589,14 @@ def build_parser():
                         help="comma-separated kind filter (default: all 15)")
     parser.add_argument("--exit-ticks", type=int, default=400,
                         help="CASCADE_POSE_SHOT_EXIT_TICKS per shot "
-                             "(default: 400; spec §10.3 default is 40 — "
+                             "(default: 400; the stock default is 40 — "
                              "the harness raises it so window resolution "
                              "and capture finish before natural exit)")
     parser.add_argument("--present-delay", type=float,
                         default=DEFAULT_PRESENT_DELAY,
                         help="seconds to sleep after the ready line "
                              "matches and before window resolution/capture "
-                             "(default: 1.6; help cites W6-T2: the ready "
+                             "(default: 1.6; the ready "
                              "line precedes the first present on a "
                              "contended display — stock delay≈0 measured "
                              "≥19/55 defective captures, a 1.5s delay "
@@ -652,7 +653,7 @@ def main(argv=None):
     missing = [t for t in REQUIRED_TOOLS if shutil.which(t) is None]
     if missing:
         print(f"BLOCKED: required X tool(s) missing: {missing}; "
-              "no display capture possible — §11.3b Rust-extent "
+              "no display capture possible — Rust-extent "
               "fallback is the arbiter path (labelled)", file=sys.stderr)
         return 2
     probe_env = dict(os.environ)
@@ -660,8 +661,8 @@ def main(argv=None):
     probe = run_cmd(["xwininfo", "-root"], probe_env, 5.0)
     if not probe["ok"]:
         print(f"BLOCKED-NO-DISPLAY: xwininfo -root failed on DISPLAY={display} "
-              f"(rc={probe['returncode']}); non-zero exit per spec §11.2 — "
-              "§11.3b Rust-extent fallback is the arbiter path (labelled)",
+              f"(rc={probe['returncode']}); non-zero exit — "
+              "Rust-extent fallback is the arbiter path (labelled)",
               file=sys.stderr)
         return 2
     if not binary.exists() or not os.access(binary, os.X_OK):

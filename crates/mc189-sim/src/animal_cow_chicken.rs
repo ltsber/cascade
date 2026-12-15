@@ -1,28 +1,28 @@
-//! Wave-4 I6 — cow + chicken species params, scheduler convenience
-//! and the chicken egg-timer test hook (spec §8).
+//! Cow + chicken species params, scheduler convenience
+//! and the chicken egg-timer test hook.
 //!
-//! Canonical-home note: I3's [`crate::animals`] already defines
-//! `COW_PARAMS`/`CHICKEN_PARAMS` (spec §5 frozen types, returned by
-//! `AnimalKind::params()`), and §8 asks I6 to expose cow/chicken
+//! Canonical-home note: [`crate::animals`] already defines
+//! `COW_PARAMS`/`CHICKEN_PARAMS` (frozen types, returned by
+//! `AnimalKind::params()`), and this file exposes cow/chicken
 //! params from this file. Both are satisfied without drift: the
-//! consts below are defined here per §8 and a test pins them
+//! consts below are defined here, and a test pins them
 //! value-equal to the canonical `animals::` consts (same numbers,
-//! same tempt-food slices; same pattern as I5's
+//! same tempt-food slices; same pattern as in
 //! `animal_pig_sheep.rs`). Spawn with either copy; behaviour is
 //! identical (values, not identity, matter to `AnimalWorld::spawn`).
 //!
-//! Egg timer (spec §8 ownership): the countdown, `LayEgg` emission
-//! and reset live in I3's `AnimalWorld::tick` (`animals.rs` —
+//! Egg timer (ownership): the countdown, `LayEgg` emission
+//! and reset live in `animals.rs`'s `AnimalWorld::tick` (`animals.rs` —
 //! chicken-only, init `6000 + rng.next_int_bound(6000)` at spawn,
 //! reset to the same range after a lay; no item entity until
-//! Wave 5). This file owns the §8 test hook
+//! later work). This file owns the test hook
 //! [`debug_set_egg_timer`] (the copy in `animals.rs` is the same
-//! one-liner, kept there so I3's own tests do not reach into this
+//! one-liner, kept there so the tests in `animals.rs` do not reach into this
 //! module). Wiring is pinned by the `LayEgg`-with-position
 //! integration test below.
 //!
-//! Chicken falling: §8's `fall_clamp = 0.12` here is the params
-//! value I3's bridge clamps `vel_y >= -0.12` with while airborne;
+//! Chicken falling: the `fall_clamp = 0.12` here is the params
+//! value the bridge clamps `vel_y >= -0.12` with while airborne;
 //! the render-side flap consumes the resulting falling state
 //! (`AnimalRenderState::falling = !on_ground && vel_y < 0`,
 //! `mc189_render::model_cow_chicken::chicken_pose`).
@@ -31,8 +31,8 @@ use crate::animal_goals::species_scheduler;
 use crate::animals::AnimalState;
 use crate::entities::AiScheduler;
 
-/// Cow tempt food: wheat (296). Raw 1.8.9 id (spec §1.4; registry
-/// items table is Wave 39+ scope).
+/// Cow tempt food: wheat (296). Raw 1.8.9 id (registry
+/// items table is later work).
 pub const ITEM_WHEAT: u16 = 296;
 /// Chicken tempt food: wheat seeds (295).
 pub const ITEM_WHEAT_SEEDS: u16 = 295;
@@ -42,13 +42,13 @@ pub const ITEM_PUMPKIN_SEEDS: u16 = 361;
 pub const ITEM_MELON_SEEDS: u16 = 362;
 
 /// Cow/chicken/mooshroom params: single-home re-exports of the
-/// canonical consts in `crate::animals` (Wave-5 §3.1 / Wave-6
-/// §3.1 fields live there; integrator dedupe). `MOOSHROOM_PARAMS`
-/// re-export is Wave-6 §8.1 (I5; F8 canonical home is
+/// canonical consts in `crate::animals` (fields
+/// live there; integrator dedupe). `MOOSHROOM_PARAMS`
+/// re-export is (canonical home is
 /// `animals.rs` only).
 pub use crate::animals::{CHICKEN_PARAMS, COW_PARAMS, MOOSHROOM_PARAMS};
 
-/// Cow AI scheduler via the shared I4 factory
+/// Cow AI scheduler via the shared factory
 /// ([`species_scheduler`]): Swim, Panic, Tempt (wheat),
 /// FollowParent, WanderLand, IdleLook, WatchClosest. Install into
 /// a spawned cow via `state.scheduler = cow_scheduler()` (spawn
@@ -57,14 +57,14 @@ pub fn cow_scheduler() -> AiScheduler {
     species_scheduler(&COW_PARAMS)
 }
 
-/// Chicken AI scheduler via the shared I4 factory: Swim, Panic,
+/// Chicken AI scheduler via the shared factory: Swim, Panic,
 /// one Tempt per seed food (295/361/362), FollowParent,
 /// WanderLand, IdleLook, WatchClosest.
 pub fn chicken_scheduler() -> AiScheduler {
     species_scheduler(&CHICKEN_PARAMS)
 }
 
-/// Egg-timer test hook (spec §8 canonical home): set a chicken's
+/// Egg-timer test hook (canonical home): set a chicken's
 /// egg countdown directly. `AnimalWorld::tick` counts it down and,
 /// at 0, emits `AnimalEvent::LayEgg { id, pos }` and resets it to
 /// `6000 + rng.next_int_bound(6000)`. Setting 0 fires on the next
@@ -103,13 +103,13 @@ mod tests {
 
     #[test]
     fn cow_chicken_params_match_canonical_and_mob_table() {
-        // Value-equal to I3's canonical consts (no drift between the
-        // §5 and §8 homes).
+        // Value-equal to the canonical consts in `crate::animals` (no drift between the
+        // two homes).
         assert_eq!(COW_PARAMS, CANON_COW);
         assert_eq!(CHICKEN_PARAMS, CANON_CHICKEN);
         assert_eq!(COW_PARAMS.kind.params(), &CANON_COW);
         assert_eq!(CHICKEN_PARAMS.kind.params(), &CANON_CHICKEN);
-        // MOB_TABLE sizes + spec §8 numbers.
+        // MOB_TABLE sizes + numbers.
         for p in [&COW_PARAMS, &CHICKEN_PARAMS] {
             assert_eq!(
                 crate::entities::mob_size(p.spawn_type),
@@ -120,12 +120,12 @@ mod tests {
             assert_eq!(p.baby_scale, 0.5);
             assert!(
                 (0.20..=0.24).contains(&p.walk_speed),
-                "walk speed in F7 range: {}",
+                "walk speed in range: {}",
                 p.walk_speed
             );
             assert!(
                 (0.33..=0.38).contains(&p.panic_speed),
-                "panic speed in F7 range: {}",
+                "panic speed in range: {}",
                 p.panic_speed
             );
         }
@@ -136,12 +136,9 @@ mod tests {
         assert_eq!(COW_PARAMS.tempt_foods, &[296]);
         assert_eq!(CHICKEN_PARAMS.tempt_foods, &[295, 361, 362]);
         assert_eq!(COW_PARAMS.fall_clamp, 0.0);
-        assert_eq!(
-            CHICKEN_PARAMS.fall_clamp, 0.12,
-            "spec §8 chicken fall clamp"
-        );
-        // Wave-6 §8.1 (I5): the mooshroom re-export is value-equal
-        // to I3's canonical const in `animals.rs` (F8 single home).
+        assert_eq!(CHICKEN_PARAMS.fall_clamp, 0.12, "chicken fall clamp");
+        // The mooshroom re-export is value-equal
+        // to the canonical const in `animals.rs` (single home).
         assert_eq!(MOOSHROOM_PARAMS, CANON_MOOSHROOM);
         assert_eq!(MOOSHROOM_PARAMS.kind, AnimalKind::Mooshroom);
         assert_eq!(MOOSHROOM_PARAMS.spawn_type, 96);
@@ -161,7 +158,7 @@ mod tests {
     fn schedulers_reuse_species_factory_counts() {
         // Factory order Swim/Panic/Tempt*n/FollowParent/WanderLand/
         // IdleLook/WatchClosest: cow = 8 (1 food), chicken = 10
-        // (3 seed foods) since Wave-5 MateNear insertion. No Graze.
+        // (3 seed foods) since MateNear insertion. No Graze.
         assert_eq!(cow_scheduler().goals.len(), 8);
         assert_eq!(chicken_scheduler().goals.len(), 10);
         // Building from the canonical params gives the same shape.
@@ -180,17 +177,17 @@ mod tests {
         let world = FlatWorld;
         let mut w = AnimalWorld::new(9);
         let id = w.spawn(&CHICKEN_PARAMS, [0.5, 64.0, 0.5], false);
-        // Spawn draws the initial timer (I3): 6000 + bound(6000).
+        // Spawn draws the initial timer: 6000 + bound(6000).
         let initial = w.get(id).unwrap().egg_timer;
         assert!(
             (6000..12000).contains(&initial),
             "initial egg timer {initial}"
         );
-        // The I3 copy of the hook sets the same field (§8 home here).
+        // The copy of the hook sets the same field (home here).
         crate::animals::debug_set_egg_timer(w.get_mut(id).unwrap(), 5);
         assert_eq!(w.get(id).unwrap().egg_timer, 5);
 
-        // I6 hook: 2 ticks to fire (countdown reached 0 on tick 2).
+        // Hook: 2 ticks to fire (countdown reached 0 on tick 2).
         debug_set_egg_timer(w.get_mut(id).unwrap(), 2);
         assert_eq!(w.get(id).unwrap().egg_timer, 2);
         let ev1 = w.tick(&world, PLAYER_NEAR, None);

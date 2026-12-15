@@ -6,7 +6,7 @@
 //! `AlreadyExists`, so parallel tests in one process (and leaf tests
 //! in sibling processes) never share a path. Worked-on copies of
 //! originals belong under a guard like this — never pass an original
-//! save/world path to code under test (TESTING.md oracle safety).
+//! save/world path to code under test (oracle safety).
 
 use std::fs;
 use std::io;

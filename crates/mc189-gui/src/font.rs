@@ -14,8 +14,8 @@
 //!   "no glyph" sentinel (advance 0, no source rect); otherwise
 //!   `advance = (lo - hi + 1) + 1`, same `inkWidth + 1` rule as ascii.
 //!   (Full-width CJK bytes such as 0x0F/0x0E therefore yield advances
-//!   17/16; the 16-vs-17 CJK question is an open differential item in
-//!   RESEARCH.md Agent22 §11, preserved here deliberately.)
+//!   17/16; the 16-vs-17 CJK question is an open differential item,
+//!   preserved here deliberately.)
 //! * `textures/font/unicode_page_%02x.png` — 256x256 sheets, 16x16 grid
 //!   of 16px cells, loaded lazily on first use and cached (including
 //!   failures: the 34 absent pages such as 0x08 and 0xD8..=0xF8 yield
@@ -816,7 +816,7 @@ mod tests {
     #[test]
     fn ascii_width_spot_checks() {
         let (_assets, font) = make_font();
-        // Agent22 measured table against the real sheet.
+        // Measured table against the real sheet.
         assert_eq!(font.glyph_advance('i'), 2.0);
         assert_eq!(font.glyph_advance('l'), 3.0);
         assert_eq!(font.glyph_advance('t'), 4.0);

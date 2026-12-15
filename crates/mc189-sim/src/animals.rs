@@ -1,4 +1,4 @@
-//! Wave-4 animal framework (spec §5, implementer I3): spawn/hurt/tick for
+//! Animal framework: spawn/hurt/tick for
 //! pig/sheep/cow/chicken on top of the existing entity, goal and collision
 //! systems. Nothing here forks those systems: animals own an [`Entity`]
 //! (degrees yaw), an [`AiScheduler`] and wrapper-only state (age, hurt /
@@ -6,7 +6,7 @@
 //! is integrated by mirroring each animal into a temporary
 //! [`PlayerBody`] (radians) and calling [`crate::collision::move_entity`].
 //!
-//! Tick bridge (spec §5 steps 1–7, frozen numbers):
+//! Tick bridge (steps 1–7, frozen numbers):
 //! 1. Probe the world per animal (`in_water` = any overlapped block
 //!    `is_liquid`; `standing_on_grass` = block below feet is id 2;
 //!    `ahead_blocked` = solid-or-liquid block 1.0 ahead of the feet
@@ -16,15 +16,16 @@
 //!    attacker from the stored hurt, tempt target iff the held item
 //!    is a tempt food and the species sneak gate passes, live
 //!    `parent_pos` via `parent_id`, `mate_pos`/`prey_pos` bridge-
-//!    computed, `is_baby`/`love_ticks` copied — Wave-5 spec §6.1).
-//! 2. Run the animal's scheduler (goals are I4's `animal_goals` factory;
+//!    computed, `is_baby`/`love_ticks` copied).
+//! 2. Run the animal's scheduler (goals come from the `animal_goals`
+//!    factory;
 //!    a freshly spawned animal has an empty scheduler until the caller
 //!    installs one).
 //! 3. Vertical: dry gravity is applied *pre-move* as
 //!    `vy = (vy - GRAVITY_PER_TICK) * GRAVITY_DRAG`, chicken fall clamp
 //!    `vy >= -fall_clamp` while falling, then the `PlayerBody` mirror
 //!    move; in water the post-move rule `vy = vy * WATER_DRAG -
-//!    LIQUID_GRAVITY_PER_TICK` applies instead (FIXA2 constants reused
+//!    LIQUID_GRAVITY_PER_TICK` applies instead (the liquid constants reused
 //!    from `player`, never re-declared). `on_ground => vy = 0`, then the
 //!    player-parity small-`|vy|` snap (`SMALL_VY_SNAP`).
 //! 4. Jump assist: `collided_horizontally && on_ground` after a tick in
@@ -42,8 +43,8 @@
 //!    `32 < dist <= 128`, exactly once per living animal per tick, in
 //!    spawn order; a dead animal consumes no despawn draw).
 //!
-//! Wave-5 bridge additions (spec §6.1, tick order otherwise W4):
-//! movers ([`Mover::Land`] = W4 path verbatim, [`Mover::Squid`] = land
+//! Bridge additions (tick order otherwise):
+//! movers ([`Mover::Land`] = path verbatim, [`Mover::Squid`] = land
 //! path in dry / liquid drag in water with its goal owning `vel_y`,
 //! [`Mover::Flight`] = no gravity pre-move and no liquid drag, goal
 //! owns all velocity, hanging bats snapped under their ceiling);
@@ -53,20 +54,20 @@
 //! wolf/ocelot teleport past 32 blocks, baby growth, wool regrow and
 //! anger countdown; a breeding sweep after the per-animal loop; and
 //! tamed animals never despawn (skipping the despawn draw — the one
-//! documented stream change, §6.1.8).
+//! documented stream change).
 //!
-//! Wave-6 bridge additions (wave-06-spec §3.3/§6): optional walk
+//! Bridge additions: optional walk
 //! bounds ([`AnimalTickInput::walk_bounds`]; `tick` passes `None`, so
-//! the Wave-5 path is bit-identical) feed the `ahead_out_of_bounds`
+//! the path is bit-identical) feed the `ahead_out_of_bounds`
 //! probe — the point 2.0 blocks ahead along yaw is outside the rect —
 //! copied into `AiContext` pre-scheduler, and clamp the tamed
 //! teleport destination xz into the rect inset by 1.0 (degenerate
 //! rect ⇒ clamp skipped). Render snapshots gain `health_frac`.
-//! The mooshroom (§3.1/§6.3) is a cow-valued Land kind whose bowl /
+//! The mooshroom is a cow-valued Land kind whose bowl /
 //! shears interactions queue the reused `Milked` / `Shear` events.
 //!
-//! Wave-7 B7 additions (live-spawn fixes, sim side only):
-//! - Sheep graze completion (the I4 `Graze` goal's `arrows_fired`
+//! Additions (live-spawn fixes, sim side only):
+//! - Sheep graze completion (the `Graze` goal's `arrows_fired`
 //!   side-channel, see `animal_goals::Graze`) queues a
 //!   [`PendingBlockChange`] grass→dirt conversion when the block
 //!   below the sheep is grass id 2 meta 0; the caller drains
@@ -84,29 +85,29 @@
 //!   not fall forever. Play's `y < -32` hurt sweep remains as the
 //!   live backstop. No new RNG draws anywhere in these additions.
 //!
-//! Determinism (F5): one [`JavaRandom`] per [`AnimalWorld`], seeded in
+//! Determinism: one [`JavaRandom`] per [`AnimalWorld`], seeded in
 //! [`AnimalWorld::new`]; goals, egg resets and despawn draws all draw
 //! from that single stream in spawn order, so same seed + same world +
 //! same inputs ⇒ same trajectories.
 //!
-//! Deviations forced by this brief (flagged for the integrator / R2):
-//! - `ahead_blocked` probe distance: spec §5 says both "2-ahead probe"
+//! Deviations forced by this brief (flagged for the integrator):
+//! - `ahead_blocked` probe distance: the text says both "2-ahead probe"
 //!   and "at feet+1 ahead". Implemented as 1.0 block ahead of the feet
 //!   centre at feet level ([`AHEAD_PROBE_DIST`]) — one block beyond the
-//!   leading footprint for Wave-4 sizes, and the feet row is what a
-//!   1-deep pool or 1-block wall occupies. R2 to confirm.
+//!   leading footprint for the base sizes, and the feet row is what a
+//!   1-deep pool or 1-block wall occupies.
 //! - Baby AABB scales *both* width and height by one continuous scale
-//!   (spec step 3 shorthand shows only height; §5 "Baby: AABB ×0.5"
-//!   governs; Wave 5 §3.2 makes the scale continuous in growth).
-//! - Wave-5 clarifications adopted where the spec text is ambiguous
+//!   (step 3 shorthand shows only height; "Baby: AABB ×0.5"
+//!   governs; the scale is continuous in growth).
+//! - Clarifications adopted where the text is ambiguous
 //!   (each pinned by an in-file test): tamed retaliation target
-//!   (§6.1.2) applies to tamed wolf *and* ocelot per §6.2; the
+//!   applies to tamed wolf *and* ocelot; the
 //!   breeding sweep additionally requires non-empty `breed_foods`
-//!   (sterile kinds never breed, §3.5); horse food-roll outcomes keep
-//!   the food outcome when one exists (§9.3); the `None` vs
+//!   (sterile kinds never breed); horse food-roll outcomes keep
+//!   the food outcome when one exists; the `None` vs
 //!   `NotApplicable` interact split is documented on
 //!   [`InteractOutcome`]; `Mover::Flight` adds no velocity damping
-//!   (§6.1.4: the goal owns all velocity).
+//!   (the goal owns all velocity).
 
 use crate::collision::move_entity;
 use crate::entities::{can_despawn, dist, AiContext, AiScheduler, Entity, MUTEX_MOVE};
@@ -118,43 +119,42 @@ use mc189_core::{BlockId, BlockState};
 use mc189_java_math::JavaRandom;
 
 /// Ticks the panic (flee) window stays armed after a hurt (candidate,
-/// spec §5 step 6 — frozen after R3).
+/// frozen after step 6).
 pub const PANIC_WINDOW_TICKS: u32 = 30;
 /// Ticks the hurt flash (`hurt_ticks`) stays visible after a hurt.
 pub const HURT_FLASH_TICKS: u32 = 10;
-/// `walk_phase` advance per block of horizontal travel (spec §5 step 5).
+/// `walk_phase` advance per block of horizontal travel (step 5).
 pub const WALK_PHASE_PER_BLOCK: f64 = 5.2;
 /// `ahead_blocked` probe distance ahead of the feet centre (see module
-/// docs for the spec-wording resolution).
+/// docs above).
 pub const AHEAD_PROBE_DIST: f64 = 1.0;
 /// Chicken egg timer: `EGG_TIMER_BASE + rng.next_int_bound(EGG_TIMER_BOUND)`
-/// at spawn and after each lay (spec §5 step 6).
+/// at spawn and after each lay (step 6).
 pub const EGG_TIMER_BASE: u32 = 6000;
 pub const EGG_TIMER_BOUND: i32 = 6000;
 
-/// Love-mode duration set by feeding a breed food (spec §6.3).
+/// Love-mode duration set by feeding a breed food.
 pub const BREED_LOVE_TICKS: u32 = 600;
-/// Post-birth parent cooldown before either parent can breed again
-/// (spec §6.1.7).
+/// Post-birth parent cooldown before either parent can breed again.
 pub const BREED_COOLDOWN_TICKS: u32 = 6000;
-/// Ticks from shearing to wool regrowth (spec §6.1.6).
+/// Ticks from shearing to wool regrowth.
 pub const WOOL_REGROW_TICKS: u32 = 6000;
-/// Anger window after a wolf/ocelot is hurt with an attacker (spec §6.2).
+/// Anger window after a wolf/ocelot is hurt with an attacker.
 pub const ANGRY_TICKS: u32 = 100;
 /// Tamed wolf/ocelot teleport distance: past this (strictly greater)
-/// from the player they teleport beside the player (spec §6.1.6,
-/// frozen candidate 32.0 — KD-listed in D2).
+/// from the player they teleport beside the player (frozen candidate
+/// 32.0).
 pub const TELEPORT_DIST: f64 = 32.0;
-/// Killer-bunny player-target range (spec §6.1.2).
+/// Killer-bunny player-target range.
 pub const KILLER_BUNNY_RANGE: f64 = 16.0;
-/// `mate_pos` search range (spec §6.1.1).
+/// `mate_pos` search range.
 pub const MATE_RANGE: f64 = 8.0;
-/// Breeding-sweep pair range (spec §6.1.7).
+/// Breeding-sweep pair range.
 pub const BREED_RANGE: f64 = 2.0;
-/// Ceiling probe cap in blocks (spec §3.3).
+/// Ceiling probe cap in blocks.
 pub const CEILING_PROBE_CAP: f32 = 16.0;
 
-/// Raw 1.8.9 item ids used by [`AnimalWorld::interact`] (spec §3.5).
+/// Raw 1.8.9 item ids used by [`AnimalWorld::interact`].
 pub const ITEM_BUCKET: u16 = 325;
 pub const ITEM_SADDLE: u16 = 329;
 pub const ITEM_SHEARS: u16 = 359;
@@ -162,11 +162,11 @@ pub const ITEM_DYE: u16 = 351;
 pub const ITEM_BONE: u16 = 352;
 pub const ITEM_RAW_FISH: u16 = 349;
 /// Horse armor tiers: iron 418 -> 1, gold 420 -> 2, diamond 419 -> 3
-/// (spec §3.2 `armor` values; §6.3).
+/// (`armor` values).
 pub const ITEM_HORSE_ARMOR_IRON: u16 = 418;
 pub const ITEM_HORSE_ARMOR_GOLD: u16 = 420;
 pub const ITEM_HORSE_ARMOR_DIAMOND: u16 = 419;
-/// Wave-6 mooshroom items (wave-06-spec §3.2, frozen ids): bowl 320
+/// Mooshroom items (frozen ids): bowl 320
 /// used on an adult mooshroom yields mushroom stew 282; shearing an
 /// adult mooshroom drops (caller-side) 5 × red mushroom 40.
 pub const ITEM_BOWL: u16 = 320;
@@ -193,8 +193,8 @@ pub const VOID_DESPAWN_Y: f64 = 0.0;
 pub const BLOCK_GRASS_ID: u16 = 2;
 pub const BLOCK_DIRT_ID: u16 = 3;
 
-/// How the bridge integrates movement for a species (spec §3.1/§6.1.4).
-/// `Land` is the Wave-4 path verbatim; `Squid` is the land path in dry
+/// How the bridge integrates movement for a species.
+/// `Land` is the path verbatim; `Squid` is the land path in dry
 /// air and the liquid-drag path in water (its goal owns `vel_y`, no
 /// extra branch); `Flight` skips gravity pre-move and liquid drag
 /// entirely (the goal owns all velocity, collision still applies).
@@ -208,7 +208,7 @@ pub enum Mover {
 
 /// All species. Spawn ids follow `crate::entities` MOB_TABLE; the
 /// horse family (horse/donkey/mule/skeleton/zombie) shares spawn id
-/// 100 and is distinguished by kind (spec §9.1).
+/// 100 and is distinguished by kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AnimalKind {
     Pig,
@@ -251,7 +251,7 @@ impl AnimalKind {
     }
 
     /// The canonical [`SpeciesParams`] for this kind (single home:
-    /// this module, spec F8).
+    /// this module).
     pub fn params(&self) -> &'static SpeciesParams {
         match self {
             AnimalKind::Pig => &PIG_PARAMS,
@@ -295,12 +295,12 @@ impl AnimalKind {
     }
 }
 
-/// Per-species tuning (spec §5 + Wave-5 §3.1 additive fields, appended
-/// in spec order). Width/height are the MOB_TABLE sizes; health
-/// RECALL-HIGH; speeds are F7 goal-native candidates (walk
+/// Per-species tuning (+ additive fields, appended
+/// in the defined order). Width/height are the MOB_TABLE sizes; health
+/// HIGH; speeds are goal-native candidates (walk
 /// ≈0.20–0.24, panic ≈0.33–0.38 blocks/tick displacement); foods are
-/// raw 1.8.9 item ids. These consts are the single home for Wave-5
-/// species params (F8) — no duplicate copies for new species.
+/// raw 1.8.9 item ids. These consts are the single home for
+/// species params — no duplicate copies for new species.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SpeciesParams {
     pub kind: AnimalKind,
@@ -315,29 +315,29 @@ pub struct SpeciesParams {
     pub fall_clamp: f32,
     /// Baby AABB base scale (0.5 for all species).
     pub baby_scale: f32,
-    // -- Wave-5 additions (spec §3.1, appended order) -------------------
+    // -- additions (appended order) -------------------
     /// Bridge movement mode.
     pub mover: Mover,
     /// Love-mode (and baby-growth) foods; empty = never breeds.
     pub breed_foods: &'static [u16],
     /// Kinds this species hunts (empty except wolf/ocelot; the
-    /// killer bunny is variant+named driven, spec §6.1.2, not here).
+    /// killer bunny is variant+named driven, not here).
     pub prey_kinds: &'static [AnimalKind],
     /// Prey aggro range in blocks; 0 = never aggros prey.
     pub aggro_range: f32,
     /// `(item, hp restored)` heal foods.
     pub heal_foods: &'static [(u16, f32)],
-    /// Tame item (`None` for horse family — tame is the §9.3
+    /// Tame item (`None` for horse family — tame is the
     /// empty-hand/food attempt, whose base chance is `tame_chance`).
     pub tame_item: Option<u16>,
     /// Per-attempt tame roll (wolf/ocelot 1/3; horse-family base 0.25
-    /// for the §9.3 growing formula).
+    /// for the growing formula).
     pub tame_chance: f32,
     /// Tempt requires the player to be sneaking (ocelot only).
     pub tempt_requires_sneak: bool,
     /// Baby -> adult timer in ticks (24000 for all species here).
     pub growth_ticks: u32,
-    /// Entity sprite dimensions for the renderer (spec §3.1).
+    /// Entity sprite dimensions for the renderer.
     pub tex_w: u32,
     pub tex_h: u32,
 }
@@ -419,8 +419,8 @@ pub const COW_PARAMS: SpeciesParams = SpeciesParams {
 
 /// Mooshroom: cow values (0.9×1.3, health 10, wheat 296 tempt/breed,
 /// walk 0.21, panic 0.34), spawn type 96, sprite 64×32, Land mover
-/// (wave-06-spec §3.1 frozen). No variant: `variant`/`markings` stay 0
-/// for spawns through [`AnimalWorld::spawn`] (§6.1).
+/// (frozen). No variant: `variant`/`markings` stay 0
+/// for spawns through [`AnimalWorld::spawn`].
 pub const MOOSHROOM_PARAMS: SpeciesParams = SpeciesParams {
     kind: AnimalKind::Mooshroom,
     spawn_type: 96,
@@ -471,17 +471,17 @@ pub const CHICKEN_PARAMS: SpeciesParams = SpeciesParams {
     tex_h: 32,
 };
 
-/// Heal foods shared by the living horse family (spec §3.5):
+/// Heal foods shared by the living horse family:
 /// wheat 296 -> 1, sugar 353 -> 2, apple 260 -> 3, golden carrot
 /// 396 -> 4, golden apple 322 -> 10.
 const HORSE_HEAL_FOODS: &[(u16, f32)] =
     &[(296, 1.0), (353, 2.0), (260, 3.0), (396, 4.0), (322, 10.0)];
-/// Base chance for the §9.3 horse attempt formula
+/// Base chance for the horse attempt formula
 /// `p = min(0.85, base + 0.05 * tame_attempts)`.
 const HORSE_TAME_BASE_CHANCE: f32 = 0.25;
 
 /// Rabbit: 0.6×0.7, health 3, tempt carrot 391 / golden carrot 396 /
-/// dandelion 37, breed carrot/golden carrot (spec §3.5/§8.1).
+/// dandelion 37, breed carrot/golden carrot.
 pub const RABBIT_PARAMS: SpeciesParams = SpeciesParams {
     kind: AnimalKind::Rabbit,
     spawn_type: 101,
@@ -507,7 +507,7 @@ pub const RABBIT_PARAMS: SpeciesParams = SpeciesParams {
 };
 
 /// Horse: 1.4×1.6, health 20, tempt golden carrot 396, breed
-/// wheat/sugar/apple/golden apple/golden carrot (spec §3.5).
+/// wheat/sugar/apple/golden apple/golden carrot.
 pub const HORSE_PARAMS: SpeciesParams = SpeciesParams {
     kind: AnimalKind::Horse,
     spawn_type: 100,
@@ -533,7 +533,7 @@ pub const HORSE_PARAMS: SpeciesParams = SpeciesParams {
 };
 
 /// Donkey: as horse, tempt golden carrot/golden apple, breed
-/// golden apple/golden carrot (spec §3.5).
+/// golden apple/golden carrot.
 pub const DONKEY_PARAMS: SpeciesParams = SpeciesParams {
     kind: AnimalKind::Donkey,
     spawn_type: 100,
@@ -558,7 +558,7 @@ pub const DONKEY_PARAMS: SpeciesParams = SpeciesParams {
     tex_h: 128,
 };
 
-/// Mule: as horse, sterile — no breed foods (spec §3.5).
+/// Mule: as horse, sterile — no breed foods.
 pub const MULE_PARAMS: SpeciesParams = SpeciesParams {
     kind: AnimalKind::Mule,
     spawn_type: 100,
@@ -584,7 +584,7 @@ pub const MULE_PARAMS: SpeciesParams = SpeciesParams {
 };
 
 /// Skeleton horse: 1.4×1.6, health 15, undead — no breed/tame/heal
-/// interaction (spec §3.5/§9.3).
+/// interaction.
 pub const SKELETON_HORSE_PARAMS: SpeciesParams = SpeciesParams {
     kind: AnimalKind::SkeletonHorse,
     spawn_type: 100,
@@ -610,7 +610,7 @@ pub const SKELETON_HORSE_PARAMS: SpeciesParams = SpeciesParams {
 };
 
 /// Zombie horse: 1.4×1.6, health 20, undead — no breed/tame/heal
-/// interaction (spec §3.5/§9.3).
+/// interaction.
 pub const ZOMBIE_HORSE_PARAMS: SpeciesParams = SpeciesParams {
     kind: AnimalKind::ZombieHorse,
     spawn_type: 100,
@@ -636,8 +636,8 @@ pub const ZOMBIE_HORSE_PARAMS: SpeciesParams = SpeciesParams {
 };
 
 /// Wolf: 0.6×0.8, health 8, no tempt/breed, meat heals, bone 352
-/// tames at p=1/3 (spec §3.5). Prey list is a RECALL candidate
-/// (sheep/rabbit/chicken); aggro range 16 blocks (KD-listed).
+/// tames at p=1/3. Prey list is a candidate
+/// (sheep/rabbit/chicken); aggro range 16 blocks (candidate-listed).
 pub const WOLF_PARAMS: SpeciesParams = SpeciesParams {
     kind: AnimalKind::Wolf,
     spawn_type: 95,
@@ -675,8 +675,8 @@ pub const WOLF_PARAMS: SpeciesParams = SpeciesParams {
 
 /// Ocelot: 0.6×0.8, health 10, tempt/breed raw fish 349 / raw salmon
 /// 460 (sneak-gated tempt; breed tamed-only), raw fish tames at
-/// p=1/3 while sneaking (spec §3.5). Prey chicken/bat is a RECALL
-/// candidate; aggro range 16 blocks (KD-listed).
+/// p=1/3 while sneaking. Prey chicken/bat is a
+/// candidate; aggro range 16 blocks (candidate-listed).
 pub const OCELOT_PARAMS: SpeciesParams = SpeciesParams {
     kind: AnimalKind::Ocelot,
     spawn_type: 98,
@@ -702,7 +702,7 @@ pub const OCELOT_PARAMS: SpeciesParams = SpeciesParams {
 };
 
 /// Squid: 0.95×0.95, health 10, swim mover, no interactions
-/// (spec §3.5/§8.2). Walk/panic speeds mirror the SquidSwim goal
+/// Walk/panic speeds mirror the SquidSwim goal
 /// speeds (0.06 rise) for factory consumers.
 pub const SQUID_PARAMS: SpeciesParams = SpeciesParams {
     kind: AnimalKind::Squid,
@@ -729,7 +729,7 @@ pub const SQUID_PARAMS: SpeciesParams = SpeciesParams {
 };
 
 /// Bat: 0.5×0.9, health 6, flight mover, sprite 64×64, no
-/// interactions (spec §3.5/§8.3). Walk/panic speeds mirror the
+/// interactions. Walk/panic speeds mirror the
 /// BatFlutter horizontal speed (0.18).
 pub const BAT_PARAMS: SpeciesParams = SpeciesParams {
     kind: AnimalKind::Bat,
@@ -756,7 +756,7 @@ pub const BAT_PARAMS: SpeciesParams = SpeciesParams {
 };
 
 /// One live animal: the shared [`Entity`] plus wrapper state that must
-/// not go on `Entity` (spec §1.1: prefer wrapper, never edit `Entity`).
+/// not go on `Entity` (prefer wrapper, never edit `Entity`).
 pub struct AnimalState {
     pub entity: Entity,
     pub params: &'static SpeciesParams,
@@ -775,7 +775,7 @@ pub struct AnimalState {
     /// Chicken only; 0 for other species. Counts down to a lay event.
     pub egg_timer: u32,
     pub sheared: bool,
-    /// Love-mode countdown (Wave 5 breeding wires the behaviour; Wave 4
+    /// Love-mode countdown (breeding wires the behaviour;
     /// only counts it down and copies it into `AiContext`).
     pub love_ticks: u32,
     /// Attacker position stored by the last [`AnimalWorld::hurt`];
@@ -785,7 +785,7 @@ pub struct AnimalState {
     pub collided_horizontally: bool,
     /// Vertical collision from the last bridge move.
     pub collided_vertically: bool,
-    /// Pose outputs written by goals (spec §5 additive ctx fields live
+    /// Pose outputs written by goals (additive ctx fields live
     /// here until the integrator adds them to `AiContext` — see module
     /// docs); read by [`AnimalWorld::render_states`].
     pub head_yaw_add: f32,
@@ -803,34 +803,34 @@ pub struct AnimalState {
     pub pending_shear: bool,
     /// `sheared` as last seen by the bridge (edge detection).
     pub shear_seen: bool,
-    // -- Wave-5 additions (spec §3.2, all pub, defaulted at spawn) -----
+    // -- additions (all pub, defaulted at spawn) -----
     /// Tamed (wolf/ocelot/horse-family). Tamed animals never despawn
-    /// and (wolf/ocelot) teleport to a far owner (§6.1.6/§6.1.8).
+    /// and (wolf/ocelot) teleport to a far owner.
     pub tamed: bool,
     /// Sitting (tamed wolf/ocelot): scheduler skipped, velocity zeroed.
     pub sitting: bool,
-    /// Anger countdown after hurt-with-attacker (wolf/ocelot, §6.2).
+    /// Anger countdown after hurt-with-attacker (wolf/ocelot).
     pub angry_ticks: u32,
     /// Rabbit skin 0..7 / horse coat 0..6 / cat morph 0..3 (ocelot 0
     /// until tamed sets a morph); variant 7 rabbit = killer bunny
-    /// when also `entity.named` (§6.1.2).
+    /// when also `entity.named`.
     pub variant: u8,
     /// Horse markings: 0 none, 1 white, 2 whitefield, 3 whitedots,
-    /// 4 blackdots (§3.2).
+    /// 4 blackdots.
     pub markings: u8,
     pub saddled: bool,
     /// Horse armor tier: 0 none, 1 iron, 2 gold, 3 diamond.
     pub armor: u8,
     /// Wolf collar color, default 14 (red); dye cycles `(c+1) % 16`.
     pub collar_color: u8,
-    /// Post-birth breeding cooldown (§6.1.7).
+    /// Post-birth breeding cooldown.
     pub breed_cooldown_ticks: u32,
     /// Baby growth countdown; babies are spawned with
     /// `params.growth_ticks`, adults with 0.
     pub growth_left_ticks: u32,
     /// Parent entity id for bred babies (live `parent_pos` lookup).
     pub parent_id: Option<u32>,
-    /// Horse-family tame attempt counter (§9.3 formula input).
+    /// Horse-family tame attempt counter (formula input).
     pub tame_attempts: u32,
     /// Wool regrow countdown, set to [`WOOL_REGROW_TICKS`] at shear.
     pub wool_regrow_ticks: u32,
@@ -845,7 +845,7 @@ impl AnimalState {
         self.params.kind
     }
 
-    /// Continuous baby scale (spec §3.2): `baby_scale` at spawn
+    /// Continuous baby scale: `baby_scale` at spawn
     /// (`growth_left == growth_ticks`), rising linearly to 1.0 as
     /// `growth_left_ticks` counts down to 0; adults are exactly 1.0.
     fn scale(&self) -> f32 {
@@ -885,8 +885,8 @@ impl AnimalState {
     }
 }
 
-/// Events emitted by [`AnimalWorld::tick`] (Wave-4 five, plus the
-/// Wave-5 additions of spec §3.4). `Hurt` events queued by
+/// Events emitted by [`AnimalWorld::tick`] (five, plus the
+/// additions). `Hurt` events queued by
 /// [`AnimalWorld::hurt`] between ticks are returned by the next
 /// tick, ahead of that tick's own events; likewise `interact`
 /// queues its `Tamed`/`Bucked`/`Milked`/`Shear` events for the next
@@ -912,20 +912,20 @@ pub enum AnimalEvent {
         id: u32,
     },
     /// Melee damage landed by `id`; `target_id: None` = the player
-    /// (killer bunny — no player damage is applied in Wave 5, §6.1.5).
+    /// (killer bunny — the player is not damaged here).
     Attack {
         id: u32,
         target_id: Option<u32>,
         amount: f32,
     },
-    /// A ride attempt on an untamed horse-family animal failed (§9.3).
+    /// A ride attempt on an untamed horse-family animal failed.
     Bucked {
         id: u32,
     },
     Tamed {
         id: u32,
     },
-    /// Breeding produced a baby (§6.1.7).
+    /// Breeding produced a baby.
     Born {
         id: u32,
         kind: AnimalKind,
@@ -933,13 +933,13 @@ pub enum AnimalEvent {
     Milked {
         id: u32,
     },
-    /// A baby finished growing into an adult (§6.1.6).
+    /// A baby finished growing into an adult.
     GrownUp {
         id: u32,
     },
 }
 
-/// Result of [`AnimalWorld::interact`] (spec §3.4/§6.3). `consume`
+/// Result of [`AnimalWorld::interact`]. `consume`
 /// tells the caller (play.rs) to decrement the held stack.
 /// `None` vs `NotApplicable` (documented split): `NotApplicable`
 /// when the interaction category does not apply to this
@@ -962,7 +962,7 @@ pub enum InteractOutcome {
     Bucked,
     Disturbed,
     NotApplicable,
-    // Wave-6 additions (wave-06-spec §3.2/§6.3, appended): adult
+    // Additions (appended): adult
     // mooshroom + bowl (`Stewed{true}`: the caller consumes the bowl
     // for mushroom stew 282 and the bridge queues `Milked`), and
     // adult mooshroom + shears (`MooshroomSheared{false}`: shears are
@@ -972,7 +972,7 @@ pub enum InteractOutcome {
     MooshroomSheared { consume: bool },
 }
 
-/// Axis-aligned walk rectangle in world xz (wave-06-spec §3.3):
+/// Axis-aligned walk rectangle in world xz:
 /// `min_x..=max_x` × `min_z..=max_z`, inclusive. Feeds the
 /// `ahead_out_of_bounds` probe and the tamed-teleport clamp; it never
 /// constrains ordinary movement by itself (goals treat the probe
@@ -987,8 +987,8 @@ pub struct WalkBounds {
     pub max_z: f64,
 }
 
-/// One queued world-block mutation produced by the animal tick
-/// (Wave-7 B7): the caller drains these via
+/// One queued world-block mutation produced by the animal tick:
+/// the caller drains these via
 /// [`AnimalWorld::take_pending_block_changes`] after each tick and
 /// applies them to its world (play.rs: `set_block_and_relight`).
 /// `pos` is a block coordinate `(x, y, z)`; `state` is the full
@@ -1000,7 +1000,7 @@ pub struct PendingBlockChange {
     pub state: BlockState,
 }
 
-/// One dropped-item record (Wave-7 B7): the sim-side stand-in for a
+/// One dropped-item record: the sim-side stand-in for a
 /// vanilla item entity (materialising `EntityKind::Item` wire
 /// entities is the caller's job). Recorded when a chicken lays an
 /// egg; aged every [`AnimalWorld::tick`]; collected (and removed)
@@ -1023,9 +1023,9 @@ pub struct DroppedItem {
     pub despawn_ticks_left: u32,
 }
 
-/// Per-tick player input for the bridge (spec §3.4). `tick` is the
-/// `sneaking: false` shorthand. Wave-6 appended `walk_bounds`;
-/// `tick` passes `None` (bit-identical Wave-5 behaviour).
+/// Per-tick player input for the bridge. `tick` is the
+/// `sneaking: false` shorthand. Appended `walk_bounds`;
+/// `tick` passes `None` (bit-identical behaviour).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AnimalTickInput {
     pub player_pos: [f64; 3],
@@ -1034,7 +1034,7 @@ pub struct AnimalTickInput {
     pub walk_bounds: Option<WalkBounds>,
 }
 
-/// Snapshot for the renderer (spec §5): pose inputs only, no scheduler
+/// Snapshot for the renderer: pose inputs only, no scheduler
 /// or entity references.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AnimalRenderState {
@@ -1051,12 +1051,12 @@ pub struct AnimalRenderState {
     /// World tick the snapshot was taken at (last completed tick).
     pub tick: u64,
     pub sheared: bool,
-    // -- Wave-5 additions (spec §3.4, filled by I3, consumed by I7) ----
+    // -- additions ----
     pub variant: u8,
     pub markings: u8,
     pub tamed: bool,
     pub sitting: bool,
-    /// True while `angry_ticks > 0` (§6.2 render flag).
+    /// True while `angry_ticks > 0` (render flag).
     pub angry: bool,
     pub saddled: bool,
     pub armor: u8,
@@ -1066,24 +1066,24 @@ pub struct AnimalRenderState {
     pub vel_y: f64,
     /// 0 = newborn baby, 1 = adult (see `AnimalState::growth_progress`).
     pub growth_progress: f32,
-    // -- Wave-6 addition (wave-06-spec §3.3, filled in render_states) --
+    // -- addition (filled in render_states) --
     /// `clamp(entity.health / params.health, 0, 1)` at snapshot time.
     pub health_frac: f32,
 }
 
-/// All live animals plus the single shared RNG stream (F5).
+/// All live animals plus the single shared RNG stream.
 pub struct AnimalWorld {
     animals: Vec<AnimalState>,
     next_id: u32,
     rng: JavaRandom,
     tick_count: u64,
     pending_events: Vec<AnimalEvent>,
-    /// Queued block mutations for the caller to apply (Wave-7 B7:
-    /// sheep graze grass→dirt). Drained via
+    /// Queued block mutations for the caller to apply (sheep graze
+    /// grass→dirt). Drained via
     /// [`AnimalWorld::take_pending_block_changes`]; grows by at
     /// most one entry per graze completion per tick while undrained.
     pending_block_changes: Vec<PendingBlockChange>,
-    /// Live dropped-item records (Wave-7 B7: laid eggs). Aged in
+    /// Live dropped-item records (laid eggs). Aged in
     /// `tick_with_input`; removed on pickup-collection or expiry.
     dropped_items: Vec<DroppedItem>,
     next_dropped_item_id: u32,
@@ -1116,7 +1116,7 @@ impl AnimalWorld {
     }
 
     /// Spawn with explicit rabbit-skin / horse-coat `variant` and horse
-    /// `markings` (§3.4; `spawn` delegates with `(0, 0)`). Same draws
+    /// `markings` (`spawn` delegates with `(0, 0)`). Same draws
     /// and defaults as [`AnimalWorld::spawn`]: babies start with
     /// `growth_left_ticks = params.growth_ticks`, `collar_color = 14`,
     /// everything else zeroed/false/`None`.
@@ -1187,7 +1187,7 @@ impl AnimalWorld {
     /// [`PANIC_WINDOW_TICKS`] panic window arm (positive amounts only),
     /// `attacker` is stored for the panic goal, and a
     /// [`AnimalEvent::Hurt`] is queued for the next [`AnimalWorld::tick`].
-    /// Death itself is processed by the next tick (spec §5 step 7).
+    /// Death itself is processed by the next tick (step 7).
     pub fn hurt(&mut self, id: u32, amount: f32, attacker: Option<[f64; 3]>) -> bool {
         let Some(state) = self.animals.iter_mut().find(|a| a.entity.id == id) else {
             return false;
@@ -1200,9 +1200,9 @@ impl AnimalWorld {
         if amount > 0.0 {
             state.panic_ticks = PANIC_WINDOW_TICKS;
         }
-        // Wave-5 §6.2: hurt wolf/ocelot with an attacker turns angry
+        // Hurt wolf/ocelot with an attacker turns angry
         // (render flag while `angry_ticks > 0`); tamed retaliation
-        // targeting is bridge-side (§6.1.2).
+        // targeting is bridge-side.
         if amount > 0.0
             && attacker.is_some()
             && matches!(state.params.kind, AnimalKind::Wolf | AnimalKind::Ocelot)
@@ -1218,7 +1218,7 @@ impl AnimalWorld {
     /// `player_pos` drives tempt targeting and despawn distance;
     /// `player_held_item` is the raw item id in the player's hand, if any.
     /// Shorthand for [`AnimalWorld::tick_with_input`] with
-    /// `sneaking: false` (Wave-4 signature kept, spec §3.4).
+    /// `sneaking: false` (signature kept).
     pub fn tick(
         &mut self,
         world: &dyn BlockWorld,
@@ -1237,8 +1237,8 @@ impl AnimalWorld {
     }
 
     /// Advance every animal one tick with explicit player sneak state
-    /// (ocelot tempt/tame gating, spec §3.4/§6.1). Tick order is the
-    /// Wave-4 bridge plus the §6.1 additions documented at module top.
+    /// (ocelot tempt/tame gating). Tick order is the
+    /// base bridge plus the additions documented at module top.
     pub fn tick_with_input(
         &mut self,
         world: &dyn BlockWorld,
@@ -1252,7 +1252,7 @@ impl AnimalWorld {
         let tick_count = self.tick_count;
         let mut events = std::mem::take(&mut self.pending_events);
 
-        // Wave-7 B7 dropped-item aging (records laid on earlier
+        // Dropped-item aging (records laid on earlier
         // ticks; this tick's lays start ageing next tick). No RNG.
         for item in &mut self.dropped_items {
             item.pickup_delay_ticks = item.pickup_delay_ticks.saturating_sub(1);
@@ -1307,7 +1307,7 @@ impl AnimalWorld {
                     .clamp(0.0, CEILING_PROBE_CAP),
                 None => CEILING_PROBE_CAP,
             };
-            // Wave-6 probe (§3.3): bounds set AND the point 2.0 ahead
+            // Probe: bounds set AND the point 2.0 ahead
             // along yaw lies outside the rect (edges inclusive-inside).
             // Computed pre-scheduler from the pre-move position/yaw.
             let ahead_out_of_bounds =
@@ -1318,7 +1318,7 @@ impl AnimalWorld {
                 .filter(|(j, _)| *j != i)
                 .map(|(_, a)| a.entity.pos)
                 .collect();
-            // Bridge-computed neighbour queries (§6.1.1): positions-only
+            // Bridge-computed neighbour queries: positions-only
             // ctx cannot carry kinds/ids, so these resolve here.
             let mate_pos = nearest_where(animals, i, MATE_RANGE, |a| {
                 !a.is_baby && a.params.kind == params.kind && a.love_ticks > 0
@@ -1343,8 +1343,8 @@ impl AnimalWorld {
             let tempt_hit = player_held_item.is_some_and(|item| {
                 params.tempt_foods.contains(&item) && (!params.tempt_requires_sneak || sneaking)
             });
-            // -- Step 2: target assignment (§6.1.2, first hit wins),
-            //    scheduler, damage application (§6.1.5) ------------------
+            // -- Step 2: target assignment (first hit wins),
+            //    scheduler, damage application ------------------
             // Killer bunny (variant 7 + named rabbit) hunts the player;
             // a hurt tamed wolf/ocelot retaliates at its attacker;
             // otherwise prey within aggro range (never while sitting).
@@ -1372,7 +1372,7 @@ impl AnimalWorld {
             }
 
             let (move_goal_ran, graze_completed) = if sitting {
-                // §6.1.3: sitting animals skip the scheduler; gravity /
+                // Sitting animals skip the scheduler; gravity /
                 // collision still apply in step 3 so they settle.
                 animals[i].entity.vel[0] = 0.0;
                 animals[i].entity.vel[2] = 0.0;
@@ -1416,7 +1416,7 @@ impl AnimalWorld {
                 ctx.mate_pos = mate_pos;
                 ctx.prey_pos = prey_pos;
                 ctx.ceiling_dist = ceiling_dist;
-                // R2 C2: `killer_bunny` (Rabbit && variant == 7 && named,
+                // `killer_bunny` (Rabbit && variant == 7 && named,
                 // computed above from `AnimalState.variant` +
                 // `Entity::named` — the named flag IS modelled, so this
                 // is not the variant-7-alone fallback) gates the rabbit
@@ -1427,7 +1427,7 @@ impl AnimalWorld {
                 let ran = scheduler.tick(&mut ctx);
                 let pose_out = (ctx.head_yaw_add, ctx.head_pitch, ctx.hanging);
                 let damage = ctx.damage_dealt;
-                // Wave-7 B7 graze side-channel (see `Graze` docs in
+                // Graze side-channel (see `Graze` docs in
                 // animal_goals.rs): a completed sheep graze bout this
                 // tick queues a grass→dirt change in step 5 below.
                 let graze_signal = ctx.arrows_fired > 0;
@@ -1441,11 +1441,11 @@ impl AnimalWorld {
                         .get(idx)
                         .is_some_and(|g| g.mutex() & MUTEX_MOVE != 0)
                 });
-                // §6.1.5 damage application: the world layer resolves
+                // Damage application: the world layer resolves
                 // the bare target position to the nearest other animal
                 // within 1.0 (never self). Player targets (killer
                 // bunny) emit an attack event only — no player damage
-                // in Wave 5.
+                // here.
                 if damage > 0.0 && target_is_player {
                     events.push(AnimalEvent::Attack {
                         id,
@@ -1474,7 +1474,7 @@ impl AnimalWorld {
             };
 
             // -- Step 3: vertical + PlayerBody bridge move -----------------
-            // Movers (§6.1.4): Land/Squid take the Wave-4 path (dry
+            // Movers: Land/Squid take the path (dry
             // gravity / liquid drag; the squid goal owns vel_y in
             // water, no extra branch). Flight skips both — the goal
             // owns all velocity; collision still applies via the
@@ -1522,7 +1522,7 @@ impl AnimalWorld {
                 if state.entity.vel[1].abs() < SMALL_VY_SNAP {
                     state.entity.vel[1] = 0.0;
                 }
-                // Hanging-bat snap (§7.1/§8.3): the goal only flags
+                // Hanging-bat snap: the goal only flags
                 // `hanging`; the bridge pins the bat under the ceiling
                 // block found by this tick's probe (zero found ⇒ no
                 // snap — a hanging flag without a ceiling is inert).
@@ -1546,7 +1546,7 @@ impl AnimalWorld {
                 state.walk_phase += (dx * dx + dz * dz).sqrt() * WALK_PHASE_PER_BLOCK;
             }
 
-            // -- Void guard (Wave-7 B7): airborne below
+            // -- Void guard: airborne below
             //    VOID_DESPAWN_Y ⇒ removed silently (no event, and —
             //    like a dead animal — no despawn draw, no egg reset
             //    draw). Covers headless/director spawns falling
@@ -1579,7 +1579,7 @@ impl AnimalWorld {
                 }
                 state.shear_seen = state.sheared;
 
-                // Wave-7 B7 graze→dirt: only sheep convert (the
+                // Graze→dirt: only sheep convert (the
                 // rabbit/horse-family schedulers also carry a Graze
                 // goal, but vanilla grass-eating is sheep-only), and
                 // only when the block below the post-move feet is
@@ -1609,7 +1609,7 @@ impl AnimalWorld {
                             id,
                             pos: state.entity.pos,
                         });
-                        // Wave-7 B7: record the laid egg as a dropped
+                        // Record the laid egg as a dropped
                         // item (callers collect it via
                         // `collect_dropped_items`; no RNG draws).
                         let item_id = *next_dropped_item_id;
@@ -1640,7 +1640,7 @@ impl AnimalWorld {
                 continue;
             }
 
-            // -- Step 6.5 (post-move, §6.1.6): teleport, growth, wool,
+            // -- Step 6.5 (post-move): teleport, growth, wool,
             //    anger — spawn order, after timers, before despawn ----
             {
                 let state = &mut animals[i];
@@ -1663,7 +1663,7 @@ impl AnimalWorld {
                 // Tamed wolf/ocelot owner teleport: strictly past
                 // TELEPORT_DIST (32.0) and not sitting. Draw order:
                 // x offset first, then z, each one next_double mapped
-                // to (-2, 2) as (d * 2 - 1) * 2 (§6.1.6).
+                // to (-2, 2) as (d * 2 - 1) * 2.
                 if state.tamed
                     && !state.sitting
                     && matches!(state.params.kind, AnimalKind::Wolf | AnimalKind::Ocelot)
@@ -1672,7 +1672,7 @@ impl AnimalWorld {
                     let off_x = (rng.next_double() * 2.0 - 1.0) * 2.0;
                     let off_z = (rng.next_double() * 2.0 - 1.0) * 2.0;
                     let mut dest = [player_pos[0] + off_x, player_pos[1], player_pos[2] + off_z];
-                    // Wave-6 (§3.3): with bounds set, clamp the
+                    // With bounds set, clamp the
                     // destination xz into the rect inset by 1.0.
                     // Degenerate rect (inset empty on either axis)
                     // skips the clamp — the teleport itself still
@@ -1688,10 +1688,10 @@ impl AnimalWorld {
             }
 
             // -- Step 7: despawn (contract in `entities::can_despawn`) --
-            // Tamed animals never despawn (§6.1.8): folding `tamed`
+            // Tamed animals never despawn: folding `tamed`
             // into `persistent` skips the draw entirely — the one
             // documented stream change; all other draw order/counts
-            // are verbatim Wave 4.
+            // are verbatim.
             let d = dist(animals[i].entity.pos, player_pos);
             let persistent = animals[i].entity.is_persistent() || animals[i].tamed;
             if can_despawn(d, persistent, rng) {
@@ -1701,7 +1701,7 @@ impl AnimalWorld {
             i += 1;
         }
 
-        // -- Breeding sweep (§6.1.7, after the per-animal loop) ---------
+        // -- Breeding sweep (after the per-animal loop) ---------
         // Pairs i<j in scan order over the animals alive at sweep
         // start; parents are consumed via love=0 + cooldown=6000, so
         // each pair breeds at most once per tick. The stream draws
@@ -1752,7 +1752,7 @@ impl AnimalWorld {
                 if let Some((params, kind, parent_a_id, mid, a_variant, a_markings)) = pair {
                     let (variant, markings) = match kind {
                         // Horse foals roll coat (0..7) then markings
-                        // (0..4) from the shared stream (§6.1.7).
+                        // (0..4) from the shared stream.
                         AnimalKind::Horse => (
                             self.rng.next_int_bound(7) as u8,
                             self.rng.next_int_bound(4) as u8,
@@ -1823,7 +1823,7 @@ impl AnimalWorld {
                 love_ticks: a.love_ticks,
                 vel_y: a.entity.vel[1],
                 growth_progress: a.growth_progress(),
-                // §3.3: clamp(health / params.health, 0, 1); all
+                // Clamp(health / params.health, 0, 1); all
                 // shipped params have positive health, the guard only
                 // keeps a hypothetical zero-health param from
                 // producing NaN/inf fractions.
@@ -1836,7 +1836,7 @@ impl AnimalWorld {
             .collect()
     }
 
-    /// Live animal ids in spawn order (wave-06-spec §3.2; the spawn
+    /// Live animal ids in spawn order (the spawn
     /// director counts categories through this list).
     pub fn ids(&self) -> Vec<u32> {
         self.animals.iter().map(|a| a.entity.id).collect()
@@ -1855,8 +1855,8 @@ impl AnimalWorld {
     }
 
     /// Mutable access (scheduler installation, `persistence_required`
-    /// for debug spawns, test hooks). Additive beyond spec §5's frozen
-    /// list; I7 needs it to mark showcase animals persistent.
+    /// for debug spawns, test hooks). Additive beyond the frozen
+    /// list; callers need it to mark showcase animals persistent.
     pub fn get_mut(&mut self, id: u32) -> Option<&mut AnimalState> {
         self.animals.iter_mut().find(|a| a.entity.id == id)
     }
@@ -1867,12 +1867,12 @@ impl AnimalWorld {
     }
 
     /// Queued block mutations not yet drained by the caller
-    /// (Wave-7 B7). Empty between drains in steady state.
+    /// Empty between drains in steady state.
     pub fn pending_block_changes(&self) -> &[PendingBlockChange] {
         &self.pending_block_changes
     }
 
-    /// Drain queued block mutations (Wave-7 B7: sheep graze
+    /// Drain queued block mutations (sheep graze
     /// grass→dirt). The caller applies each change to its world
     /// (play.rs: `set_block_and_relight(pos, state)`); the sim
     /// world is read-only during the tick, so conversions only take
@@ -1881,7 +1881,7 @@ impl AnimalWorld {
         std::mem::take(&mut self.pending_block_changes)
     }
 
-    /// Live dropped-item records (Wave-7 B7: laid eggs), in lay
+    /// Live dropped-item records (laid eggs), in lay
     /// order. Aged by every tick; see [`DroppedItem`].
     pub fn dropped_items(&self) -> &[DroppedItem] {
         &self.dropped_items
@@ -1890,7 +1890,7 @@ impl AnimalWorld {
     /// Collect every pickup-ready dropped item within
     /// [`DROPPED_ITEM_PICKUP_RADIUS`] of `player_pos` (3D, inclusive),
     /// removing them from the world and returning the collected
-    /// records (Wave-7 B7). Items still in their pickup delay, or
+    /// records. Items still in their pickup delay, or
     /// out of radius, stay. The caller credits the inventory
     /// (play.rs pickup hook — integrator's); no RNG draws.
     pub fn collect_dropped_items(&mut self, player_pos: [f64; 3]) -> Vec<DroppedItem> {
@@ -1910,14 +1910,14 @@ impl AnimalWorld {
         picked
     }
 
-    /// Right-click interaction (spec §6.3 precedence, first match
+    /// Right-click interaction (precedence, first match
     /// wins; `consume` in the outcome tells the caller to decrement
     /// the held stack). Order: shears/sheep, mooshroom shears/bowl/
-    /// bucket (Wave-6 §6.3), bucket/cow,
+    /// bucket, bucket/cow,
     /// saddle (pig, then tamed living horse-family), armor
     /// (living horse-family), dye/tamed-wolf collar, wolf/ocelot
     /// tame items, empty-hand (sit toggle, then horse ride attempt),
-    /// heal/breed/grow foods (with the §9.3 horse food roll after
+    /// heal/breed/grow foods (with the horse food roll after
     /// heal/love are applied). Success/failure events (`Tamed`,
     /// `Bucked`, `Milked`, `Shear`) queue on the pending path and
     /// surface at the next tick, like `hurt`. Dead/missing animals
@@ -1972,7 +1972,7 @@ impl AnimalWorld {
             st.pending_shear = true;
             return InteractOutcome::Sheared { consume: false };
         }
-        // 1b. Wave-6 mooshroom branches (§6.3, after sheep-shear,
+        // 1b. Mooshroom branches (after sheep-shear,
         // before bucket/cow, first-match): shears + adult mooshroom
         // consumes nothing, queues `Shear`, and sets no persistent
         // state — the animal stays a mooshroom and the shear is
@@ -1996,7 +1996,7 @@ impl AnimalWorld {
             return InteractOutcome::Stewed { consume: true };
         }
         // 1d. Bucket + mooshroom: the bucket/milk category is cow-only
-        // (frozen §6.3) — `NotApplicable` for adult and baby alike,
+        // (frozen) — `NotApplicable` for adult and baby alike,
         // never `Milked`. Wheat falls through to the foods path.
         if item == Some(ITEM_BUCKET) && kind == AnimalKind::Mooshroom {
             return InteractOutcome::NotApplicable;
@@ -2037,7 +2037,7 @@ impl AnimalWorld {
             }
         }
         // 6. Dye + tamed wolf: deterministic collar cycle (no item
-        //    meta in Wave 5 — KD, §6.3).
+        //    meta modelled yet).
         if item == Some(ITEM_DYE) && kind == AnimalKind::Wolf {
             if !tamed {
                 return InteractOutcome::None;
@@ -2063,7 +2063,7 @@ impl AnimalWorld {
             return InteractOutcome::None;
         }
         // 8. Empty hand: sit toggle (tamed wolf/ocelot), else the
-        //    §9.3 horse ride attempt (adult, untamed, living).
+        //    Horse ride attempt (adult, untamed, living).
         if item.is_none() {
             if tamed && matches!(kind, AnimalKind::Wolf | AnimalKind::Ocelot) {
                 let now_sitting = !self.animals[idx].sitting;
@@ -2117,7 +2117,7 @@ impl AnimalWorld {
             } else if heal_amount.is_some() && health_before < params.health {
                 outcome = Some(InteractOutcome::Healed { consume: true });
             }
-            // §9.3: food interacts on an untamed adult rideable horse
+            // Food interacts on an untamed adult rideable horse
             // roll once, after heal/love application. When a food
             // outcome exists it dominates the return value (the roll's
             // Tamed/Bucked events still fire); otherwise the roll
@@ -2145,10 +2145,10 @@ impl AnimalWorld {
         InteractOutcome::NotApplicable
     }
 
-    /// Shared wolf/ocelot tame roll (§6.3): one `next_float` draw,
+    /// Shared wolf/ocelot tame roll: one `next_float` draw,
     /// consumed either way; on success the animal becomes tamed +
     /// sitting, a tamed ocelot draws its cat morph
-    /// (`next_int_bound(3)`, §9.2) after the roll draw, the tamed
+    /// (`next_int_bound(3)`) after the roll draw, the tamed
     /// scheduler is installed, and `Tamed` queues for the next tick.
     fn tame_roll(
         &mut self,
@@ -2182,7 +2182,7 @@ impl AnimalWorld {
         }
     }
 
-    /// One §9.3 horse attempt roll: `p = min(0.85, base +
+    /// One horse attempt roll: `p = min(0.85, base +
     /// 0.05 * tame_attempts)` with `base = params.tame_chance`;
     /// attempts increment per try and reset on success. Queues
     /// `Tamed`/`Bucked` for the next tick. Returns success.
@@ -2202,19 +2202,20 @@ impl AnimalWorld {
     }
 }
 
-/// Test/debug hook (spec §8 assigns the canonical copy to I6's file; this
-/// is the same one-liner so I3's own tests do not reach into privates
-/// from outside the module — in-file tests use it too).
+/// Test/debug hook (the canonical copy lives in the species
+/// file; this is the same one-liner so the tests in `animals.rs`
+/// do not reach into privates from outside the module — in-file
+/// tests use it too).
 pub fn debug_set_egg_timer(state: &mut AnimalState, t: u32) {
     state.egg_timer = t;
 }
 
-/// Test/debug hook (spec §3.4): set a baby's remaining growth ticks.
+/// Test/debug hook: set a baby's remaining growth ticks.
 pub fn debug_set_growth_left(state: &mut AnimalState, t: u32) {
     state.growth_left_ticks = t;
 }
 
-/// Test/debug hook (spec §3.4): set variant + markings directly.
+/// Test/debug hook: set variant + markings directly.
 pub fn debug_set_variant(state: &mut AnimalState, v: u8, m: u8) {
     state.variant = v;
     state.markings = m;
@@ -2244,7 +2245,7 @@ fn nearest_where(
 }
 
 /// Index of the nearest other animal within `range` of `target`
-/// (the §6.1.5 damage-resolution query). Never returns `self_idx`.
+/// (the damage-resolution query). Never returns `self_idx`.
 fn nearest_index_within(
     animals: &[AnimalState],
     self_idx: usize,
@@ -2314,7 +2315,7 @@ fn clamp_fall(state: &mut AnimalState, fall_clamp: f32) {
 }
 
 /// Any block overlapped by the AABB (feet-centre `pos`, `width`×`height`)
-/// reports `is_liquid` — the spec §5 step-1 probe.
+/// reports `is_liquid` — the step-1 probe.
 fn overlapped_liquid(world: &dyn BlockWorld, pos: [f64; 3], width: f32, height: f32) -> bool {
     const EPS: f64 = 1e-7;
     let half = f64::from(width) * 0.5;
@@ -2350,7 +2351,7 @@ fn block_below_is_grass(world: &dyn BlockWorld, pos: [f64; 3]) -> bool {
     block_below_state(world, pos).1.id().get() == 2
 }
 
-/// Wave-6 bounds probe (§3.3): true when the point 2.0 blocks ahead
+/// Bounds probe: true when the point 2.0 blocks ahead
 /// of the feet centre along yaw (0° = +z, forward = `(-sin, cos)`,
 /// same convention as [`ahead_is_blocked`]) lies outside `bounds`.
 /// The rect edges are inclusive-inside: a probe point exactly on
@@ -2364,7 +2365,7 @@ fn ahead_point_out_of_bounds(pos: [f64; 3], yaw_deg: f32, bounds: &WalkBounds) -
 
 /// True when the 1.0-inset interior of `bounds` is non-empty on both
 /// axes (`min + 1.0 <= max - 1.0`), so a teleport destination can be
-/// clamped into it (§3.3 degenerate-rect skip).
+/// clamped into it (degenerate-rect skip).
 fn inset_non_empty(bounds: &WalkBounds) -> bool {
     bounds.min_x + 1.0 <= bounds.max_x - 1.0 && bounds.min_z + 1.0 <= bounds.max_z - 1.0
 }
@@ -2469,7 +2470,7 @@ mod tests {
         assert_eq!(PIG_PARAMS.health, 10.0);
         assert_eq!(SHEEP_PARAMS.health, 8.0);
         assert_eq!(COW_PARAMS.health, 10.0);
-        // Wave-6 §3.1/§6.1: mooshroom is cow-valued, spawn type 96
+        // Mooshroom is cow-valued, spawn type 96
         // (its MOB_TABLE size row is checked by the loop above).
         assert_eq!(MOOSHROOM_PARAMS.spawn_type, 96);
         assert_eq!(MOOSHROOM_PARAMS.health, 10.0);
@@ -2486,7 +2487,7 @@ mod tests {
         assert_eq!(PIG_PARAMS.fall_clamp, 0.0);
         assert_eq!(SHEEP_PARAMS.fall_clamp, 0.0);
         assert_eq!(COW_PARAMS.fall_clamp, 0.0);
-        // Wave-5 §3.1/§3.5 tables (our pinned candidates).
+        // Tables (our pinned candidates).
         assert_eq!(PIG_PARAMS.mover, Mover::Land);
         assert_eq!(PIG_PARAMS.breed_foods, &[391, 392]);
         assert_eq!(SHEEP_PARAMS.breed_foods, &[296]);
@@ -2555,8 +2556,8 @@ mod tests {
             let a = w.get(id).expect("still alive");
             if kind.params().mover == Mover::Flight {
                 // Flight mover + empty scheduler: no gravity, the bat
-                // simply holds position with zero velocity (Wave-5 §3
-                // forces this branch; ground-settle is Land/Squid).
+                // simply holds position with zero velocity; this
+                // forces this branch (ground-settle is Land/Squid).
                 assert_eq!(a.entity.pos, [0.5, 64.0, 0.5], "{kind:?} holds pos");
                 assert_eq!(a.entity.vel, [0.0; 3], "{kind:?} holds vel");
             } else {
@@ -2735,7 +2736,7 @@ mod tests {
         );
     }
 
-    /// Flat world with a per-cell id override map (Wave-7 B7 graze
+    /// Flat world with a per-cell id override map (graze
     /// tests apply drained [`PendingBlockChange`]s here, mimicking
     /// play.rs `set_block_and_relight`).
     type BlockOverrideMap = Rc<RefCell<HashMap<(i32, i32, i32), u8>>>;
@@ -3168,7 +3169,7 @@ mod tests {
         let world = FlatWorld;
         let mut w = AnimalWorld::new(14);
         let id = w.spawn(&SHEEP_PARAMS, [0.5, 64.0, 0.5], false);
-        // External hook flips only `sheared` (I5's stub shape).
+        // External hook flips only `sheared` (stub shape).
         w.get_mut(id).unwrap().sheared = true;
         let ev = w.tick(&world, PLAYER_NEAR, None);
         assert!(ev.contains(&AnimalEvent::Shear { id }), "{ev:?}");
@@ -3185,7 +3186,7 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // Wave-5 tests (spec §6/§7.3 headless scenarios, in-file)
+    // Tests (headless scenarios, in-file)
     // ------------------------------------------------------------------
 
     fn seed_first_float_below(t: f32) -> i64 {
@@ -3200,8 +3201,8 @@ mod tests {
             .expect("seed search")
     }
 
-    /// Phase goal for the squid pool test (stands in for I4's
-    /// SquidSwim rise/sink cycle; owns vel_y in water).
+    /// Phase goal for the squid pool test (stands in for the `SquidSwim` goal's
+    /// rise/sink cycle; owns vel_y in water).
     struct SquidCycle;
     impl Goal for SquidCycle {
         fn mutex(&self) -> u8 {
@@ -3349,7 +3350,7 @@ mod tests {
         let mut w = AnimalWorld::new(17);
         let a_id = w.spawn(&PIG_PARAMS, [0.5, 64.0, 0.5], false);
         let b_id = w.spawn(&PIG_PARAMS, [1.5, 64.0, 0.5], false);
-        // Feed love (carrot 391, §6.3) to both parents.
+        // Feed love (carrot 391) to both parents.
         for pid in [a_id, b_id] {
             assert_eq!(
                 w.interact(pid, Some(391), false),
@@ -3477,7 +3478,7 @@ mod tests {
         assert_eq!(w.interact(pig, Some(329), false), InteractOutcome::None);
         let horse = w.spawn(&HORSE_PARAMS, [3.5, 64.0, 0.5], false);
         assert_eq!(w.interact(horse, Some(329), false), InteractOutcome::None);
-        // Armor needs no tamed gate (§6.3 literal) and replaces tier.
+        // Armor needs no tamed gate (literal) and replaces tier.
         assert_eq!(
             w.interact(horse, Some(418), false),
             InteractOutcome::Armored { consume: true }
@@ -3678,7 +3679,7 @@ mod tests {
             assert_eq!(a.tame_attempts, 0);
         }
 
-        // Horse food roll (§9.3): golden carrot feeds love AND rolls;
+        // Horse food roll: golden carrot feeds love AND rolls;
         // the food outcome dominates, roll events still fire.
         let mut w = AnimalWorld::new(horse_fail);
         let horse = w.spawn(&HORSE_PARAMS, [0.5, 64.0, 0.5], false);
@@ -3964,7 +3965,7 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // Wave-6 tests (wave-06-spec §3.1–3.3/§6: mooshroom, walk bounds)
+    // Tests (mooshroom, walk bounds)
     // ------------------------------------------------------------------
 
     /// Recorder for the bridge-filled `ahead_out_of_bounds` probe.
@@ -4006,11 +4007,11 @@ mod tests {
         let a = w.spawn(&MOOSHROOM_PARAMS, [0.5, 64.0, 0.5], false);
         let b = w.spawn_with_variant(&MOOSHROOM_PARAMS, [2.5, 64.0, 0.5], true, 0, 0);
         let c = w.spawn(&PIG_PARAMS, [4.5, 64.0, 0.5], false);
-        assert_eq!(w.ids(), vec![a, b, c], "ids() is spawn order (§3.2)");
+        assert_eq!(w.ids(), vec![a, b, c], "ids() is spawn order");
         for id in [a, b] {
             let m = w.get(id).unwrap();
             assert_eq!(m.params.kind, AnimalKind::Mooshroom);
-            assert_eq!(m.variant, 0, "mooshroom variant always 0 (§6.1)");
+            assert_eq!(m.variant, 0, "mooshroom variant always 0");
             assert_eq!(m.markings, 0);
             assert_eq!(m.entity.kind, EntityKind::Mob(96));
             assert_eq!(m.entity.health, 10.0);
@@ -4032,7 +4033,7 @@ mod tests {
     fn mooshroom_settles_wanders_and_tempts_to_wheat() {
         let world = FlatWorld;
         // Settle + wander (entities::Wander stands in for the goal
-        // row; the mooshroom scheduler row itself is I4's §7.2).
+        // row; the mooshroom scheduler row itself is defined here).
         let mut w = AnimalWorld::new(67);
         let id = w.spawn(&MOOSHROOM_PARAMS, [0.5, 64.0, 0.5], false);
         tick_n(&mut w, &world, 5);
@@ -4090,7 +4091,7 @@ mod tests {
         let mut w = AnimalWorld::new(71);
         let id = w.spawn(&MOOSHROOM_PARAMS, [0.5, 64.0, 0.5], false);
         // Bowl -> Stewed{consume:true} (caller swaps bowl for stew
-        // 282) + Milked queued for the next tick (§3.2/§6.3 reuse).
+        // 282) + Milked queued for the next tick (reuse).
         assert_eq!(
             w.interact(id, Some(ITEM_BOWL), false),
             InteractOutcome::Stewed { consume: true }
@@ -4131,7 +4132,7 @@ mod tests {
         let mut w = AnimalWorld::new(73);
         let id = w.spawn(&MOOSHROOM_PARAMS, [0.5, 64.0, 0.5], false);
         // Shear x3: each consumes nothing, queues Shear, sets no
-        // persistent state, and the animal remains a mooshroom (§6.3).
+        // persistent state, and the animal remains a mooshroom.
         for i in 0..3 {
             assert_eq!(
                 w.interact(id, Some(ITEM_SHEARS), false),
@@ -4150,7 +4151,7 @@ mod tests {
                 "shear #{i} keeps kind"
             );
             assert!(!a.sheared, "shear #{i} sets no sheared state");
-            assert_eq!(a.wool_regrow_ticks, 0, "no regrow timer (§6.3 KD)");
+            assert_eq!(a.wool_regrow_ticks, 0, "no regrow timer");
             assert_eq!(a.entity.health, 10.0);
         }
         // Baby shear is a blocked None and queues nothing.
@@ -4264,7 +4265,7 @@ mod tests {
             vec![true, false, false, false, false, true],
             "ahead_out_of_bounds only at the loaded edge facing out"
         );
-        // Default false in the plain constructor too (§3.3).
+        // Default false in the plain constructor too.
         let mut e = Entity::mob(1, 96, [0.0, 0.0, 0.0]);
         assert!(!AiContext::new(&mut e).ahead_out_of_bounds);
     }

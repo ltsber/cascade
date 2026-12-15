@@ -1,4 +1,4 @@
-//! Streaming SHA-256 helpers (TESTING.md / Agent 32: NIST vectors,
+//! Streaming SHA-256 helpers (NIST vectors,
 //! streaming 8 KiB) and the domain-separated digest used to fence
 //! semantic vs storage chunk hashes per abstraction.
 
@@ -8,7 +8,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::Path;
 
-/// Read/write chunk size for streaming hashing (8 KiB, Agent 32).
+/// Read/write chunk size for streaming hashing (8 KiB).
 pub const STREAMING_BUFFER_SIZE: usize = 8 * 1024;
 
 /// Incremental SHA-256 hasher usable through [`Write`] (streaming writer)
@@ -89,7 +89,7 @@ pub fn sha256_file<P: AsRef<Path>>(path: P) -> io::Result<[u8; 32]> {
 /// and different domains never collide by concatenation. Use one domain
 /// per abstraction / hash class (e.g. `"mc189/chunk/terrain"`,
 /// `"mc189/chunk/storage"`) so semantic and storage hashes are fenced
-/// from each other by construction (Agent 32).
+/// from each other by construction.
 pub fn sha256_domain(domain: &str, parts: &[&[u8]]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update((domain.len() as u64).to_le_bytes());

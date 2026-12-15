@@ -54,7 +54,7 @@
 #   (`cargo fmt` takes no --offline flag -- it only runs the local rustfmt --
 #    so that one stage omits it; every network-capable cargo call has it.)
 #
-# Workspace transition (Wave 1 unification): the root Cargo.toml members
+# Workspace transition (unification): the root Cargo.toml members
 # list is parsed simply (awk range + grep of quoted strings) and re-parsed
 # before the fallback and smoke/release stages, so the gate works both
 # before and after a crate joins the root workspace:
@@ -66,7 +66,7 @@
 #     when it's not" / workspace-inheritance errors). Those are reported
 #     as SKIP (pending integration), never as a false FAIL, and are fully
 #     covered by the --workspace stages as soon as they become members.
-# Known limitation: membership is a snapshot per stage; if another agent
+# Known limitation: membership is a snapshot per stage; if another process
 # edits the members list mid-run, later stages see the new list but earlier
 # stages already ran against the old one. Re-run the gate when the tree
 # settles. The --release stage is likewise only lightly exercised during
@@ -368,7 +368,7 @@ record clippy-fallback "$FB_STATUS" "$S" "$FB_DETAIL"
 stage_begin "public-tree"
 S=$(date +%s)
 if [ ! -f "$REPO_ROOT/tools/check_public_tree.py" ]; then
-    record public-tree SKIP "$S" "tools/check_public_tree.py not found (SKIP per spec, not a failure)"
+    record public-tree SKIP "$S" "tools/check_public_tree.py not found (SKIP, not a failure)"
 elif ! command -v python3 >/dev/null 2>&1; then
     record public-tree SKIP "$S" "python3 not found"
 elif ! command -v git >/dev/null 2>&1; then

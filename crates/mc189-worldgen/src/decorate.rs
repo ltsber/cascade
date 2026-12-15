@@ -4,13 +4,13 @@
 //! belong to other populate stages and are not generated here. Stage order
 //! inside this module is fixed — ores (incl. dirt/gravel blobs, gated
 //! emerald), then trees, then flora, matching the candidate populate order
-//! `minables/ores -> decorations` (RESEARCH.md Agent 41, order M).
+//! `minables/ores -> decorations` (order M).
 //!
 //! RNG contract: there is no seeding in this file. The caller owns the
 //! population RNG stream (`JavaRandom`, already seeded per-chunk by the
 //! caller) and passes `&mut` in; every draw below consumes from that one
 //! stream in the documented per-feature order. Any extra/missing draw
-//! desyncs the rest of the chunk (WORLDGEN.md), so draw *order* is part of
+//! desyncs the rest of the chunk, so draw *order* is part of
 //! the contract and is spelled out per function. Fully deterministic given
 //! the incoming stream state.
 //!
@@ -26,9 +26,9 @@
 //! heightmap; the scan is self-consistent with the blocks actually
 //! present). Vanilla uses its heightmap — candidate divergence, flagged.
 //!
-//! Confidence tags: H/M/L follow RESEARCH.md usage. **No constant here is
+//! Confidence tags: H/M/L follow the usual usage. **No constant here is
 //! golden-verified**; counts marked L are candidates to be fitted against
-//! fresh 1.8.9 chunks (WORLDGEN.md P0 #7/#8, P1 decorator counts).
+//! fresh 1.8.9 chunks (decorator counts).
 //!
 //! Integration note: this file is not compiled into the crate until
 //! central adds `pub mod decorate;` to `lib.rs` and a `mc189-world`
@@ -132,7 +132,7 @@ fn is_blob_replaceable(s: BlockState) -> bool {
 /// Tree/flora ground set per task candidate: grass block, dirt (any meta,
 /// incl. podzol meta 2 and coarse dirt), mycelium, sand (any meta, incl.
 /// red sand). [L — unified set; vanilla per-generator ground rules differ
-/// in detail, golden-fit P1.]
+/// in detail, golden-fit.]
 pub fn is_tree_ground(s: BlockState) -> bool {
     matches!(id_of(s), GRASS_BLOCK_ID | DIRT_ID | MYCELIUM_ID | SAND_ID)
 }
@@ -154,14 +154,14 @@ fn is_water(s: BlockState) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Ore table (Agent 41 table H, RESEARCH.md). "attempts / vein size / Y" —
+// Ore table (table H). "attempts / vein size / Y" —
 // Y is the center-Y bound: center y = nextInt(max_y) (+ min 0), except
 // lapis (triangular) and emerald (below). Placed blob candidates are NOT
 // hard-clipped to y < max_y: max_y bounds only the vein center, and the
 // blob walk may overshoot it (see `place_blob`).
 // ---------------------------------------------------------------------------
 
-pub const DIRT_ATTEMPTS: i32 = 20; // M (Agent 41)
+pub const DIRT_ATTEMPTS: i32 = 20; // M
 pub const DIRT_VEIN_SIZE: i32 = 32; // M candidate
 pub const DIRT_CENTER_Y_SPREAD: i32 = 256; // M candidate: center y = nextInt(256)
 pub const GRAVEL_ATTEMPTS: i32 = 10; // M candidate
@@ -208,7 +208,7 @@ pub const EMERALD_MIN_Y: i32 = 4; // L
 pub const EMERALD_Y_SPREAD: i32 = 28; // L
 
 // ---------------------------------------------------------------------------
-// Biome helpers (IDs per `biome.rs` BIOME_TABLE / Agent 11 corrected table)
+// Biome helpers (IDs per `biome.rs` BIOME_TABLE / corrected table)
 // ---------------------------------------------------------------------------
 
 /// Extreme-hills family raw IDs: 3 Extreme Hills, 20 Extreme Hills Edge,
@@ -243,7 +243,7 @@ fn is_lily_pad_biome(biome: BiomeId) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Tree counts per biome (Agent 41: mostly L; default 10 candidate,
+// Tree counts per biome (mostly L; default 10 candidate,
 // jungle ~50, savanna ~1, disabled biomes sentinel 0)
 // ---------------------------------------------------------------------------
 
@@ -255,7 +255,7 @@ pub const MEGA_TAIGA_TREES_PER_CHUNK: i32 = 20; // L
 pub const SWAMP_TREES_PER_CHUNK: i32 = 10; // L (default candidate)
 /// Sentinel for tree-less biomes (ocean/river/desert/beach/extreme-hills/
 /// snow/mesa/mushroom/nether/end, and unregistered IDs which fall back to
-/// Ocean per Agent 11). Loop runs zero times and consumes no draws.
+/// Ocean). Loop runs zero times and consumes no draws.
 /// Plains (1 | 129) also return this 0 sentinel from [`trees_per_chunk`],
 /// but NOT because trees are disabled there — see
 /// [`PLAINS_TREE_CHANCE_BOUND`]: plains use a separate single chance roll
@@ -296,9 +296,9 @@ pub fn trees_per_chunk(biome: BiomeId) -> i32 {
 // Flora/decorator attempt parameters
 // ---------------------------------------------------------------------------
 
-/// Base decorator *field* values [M per Agent 41]. Attempt counts in
+/// Base decorator *field* values [M]. Attempt counts in
 /// [`DecorateParams`] are derived from these by candidate multipliers [L]
-/// (RESEARCH.md: fields M x multipliers L).
+/// (fields M x multipliers L).
 pub const DECORATOR_DEFAULT_FLOWERS: i32 = 2; // M field
 pub const DECORATOR_DEFAULT_GRASS: i32 = 1; // M field
 pub const DECORATOR_DEFAULT_MUSHROOMS: i32 = 1; // M field
@@ -740,8 +740,8 @@ pub fn decorate_ores(chunk: &mut Chunk, rand: &mut JavaRandom) {
 }
 
 // ---------------------------------------------------------------------------
-// Trees (simplified generator shapes per Agent 41 table; shapes M,
-// exact leaf patterns L — candidate simplifications, golden-fit P1)
+// Trees (simplified generator shapes; shapes M,
+// exact leaf patterns L — candidate simplifications, golden-fit)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -752,7 +752,7 @@ pub enum TreeKind {
     Acacia,
     DarkOak,
     JungleSmall,
-    /// 2x2 mega jungle (trunk 10..=29 per Agent 41 [M] range).
+    /// 2x2 mega jungle (trunk 10..=29 [M] range).
     JungleMega,
 }
 

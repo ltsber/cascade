@@ -1,4 +1,4 @@
-//! Renderer facade (frozen trait, Agent01 §2.6) + glow backend.
+//! Renderer facade (frozen trait) + glow backend.
 //!
 //! The [`Renderer`] trait in this module is deliberately glow-free: no
 //! `glow`, `eframe`, or GL types appear in any trait signature, so the
@@ -7,11 +7,11 @@
 //! [`glow_renderer`], which owns an `Arc<glow::Context>` (obtained from
 //! eframe's `CreationContext`, see [`GlowRenderer::new_from_eframe`]).
 //!
-//! Ownership splits (frozen here just enough for the parallel agents):
+//! Ownership splits (frozen here just enough for parallel development):
 //! - atlas stitching (producing an [`AtlasImage`] pixel buffer) is owned
-//!   by `atlas.rs` (Agent N21) — this crate only consumes pixels;
-//! - chunk meshing ([`mesher::mesh_chunk`]) is owned by `mesher.rs`
-//!   (Agent N19), returning per-layer `MeshedChunk` buckets; the glow
+//!   by `atlas.rs` — this crate only consumes pixels;
+//! - chunk meshing ([`mesher::mesh_chunk`]) is owned by `mesher.rs`,
+//!   returning per-layer `MeshedChunk` buckets; the glow
 //!   backend feeds it a stored [`atlas::AtlasIndex`] (set via
 //!   `GlowRenderer::set_atlas_index`) because the frozen
 //!   `prepare_chunk` signature has no atlas parameter;
@@ -132,7 +132,7 @@ impl fmt::Display for RenderError {
 impl std::error::Error for RenderError {}
 
 /// An RGBA8 atlas pixel buffer. Stitching (which sprite goes where) is
-/// owned by the atlas module (Agent N21); the renderer-facing contract
+/// owned by the atlas module; the renderer-facing contract
 /// is pixels only. Row-major, first row = top of image (see crate docs).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AtlasImage {
@@ -187,7 +187,7 @@ impl Lightmap16 {
     }
 
     /// Parametric lightmap generator — STUB formula, fit against vanilla
-    /// later (Agent01: "fit later"). Monotonic in both light levels and
+    /// later ("fit later"). Monotonic in both light levels and
     /// in both parameters, with exact endpoints:
     /// - texel(0,0) is always pure black (0,0,0,255);
     /// - texel(15,15) at `sky_brightness=1, brightness_option=1` is
@@ -266,7 +266,7 @@ impl Default for RenderOpts {
 ///
 /// Backend state mapping (glow v1; `alpha_test` is the fragment
 /// discard threshold compared against `tex.a * vcolor.a`):
-/// min filtering is by *texture*, not layer (Wave 7): the block
+/// min filtering is by *texture*, not layer: the block
 /// atlas is uploaded `LINEAR_MIPMAP_LINEAR` with generated mipmaps
 /// and sampled mipped on every block layer; the entity atlas is
 /// `NEAREST` with no mipmaps whenever bound (see `Entity` below).
@@ -387,13 +387,13 @@ pub struct Camera {
 
 impl Camera {
     /// Near plane for [`Camera::projection_matrix`] (v1 constant).
-    /// Stays 0.1 (Wave 7, spec §1#12): replication of `hand_pose`
+    /// Stays 0.1: replication of `hand_pose`
     /// shows the swing-peak held item reaches ≈0.06 min-forward
     /// (≈0.26 for the arm), so raising NEAR to 0.2–0.3 would clip
     /// the hand; the depth-precision win comes from `FAR` instead.
     pub const NEAR: f32 = 0.1;
     /// Far plane for [`Camera::projection_matrix`] (v1 constant).
-    /// 400.0 since Wave 7 (was 1000.0) for depth precision.
+    /// 400.0 (was 1000.0) for depth precision.
     /// Coupling: raising `MAX_STREAM_RADIUS` (play.rs, currently 6)
     /// must revisit this value — 400 > worst r6 in-frustum ≈245.
     pub const FAR: f32 = 400.0;
@@ -581,7 +581,7 @@ fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     ]
 }
 
-/// Frozen renderer trait (Agent01 §2.6). Implementations are used
+/// Frozen renderer trait. Implementations are used
 /// single-threaded on the GL/eframe UI thread; `&mut self` receivers
 /// encode that. Frame protocol: [`Renderer::resize`] (on size change)
 /// -> [`Renderer::begin_frame`] -> any number of

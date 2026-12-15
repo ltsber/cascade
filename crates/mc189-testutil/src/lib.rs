@@ -1,5 +1,5 @@
-//! Test-only utilities for Minecraft 1.8.9 differential testing
-//! (TESTING.md / Agent 32). Nothing here is linked into the game;
+//! Test-only utilities for Minecraft 1.8.9 differential testing.
+//! Nothing here is linked into the game;
 //! `#![forbid(unsafe_code)]` keeps the harness honest.
 //!
 //! - [`sha256`] — streaming SHA-256 (8 KiB chunks) with NIST-vector

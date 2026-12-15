@@ -1,8 +1,8 @@
 //! Vanilla 1.8.9 pause / options / video / controls / mouse / language /
 //! music-&-sounds / chat / snooper screens, rebuilt in original Rust on
-//! egui 0.29. **Not wired yet**: the integrator declares
-//! `mod screens_ui;` in `main.rs` after the WIRE agent's `play.rs` work
-//! lands (see "Integrator wiring" at the bottom of this doc).
+//! egui 0.29. **Not wired yet**: `main.rs` declares
+//! `mod screens_ui;` once the `play.rs` wiring lands (see
+//! "Integrator wiring" at the bottom of this doc).
 //!
 //! All rendering/layout/interaction code here is original. The only
 //! vanilla data used is (a) short English UI strings and lang keys
@@ -17,18 +17,18 @@
 //!
 //! - `widgets.png` is 256x256 RGBA (colour type 6). Button rows are
 //!   exactly 200x20 at `y=46` (disabled, mean interior ~42),
-//!   `y=66` (normal, ~110), `y=86` (hover, pale blue-grey) — matching
-//!   `docs/HOME_SCREEN_SPEC.md` §4.1 and `RESEARCH.md` Agent 22.
+//!   `y=66` (normal, ~110), `y=86` (hover, pale blue-grey) — matching the measured
+//!   layout.
 //!   Buttons are drawn in two halves (`(0,row,w/2,20)` +
 //!   `(200-w/2,row,w/2,20)`), so 98px and 150px buttons sample the
-//!   texture edges correctly. Text colours (Agent 22, measured):
+//!   texture edges correctly. Text colours (measured):
 //!   normal `0xE0E0E0`, hover `0xFFFFA0`, disabled `0xA0A0A0`, drawn
 //!   with a `(c & 0xFCFCFC) >> 2` shadow offset (+1,+1).
-//! - Sliders: `RESEARCH.md` Agent 22 measured the drag mapping
+//! - Sliders: measured the drag mapping
 //!   `value = clamp((mx - (x+4)) / (w-8))`, i.e. an 8px travel inset.
 //!   Implemented as: dark track = two halves of the y=46 row, knob =
 //!   8x20 slice `(0,66,8,20)` (normal) / `(0,86,8,20)` (hover/drag).
-//!   Confidence MED (Agent 22 lists "thumb sprite" as an open
+//!   Confidence MED (the notes list "thumb sprite" as an open
 //!   differential; the 20x20 sprites at `(0,106)`/`(0,126)` are a
 //!   globe icon button, unrelated, and bands at y=146+ are 40x20
 //!   icon/check sprites, also unused here).
@@ -54,10 +54,10 @@
 //!   `soundCategory.*` keys; there is **no** "Mouse Settings" or
 //!   "Super Secret Settings" lang key (hardcoded strings in vanilla;
 //!   absence verified by grep) and **no** resolution picker
-//!   (`RESEARCH.md` Agents 21+23: window drag-resize is never
+//!   (window drag-resize is never
 //!   persisted, startup size comes from CLI/`overrideWidth`).
-//! - Keybind defaults are vanilla LWJGL codes from `RESEARCH.md`
-//!   Agents 21+23 (WASD 17/30/31/32, jump 57/Space, sneak 42/LShift,
+//! - Keybind defaults are vanilla LWJGL codes from the
+//!   measured table (WASD 17/30/31/32, jump 57/Space, sneak 42/LShift,
 //!   sprint 29/LCtrl, attack/use/pick = mouse, hotbar 2-10, chat 20/T,
 //!   command 53/`/`, screenshot F2, perspective F5, fullscreen F11).
 //!   egui's `Key` has no modifier variants, hence the [`KeyBind`]
@@ -66,7 +66,7 @@
 //! # Text rendering limitation (documented, v1)
 //!
 //! egui's proportional font is used at 10 GUI points (vanilla bitmap
-//! glyphs are 8 GUI px tall). TODO (later wave): draw with the
+//! glyphs are 8 GUI px tall). TODO (later work): draw with the
 //! Minecraft bitmap font (`mc189-gui` `font.rs`) for exact glyphs.
 //!
 //! # Integrator wiring
@@ -767,7 +767,7 @@ impl ChatVisibility {
 }
 
 // ---------------------------------------------------------------------------
-// Sound volumes + chat settings (stored; audio/chat waves consume later)
+// Sound volumes + chat settings (stored; audio/chat consume later)
 // ---------------------------------------------------------------------------
 
 /// The nine `soundCategory.*` volumes, each 0..=1 (shown as %).
@@ -1436,7 +1436,7 @@ pub enum UiAction {
     OpenSnooperSettings,
     /// Super Secret Settings button (shader-cycle easter egg; v1 no-op).
     SuperSecretSettings,
-    /// Resource Packs... button (no pack screen in this wave; v1 no-op,
+    /// Resource Packs... button (no pack screen here; v1 no-op,
     /// screen stays on Options).
     OpenResourcePacks,
     /// Fullscreen toggle clicked (integrator applies the viewport cmd).
@@ -2053,7 +2053,7 @@ impl ScreensUi {
         let row = |i: usize| y0 + BUTTON_PITCH * i as f32;
         let mut action: Option<UiAction> = None;
 
-        // R1: FOV slider | Difficulty cycle
+        // FOV slider | Difficulty cycle
         let fov_frac = (settings.fov - FOV_MIN) / (FOV_MAX - FOV_MIN);
         let fov_label = format!(
             "{}: {}",
@@ -2084,7 +2084,7 @@ impl ScreensUi {
             settings.cycle_difficulty();
         }
 
-        // R2: Graphics cycle | Render Distance slider
+        // Graphics cycle | Render Distance slider
         let label = cycle_label(&lang, "options.graphics", settings.graphics.label_key());
         if widget_button(
             painter,
@@ -2119,7 +2119,7 @@ impl ScreensUi {
                 + (new_frac * (MAX_RENDER_DISTANCE - MIN_RENDER_DISTANCE) as f32).round() as i32,
         );
 
-        // R3: Particles cycle | GUI Scale cycle
+        // Particles cycle | GUI Scale cycle
         let label = cycle_label(&lang, "options.particles", settings.particles.label_key());
         if widget_button(
             painter,
@@ -2145,7 +2145,7 @@ impl ScreensUi {
             settings.cycle_gui_scale();
         }
 
-        // R4: View Bobbing | Mouse Settings...
+        // View Bobbing | Mouse Settings...
         let label = toggle_label(&lang, "options.viewBobbing", settings.view_bobbing);
         if widget_button(
             painter,
@@ -2171,7 +2171,7 @@ impl ScreensUi {
             action = Some(UiAction::OpenMouseSettings);
         }
 
-        // R5: Music & Sounds... | Video Settings...
+        // Music & Sounds... | Video Settings...
         if widget_button(
             painter,
             tex,
@@ -2197,7 +2197,7 @@ impl ScreensUi {
             action = Some(UiAction::OpenVideoSettings);
         }
 
-        // R6: Controls... | Language...
+        // Controls... | Language...
         if widget_button(
             painter,
             tex,
@@ -2223,7 +2223,7 @@ impl ScreensUi {
             action = Some(UiAction::OpenLanguage);
         }
 
-        // R7: Chat Settings... | Snooper Settings...
+        // Chat Settings... | Snooper Settings...
         if widget_button(
             painter,
             tex,
@@ -2249,7 +2249,7 @@ impl ScreensUi {
             action = Some(UiAction::OpenSnooperSettings);
         }
 
-        // R8: Skin Customization... (stub, disabled) | Resource Packs... (stub action)
+        // Skin Customization... (stub, disabled) | Resource Packs... (stub action)
         widget_button(
             painter,
             tex,
@@ -2268,11 +2268,11 @@ impl ScreensUi {
             lang.get("options.resourcepack"),
             true,
         ) {
-            // No resource-pack screen in this wave (screen unchanged).
+            // No resource-pack screen here (screen unchanged).
             action = Some(UiAction::OpenResourcePacks);
         }
 
-        // R9: Broadcast Settings... (stub, disabled) | Super Secret Settings
+        // Broadcast Settings... (stub, disabled) | Super Secret Settings
         widget_button(
             painter,
             tex,
@@ -2321,7 +2321,7 @@ impl ScreensUi {
         let row = |i: usize| y0 + BUTTON_PITCH * i as f32;
         let mut action: Option<UiAction> = None;
 
-        // R1: FOV | Render Distance
+        // FOV | Render Distance
         let fov_frac = (settings.fov - FOV_MIN) / (FOV_MAX - FOV_MIN);
         let label = format!(
             "{}: {}",
@@ -2361,7 +2361,7 @@ impl ScreensUi {
                 + (v * (MAX_RENDER_DISTANCE - MIN_RENDER_DISTANCE) as f32).round() as i32,
         );
 
-        // R2: Graphics | Smooth Lighting
+        // Graphics | Smooth Lighting
         let label = cycle_label(&lang, "options.graphics", settings.graphics.label_key());
         if widget_button(
             painter,
@@ -2387,7 +2387,7 @@ impl ScreensUi {
             settings.cycle_smooth_lighting();
         }
 
-        // R3: Clouds | Particles
+        // Clouds | Particles
         let label = cycle_label(&lang, "options.renderClouds", settings.clouds.label_key());
         if widget_button(
             painter,
@@ -2413,7 +2413,7 @@ impl ScreensUi {
             settings.cycle_particles();
         }
 
-        // R4: GUI Scale | Mipmap Levels
+        // GUI Scale | Mipmap Levels
         let label = cycle_label(&lang, "options.guiScale", settings.gui_scale.label_key());
         if widget_button(
             painter,
@@ -2443,7 +2443,7 @@ impl ScreensUi {
             settings.cycle_mipmap();
         }
 
-        // R5: Max Framerate slider | Brightness slider
+        // Max Framerate slider | Brightness slider
         let fr_frac = frac_from_framerate(settings.max_framerate);
         let fr_label = if settings.framerate_unlimited() {
             cycle_label(
@@ -2486,7 +2486,7 @@ impl ScreensUi {
         );
         settings.brightness = v.clamp(0.0, 1.0);
 
-        // R6: Fullscreen | Use VSync
+        // Fullscreen | Use VSync
         let label = toggle_label(&lang, "options.fullscreen", settings.fullscreen);
         if widget_button(
             painter,
@@ -2513,7 +2513,7 @@ impl ScreensUi {
             settings.use_vsync = !settings.use_vsync;
         }
 
-        // R7: Use VBOs | Advanced OpenGL
+        // Use VBOs | Advanced OpenGL
         let label = toggle_label(&lang, "options.vbo", settings.use_vbo);
         if widget_button(
             painter,
@@ -2539,7 +2539,7 @@ impl ScreensUi {
             settings.advanced_opengl = !settings.advanced_opengl;
         }
 
-        // R8: Alternate Blocks | Entity Shadows
+        // Alternate Blocks | Entity Shadows
         let label = toggle_label(
             &lang,
             "options.blockAlternatives",
@@ -2569,7 +2569,7 @@ impl ScreensUi {
             settings.entity_shadows = !settings.entity_shadows;
         }
 
-        // R9: View Bobbing | Saturation slider
+        // View Bobbing | Saturation slider
         let label = toggle_label(&lang, "options.viewBobbing", settings.view_bobbing);
         if widget_button(
             painter,
@@ -2599,7 +2599,7 @@ impl ScreensUi {
         );
         settings.saturation = v.clamp(0.0, 1.0);
 
-        // R10: Enable FBOs | 3D Anaglyph
+        // Enable FBOs | 3D Anaglyph
         let label = toggle_label(&lang, "options.fboEnable", settings.enable_fbo);
         if widget_button(
             painter,
@@ -2993,7 +2993,7 @@ impl ScreensUi {
         let y0 = 36.0;
         let row = |i: usize| y0 + BUTTON_PITCH * i as f32;
 
-        // R1: Chat visibility | Colors
+        // Chat visibility | Colors
         let label = cycle_label(
             &lang,
             "options.chat.visibility",
@@ -3022,7 +3022,7 @@ impl ScreensUi {
         ) {
             settings.chat.colors = !settings.chat.colors;
         }
-        // R2: Scale | Width
+        // Scale | Width
         let label = format!(
             "{}: {}%",
             lang.get("options.chat.scale"),
@@ -3055,7 +3055,7 @@ impl ScreensUi {
             &label,
         );
         settings.chat.width = v.clamp(0.0, 1.0);
-        // R3: Opacity | Focused Height
+        // Opacity | Focused Height
         let label = format!(
             "{}: {}%",
             lang.get("options.chat.opacity"),
@@ -3088,7 +3088,7 @@ impl ScreensUi {
             &label,
         );
         settings.chat.height_focused = v.clamp(0.0, 1.0);
-        // R4: Unfocused Height | Web Links
+        // Unfocused Height | Web Links
         let label = format!(
             "{}: {}%",
             lang.get("options.chat.height.unfocused"),
@@ -3117,7 +3117,7 @@ impl ScreensUi {
         ) {
             settings.chat.links = !settings.chat.links;
         }
-        // R5: Prompt on Links
+        // Prompt on Links
         let label = toggle_label(
             &lang,
             "options.chat.links.prompt",

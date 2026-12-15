@@ -242,7 +242,7 @@ impl GameMode {
     /// passed through verbatim (no clamping — non-positive/NaN amounts
     /// are rejected downstream by `survival::apply_damage`).
     ///
-    /// Confidence: **HIGH** for the immunity branch (spec-canonical:
+    /// Confidence: **HIGH** for the immunity branch (canonical:
     /// immune to *all* damage, void included, at this layer).
     pub const fn effective_damage(self, raw_damage: f64) -> f64 {
         if self.damage_immune() {

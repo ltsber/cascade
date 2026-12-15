@@ -6,10 +6,10 @@
 //!
 //! `mc189-registry` currently exposes **no** hardness / harvest / drop
 //! fields: `BlockDef` is `{id, name, lang_key, item_form, variants}` and
-//! `block_properties.rs` is an empty stub owned by the B1/N5 agent. This
+//! `block_properties.rs` is an empty stub. This
 //! module therefore defines its own input contract — [`BreakingBlockInfo`]
 //! `{hardness, tool, min_level, speed_tool, surface, drops, silk_drop}` —
-//! and compiles standalone. **The integrator adapts** when B1's fields
+//! and compiles standalone. **The integrator adapts** when its fields
 //! land: mapping a registry row to `BreakingBlockInfo` is a field copy
 //! (`hardness`, effective tool -> `speed_tool`, required harvest tool ->
 //! `tool`, harvest level -> `min_level`, drop table -> `drops`), see the
@@ -33,21 +33,21 @@
 //! hardness `0` blocks break on the first tick). One deliberate,
 //! task-pinned simplification versus a literal decompile read:
 //! `strVsBlock` here is the tool speed itself (hand `1`, wood `2`, …) as
-//! pinned by the spec's worked examples (wood pickaxe on stone =
+//! pinned by the worked examples (wood pickaxe on stone =
 //! `ceil(1.5*30/2) = 23` ticks), **not** the extra `+1.0` base that
 //! `EntityPlayer.getBlockDestroySpeed` adds on top of
-//! `ItemStack.getStrVsBlock` in a bytecode-literal reading — the spec
-//! fixes the simpler table, and every pinned tick count in the tests
+//! `ItemStack.getStrVsBlock` in a bytecode-literal reading; here the
+//! simpler table is fixed, and every pinned tick count in the tests
 //! follows it. Efficiency-enchantment speed, Haste/Mining-Fatigue,
 //! in-water and off-ground penalties (all part of vanilla
 //! `getBlockDestroySpeed`) are **not modelled**: no input carries them.
-//! The integrator can fold them into the hardness it passes, or a later
-//! wave adds a modifiers input; do not silently reinterpret `speed`.
+//! The integrator can fold them into the hardness it passes, or a later change
+//! adds a modifiers input; do not silently reinterpret `speed`.
 //!
 //! # Tool tables
 //!
 //! Tool kinds: hand, pickaxe, axe, shovel, sword, shears (hoe excluded —
-//! spec scope; [`HeldTool::from_item_id`] maps hoes to hand).
+//! scope; [`HeldTool::from_item_id`] maps hoes to hand).
 //!
 //! Material tiers (`EnumToolMaterial`, confidence **HIGH**):
 //!
@@ -98,21 +98,21 @@
 //! redstone ore drops in vanilla; **not** iron/gold ore, which drop
 //! exactly 1) by the vanilla multiplier
 //! `1 + max(nextInt(fortune+2) - 1, 0)` (fortune III => 1..=4, mean
-//! 2.2) — **HIGH**. RNG consumption order per spec, pinned and tested:
+//! 2.2) — **HIGH**. RNG consumption order, pinned and tested:
 //! chance roll (`next_float`, only when `chance < 1.0`; fail = skip,
 //! no further rolls for that spec), then count-range roll
 //! (`next_int_bound`, only when `count_max > count_min`), then the
 //! fortune roll (only when it applies and fortune > 0). Progress ticks
 //! consume no RNG; only the completion roll does.
 //!
-//! # Integration (`play.rs`, NOT this agent)
+//! # Integration (`play.rs`)
 //!
 //! 1. Build the held tool once per tick:
 //!    `HeldTool::from_item_id(held.id)` then set `silk_touch` /
 //!    `fortune_level` from whatever enchantment source exists (there is
 //!    no enchantment system in this crate yet — fields are the seam).
 //! 2. Resolve the raycast target's [`BreakingBlockInfo`] (integrator
-//!    mapping from the registry once B1 lands; tests show the shape).
+//!    mapping from the registry once the fields land; tests show the shape).
 //!    Liquids/air are not break targets: the raycast must exclude them;
 //!    [`tick_breaking`] additionally refuses liquid/air target ids
 //!    defensively (`BreakRefusal::InvalidTarget`) — regression note:
@@ -426,7 +426,7 @@ impl DropMetaRule {
     }
 }
 
-/// One drop-table row. This is the contract proposed for B1's registry
+/// One drop-table row. This is the contract proposed for the registry
 /// drop data; the integrator adopts or maps onto it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DropSpec {
@@ -518,7 +518,7 @@ pub struct BreakingBlockInfo<'a> {
 }
 
 impl<'a> BreakingBlockInfo<'a> {
-    /// Minimal form from the spec contract (`speed_tool = tool`, no
+    /// Minimal form from the contract (`speed_tool = tool`, no
     /// surface special, no silk drop) — use the builders to refine.
     pub const fn new(hardness: f32, tool: ToolKind, min_level: u8, drops: &'a [DropSpec]) -> Self {
         Self {

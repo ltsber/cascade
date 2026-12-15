@@ -3,7 +3,7 @@
 //! Loads the runtime assets tree (`assets/minecraft/blockstates/*.json`
 //! and `assets/minecraft/models/block/*.json`), resolves the model
 //! `parent` chain and texture variables, then bakes model elements
-//! into world-ready quads for the mesher (B3 integration point).
+//! into world-ready quads for the mesher (integration point).
 //!
 //! # Parser approach (decision)
 //!
@@ -52,7 +52,7 @@
 //! (`x=180, y=90` must yield upside-down south-facing stairs).
 //! Element rotations apply about their `origin`, then `rescale`
 //! scales the two non-axis components by `1/(|sinθ|+|cosθ|)`. The
-//! rescale factor direction is *medium confidence* from spec
+//! rescale factor direction is *medium confidence* from the available
 //! knowledge; it is pinned by test: the 45° `cross` planes
 //! (tallgrass etc.) land exactly on block corners only with the
 //! divide form. `uvlock` remapping and in-face `rotation` are also
@@ -70,7 +70,7 @@
 //! unmirrored viewed from outside, up-face texture-top points north,
 //! down-face texture-top points south.
 //!
-//! # API for B3 (mesher integration)
+//! # API for the mesher integration
 //!
 //! ```ignore
 //! // Load once from the minecraft assets dir (…/assets/minecraft)
@@ -93,7 +93,7 @@
 //! let rot = ModelRotation::from_variant(r);
 //! let quads = block_models::build_quads(model, &rot);
 //!
-//! // Per quad, B3/mesher needs: positions (+ block offset), uvs
+//! // Per quad, the mesher needs: positions (+ block offset), uvs
 //! // (ready for mesher's sprite_uv(atlas, &q.texture, u, v)),
 //! // face_dir (geometric, Option), cull_dir (declared cullface
 //! // after variant rotation, Option=None means never cull),

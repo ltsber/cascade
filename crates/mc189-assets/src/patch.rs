@@ -1,5 +1,5 @@
 //! Patch bundles: versioned file sets applied over the prepared assets
-//! (or a future game build). Implemented by Agent 2 (launcher build batch).
+//! (or a future game build).
 //!
 //! A patch is a directory (downloaded elsewhere / later via HTTP) containing
 //! a `patch.json` manifest (`version` plus `files` with path/sha256/size)

@@ -1,4 +1,4 @@
-//! `tests/golden/seeds.txt` registry parser (Agent 32 / TESTING.md).
+//! `tests/golden/seeds.txt` registry parser.
 //!
 //! One seed per line:
 //!
@@ -314,7 +314,7 @@ fn validate_slug(line_no: usize, slug: &str) -> Result<(), SeedsParseError> {
 mod tests {
     use super::*;
 
-    // User goldens (TESTING.md / Agent 31) + synthetic edges (Agent 32/37:
+    // User goldens + synthetic edges (
     // 48-bit edges, i64 edges, 2^53+1 precision edge).
     const REGISTRY: &str = "\
 # mc189 golden seeds

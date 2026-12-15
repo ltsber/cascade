@@ -1155,7 +1155,7 @@ mod tests {
 
     fn data_entries() -> Vec<(String, Tag)> {
         vec![
-            // Golden seed from WORLD_FORMAT.md ("New World").
+            // Golden seed ("New World").
             ("RandomSeed".into(), Tag::Long(-4_731_273_322_343_239_275)),
             ("SpawnX".into(), Tag::Int(128)),
             ("SpawnY".into(), Tag::Int(64)),
@@ -1327,7 +1327,7 @@ mod tests {
 
     // ---- real saves (ignored, read-only) ------------------------------
 
-    /// The user's three Flatpak worlds (WORLD_FORMAT.md goldens).
+    /// The user's three Flatpak worlds.
     const REAL_WORLD_NAMES: [&str; 3] = ["New World", "fps test cr", "fps test world"];
 
     fn home_dir() -> PathBuf {
@@ -1465,8 +1465,7 @@ mod tests {
     ///       real_flatpak_saves -- --ignored --nocapture
     ///
     /// Asserts the golden chunk total (1,895 across the three
-    /// worlds, Agent 31) and the `level.dat` seeds from
-    /// WORLD_FORMAT.md when all three named worlds are present.
+    /// worlds) and the `level.dat` seeds when all three named worlds are present.
     #[test]
     #[ignore = "read-only real-saves differential: run with --ignored; \
                 defaults to the Flatpak ElyPrism saves dir, or set \
@@ -1506,7 +1505,7 @@ mod tests {
                 .any(|w| w.file_name().is_some_and(|n| n.to_str() == Some(name)))
         });
         if all_three {
-            // Golden seeds (WORLD_FORMAT.md, Agent 31).
+            // Golden seeds.
             let expected_seeds: [(&str, i64); 3] = [
                 ("New World", -4_731_273_322_343_239_275),
                 ("fps test cr", 3_364_116_392_406_593_341),

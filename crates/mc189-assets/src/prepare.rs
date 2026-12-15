@@ -261,7 +261,7 @@ fn load_index(path: &Path) -> Result<BTreeMap<String, IndexObject>, AssetError> 
             path.display()
         )));
     }
-    // Read as text first (R6 review): invalid UTF-8 must stay an Io
+    // Read as text first (review): invalid UTF-8 must stay an Io
     // "failed to read" error, not a Corrupt parse error as from_reader
     // would produce. The index is ~78 KB; the copy is immaterial.
     let text = std::fs::read_to_string(path).map_err(|error| {
@@ -393,7 +393,7 @@ fn ensure_parent_dir(path: &Path, last_parent: &mut Option<PathBuf>) -> Result<(
 /// Canonicalize `dir` and require it to stay inside `canonical_root`
 /// (guards against symlink escapes when writing into dest subdirs).
 /// Mirrors `patch.rs::ensure_dir_inside`, except an outside-destination
-/// refusal is reported as `AssetError::Io` (per the T4 fix spec) so the
+/// refusal is reported as `AssetError::Io` so the
 /// run aborts with clear context instead of a corrupt-data error.
 fn ensure_dir_inside(canonical_root: &Path, dir: &Path) -> Result<(), AssetError> {
     let canon = dir.canonicalize().map_err(|error| {
@@ -1227,7 +1227,7 @@ mod tests {
         assert!(!dest.join("assets/minecraft/textures/a.txt").exists());
     }
 
-    // --- Security regression tests (T4: symlink / hash / jar traversal) ---
+    // --- Security regression tests (symlink / hash / jar traversal) ---
 
     #[cfg(unix)]
     #[test]

@@ -1,8 +1,8 @@
 //! Anvil region-file (`.mca`) writing for 1.8.9 chunks.
 //!
-//! Contract (Agent N2 owns `lib.rs`/`reader.rs` in parallel; this module
-//! is deliberately independent of `reader.rs` — the header-table parsing
-//! it needs is duplicated locally in [`parse_header`]):
+//! Contract: this module is deliberately independent of `reader.rs`
+//! (the header-table parsing it needs is duplicated locally in
+//! [`parse_header`]):
 //! - [`chunk_to_nbt_tag`] builds the `Level` compound for a
 //!   [`mc189_world::Chunk`]: core keys first (in the order listed in the
 //!   crate contract), then `Chunk::extra_nbt` verbatim, except that an
@@ -11,7 +11,7 @@
 //! - [`serialize_chunk_nbt`] emits the vanilla 1.8.9 Anvil chunk bytes:
 //!   root `""` compound containing `Level`, uncompressed (via
 //!   `mc189_nbt::write_root`). Real 1.8.9 saves store the `Level`
-//!   compound under that key (see `WORLD_FORMAT.md`), and N2's reader
+//!   compound under that key, and the reader
 //!   looks it up the same way (`root.get("Level")`).
 //! - [`write_region_file`] merges chunks into one region file: existing
 //!   header tables are read if the file is present, each chunk is
@@ -21,16 +21,16 @@
 //!   the orphaned old extent is simply leaked until a future rewrite).
 //!   Header tables are written last, so a crash mid-write leaves the
 //!   previous location entries pointing at still-valid old extents
-//!   ("new-extent hardening", Agent 9). The caller groups chunks by
+//!   ("new-extent hardening"). The caller groups chunks by
 //!   region file; slots come from `ChunkPos::region_slot`. Chunks absent
 //!   from the map are left untouched. Tantamount invariants: entry
 //!   counts fit in a `u8`, offsets in 24 bits, final size multiple of
 //!   4096.
 //!
-//! Error handling goes through N2's `crate::AnvilError`
+//! Error handling goes through `crate::AnvilError`
 //! (`Io(String)`, `Nbt(mc189_nbt::Error)`, `Corrupt(String)`, verified
 //! against `lib.rs`); all construction is centralized in the three
-//! `err_*` helpers below. Deps (N2's `Cargo.toml`): `mc189-core`,
+//! `err_*` helpers below. Deps (`Cargo.toml`): `mc189-core`,
 //! `mc189-world`, `mc189-nbt`, `flate2 = "1.1"`.
 
 use crate::AnvilError;

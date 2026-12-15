@@ -1,4 +1,4 @@
-//! Wire types: Slot (ItemStack) and entity metadata (Agent A owns extends).
+//! Wire types: Slot (ItemStack) and entity metadata.
 
 use super::varint::{PacketReader, PacketWriter};
 use super::ProtoError;

@@ -301,7 +301,7 @@ mod tests {
     /// Channel flow: spawn -> Done arrives within a timeout, never hangs and
     /// never disconnects without Done. Deliberately asserts nothing about
     /// the result payload beyond arrival, so the test does not depend on
-    /// Agent 1's prepare implementation (stub error vs. real not-found
+    /// the prepare implementation (stub error vs. real not-found
     /// error for these nonexistent paths both arrive as `Done`).
     #[test]
     fn done_arrives_for_nonexistent_install() {

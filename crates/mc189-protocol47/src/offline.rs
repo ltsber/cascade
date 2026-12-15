@@ -1,4 +1,4 @@
-//! Offline-mode client (Agent C owns): status ping + login flow against
+//! Offline-mode client: status ping + login flow against
 //! servers with online-mode=false. No encryption, no session-server calls.
 
 use super::connection::{ConnState, Connection};
@@ -205,7 +205,7 @@ mod tests {
     use std::thread;
 
     /// Spawn a one-client mock server on 127.0.0.1:0; `serve` drives it
-    /// using the crate FrameCodec (Agent B framing). Returns the port and
+    /// using the crate FrameCodec (framing). Returns the port and
     /// the server thread handle — tests MUST join it so server-side
     /// assertion failures surface instead of being swallowed (RMC review).
     fn mock_server<F>(serve: F) -> (u16, thread::JoinHandle<()>)

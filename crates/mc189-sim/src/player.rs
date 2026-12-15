@@ -1,6 +1,6 @@
 //! Player body and per-tick movement physics.
 //!
-//! Conventions (read before integrating — other agents depend on these):
+//! Conventions (read before integrating — other modules depend on these):
 //! - [`PlayerBody::pos`] is the **feet centre** in block units (`[x, y, z]`,
 //!   y up). The collision box extends `width / 2` to each side in x/z and
 //!   `height` upward from `pos[1]`; the eye is at
@@ -129,11 +129,11 @@ pub const PLAYER_EYE_HEIGHT: f32 = 1.62;
 pub const SNEAK_EYE_DROP: f32 = 0.08;
 /// Sneaking eye height for a default-sized body: 1.62 − 0.08 = 1.54.
 ///
-/// FLAG: `RESEARCH.md` (Agents 14/15, labelled HIGH confidence) lists
+/// FLAG: a source labelled HIGH confidence lists
 /// "eye 1.62 (sneak 1.27)". 1.27 is the *post-1.14* crouching-pose eye
 /// height (pose hitbox height 1.5, eye 1.27); the 1.8.9 code subtracts
 /// exactly 0.08. We follow the 1.8.9 constant (1.54) and record the
-/// RESEARCH.md value here as a known wrong-era conflation.
+/// errant value here as a known wrong-era conflation.
 pub const PLAYER_SNEAK_EYE_HEIGHT: f32 = 1.54;
 /// Water `moveFlying` acceleration parameter in the liquid branch
 /// (vanilla passes the same 0.02F as the air `jumpMovementFactor`).
@@ -153,9 +153,9 @@ pub const SWIM_UP_VELOCITY: f64 = 0.04;
 /// The world queries player physics (and, via re-export, the collision
 /// module) is allowed to make.
 ///
-/// Defined here, in `player`, rather than in `collision` so that the
-/// collision agent can land its implementation in parallel without a
-/// circular dependency: `collision` re-exports this trait as
+/// Defined here, in `player`, rather than in `collision` so that
+/// `collision` can be implemented without a circular dependency:
+/// `collision` re-exports this trait as
 /// `crate::collision::BlockWorld` (the *same* trait object type).
 ///
 /// Implementors only *must* provide [`BlockWorld::block_at`]. The other
@@ -168,7 +168,7 @@ pub trait BlockWorld {
 
     /// Whether the block at the coordinate collides with an entity body.
     /// Default: every non-air block is a full solid cube. Override for
-    /// partial shapes (slabs, fences, …) — the collision agent owns how
+    /// partial shapes (slabs, fences, …) — the collision code owns how
     /// partial shapes are swept once this reports them.
     fn is_solid(&self, x: i32, y: i32, z: i32) -> bool {
         !self.block_at(x, y, z).is_air()

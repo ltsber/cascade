@@ -1,6 +1,6 @@
-//! Leaf value types shared across crates (chief-architect DAG level 0).
+//! Leaf value types shared across crates.
 //!
-//! Invariants frozen here (Agent 1 review): unknown/modded IDs are always
+//! Invariants frozen here (review): unknown/modded IDs are always
 //! preserved raw; lookups elsewhere return `None` for them, never an error
 //! or a substituted value. No I/O, no allocation, no panics on data formed
 //! from untrusted saves/packets except documented constructor asserts on
@@ -25,7 +25,7 @@ impl BlockId {
 }
 
 /// Item/stack numeric ID. Vanilla item-only IDs are 256..=431, music discs
-/// 2256..=2267 (medium confidence, Agent 12/13), and IDs 0..=197 double as
+/// 2256..=2267 (medium confidence), and IDs 0..=197 double as
 /// block forms. Never assume `id < 256` ⇔ block in consumers — use the
 /// registry's `places`/form mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -206,7 +206,7 @@ impl ChunkPos {
         Self { x, z }
     }
 
-    /// Unique packing over the full i32 range (Agent 9): do NOT use
+    /// Unique packing over the full i32 range: do NOT use
     /// `x * 31 + z`-style hash keys as identity.
     #[inline]
     pub const fn pack(self) -> u64 {

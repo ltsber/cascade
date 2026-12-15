@@ -1,4 +1,4 @@
-//! Verify-prepared-assets screen (Agent 11).
+//! Verify-prepared-assets screen.
 //!
 //! Starts a dry scan via `crate::worker::spawn_verify` (which runs
 //! `mc189_assets::verify_prepared` on the `cascade-verify` thread)

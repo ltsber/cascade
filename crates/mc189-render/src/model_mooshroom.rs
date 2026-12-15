@@ -1,7 +1,6 @@
-//! Wave-6 I5 — mooshroom model (spec `docs/waves/wave-06-spec.md`
-//! §8.1): the cow part table cloned at the mooshroom texture, gated
+//! Mooshroom model: the cow part table cloned at the mooshroom texture, gated
 //! by an own pixel derivation of `entity/cow/mooshroom.png` against
-//! `entity/cow/cow.png` (runtime-only decodes, spec F1 — no pixels
+//! `entity/cow/cow.png` (runtime-only decodes — no pixels
 //! are embedded here).
 //!
 //! The builder itself ([`crate::model::build_part_mesh`], `PartBox`/
@@ -46,7 +45,7 @@
 //! (13,8),(7,9),(12,9) turning black. Pinks, hoof greys and all
 //! other colours are unchanged. Mooshroom gains exactly **4** new
 //! opaque colours — (146,14,15), (148,14,15), (160,15,16),
-//! (168,16,18) — which refines spec §1.3's "5 new colours" (its
+//! (168,16,18) — which refines the earlier "5 new colours" claim (its
 //! per-colour totals 532/398/153 for the three main reds recount
 //! exact: 529+2+1, 398, 111+42). No patch shape or boundary moves:
 //! the diff is confined to recolouring cow pixels in place.
@@ -54,19 +53,19 @@
 //! | Part | Size (dx,dy,dz) | Tex | Conf | Pixel evidence (this decode, on mooshroom.png) |
 //! |---|---|---|---|---|
 //! | Head | 8,8,6 | (0,0) | HIGH | all 6 faces 100% opaque (top (6,0,8,6), north (6,6,8,8) painted front incl. the 6 recolored eye px above; muzzle/nostril painting RGB-identical to cow — no separate muzzle/snout box, as on cow) |
-//! | Horns x2 | 1,3,1 | (22,0) shared | HIGH dims / LOW tilt | all faces 100% (rect cols22–25 rows0–3); cloned Rz∓0.35 base tilt is RECALL-LOW, inherited from cow (§8.2 disposition: no extent proof, unchanged) |
+//! | Horns x2 | 1,3,1 | (22,0) shared | HIGH dims / LOW tilt | all faces 100% (rect cols22–25 rows0–3); cloned Rz∓0.35 base tilt is LOW, inherited from cow (disposition: no extent proof, unchanged) |
 //! | Body | 12,18,10 | (18,4) | HIGH | all 6 faces 100% opaque (unfold 44x28 cols18–61 rows4–31), `Rx(-90deg)` layout as cow |
 //! | Legs x4 | 4,12,4 | (0,16) shared | HIGH | all faces 100% opaque |
-//! | Udder | 5,6,1 | (52,0) | LOW placement | top/bottom/west/north 100% pink, east/south 0% (attachment) — byte-identical claim to cow incl. the 1 stray pink px at (63,0) inside the udder unfold corner gap; slab placement under rear belly stays recalled LOW (§8.2: no fix, see below) |
+//! | Udder | 5,6,1 | (52,0) | LOW placement | top/bottom/west/north 100% pink, east/south 0% (attachment) — byte-identical claim to cow incl. the 1 stray pink px at (63,0) inside the udder unfold corner gap; slab placement under rear belly stays recalled LOW (no fix, see below) |
 //!
 //! Coverage: the cow face-rect union covers **1636/1637** mooshroom
 //! opaque px (**99.94%**); the sole uncovered px is `(63,0)` (pink
 //! (247,175,175), shared with cow), which lies inside the udder
 //! unfold rect, so the unfold union covers 1637/1637 (100%).
 //!
-//! ## Mushroom-cap gate (spec §8.1 / §15 R-5): caps ship = ∅
+//! ## Mushroom-cap gate: caps ship = ∅
 //!
-//! Caps (`PART_MUSHROOM_1..3`, I2 ids 29–31) ship **only if
+//! Caps (`PART_MUSHROOM_1..3`, ids 29–31) ship **only if
 //! colour-supported** — this decode finds no distinct cap rect:
 //!
 //! - **No unclaimed alpha.** Above sweep: zero opaque mooshroom px
@@ -86,26 +85,26 @@
 //!   (bounds set by cow grey patches); head-top (6,0,8,6) is the
 //!   same dapple (27/48 new-red, no solid cap region beyond a
 //!   4x3 corner). Any cap box would sample arbitrary sub-rects of
-//!   claimed body/head painting with invented dims — RECALL
+//!   claimed body/head painting with invented dims —
 //!   geometry with no pixel anchor.
 //!
-//! Per the §8.1 gate the mooshroom therefore ships **painted-only**
-//! (caps = ∅, KD): the red recolor carries the mushroom reading,
-//! exactly the acceptable gated outcome of §15 R-5. Pinned by test
-//! (no part id 29–31, part count = cow's 9). If the Batch-C2
-//! screenshot arbiter (§11.2/§11.3) later shows the caps are
-//! extent-proven-wrong to omit, caps can be added then with I2's
-//! ids — that is a C2 evidence decision, not a Batch-A guess.
+//! Per the gate the mooshroom therefore ships **painted-only**
+//! (caps = ∅): the red recolor carries the mushroom reading,
+//! exactly the acceptable gated outcome. Pinned by test
+//! (no part id 29–31, part count = cow's 9). If the screenshot
+//! arbiter later shows the caps are extent-proven-wrong to omit,
+//! caps can be added then with the ids above — that is an
+//! evidence decision, not a guess.
 //!
-//! ## Wave-6 §8.2 arbiter dispositions inherited by this clone
+//! ## Arbiter dispositions inherited by this clone
 //!
-//! Batch-C2 fixes are evidence-gated on harness/extent proof
-//! (§8.2: "fix only harness/extent-proven-wrong parts"; §13
-//! sequences captures before fixes). No such proof exists in-tree
-//! yet (the §11.2 pose harness is I8 Batch-B — no captures or
-//! extent verdicts to fix against), and this decode recounts
+//! Fixes are evidence-gated on harness/extent proof
+//! ("fix only harness/extent-proven-wrong parts"; captures are
+//! sequenced before fixes). No such proof exists in-tree yet
+//! (the pose harness has produced no captures or extent verdicts
+//! to fix against), and this decode recounts
 //! every listed remnant as still best-fit at its current
-//! geometry, so **no §8.2 geometry fix is applied** — each item
+//! geometry, so **no geometry fix is applied** — each item
 //! stays documented at its existing LOW in its home file: cow
 //! udder + horn tilt (cloned here unchanged), chicken legs/col-36
 //! (recount: 5 px, every candidate box has ≤1 painted face),
@@ -113,36 +112,36 @@
 //! best ear candidate paints only north+east with west stealing a
 //! body px), rabbit placements/hind-legs/44 px remnant (recount:
 //! 854/898 face-covered), bat wing remnant (recount: 107 px
-//! uncovered). Squid/pig-snout stay capture-only per §8.2. The
-//! I2 `head_scale` field has landed (§3.4) and [`mooshroom_pose`]
+//! uncovered). Squid/pig-snout stay capture-only. The
+//! `head_scale` field was added and [`mooshroom_pose`]
 //! carries its 1.0 default via the cow pose; baby head-ratio
-//! ×1.35 is still not applied — §8.2 makes it conditional on
-//! side-extents support, which Batch C2 has not produced.
+//! ×1.35 is still not applied — it is conditional on
+//! side-extents support, which has not been produced.
 //!
-//! ## Integration notes (Batch-A neighbours, all landed)
+//! ## Integration notes (neighbours)
 //!
-//! - I1 (§4): `entity/cow/mooshroom` is in the entity atlas
+//! - `entity/cow/mooshroom` is in the entity atlas
 //!   allowlist (43 sprites); pinned by test below.
-//! - I2 (§3.4): `PART_MUSHROOM_1..3 = 29..31`, `TEX_MOOSHROOM`
+//! - `PART_MUSHROOM_1..3 = 29..31`, `TEX_MOOSHROOM`
 //!   and `PartPose.head_scale` are in `model.rs`. Caps are ∅
 //!   (above), so no mushroom id is emitted here; [`TEX_MOOSHROOM`]
-//!   is re-exported from `model` (Wave-5 species-file precedent).
-//! - I3 (§3.1/§8.1, F8): `MOOSHROOM_PARAMS` is canonical in
+//!   is re-exported from `model` (species-file precedent).
+//! - `MOOSHROOM_PARAMS` is canonical in
 //!   `mc189-sim::animals`; the one-line re-export lives in
 //!   `mc189-sim::animal_cow_chicken`.
 
 use crate::model::{PartBox, PartPose};
 
 /// Entity atlas sprite name for the mooshroom texture (64x32,
-/// frozen §3.4 value; canonical home is `model.rs`, re-exported
-/// here per the Wave-5 species-file precedent).
+/// frozen value; canonical home is `model.rs`, re-exported
+/// here per the species-file precedent).
 pub use crate::model::TEX_MOOSHROOM;
 
 /// Mooshroom part table (adult): the cow table (head 8,8,6@(0,0)
 /// with painted muzzle — no snout box; horns 1,3,1@(22,0); body
 /// 12,18,10@(18,4) `Rx(-90deg)`; legs 4,12,4@(0,16); udder
 /// 5,6,1@(52,0) LOW) cloned at [`TEX_MOOSHROOM`], and **no**
-/// mushroom-cap parts (painted-only per the §8.1 derivation gate —
+/// mushroom-cap parts (painted-only per the derivation gate —
 /// module docs). 9 boxes, layer 0.
 pub fn mooshroom_model() -> Vec<PartBox> {
     crate::model::cow_model()
@@ -192,7 +191,7 @@ mod tests {
         parts.iter().filter(|p| p.id == id).count()
     }
 
-    /// Spec §4 face rects for a part, recomputed here (builder's
+    /// Face rects for a part, recomputed here (builder's
     /// table is private): [top, bottom, west, north, east, south].
     fn face_rects(p: &PartBox) -> [[u32; 4]; 6] {
         let d: Vec<u32> = p.size.iter().map(|s| s.round().max(0.0) as u32).collect();
@@ -258,7 +257,7 @@ mod tests {
     #[test]
     fn cow_geometry_cloned_at_mooshroom_texture() {
         // Clone pin: every field except `texture` value-identical
-        // to the cow table (spec §8.1 "cow geometry cloned").
+        // to the cow table ("cow geometry cloned").
         let moo = mooshroom_model();
         let cow = crate::model::cow_model();
         assert_eq!(moo.len(), cow.len());
@@ -276,10 +275,10 @@ mod tests {
         }
         assert_eq!(TEX_MOOSHROOM, "entity/cow/mooshroom");
         assert_eq!(TEX_MOOSHROOM, crate::model::TEX_MOOSHROOM);
-        // I1 (§4): the sprite resolves in the entity atlas allowlist.
+        // The sprite resolves in the entity atlas allowlist.
         assert!(
             crate::atlas::ENTITY_ATLAS_ALLOWLIST.contains(&TEX_MOOSHROOM),
-            "mooshroom in entity atlas allowlist (I1)"
+            "mooshroom in entity atlas allowlist"
         );
         // Muzzle is painted on the head box — no snout/muzzle part.
         assert_eq!(count_id(&moo, PART_SNOUT), 0);
@@ -289,9 +288,9 @@ mod tests {
 
     #[test]
     fn caps_painted_only_no_mushroom_parts() {
-        // §8.1 derivation gate outcome (module docs): caps = ∅.
-        // Pin absence of I2's frozen mushroom ids (29/30/31, spec
-        // §3.4 — values pinned in model.rs) plus the cow count of 9.
+        // Derivation gate outcome (module docs): caps = ∅.
+        // Pin absence of the frozen mushroom ids (29/30/31, values
+        // pinned in model.rs) plus the cow count of 9.
         let moo = mooshroom_model();
         assert_eq!(moo.len(), 9, "head+body+4 legs+2 horns+udder");
         for cap_id in [PART_MUSHROOM_1, PART_MUSHROOM_2, PART_MUSHROOM_3] {
@@ -326,7 +325,7 @@ mod tests {
         // x±6 (body/legs), z -9..11 (body rear to head front after
         // its Ry(pi) about the (0,19,9) pivot), y 0 at the hooves
         // to the tilted horn tips at ~25.99 (head top is y23).
-        // Extents (for the §11.3b arbiter): width 12px, depth
+        // Extents (for the arbiter): width 12px, depth
         // 20px, height ~25.99px.
         let mut mn = [f32::INFINITY; 3];
         let mut mx = [f32::NEG_INFINITY; 3];
@@ -348,7 +347,7 @@ mod tests {
 
     #[test]
     fn mooshroom_pose_is_cow_pose() {
-        // Pose reuse pin: identical fields to cow_pose (spec §8.1
+        // Pose reuse pin: identical fields to cow_pose (
         // "mooshroom_pose = cow fields").
         for (phase, yaw, pitch, scale) in [
             (0.0, 0.0, 0.0, 1.0),
@@ -369,8 +368,8 @@ mod tests {
         assert_eq!(p.graze_pitch, 0.0);
         assert_eq!(p.wing_roll, 0.0);
         assert_eq!(p.scale, 1.0);
-        // Baby ×1.35 head ratio is §8.2-gated on C2 side-extents;
-        // the pose carries I2's 1.0 default (module docs).
+        // Baby ×1.35 head ratio is gated on side-extents;
+        // the pose carries the 1.0 default (module docs).
         assert_eq!(p.head_scale, 1.0);
         // Vertex-level: walk swing moves legs, not the body.
         let parts = mooshroom_model();

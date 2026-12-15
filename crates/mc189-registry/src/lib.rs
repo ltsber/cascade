@@ -1,13 +1,13 @@
 //! Vanilla Minecraft 1.8.9 static registries (pure const tables, no I/O).
 //!
-//! Frozen API (Agent 1): [`VanillaRegistry`] lookups over the block table in
+//! Frozen API: [`VanillaRegistry`] lookups over the block table in
 //! [`blocks`]. Unknown/modded IDs always return `None` — raw IDs are
 //! preserved by `mc189-core` types, never substituted here.
 //!
-//! Ownership note: `src/items.rs` and `src/block_properties.rs` are owned by
-//! Agent N5. They currently hold minimal placeholder stubs (see those files)
-//! so this crate compiles and `VanillaRegistry::item` is already wired to
-//! `items::ITEMS`; N5 replaces their contents, no wiring change needed here
+//! Ownership note: `src/items.rs` and `src/block_properties.rs` currently
+//! hold minimal placeholder stubs (see those files) so this crate
+//! compiles and `VanillaRegistry::item` is already wired to
+//! `items::ITEMS`; filling in those tables needs no wiring change here
 //! as long as `items::ItemDef`/`items::ITEMS` keep their names.
 //!
 //! Naming scheme: `BlockDef::name` is the 1.8.9 (pre-1.13-flattening)
@@ -129,8 +129,8 @@ impl VanillaRegistry {
     }
 
     /// Item definition by numeric ID. Currently always `None`: the item
-    /// table (`items::ITEMS`, Agent N5) is an empty placeholder stub.
-    /// This becomes a table search automatically when N5 lands.
+    /// table (`items::ITEMS`) is an empty placeholder stub.
+    /// This becomes a table search automatically once the real table lands.
     #[inline]
     pub const fn item(id: ItemId) -> Option<&'static items::ItemDef> {
         let mut i = 0;
@@ -161,7 +161,7 @@ impl VanillaRegistry {
     /// Any other namespace returns `None`. Lookup order: block primary
     /// names, then block variant content names (e.g. `"white_wool"` ->
     /// block 35, `"granite"` -> block 1), then item names from
-    /// `items::ITEMS` (empty until N5 lands). Names shared by a block
+    /// `items::ITEMS` (empty until the real table lands). Names shared by a block
     /// and its item (e.g. `"wooden_door"`) resolve to the block.
     /// Matching is exact and case-sensitive (vanilla names are lowercase).
     pub fn by_name(name: &str) -> Option<RegistryId> {

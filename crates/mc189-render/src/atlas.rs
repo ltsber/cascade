@@ -21,19 +21,19 @@
 //! just a tall PNG, see the oversize policy). Other texture areas
 //! (`entity/`, `gui/`, `particle/`, …) are not collected by the block/item atlas in v1 (see Entity atlas below).
 //!
-//! # Entity atlas (Wave 4, extended Wave 5)
+//! # Entity atlas (extended)
 //!
 //! [`build_entity_atlas`] stitches a **separate** entity atlas canvas
 //! (never the block/item canvas: entity textures are 64x32 and up to
-//! 128x128 for the Wave-5 horse family, and cannot share the
+//! 128x128 for the horse family, and cannot share the
 //! production block pitch of 16 without breaking every block
 //! UV/layout invariant). It accepts the same prepared-dir
 //! layouts as [`build_atlas`], collects `entity/**/*.png` recursively,
 //! and filters to the frozen allowlist
-//! ([`ENTITY_ATLAS_ALLOWLIST`]: the 5 Wave-4 sprites plus the 37
-//! Wave-5 sprites -- rabbit skins, horse family + markings/armor,
+//! ([`ENTITY_ATLAS_ALLOWLIST`]: the 5 base sprites plus the 37
+//! additional sprites -- rabbit skins, horse family + markings/armor,
 //! wolf + collar, cat morphs, squid, bat, pig saddle -- plus the
-//! Wave-6 mooshroom -- 43 total),
+//! mooshroom -- 43 total),
 //! naming sprites `"entity/<relative path without .png>"` exactly.
 //! Oversize sprites are `Skip`ped + recorded (never `Error` /
 //! `FirstFrame`); a missing allowlisted file -- including a wholly
@@ -41,9 +41,9 @@
 //! [`AtlasIndex::skipped`] and never errors, so partial prepared
 //! trees still boot (lookups fall back to the synthesized
 //! `missingno` via [`uv_rect`]). Production callers pass
-//! `tile_size = 128` (Wave 5): 43 sprites + `missingno` = 44 cells,
+//! `tile_size = 128`: 43 sprites + `missingno` = 44 cells,
 //! `ceil_sqrt(44) = 7`, a 7x7 grid, raw 896x896, pow2 canvas
-//! 1024x1024 (unchanged by the Wave-6 mooshroom addition). Sprites smaller
+//! 1024x1024 (unchanged by the mooshroom addition). Sprites smaller
 //! than the pitch keep their native rect dims (e.g. 64x32, bat
 //! 64x64); the 128x128 horse sprites fit the pitch exactly, and
 //! anything larger is `Skip`+recorded.
@@ -91,9 +91,9 @@
 //! all five scanline filters (None/Sub/Up/Average/Paeth), multiple
 //! `IDAT` chunks, CRC checked. Output is always RGBA8, row-major,
 //! top-left origin. Needs the `flate2` crate for zlib (`IDAT` data);
-//! see the crate-level dependency note in the stitching report.
+//! see the crate-level dependency note.
 //!
-//! # Contract from the crate root (Agent N18, landed)
+//! # Contract from the crate root
 //!
 //! `crate::AtlasImage { width: u32, height: u32, pixels: Vec<u8> }`
 //! with `pixels` RGBA8, row-major, first row = top. The `mipmaps`
@@ -114,8 +114,8 @@ const MAX_PNG_DIMENSION: u32 = 2048;
 /// Classic missing-no checkerboard size at production tile sizes.
 const MISSINGNO_SIZE: u32 = 16;
 
-/// Frozen block/item atlas gutter in texels per side (Wave 7 decision
-/// D-d): the block atlas is always mipmapped, so each sprite carries a
+/// Frozen block/item atlas gutter in texels per side: the block atlas
+/// is always mipmapped, so each sprite carries a
 /// 4-texel edge-extruded ring inside its pitch cell to stop neighbour
 /// bleed at mip levels. The entity atlas stays at gutter 0 (NEAREST,
 /// no mip chain -- no bleed mechanism, frozen).
@@ -291,17 +291,17 @@ pub fn build_atlas(
     AtlasBuilder::new(tile_size, mipmaps).build(prepared_assets_dir)
 }
 
-/// Frozen entity sprite allowlist (spec wave-05 §1.3/§4: the 5
-/// Wave-4 sprites plus 37 Wave-5 sprites, plus the Wave-6
-/// `entity/cow/mooshroom` = 43), sorted. Sprite
+/// Frozen entity sprite allowlist (43 sprites, sorted): the 5
+/// base sprites plus 37 additional sprites (rabbit skins, horse
+/// family + markings/armor, wolf + collar, cat morphs, squid, bat,
+/// pig saddle), plus `entity/cow/mooshroom`. Sprite
 /// names are `"entity/<relative path without .png>"` under the
 /// textures root; on disk they are e.g. `entity/pig/pig.png` (64x32,
 /// IHDR-verified), `entity/bat.png` (64x64) and
 /// `entity/horse/horse_brown.png` (128x128). `pig_saddle` is
-/// included in Wave 5; `entity/cow/mooshroom` (64x32, IHDR-verified
-/// on disk) is included in Wave 6 (spec wave-06 §4, sorted after
-/// `entity/cow/cow`); every other entity texture is deliberately
-/// excluded.
+/// included; `entity/cow/mooshroom` (64x32, IHDR-verified on disk)
+/// is included (sorted after `entity/cow/cow`); every other entity
+/// texture is deliberately excluded.
 pub const ENTITY_ATLAS_ALLOWLIST: &[&str] = &[
     "entity/bat",
     "entity/cat/black",
@@ -362,8 +362,8 @@ pub const ENTITY_ATLAS_ALLOWLIST: &[&str] = &[
 /// the same way (recorded in [`AtlasIndex::skipped`], sorted) and
 /// never errors, so partial prepared trees still boot; only a bad
 /// `tile_size` argument or a corrupt/unreadable PNG that *is*
-/// present errors. Production callers pass `tile_size = 128`
-/// (Wave 5), so the 128x128 horse sprites fit exactly and anything
+/// present errors. Production callers pass `tile_size = 128`,
+/// so the 128x128 horse sprites fit exactly and anything
 /// larger is skipped+recorded. Rects keep native sprite dims, so a
 /// per-mesh `tex_w`/`tex_h` in the model builder (one species per
 /// mesh) needs no atlas-side change.
@@ -394,7 +394,7 @@ pub fn build_entity_atlas(
             .map(|s| (*s).to_string())
             .collect();
         skipped.sort();
-        // Frozen (Wave 7 D-d): entity gutter 0 -- NEAREST/no-mip
+        // Frozen: entity gutter 0 -- NEAREST/no-mip
         // sampling has no bleed mechanism, so entity rects/canvas
         // stay byte-identical to the pre-gutter packing.
         return pack_tiles(Vec::new(), tile_size, skipped, 0);
@@ -411,7 +411,7 @@ pub fn build_entity_atlas(
     skipped.extend(oversize_skipped);
     skipped.sort();
     skipped.dedup();
-    // Frozen (Wave 7 D-d): entity gutter 0, see the soft-skip path above.
+    // Frozen: entity gutter 0, see the soft-skip path above.
     pack_tiles(tiles, tile_size, skipped, 0)
 }
 
@@ -1565,7 +1565,7 @@ mod tests {
         ));
     }
 
-    // --- Entity atlas tests (Wave 4, extended Wave 5 spec section 4) -----
+    // --- Entity atlas tests (extended) -----
 
     fn write_entity_sprite(tree: &TempTree, rel_no_ext: &str, w: u32, h: u32, px: [u8; 4]) {
         tree.write_png(
@@ -1615,8 +1615,7 @@ mod tests {
             &solid_rgba_png(16, 16, [9, 9, 9, 255]),
         );
 
-        // Frozen Wave-5 list plus Wave-6 mooshroom (spec wave-06
-        // section 4), sorted, 43 entries.
+        // Frozen list plus the mooshroom, sorted, 43 entries.
         assert_eq!(
             ENTITY_ATLAS_ALLOWLIST,
             &[
@@ -1911,11 +1910,11 @@ mod tests {
         }
     }
 
-    // --- Gutter tests (Wave 7 I1, tile 16 / gutter 4) --------------------
+    // --- Gutter tests (tile 16 / gutter 4) --------------------
 
     #[test]
     fn gutter4_extrudes_edges_corners_and_missingno_tile16() {
-        assert_eq!(BLOCK_GUTTER, 4, "frozen Wave-7 block gutter (D-d)");
+        assert_eq!(BLOCK_GUTTER, 4, "frozen block gutter");
         // Coordinate-encoded sprite: every texel distinct, so edge /
         // corner replication is fully observable.
         let coord_px = |x: u32, y: u32| -> [u8; 4] {
@@ -2115,7 +2114,7 @@ mod tests {
 
         // 482 sprites + missingno = 483 cells -> 22x22 grid.
         // Gutter 0: raw 352 -> canvas 512. Gutter 4 (pitch 24):
-        // raw 528 -> canvas 1024 (the spec risk-note growth).
+        // raw 528 -> canvas 1024 (the risk-note growth).
         let make_tiles = || -> Vec<PackTile> {
             (0..482)
                 .map(|i| PackTile {

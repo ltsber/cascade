@@ -1,16 +1,16 @@
-//! Wave-6 Batch-C integration scenarios (wave-07-spec §9, I6).
+//! Integration scenarios.
 //!
 //! These drive the real [`AnimalWorld`] bridge with the real
 //! [`species_scheduler`] factory on sparse headless fixtures — the
-//! end-to-end runs for the Wave-6 additions the in-file unit tests
+//! end-to-end runs for the additions the in-file unit tests
 //! cover only at goal/ctx level: mooshroom settle/wander/tempt/
 //! breed/bowl/shear/bucket through the production cow-row scheduler,
 //! authoritative `WalkBounds` confinement through
 //! `tick_with_input` (plus the `None`-bounds exit control), and the
-//! KD#28 3-block ridge stall through the production wild-wolf
+//! 3-block ridge stall through the production wild-wolf
 //! `PreyAttack` row (with a flat control kill).
 //!
-//! Fixture worlds mirror `tests/animals_wave5.rs`: `FlatWorld` top
+//! Fixture worlds mirror `tests/animals_species.rs`: `FlatWorld` top
 //! block y=63 (feet y=64), plus a ridge world (below). Animals get
 //! `species_scheduler` installed and `persistence_required=true`
 //! so long runs are not ended by the (separately unit-tested)
@@ -27,7 +27,7 @@
 //! horizontal separation the hop's vertical component contributes
 //! <0.05/tick to the distance while the horizontal component is
 //! zero (pressed at the ridge face), so the tracker stalls as
-//! spec'd. The wolf's west compartment is walled (with the ridge
+//! expected. The wolf's west compartment is walled (with the ridge
 //! as its east boundary) so that during the stall cooldown its
 //! fall-through wander cannot leave aggro range — suppression is
 //! then observable as `running_goal != 1` (wild-wolf row index 1 =
@@ -60,7 +60,7 @@ impl BlockWorld for FlatWorld {
     }
 }
 
-/// Flat grass plus the KD#28 ridge fixture: a 3-block-high stone
+/// Flat grass plus the ridge fixture: a 3-block-high stone
 /// ridge wall at x=4 (blocks y=64..=66, top face y=67) spanning
 /// z=-8..=8, and a small walled west compartment for the wolf
 /// (west wall x=1, side walls z=+-2, ridge as the east boundary)
@@ -153,7 +153,7 @@ fn inside_bounds(pos: [f64; 3], b: &WalkBounds, tol: f64) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Mooshroom (wave-06 §7.3): settle/wander, tempt, breed, bowl, shear, bucket
+// Mooshroom: settle/wander, tempt, breed, bowl, shear, bucket
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -366,7 +366,7 @@ fn mooshroom_bucket_not_applicable_adult_and_baby() {
 }
 
 // ---------------------------------------------------------------------------
-// WalkBounds (wave-06 §3.3/§7.1): confined run + None-bounds exit control
+// WalkBounds: confined run + None-bounds exit control
 // ---------------------------------------------------------------------------
 
 fn confined_bounds() -> WalkBounds {
@@ -385,7 +385,7 @@ fn walk_bounds_confined_600_ticks_stays_in_rect_and_moves() {
     // that tick when the probe point leaves the rect. Because a
     // stuck-repick can select a new outward heading whose probe was
     // computed along the old yaw, the centre may step up to one
-    // walk step past an edge — hence the spec's +0.25 tolerance on
+    // walk step past an edge — hence the +0.25 tolerance on
     // the centre-in-rect assertion (the probe itself is exact; the
     // step past it is bounded by one tick of walk speed, 0.21).
     let world = FlatWorld;
@@ -449,13 +449,13 @@ fn walk_bounds_none_control_exits_rect_within_600_same_seed() {
         }
     }
     let t = exit_tick.expect("unbounded control must exit the rect within 600 ticks");
-    // Measured on this seed/fixture: exits at tick 19 (spec bound: <=600).
+    // Measured on this seed/fixture: exits at tick 19 (bound: <=600).
     assert_eq!(t, 19, "measured exit tick for this seed/fixture");
     assert!(t <= 600, "exit tick {t} must be <= 600");
 }
 
 // ---------------------------------------------------------------------------
-// Ridge stall (KD#28): wolf vs stationary sheep behind a 3-block
+// Ridge stall: wolf vs stationary sheep behind a 3-block
 // ridge; flat control kill.
 // ---------------------------------------------------------------------------
 
@@ -468,7 +468,7 @@ fn ridge_wolf_no_damage_200_then_cooldown_suppresses() {
     let world = RidgeWorld;
     let mut w = AnimalWorld::new(42);
     let wolf = spawn_animal(&mut w, AnimalKind::Wolf, [3.7, SURFACE_Y, 0.5], false);
-    // Prey held stationary on purpose (empty scheduler, the Wave-5
+    // Prey held stationary on purpose (empty scheduler, the
     // foal-fixture pattern): the stall tracker counts any >0.05
     // distance decrease as progress, and a wandering sheep would
     // reset it by walking toward the ridge. The wolf — the unit
@@ -606,7 +606,7 @@ fn flat_control_wolf_kills_sheep_within_50_ticks() {
         }
     }
     let t = died_tick.expect("sheep must die within 50 ticks on flat ground");
-    // Measured on this seed/fixture: kill tick 21 (spec bound: <=50)
+    // Measured on this seed/fixture: kill tick 21 (bound: <=50)
     // from exactly 2 attacks (the 20-tick inner cooldown cadence).
     assert_eq!(t, 21, "measured flat-control kill tick");
     assert!(t <= 50, "kill tick {t} must be <= 50");
@@ -615,7 +615,7 @@ fn flat_control_wolf_kills_sheep_within_50_ticks() {
 }
 
 // ---------------------------------------------------------------------------
-// Determinism twins (wave-06 §7.3): mixed species, seeds 42/777, 600 ticks
+// Determinism twins: mixed species, seeds 42/777, 600 ticks
 // ---------------------------------------------------------------------------
 
 #[test]

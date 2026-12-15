@@ -1,14 +1,14 @@
-//! Wave-5 Batch-C integration scenarios (spec §7.3, R2 condition C1).
+//! Integration scenarios.
 //!
 //! These drive the real [`AnimalWorld`] bridge with the real
 //! [`species_scheduler`] factory on sparse headless fixtures — the
-//! end-to-end runs R2 B5 found missing: real-goal `HopMove` /
+//! end-to-end runs previously found missing: real-goal `HopMove` /
 //! `SquidSwim` / `BatFlutter` composition through the movers, wolf
 //! prey damage through the production scheduler, ocelot
 //! flee-vs-sneak-approach, pig breeding `Born` → cooldown →
-//! `GrownUp`, killer-bunny player attacks (R2 C2 goal now in the
+//! `GrownUp`, killer-bunny player attacks (the goal is now in the
 //! rabbit row), seeded horse tame/bucked + saddle/armor, and the
-//! live-parent `FollowParent` path (the Wave-4 inert test's
+//! live-parent `FollowParent` path (the inert test's
 //! successor — its `parent_id=None` fixture is untouched in
 //! `tests/animals.rs`; here a bred-style `parent_id` is wired).
 //!
@@ -189,7 +189,7 @@ fn speed_xz(w: &AnimalWorld, id: u32) -> f64 {
 }
 
 // ---------------------------------------------------------------------------
-// Rabbit HopMove (spec §7.1/§7.3): crouch→hop arc, grounded pattern
+// Rabbit HopMove: crouch→hop arc, grounded pattern
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -300,7 +300,7 @@ fn rabbit_ahead_blocked_turns_away_in_pen() {
 }
 
 // ---------------------------------------------------------------------------
-// Squid (spec §7.1/§7.3): rise/sink phases, column band, dry settle
+// Squid: rise/sink phases, column band, dry settle
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -362,7 +362,7 @@ fn squid_swim_rise_sink_amplitude_band_and_dry_settle() {
 }
 
 // ---------------------------------------------------------------------------
-// Bat (spec §7.1/§7.3): hang snap invariant, provoked flight, re-hang gate
+// Bat: hang snap invariant, provoked flight, re-hang gate
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -452,7 +452,7 @@ fn bat_hang_invariant_provoked_flight_and_rehang_gating() {
 }
 
 // ---------------------------------------------------------------------------
-// Wolf (spec §7.2/§7.3): prey chase, seeded tame, sit/follow, teleport
+// Wolf: prey chase, seeded tame, sit/follow, teleport
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -641,7 +641,7 @@ fn wolf_teleport_boundary_exact32_noop_over32_teleports() {
 }
 
 // ---------------------------------------------------------------------------
-// Ocelot (spec §7.2/§7.3): flee, sneak+fish approach, seeded tame morph
+// Ocelot: flee, sneak+fish approach, seeded tame morph
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -765,8 +765,8 @@ fn ocelot_tame_roll_seeded_morph_variant() {
 }
 
 // ---------------------------------------------------------------------------
-// Breeding (spec §6.1.7/§7.3): pig Born, cooldown, continuous growth;
-// live-parent FollowParent (supersedes the Wave-4 inert wiring)
+// Breeding: pig Born, cooldown, continuous growth;
+// live-parent FollowParent (supersedes the inert wiring)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -856,7 +856,7 @@ fn baby_follows_live_parent_at_follow_parent_speed() {
     let baby = spawn_animal(&mut w, AnimalKind::Pig, SPAWN, true);
     w.get_mut(baby).unwrap().parent_id = Some(mother);
     // First active tick: FollowParent speed 1.25 (not walk 0.22) —
-    // the Wave-5 live wiring, contra the Wave-4 inert fixture.
+    // the live wiring, contra the inert fixture.
     w.tick(&world, SPAWN, None);
     let sp = speed_xz(&w, baby);
     assert!(
@@ -876,7 +876,7 @@ fn baby_follows_live_parent_at_follow_parent_speed() {
 }
 
 // ---------------------------------------------------------------------------
-// Killer bunny (R2 C2): variant 7 + named chases/attacks the player
+// Killer bunny: variant 7 + named chases/attacks the player
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -942,7 +942,7 @@ fn killer_bunny_chases_and_attacks_player_controls_never_do() {
 }
 
 // ---------------------------------------------------------------------------
-// Horse (spec §9.3/§7.3): seeded tame sequence, saddle/armor, foal draws
+// Horse: seeded tame sequence, saddle/armor, foal draws
 // ---------------------------------------------------------------------------
 
 /// Horse empty-hand rolls on seed 6: p grows .25/.30/.35/.40 per
@@ -1130,11 +1130,11 @@ fn horse_foal_born_coat_draws_and_growth() {
 }
 
 // ---------------------------------------------------------------------------
-// Determinism with Wave-5 kinds (spec §7.3/§14.2: ×2 seeds)
+// Determinism with the extended kinds (two seeds)
 // ---------------------------------------------------------------------------
 
 #[test]
-fn determinism_wave5_kinds_two_seeds() {
+fn determinism_extended_kinds_two_seeds() {
     let world = FlatWorld::GRASS;
     let run = |seed: i64| -> Vec<([f64; 3], f32, f64)> {
         let mut w = AnimalWorld::new(seed);
@@ -1164,7 +1164,7 @@ fn determinism_wave5_kinds_two_seeds() {
         let b = run(seed);
         assert_eq!(
             a, b,
-            "seed {seed}: Wave-5 kinds must reproduce bit-identically"
+            "seed {seed}: extended kinds must reproduce bit-identically"
         );
         assert!(
             a.iter().any(|(_, _, phase)| *phase > 0.0),

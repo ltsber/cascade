@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bare-wake clean-desktop check (Wave 3 spec I6).
+"""Bare-wake clean-desktop check.
 
 Launches the release game BARE: no window activation, no synthetic input
 of any kind is sent to the game window.  The only window-system commands
@@ -8,12 +8,11 @@ used are read-only listings (`wmctrl -l`, `xwininfo -root -tree`,
 
     DISPLAY=:0 CASCADE_FPS_LOG=1 timeout(40s) target/release/cascade
 
-Spec: docs/waves/wave-03-spec.md section I6.  There PASS is >=5
-`cascade-fps:` windows in 40 s (default --min-windows 5; a lower value
-may be passed explicitly, e.g. --min-windows 3, but 5 is the spec
-threshold).  A pre-existing Cascade window/process is a competitor:
+PASS is >=5 `cascade-fps:` windows in 40 s (default
+--min-windows 5; a lower value may be passed explicitly, e.g.
+--min-windows 3, but 5 is the threshold).  A pre-existing Cascade window/process is a competitor:
 
-  * default (spec-strict): abort before launch, verdict
+  * default (strict): abort before launch, verdict
     BLOCKED-WINDOW-STATE;
   * --allow-competitor: still run, label COMPETITOR-PRESENT, and only
     if our window can be distinguished (a new winid not present in the
@@ -327,7 +326,7 @@ def sanitize_label(label):
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description=(
-            "Bare-wake check (Wave 3 I6): launch the release game with "
+            "Bare-wake check: launch the release game with "
             "CASCADE_FPS_LOG=1 and absolutely no window activation or "
             "synthetic input, count cascade-fps windows over a bounded "
             "run, and label window state (CLEAN / COMPETITOR-PRESENT / "
@@ -336,8 +335,8 @@ def main(argv=None):
         epilog=(
             "Exit codes: 0=PASS, 1=FAIL-CLEAN/FAIL-CONTENDED, "
             "2=BLOCKED-WINDOW-STATE, 3=ERROR. "
-            "Spec threshold is >=5 cascade-fps windows in 40s "
-            "(docs/waves/wave-03-spec.md I6); --min-windows defaults to 5."
+            "The PASS threshold is >=5 cascade-fps windows in 40s "
+            "--min-windows defaults to 5."
         ),
     )
     parser.add_argument("--binary", default=None,
@@ -345,7 +344,7 @@ def main(argv=None):
     parser.add_argument("--timeout", type=float, default=40.0,
                         help="run bound in seconds from spawn (default: 40)")
     parser.add_argument("--min-windows", type=int, default=5,
-                        help="PASS threshold: cascade-fps windows (default: 5, spec I6)")
+                        help="PASS threshold: cascade-fps windows (default: 5)")
     parser.add_argument("--display", default=None,
                         help="X display (default: $DISPLAY or :0)")
     parser.add_argument("--out-dir", default="/tmp/opencode/w3bare",
@@ -353,7 +352,7 @@ def main(argv=None):
     parser.add_argument("--label", default="run", help="run label for filenames")
     parser.add_argument("--allow-competitor", action="store_true",
                         help=("run even if a Cascade window/process pre-exists, "
-                              "label COMPETITOR-PRESENT; default is the spec-strict "
+                              "label COMPETITOR-PRESENT; default is the strict "
                               "BLOCKED-WINDOW-STATE abort before launch"))
     parser.add_argument("--kill-grace", type=float, default=5.0,
                         help="SIGTERM grace before SIGKILL to our group (default: 5)")
@@ -388,7 +387,7 @@ def main(argv=None):
 
     summary = {
         "tool": "tools/bare_wake_check.py",
-        "spec": "docs/waves/wave-03-spec.md I6",
+        "spec": "in-tree check; see the module docstring",
         "started_wall": started_wall,
         "label": args.label,
         "binary": str(binary),
@@ -505,7 +504,7 @@ def main(argv=None):
             json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         # Human transcript with embedded before/after snapshots.
         out = []
-        out.append("=== bare_wake_check transcript (Wave 3 I6) ===")
+        out.append("=== bare_wake_check transcript ===")
         out.append(f"label: {summary['label']}")
         out.append(f"started_wall: {summary['started_wall']}  finished_wall: {summary['finished_wall']}")
         out.append(f"binary: {summary['binary']} (exists={summary['binary_exists']} "
@@ -515,7 +514,7 @@ def main(argv=None):
                    f"binary_older_than_play_rs: {summary.get('binary_older_than_play_rs')}")
         out.append(f"child_cwd(repo_root): {summary['repo_root_child_cwd']}")
         out.append(f"env: DISPLAY={display} CASCADE_FPS_LOG=1 stripped={summary['env_stripped']}")
-        out.append(f"timeout_s: {args.timeout}  min_windows_threshold(spec I6 default 5): {args.min_windows}")
+        out.append(f"timeout_s: {args.timeout} min_windows_threshold(default 5): {args.min_windows}")
         out.append(f"allow_competitor: {summary['allow_competitor']}")
         out.append(f"input_policy: {summary['input_policy']}")
         out.append(f"window_policy: {summary['window_policy']}")
@@ -604,7 +603,7 @@ def main(argv=None):
         write_outputs()
         return exit_code
 
-    # ---- BEFORE snapshot: window-state labelling at start (spec I6). ----
+    # ---- BEFORE snapshot: window-state labelling at start. ----
     snap_env = dict(os.environ)
     snap_env["DISPLAY"] = display
     summary["load_before"] = read_load()
@@ -628,7 +627,7 @@ def main(argv=None):
         return finish(
             "BLOCKED-WINDOW-STATE",
             "pre-existing Cascade window/process present and "
-            "--allow-competitor not given (spec-strict abort, not launched)",
+            "--allow-competitor not given (strict abort, not launched)",
             "COMPETITOR-PRESENT-ABORTED", False, 2, True, False,
             f"pre_pids={pre_pids} pre_cascade_winids={sorted(pre_winids)}")
     if competitor and not pre_winids and not listing_ok_before:

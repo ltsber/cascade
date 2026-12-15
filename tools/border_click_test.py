@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Border break/place click test for the Cascade playable slice.
 
-Wave 3, implementer I2 (docs/waves/wave-03-spec.md section I2). This is a
+This is a
 self-contained python3 harness (stdlib only, plus the `xdotool`, `wmctrl`,
 `xwininfo` and ImageMagick `import` CLIs) that:
 
@@ -13,7 +13,7 @@ self-contained python3 harness (stdlib only, plus the `xdotool`, `wmctrl`,
      is the Cascade window whose pid (per `wmctrl -l -p`) equals the
      child pid it spawned. A pre-existing user Cascade window is ignored
      throughout (never activated, clicked, or killed),
-  3. activates only that window (runbook section 4.2 recipe), clicks to
+  3. activates only that window (the standard activation recipe), clicks to
      capture the mouse, and waits for the spawn `cascade-stream-settled`
      probe line,
   4. CONTROL at spawn: pitch down, break (LMB) and place-back attempts
@@ -35,11 +35,11 @@ x is `floor(pos.x)` regardless of pitch -- only z advances slightly
 south, staying in an interior z column so that *only* the x-border
 triggers the neighbour reprepare. This exercises exactly the
 `reprepare_block` border path (`play.rs` x&15==15 -> chunk (x+1, z))
-that spec I2(b) targets, while staying inside the spawn chunk so the
+that this test targets, while staying inside the spawn chunk so the
 prepared-chunk set (and therefore the `vertices~` baseline) is
 unchanged. `--edge south` is the symmetric variant (z&15==15 via W).
 
-Honesty rules (spec I2 + wave instructions):
+Honesty rules:
   * The harness proves the *effect* (vertices delta + screenshot diff).
     Neighbour-chunk attribution of the reprepare is structural
     (`reprepare_block` targets, play.rs) -- the tool says so in every
@@ -54,7 +54,7 @@ Honesty rules (spec I2 + wave instructions):
     operator must confirm `pos x in [15,16)` (east) in the aim/break
     screenshot before reporting border success.
   * Exhausted retries produce an honest LIMIT verdict, which is a
-    valid spec outcome (closes the item as automation-limit with the
+    valid outcome (closes the item as automation-limit with the
     harness kept for manual reuse), never a PASS.
 
 Verdicts (printed as `VERDICT: ...`, also in summary.json):
@@ -68,7 +68,7 @@ Verdicts (printed as `VERDICT: ...`, also in summary.json):
                          within the attempt budget (evidence saved).
   LIMIT-PLACE            border break effected, place-back not detected.
   LIMIT-TIMEOUT          global --timeout deadline hit mid-run.
-  LIMIT-INTERFERENCE     spawn settle not at loaded=49: another agent /
+  LIMIT-INTERFERENCE spawn settle not at loaded=49: another process /
                          user moved the player in OUR window before our
                          control phase (concurrent-harness steering).
                          Screenshots show the wandered HUD state.
@@ -78,11 +78,11 @@ Exit codes: 0 = PASS-*, 2 = LIMIT-* (valid outcome), 1 = ERROR-*.
 
 Mouse calibration: synthetic `xdotool mousemove_relative` bursts on
 this host deliver ~2x the sent pixels to egui `pointer.motion()`
-(Wave-2 T2 p2b evidence: 300 px sent -> HUD pitch 79.1 deg =
-2 * 300 * 0.0023 rad; see spec I3 for the game-side investigation).
+(300 px sent -> HUD pitch 79.1 deg =
+2 * 300 * 0.0023 rad).
 `--mouse-factor` (default 2.0) encodes that measurement for pitch
 targets; returning pitch to 0 by re-sending the negated pixel total
-is factor-independent. I3 may change the game-side sensitivity --
+is factor-independent. If the game-side sensitivity changes,
 re-measure and pass the new factor if the HUD pitch in screenshots
 disagrees with the estimates logged here.
 
@@ -222,7 +222,7 @@ def crosshair_bright_frac(path):
 
     Captured frames draw a white crosshair at the exact centre
     (play.rs HUD); uncaptured frames show the dark overlay box there
-    instead. Measured on Wave-2 + Wave-3 screenshots: uncaptured
+    instead. Measured on earlier screenshots: uncaptured
     <=0.10, captured >=0.43. This is the robust capture detector --
     centre-region diff alone false-positives when another process
     walks the player (scene changes, overlay stays)."""
@@ -593,7 +593,7 @@ class BorderClickTest:
         # Pointer is captured/confined to our window by the game, but
         # raise ours anyway so no concurrent window sits over the
         # centre if capture was lost. Pure `click` (pointer-targeted)
-        # is the Wave-2-proven break/place path once captured.
+        # is the proven break/place path once captured.
         self.xdotool("windowraise", self.winid)
         self.xdotool("click", str(button))
         time.sleep(0.3)
@@ -690,12 +690,12 @@ class BorderClickTest:
                  "(>=0.30 would mean already captured before our click)")
         for attempt in (1, 2, 3):
             # Re-activate immediately before clicking: with other
-            # Cascade windows live (concurrent agents), a screenshot
+            # Cascade windows live (concurrent processes), a screenshot
             # delay is enough for another window to be raised over
             # ours and swallow the centre click meant for the overlay.
             self.activate_ours()
             if attempt < 3:
-                # Wave-2-proven combined XTEST form.
+                # Proven combined XTEST form.
                 self.xdotool("mousemove", "--window", self.winid,
                              str(cx), str(cy), "click", "1")
             else:
@@ -834,7 +834,7 @@ class BorderClickTest:
     def phase_control(self, v0):
         self.log("--- CONTROL at spawn (break + place, probe verts) ---")
         self.select_grass()
-        self.pitch_to(79.0)  # proven Wave-2 recipe: 300px @f=2 -> 79.1deg HUD
+        self.pitch_to(79.0) # proven recipe: 300px @f=2 -> 79.1deg HUD
         self.screenshot("03_control_aim.png")
         time.sleep(0.5)
         base = self.wait_stable_verts(timeout=10.0)
@@ -1052,7 +1052,7 @@ class BorderClickTest:
 
 def main(argv=None):
     p = argparse.ArgumentParser(
-        description="Border break/place click test (Wave 3 I2). Launches "
+        description="Border break/place click test. Launches "
                     "the release cascade binary, captures only its own "
                     "window (pid-resolved, never touching other windows), "
                     "verifies spawn control break/place and a chunk-border "
@@ -1074,7 +1074,7 @@ def main(argv=None):
                         "south (default); south = z&15==15 via W")
     p.add_argument("--mouse-factor", type=float, default=2.0,
                    help="synthetic relative-move delivery factor vs sent "
-                        "pixels (host-measured ~2.0, Wave-2 T2 p2b HUD)")
+                        "pixels (host-measured ~2.0 for the HUD)")
     p.add_argument("--fly-speed", type=float, default=11.0,
                    help="nominal fly speed blocks/s for position estimates "
                         "(0.55 blocks/tick * 20 ticks/s)")
@@ -1084,7 +1084,7 @@ def main(argv=None):
                    help="axis-key tap seconds between border attempts "
                         "(~1 block nominal)")
     p.add_argument("--border-attempts", type=int, default=5,
-                   help="max border break attempts (default 5, spec <=6 "
+                   help="max border break attempts (default 5, at most 6 "
                         "aim attempts/edit)")
     args = p.parse_args(argv)
 

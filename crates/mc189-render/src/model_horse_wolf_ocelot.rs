@@ -1,14 +1,14 @@
-//! Wave-5 I6 — horse family + wolf + ocelot/cat model tables and pose
-//! helpers (spec `docs/waves/wave-05-spec.md` §9).
+//! Horse family + wolf + ocelot/cat model tables and pose
+//! helpers.
 //!
 //! Reuses the frozen builder ([`crate::model::build_part_mesh`],
 //! [`PartBox`]/[`PartPose`], face table, painted-front `Ry(pi)` rule,
 //! `layer==1` growth / `layer>=2` no-growth overlay semantics, and the
-//! Wave-5 `body_pitch`/`tail_wag`/`PART_TAIL`/`PART_EAR_*`/`PART_MANE`/
-//! `PART_COLLAR` additions from I2) — nothing here forks the builder.
+//! `body_pitch`/`tail_wag`/`PART_TAIL`/`PART_EAR_*`/`PART_MANE`/
+//! `PART_COLLAR` additions in `model.rs`) — nothing here forks the builder.
 //! Horse textures are 128x128, wolf/ocelot 64x32; the builder takes
-//! per-call `tex_w`/`tex_h`, so horse meshes pass 128x128 (I7 owns the
-//! call-site mapping, spec §4).
+//! per-call `tex_w`/`tex_h`, so horse meshes pass 128x128 (the builder owns the
+//! call-site mapping).
 //!
 //! # Derivation evidence (own python/PIL decode, 2026-12-15)
 //!
@@ -16,18 +16,17 @@
 //! candidate unfold + colour markers (eyes, nostrils, mane darkness,
 //! collar/tame alpha diffs, tail ring stripes), over the runtime PNGs
 //! in `local-assets/vanilla-1.8.9/assets/minecraft/textures/entity/`.
-//! Face rects use the spec §4 unfold (size `(dx,dy,dz)`, origin
-//! `(u,v)`); "occ" = opaque share of the face rect. Horse is the wave's
-//! biggest derivation unknown (spec R-1): its 128x128 texture packs
-//! neighbouring parts into touching solid blocks, so several horse
-//! rows are MED/LOW by the W4 precedent (labelled, never dressed as
-//! confirmed) and Wave-6 screenshot-compare is the pixel arbiter.
+//! Face rects use the unfold (size `(dx,dy,dz)`, origin
+//! `(u,v)`); "occ" = opaque share of the face rect. Horse is the biggest derivation unknown: its 128x128
+//! texture packs neighbouring parts into touching solid blocks, so several horse
+//! rows are MED/LOW by the precedent (labelled, never dressed as
+//! confirmed) and screenshot-compare is the pixel arbiter.
 //!
 //! Cross-cutting measurements (all HIGH):
 //! - Six of 7 horse coats are alpha-identical (4620 opaque px; black
 //!   vs brown alpha diff = 0); chestnut differs — **4627 px, +7 px at
-//!   row 68 cols {2,3,4,51–54}** (alpha 1–2; W6 I6 PIL re-decode
-//!   2026-12-15, spec §1.7) — still one geometry, coat = texture swap.
+//!   row 68 cols {2,3,4,51–54}** (alpha 1–2; PIL re-decode
+//!   2026-12-15) — still one geometry, coat = texture swap.
 //!   Donkey/mule differ from brown by 276 alpha px, zombie horse by
 //!   228, skeleton horse by 1968 (bone gaps — same boxes, transparent
 //!   faces) — same geometry, own texture file, is the right model.
@@ -36,7 +35,7 @@
 //!   overlays duplicate core boxes at the same tex offsets.
 //! - **No saddle texture exists on disk** (`horse/` holds 15 files
 //!   + 3 armor files = 18 recursive, none saddle): saddle is
-//!     state-only (spec §9.1/§9.3). The `saddled` parameter below is
+//!     state-only. The `saddled` parameter below is
 //!     accepted and deliberately adds no parts; a test pins
 //!     saddled == unsaddled geometry.
 //! - Wolf angry vs wild: alpha identical (941 px), colour-only diff
@@ -47,46 +46,46 @@
 //!   colour diff is only the eye sclera at (5,5),(8,5). The collar
 //!   band therefore lives on the mane box faces at tex (28,0).
 //! - Cat skins (ocelot/black/red/siamese, 776 px each) share one
-//!   alpha shape (spec §1.3 measurement) — one geometry, morph =
+//!   alpha shape (measurement) — one geometry, morph =
 //!   texture swap.
 //!
 //! | Part | Size (dx,dy,dz) | Tex off | Conf | Pixel evidence (measured) |
 //! |---|---|---|---|---|
 //! | Horse head (cranium) | 10,5,7 | (0,0) horse_* | MED | top/west/north/east faces 100%, bottom 0% (neck attachment), south 54% (back against neck box). Top face cols7-16 rows0-6, side strip cols0-23 rows7-11. |
 //! | Horse neck (2nd head-group box) | 8,8,8 | (0,12) horse_* | LOW-MED | top/west/north/east 100% (top face cols8-15 rows12-19), bottom 0%, south 55%. Modelled as a second `PART_HEAD` box so graze pitch carries it. |
-//! | Horse muzzle (snout) | 8,14,6 | (24,18) horse_* | LOW-MED | top face 100% (cols30-37 rows18-23, pink nostril cluster A (34..37,18..21) inside it), north face 96% (pink cluster B (29..32,27..30) inside), bottom 0%. Pink on the top face is the anomaly — muzzle-front assignment is W6-arbiter territory. |
+//! | Horse muzzle (snout) | 8,14,6 | (24,18) horse_* | LOW-MED | top face 100% (cols30-37 rows18-23, pink nostril cluster A (34..37,18..21) inside it), north face 96% (pink cluster B (29..32,27..30) inside), bottom 0%. Pink on the top face is the anomaly — muzzle-front assignment is arbiter territory. |
 //! | Horse mane | 4,12,4 | (58,4) horse_* | MED-HIGH | all faces 100% except south 0% (against neck). Near-black mane colour ~(15,8,6) over cols58-69 rows4-19. Dark px cols62-65 rows0-3 above the unfold left unmodelled (LOW leftover). |
 //! | Horse ears x2 | 1,5,1 | (70,1) / (80,1) horse_* | LOW-MED | 4x6 rects cols70-73 / 80-83 rows1-6, all faces 100% in-rect; dark ear-tip pairs (71,72),(81,82) at row0-1 and the (76,77) middle pair (forelock bit, unmodelled LOW). |
 //! | Horse body | 20,28,12 | (2,28) horse_* | MED | Rx(-90deg) quadruped layout (world 20 wide x 12 tall x 28 long): face occ top 83% bottom 76% west 92% north 89% east 95% south 76% on the crowded 128x128 sheet (neighbouring unfolds touch, depressing every candidate). Unfold 64x40 cols2-65 rows28-67 texturally overlaps the leg rect region — documented MED anomaly. |
 //! | Horse legs x4 | 8,12,8 | (16,34) horse_* shared | MED | top/bottom/north/east faces 100%, west 53% / south 73% (gaps where the neighbouring body tex paint thins). One shared rect for all four legs (quadruped pattern). |
 //! | Horse tail | 17,8,1 | (78,34) horse_* | LOW-MED | all faces 100% (36x9 slab cols78-113 rows34-42, bbox-exact). Slab split is alpha-unique for the rect; the 17-wide stored dx is read as a flat tail ribbon rotated upright (Rz) at the rear — anatomy LOW, alpha HIGH. |
-//! | Horse (80,0) plate | — omitted — | (80,0) | LOW (absence) | cols80-115 rows0-11 (36x12) also fits a (10,1,8) slab at 100% per face, but no recalled part claims it (forelock plate? tail-top?) and it texturally overlaps the ear rects. Omitted + flagged; W6 arbiter. |
+//! | Horse (80,0) plate | — omitted — | (80,0) | LOW (absence) | cols80-115 rows0-11 (36x12) also fits a (10,1,8) slab at 100% per face, but no recalled part claims it (forelock plate? tail-top?) and it texturally overlaps the ear rects. Omitted + flagged; arbiter. |
 //! | Wolf head | 6,6,4 | (0,0) wolf* | HIGH | all faces 100%; eyes near-black (18,20,22) at (5,6),(8,6) inside the north face cols4-9 rows4-9 (painted front, `Ry(pi)`). |
 //! | Wolf snout | 6,3,4 | (0,10) wolf* | MED-HIGH | top/west/north/east 100%, bottom 0% (against head), south 78% (cols16-21 rows15-16 block covers most of it; 1px gap col15 rows14-16 + 5px at cols20-21 rows14-16 fall outside every unfold — LOW leftover). Nose px (5,14) on the north face top row; angry-mouth colour diffs land in rows11-16 here. |
 //! | Wolf mane (ruff plate) | 7,6,1 | (28,0) wolf* | MED-HIGH | all faces 100% (unfold cols28-43 rows0-6). Sharp colour boundary at col36 in rows0-6 (dark ~140-160 cols28-35 vs light ~200-214 cols36-43) sits exactly on the north\|east face edge of this split. |
 //! | Wolf collar overlay | 7,6,1 (= mane) | (28,0) wolf_collar, layer 2 | MED-HIGH | duplicate of the mane box; the 26px band (rows0/6 full cols28-35, cols28/35 rows1-5) maps onto its top/west/north-bottom faces — tame texture has exactly those 26px transparent, collar texture paints exactly those 26px. |
 //! | Wolf body | 6,9,6 | (18,14) wolf* | MED | Rx(-90deg): world 6 wide x 6 tall x 9 long. bottom/west/north/east/south faces 100%, top face 0% — under Rx(-90deg) the local top face is the world rear (against tail), the one unpainted face. Alternative (6,3,6)@(18,20)+tail-split rejected: 3px body length is anatomically impossible. |
-//! | Wolf tail | 13,4,2 | (21,7) wolf* | LOW-MED | all faces 100% (30x6 cols21-50 rows7-12, bbox-exact, smooth dark-to-light row gradient = underside shading). Splits (12,3,3)/(14,5,1) are alpha-identical; (13,4,2) chosen, anatomy W6-arbiter. |
+//! | Wolf tail | 13,4,2 | (21,7) wolf* | LOW-MED | all faces 100% (30x6 cols21-50 rows7-12, bbox-exact, smooth dark-to-light row gradient = underside shading). Splits (12,3,3)/(14,5,1) are alpha-identical; (13,4,2) chosen; anatomy is an arbiter call. |
 //! | Wolf legs x4 | 2,8,2 | (0,18) FL/BL, (9,18) FR/BR wolf* | HIGH | all faces 100% including top/bottom strips (rows18-19 cols2-5 / 11-14). Anomaly LOW: leg1 bottom-face 2x2 is uniform tan (161,120,91) where leg2's is mixed grey — paw-pad vs tongue-paint ambiguity in 4px, unresolved. |
 //! | Ocelot head | 10,5,5 | (0,0) cat/* | MED | top/west/north/east 100%, bottom 0% (neck attachment), south 88% — the south rect texturally overlaps the body unfold region (cols20-29 rows6-9 are body paint): documented anomaly (back face hidden against the body either way). Green eyes (31,111,50) at (6,6),(8,6) inside the north face cols5-14 rows5-9; inset asymmetry (1px left / 6px right) LOW. |
 //! | Ocelot ears x2 | 2,4,2 | (26,0) shared cat/* | MED | all faces 100% (8x6 cols26-33 rows0-5, bbox-exact); inner-ear pink-tan px (33,1),(33,2),(29,4),(31,4). One shared rect, two box instances (legs pattern). |
 //! | Ocelot body | 6,12,4 | (20,6) cat/* | HIGH | Rx(-90deg): world 6 wide x 4 tall x 12 long; all faces 100% (unfold 20x16 cols20-39 rows6-21, bbox-exact). |
 //! | Ocelot tail | 3,9,1 | (40,2) cat/* | HIGH | all faces 100% (8x10 cols40-47 rows2-11); dark ring bands at rows3 and 6 = tail stripes. Tail-tip px cols42-45 rows0-1 (8px) above the unfold unmodelled LOW. |
 //! | Ocelot legs x4 | 2,6,2 | (0,16) FL/BL, (8,16) FR/BR cat/* | MED (FL/BL HIGH) | (0,16) rect: all faces 100%. (8,16) rect: solid only to row20 (cols8-15 rows21-23 transparent in texture) — FR/BR lower side faces sample transparent texels (LOW anomaly; boxes keep dy=6 so feet reach the ground plane of the shared body). |
-//! | Ocelot snout | — none — | — | LOW (absence) | No candidate box fits the jagged cols0-15 rows10-15 tex region (~48px) at better than ~55% per face; muzzle is painted on the head box (cow precedent). Region left unmodelled, W6 arbiter. |
+//! | Ocelot snout | — none — | — | LOW (absence) | No candidate box fits the jagged cols0-15 rows10-15 tex region (~48px) at better than ~55% per face; muzzle is painted on the head box (cow precedent). Region left unmodelled, arbiter. |
 //!
-//! ## W6 arbiter disposition (Batch-C2, evidence-gated §9.5 — I6)
+//! ## Arbiter disposition (evidence-gated)
 //!
 //! Re-decoded 2026-12-15 (own PIL pass over the runtime PNGs);
 //! outcome is **doc-only, no geometry change** — before/after
 //! zero-pose extents are identical, pinned by
-//! `w6_arbiter_zero_pose_extents_pinned`:
-//! - Horse neck/muzzle/ears/tail placements stay RECALL LOW-MED:
+//! `arbiter_zero_pose_extents_pinned`:
+//! - Horse neck/muzzle/ears/tail placements stay LOW-MED:
 //!   texture pixels pin box sizes/UVs (table above) but cannot
 //!   discriminate placement pivots. Zero-pose extents (pinned in
 //!   the test below: horse front/side .56/1.11, wolf .73/1.18,
-//!   ocelot .53/1.03) exceed the §11.3 RECALL-LOW ±15% tripwire
-//!   for horse/wolf — a flag for the I8 capture arbiter, not
+//!   ocelot .53/1.03) exceed the LOW ±15% tripwire
+//!   for horse/wolf — a flag for the capture arbiter, not
 //!   proof against the HIGH PIL box evidence, so no placement is
 //!   moved on the tripwire alone. The (80,0) plate stays omitted:
 //!   cols80–115 rows0–11
@@ -97,9 +96,9 @@
 //! - Wolf body/tail split stays (6,9,6)+(13,4,2): the tail rect
 //!   cols21–50 rows7–12 is 180/180 opaque and the candidate splits
 //!   are alpha-identical over the same union, so extents cannot
-//!   discriminate (§9.5 condition) — KD stands. Tail droop is
+//!   discriminate — it stands. Tail droop is
 //!   already parameterised by `health_frac` in [`wolf_model`]
-//!   (play-side wiring is I7 §10.4, not geometry here).
+//!   (play-side wiring is elsewhere, not geometry here).
 //! - Ocelot snout stays omitted (cols0–15 rows10–15 re-decodes to
 //!   40 jagged opaque px; no candidate box fits). FR/BR leg anomaly
 //!   stands as modelled: the (8,16) rect is opaque rows16–20 and
@@ -107,10 +106,10 @@
 //!   is opaque throughout — dy=6 is kept so feet reach the ground
 //!   plane and the transparent lower texels discard at render.
 //!
-//! ## W7 I3 horse extent revisit (evidence-gated, wave-07 spec §6)
+//! ## Horse extent revisit (evidence-gated)
 //!
-//! Before (W6 pin): zero-pose horse 20 x 36 x 39.84px (W x H x D),
-//! front 20/36 = .556 (+24% vs the RECALL-LOW .45 table row), side
+//! Before (pin): zero-pose horse 20 x 36 x 39.84px (W x H x D),
+//! front 20/36 =.556 (+24% vs the LOW .45 table row), side
 //! 39.84/36 = 1.107 (−26% vs 1.50). Re-derivation (own PIL pass over
 //! `horse_brown.png`: 4620 opaque px, alpha bbox cols0–115 rows0–67;
 //! per-face rects re-verified — cranium 100/0/100/100/100/54%,
@@ -127,7 +126,7 @@
 //! shortfall: max y is the mane top at 36px. Texture pixels cannot
 //! discriminate absolute pivots (they pin sizes/UVs and, via 0%
 //! attachment faces, which neighbours must overlap), so only the
-//! §6 candidate moves were tried, in order, offsets/pivots only:
+//! Candidate moves were tried, in order, offsets/pivots only:
 //! - (a) Tail rotation: Rx 0.35→0.55 (+0.2) extends min-z
 //!   −14.84→−15.52 (side 1.107→1.125 standalone, front unchanged) —
 //!   **kept**. Rx −0.2 worsens min-z (−14.09); Rz ±0.2 leaves the
@@ -135,7 +134,7 @@
 //!   none discriminates Rx (all tail faces 100%); the dock pivot
 //!   (0,16,−13) stays embedded in the body rear, so rotation about
 //!   the dock preserves attachment while the bottom tip swings
-//!   rearward — direction corroborated by the W6-T2 side shot (~1.15).
+//!   rearward — direction corroborated by the side shot (~1.15).
 //! - (b) Mane +3px y (24→27 offset, 30→33 pivot): height 36→39,
 //!   front .556→.513 standalone but side 1.125→1.022 (−7.7% rel,
 //!   fails the <2% other-aspect rule standalone) — **kept only as
@@ -149,7 +148,7 @@
 //!   directly above the mane top face (rows4–7) are the previously
 //!   noted LOW leftover, consistent with — not proof of — a taller
 //!   crest.
-//! - (c) Neck/cranium/muzzle +3px z (offset+pivot, the §6 bound),
+//! - (c) Neck/cranium/muzzle +3px z (offset+pivot, the bound),
 //!   with mane/ears carried +3px z as a seat-preserving
 //!   accompaniment (permitted mane/ear offsets; whole head-group
 //!   translation leaves every internal overlap/seat invariant and
@@ -161,12 +160,12 @@
 //!
 //! Package result (before → after): 20x36x39.84 → **20x39x43.52**,
 //! front .556→**.513** (+23.5% → +14.0% vs .45: inside the ±15%
-//! tripwire — front FIXED-by-tripwire, h=39 being the spec §6
-//! threshold; the .45 row itself stays RECALL-LOW/suspect), side
+//! tripwire — front FIXED-by-tripwire, h=39 being the
+//! threshold; the .45 row itself stays LOW/suspect), side
 //! 1.107→**1.116** (+0.8% rel, both aspects strictly improve, other
-//! move <2%). Side vs 1.50 remains **OPEN-KD**: reaching 1.50 at
+//! move <2%). Side vs 1.50 remains **OPEN**: reaching 1.50 at
 //! h39 needs depth ≈58.5px, but the HIGH body pins depth to ±14px
-//! and sizes are forbidden — unreachable in-gate (W6-T2 screenshot
+//! and sizes are forbidden — unreachable in-gate (screenshot
 //! side ~1.15 likewise corroborates ~1.11, not 1.50; the table row
 //! is uncorroborated). Feet (y=0), body and leg pins are untouched;
 //! part counts, sizes, tex offsets, ids/layers/textures unchanged.
@@ -174,8 +173,8 @@
 //! Placement pivots/offsets (px) are recalled vanilla-style values
 //! constrained by the measured dims and the AABB heights (horse
 //! 1.4x1.6, wolf/ocelot 0.6x0.8; model-over-AABB overhang is
-//! vanilla-like, KD-noted): horse body top 23px + head/ears to 34px
-//! and the mane crest to 39px after the W7 +3y above (~2.4 blocks
+//! vanilla-like): horse body top 23px + head/ears to 34px
+//! and the mane crest to 39px after the +3y above (~2.4 blocks
 //! vs 1.6 AABB — vanilla horse heads overhang likewise),
 //! wolf top 14px (~0.88 vs 0.8), ocelot head top 15px + ears 19px
 //! (~1.19 vs 0.8 with ears — cat ears overhang in vanilla too).
@@ -216,11 +215,11 @@ const FRONT_PI: [f32; 3] = [0.0, core::f32::consts::PI, 0.0];
 const BODY_ROT: [f32; 3] = [-core::f32::consts::FRAC_PI_2, 0.0, 0.0];
 
 // ---------------------------------------------------------------------------
-// Texture names (entity-atlas allowlist names, spec §4; I1 landed the
-// 42-sprite allowlist with exactly these strings).
+// Texture names (entity-atlas allowlist names; these are the
+// allowlist entries with exactly these strings).
 // ---------------------------------------------------------------------------
 
-/// Horse coat textures by variant 0..=6 (order = spec §1.3 listing:
+/// Horse coat textures by variant 0..=6 (order = listing:
 /// black, brown, chestnut, creamy, darkbrown, gray, white). Variants
 /// above 6 clamp to 6 (white).
 pub const HORSE_COAT_TEXTURES: [&str; 7] = [
@@ -251,13 +250,12 @@ pub const TEX_WOLF_TAME: &str = "entity/wolf/wolf_tame";
 /// Wolf angry texture (colour-only variant of wild).
 pub const TEX_WOLF_ANGRY: &str = "entity/wolf/wolf_angry";
 /// Wolf collar overlay texture (26 opaque px, greyscale band; tint by
-/// collar colour is Wave-39+ item-meta scope, KD).
+/// collar colour is item-meta scope).
 pub const TEX_WOLF_COLLAR: &str = "entity/wolf/wolf_collar";
 /// Ocelot wild texture.
 pub const TEX_OCELOT: &str = "entity/cat/ocelot";
 /// Tamed cat morph textures by tame variant 0..=2 (black/red/siamese;
-/// set at tame time by an `next_int_bound(3)` draw in the bridge,
-/// spec §9.2). Variants wrap modulo 3.
+/// set at tame time by an `next_int_bound(3)` draw in the bridge). Variants wrap modulo 3.
 pub const CAT_MORPH_TEXTURES: [&str; 3] =
     ["entity/cat/black", "entity/cat/red", "entity/cat/siamese"];
 
@@ -266,7 +264,7 @@ pub fn horse_coat_texture(coat: u8) -> &'static str {
     HORSE_COAT_TEXTURES[(coat.min(6)) as usize]
 }
 
-/// Markings overlay texture for `markings` (spec §3.2: 0 none, 1 white,
+/// Markings overlay texture for `markings` (0 none, 1 white,
 /// 2 whitefield, 3 whitedots, 4 blackdots). Out-of-range ⇒ `None`.
 pub fn horse_markings_texture(markings: u8) -> Option<&'static str> {
     match markings {
@@ -278,7 +276,7 @@ pub fn horse_markings_texture(markings: u8) -> Option<&'static str> {
     }
 }
 
-/// Armor overlay texture for `armor` tier (spec §3.2: 0 none, 1 iron,
+/// Armor overlay texture for `armor` tier (0 none, 1 iron,
 /// 2 gold, 3 diamond). Out-of-range ⇒ `None`.
 pub fn horse_armor_texture(armor: u8) -> Option<&'static str> {
     match armor {
@@ -321,7 +319,7 @@ pub fn cat_texture(tamed: bool, variant: u8) -> &'static str {
 /// - core boxes (layer 0) on `base_texture`: body, cranium head,
 ///   second head-group neck box, muzzle snout, mane, 2 ears, 4 legs,
 ///   tail (12 boxes; see module derivation table for confidence);
-/// - markings overlay (spec §9.1): every core box duplicated at
+/// - markings overlay: every core box duplicated at
 ///   `layer=2` (no growth, same geometry/UVs) on the markings texture
 ///   when `markings` is 1..=4 — markings alpha is a strict subset of
 ///   coat alpha, so unpainted faces discard cleanly;
@@ -329,8 +327,7 @@ pub fn cat_texture(tamed: bool, variant: u8) -> &'static str {
 ///   on the tier texture when `armor` is 1..=3 (armor alpha likewise
 ///   subsets the coat);
 /// - `saddled`: **state-only** — there is no saddle texture on disk
-///   (15 files + 3 armor files in `horse/`, none saddle; spec
-///   §1.3/§9.1 KD), so the
+///   (15 files + 3 armor files in `horse/`, none saddle), so the
 ///   flag intentionally adds no parts (pinned by test).
 pub fn horse_model(
     base_texture: &'static str,
@@ -340,7 +337,7 @@ pub fn horse_model(
 ) -> Vec<PartBox> {
     let _ = saddled; // state-only, no saddle texture on disk (see docs)
                      // Body: stored (20,28,12) with Rx(-90deg) quadruped layout — local
-                     // box centred on the pivot (offset = pivot - size/2, W4 rule);
+                     // box centred on the pivot (offset = pivot - size/2, rule);
                      // world x +/-10, y 11..23, z +/-14.
     let core: Vec<PartBox> = vec![
         pb(
@@ -355,7 +352,7 @@ pub fn horse_model(
             base_texture,
         ),
         // Cranium head: world y 24..29, z 16..23 (local z 19..26
-        // under Ry(pi) about z21); pivot at the neck joint. W7 I3:
+        // under Ry(pi) about z21); pivot at the neck joint:
         // head-group +3px z (see module docs).
         pb(
             PART_HEAD,
@@ -369,7 +366,7 @@ pub fn horse_model(
             base_texture,
         ),
         // Neck box (second head-group box): world y 21..29, z 14..22
-        // (W7 I3 head-group +3px z; back face now face-touches the
+        // (head-group +3px z; back face now face-touches the
         // body front at z14 instead of embedding 3px — see docs).
         pb(
             PART_HEAD,
@@ -383,7 +380,7 @@ pub fn horse_model(
             base_texture,
         ),
         // Muzzle/snout box: world y 18..32, z 22..28 (long front
-        // column; W7 I3 head-group +3px z puts the front at z28).
+        // column; head-group +3px z puts the front at z28).
         pb(
             PART_SNOUT,
             [-4.0, 18.0, 22.0],
@@ -395,7 +392,7 @@ pub fn horse_model(
             0,
             base_texture,
         ),
-        // Mane crest slab behind the neck: y 27..39, z 15..19 (W7 I3:
+        // Mane crest slab behind the neck: y 27..39, z 15..19:
         // +3px y for the front aspect, +3px z carried with the
         // head-group translation; bottom still embeds 2px into the
         // neck top at y29 — see module docs).
@@ -411,7 +408,7 @@ pub fn horse_model(
             base_texture,
         ),
         // Ears: y unchanged (bases seat exactly on the cranium top
-        // y29 — W7 I3 rejected the +y candidate for ears); z +3px
+        // y29 — rejected the +y candidate for ears); z +3px
         // carried with the head-group translation (see module docs).
         pb(
             PART_EAR_LEFT,
@@ -481,7 +478,7 @@ pub fn horse_model(
         ),
         // Tail ribbon: stored (17,8,1) slab rotated upright at the
         // rear (Rz tilts the long axis vertical, Rx tilts it back);
-        // pivot at the dock (body rear top). W7 I3: Rx 0.35→0.55
+        // pivot at the dock (body rear top): Rx 0.35→0.55
         // (+0.2 candidate bound) swings the bottom tip rearward,
         // min-z −14.84→−15.52 about the unchanged dock pivot.
         pb(
@@ -498,7 +495,7 @@ pub fn horse_model(
     ];
     let mut parts = core.clone();
     if let Some(tex) = horse_markings_texture(markings) {
-        // Markings overlay: duplicate every core box (spec §9.1).
+        // Markings overlay: duplicate every core box.
         for p in &core {
             let mut o = *p;
             o.layer = 2;
@@ -546,9 +543,9 @@ pub fn zombie_horse_model(markings: u8, saddled: bool, armor: u8) -> Vec<PartBox
     horse_model(TEX_ZOMBIE_HORSE, markings, saddled, armor)
 }
 
-/// Horse-family idle tail sway in radians (spec §9.1 candidate
-/// `sin(tick*0.12)*0.25`); feeds `PartPose::tail_wag` (I2 field,
-/// `Ry` about the tail pivot). Non-finite-safe (tick is an integer).
+/// Horse-family idle tail sway in radians (candidate
+/// `sin(tick*0.12)*0.25`); feeds the `tail_wag` field of
+/// `PartPose` (`Ry` about the tail pivot). Non-finite-safe (tick is an integer).
 pub fn horse_tail_wag(tick: u64) -> f32 {
     ((tick as f64) * 0.12).sin() as f32 * 0.25
 }
@@ -574,7 +571,7 @@ pub fn horse_pose(
 // Wolf (64x32; one geometry, texture swap by state + collar overlay)
 // ---------------------------------------------------------------------------
 
-/// Wolf sitting `body_pitch` (radians, I2 field): rotates every part
+/// Wolf sitting `body_pitch` (radians, field): rotates every part
 /// `Rx` about the `PART_BODY` pivot — negative pitches the front up
 /// (haunches down, chest raised).
 pub const WOLF_SIT_BODY_PITCH: f32 = -0.45;
@@ -585,7 +582,7 @@ pub const WOLF_SIT_HIND_FOLD: f32 = -1.9;
 /// head group so the head stays level): `head_pitch += 0.45`.
 pub const WOLF_SIT_HEAD_COMP: f32 = 0.45;
 
-/// Wolf part table by state (spec §9.2):
+/// Wolf part table by state:
 /// - base texture from [`wolf_texture`] (`wolf` / `wolf_tame` /
 ///   `wolf_angry`) on every core box — one geometry, swap only;
 /// - collar overlay when `tamed`: the mane box duplicated at
@@ -724,7 +721,7 @@ pub fn wolf_model(tamed: bool, angry: bool, sitting: bool, health_frac: f32) -> 
 
 /// Wolf tail-wag angle (radians, `PartPose::tail_wag`): eager wag
 /// while following the owner (amplitude scales with health —
-/// RECALL-LOW), gentle idle sway otherwise, still while sitting
+/// LOW), gentle idle sway otherwise, still while sitting
 /// (the sitting droop is the model's tail base rotation).
 pub fn wolf_tail_wag(tick: u64, following: bool, sitting: bool, health_frac: f32) -> f32 {
     if sitting {
@@ -770,7 +767,7 @@ pub fn wolf_pose(
 // Ocelot / cat (64x32; one geometry, wild skin or tamed morph)
 // ---------------------------------------------------------------------------
 
-/// Ocelot/cat part table (spec §9.2): wild `cat/ocelot` skin when
+/// Ocelot/cat part table: wild `cat/ocelot` skin when
 /// untamed, tamed morph ([`cat_texture`]) when tamed — one geometry.
 /// No snout box (muzzle painted on the head box; see module docs).
 /// Tail base rotation curls it up-back; the curl sway is pose-side
@@ -884,7 +881,7 @@ pub fn ocelot_model(tamed: bool, variant: u8) -> Vec<PartBox> {
 
 /// Ocelot tail sway (radians, `PartPose::tail_wag`): the curled tail
 /// sways gently at idle and a little more while following the owner
-/// (spec §9.2 candidate; RECALL-LOW).
+/// (candidate; LOW).
 pub fn ocelot_tail_wag(tick: u64, following: bool) -> f32 {
     if following {
         ((tick as f64) * 0.2).sin() as f32 * 0.12
@@ -1085,7 +1082,7 @@ mod tests {
         for (a, b) in core_mesh.vertices.iter().zip(&overlay_mesh.vertices) {
             assert_eq!(a.pos, b.pos, "layer>=2 overlay must not grow geometry");
         }
-        // Markings texture mapping (spec §3.2 order).
+        // Markings texture mapping (order).
         assert_eq!(horse_markings_texture(0), None);
         assert_eq!(
             horse_markings_texture(1),
@@ -1128,7 +1125,7 @@ mod tests {
 
     #[test]
     fn saddle_is_state_only_no_parts() {
-        // No saddle texture exists on disk (spec §1.3): the flag must
+        // No saddle texture exists on disk: the flag must
         // not change geometry or add parts.
         for coat in [0u8, 3, 6] {
             for markings in [0u8, 2] {
@@ -1148,7 +1145,7 @@ mod tests {
 
     #[test]
     fn wolf_texture_swap_and_collar_by_state() {
-        // Model-fn state → texture mapping (spec §9.2).
+        // Model-fn state → texture mapping.
         assert_eq!(wolf_texture(false, false), TEX_WOLF);
         assert_eq!(wolf_texture(true, false), TEX_WOLF_TAME);
         assert_eq!(wolf_texture(false, true), TEX_WOLF_ANGRY);
@@ -1368,14 +1365,14 @@ mod tests {
     }
 
     #[test]
-    fn w6_arbiter_zero_pose_extents_pinned() {
-        // W6 §9.5/§11.3b characterization: zero-pose (default
+    fn arbiter_zero_pose_extents_pinned() {
+        // Characterization: zero-pose (default
         // PartPose, scale 1) projected extents in model px for the
-        // bare adult horse/wolf/ocelot. W6 outcome was doc-only
-        // (before == after); W7 I3 then shipped offset/pivot-only
+        // bare adult horse/wolf/ocelot. Outcome was doc-only
+        // (before == after); then shipped offset/pivot-only
         // horse moves (tail Rx +0.2, mane +3px y, head-group +3px z
-        // — derivation in the module W7 section), so the horse rows
-        // below are the W7 *after* extents and the wolf/ocelot rows
+        // — derivation in the module section), so the horse rows
+        // below are the *after* extents and the wolf/ocelot rows
         // are unchanged. Extents are (min, max) per axis from the
         // built meshes; front aspect = width/height, side aspect =
         // depth/height. Values execution-pinned below.
@@ -1403,23 +1400,19 @@ mod tests {
         assert!(h_max[1] > w_max[1] && h_max[1] > o_max[1]);
         // Execution-pinned zero-pose extents (model px, tolerance
         // 0.01 for rotated-part float dust). Horse before/after
-        // (W7 I3, module docs): 20x36x39.84 front .556 / side 1.107
+        // (module docs): 20x36x39.84 front .556 / side 1.107
         // → 20x39x43.52 front .513 (within the ±15% tripwire vs the
-        // RECALL-LOW .45 row) / side 1.116 (still OPEN-KD vs 1.50 —
+        // LOW .45 row) / side 1.116 (still OPEN vs 1.50 —
         // unreachable at the HIGH-pinned body depth). Wolf/ocelot
-        // rows unchanged since W6.
+        // rows unchanged since then.
         let close = |got: f32, want: f32, what: &str| {
             assert!((got - want).abs() <= 0.01, "{what}: got {got}, want {want}");
         };
         close(h_min[0], -10.0, "horse min x");
         close(h_max[0], 10.0, "horse max x");
-        close(h_max[1], 39.0, "horse max y (mane top, W7 +3px y)");
-        close(
-            h_min[2],
-            -15.517011,
-            "horse min z (tail ribbon, W7 Rx 0.55)",
-        );
-        close(h_max[2], 28.0, "horse max z (muzzle front, W7 +3px z)");
+        close(h_max[1], 39.0, "horse max y (mane top, +3px y)");
+        close(h_min[2], -15.517011, "horse min z (tail ribbon, Rx 0.55)");
+        close(h_max[2], 28.0, "horse max z (muzzle front, +3px z)");
         close(w_min[0], -6.5, "wolf min x (tail ribbon width)");
         close(w_max[0], 6.5, "wolf max x");
         close(w_min[1], 0.0, "wolf min y");

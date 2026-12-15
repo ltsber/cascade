@@ -1,17 +1,17 @@
-//! 1.8.9 chunk model + world-access traits (chief-architect freeze, Agent 1).
+//! 1.8.9 chunk model + world-access traits.
 //!
-//! Storage layout (candidate, Agent 10 §9.3 / Agent 8 §1 — MUST be
+//! Storage layout (candidate — MUST be
 //! self-tested against a known asymmetric chunk before any golden claim):
 //!   section-local index `idx = (y&15)*256 + (z&15)*16 + (x&15)`;
 //!   nibble arrays: byte `idx>>1`, even idx = LOW nibble, odd = HIGH nibble
-//!   (Anvil storage spec; Protocol-47 wire packing may differ — Agent 25
-//!   flagged even=HIGH as CAP there. Keep contexts separate.)
+//!   (Anvil storage spec; Protocol-47 wire packing may differ:
+//!   even=HIGH there. Keep contexts separate.)
 //!
 //! Sections are sparse (`None` = absent). Absent section reads as all-air;
 //! light queries on absent sections return 0 in v1 (provisional — the
 //! mesher snapshot layer will apply heightmap rules when it lands).
 //! Unknown chunk NBT keys are preserved opaquely in `Chunk::extra_nbt`
-//! so load→save never drops Forge/mod data (Agent 31).
+//! so load→save never drops Forge/mod data.
 
 use mc189_core::{BiomeId, BlockPos, BlockState, ChunkPos};
 use mc189_nbt::Tag;
@@ -37,7 +37,7 @@ impl std::fmt::Display for WorldError {
 impl std::error::Error for WorldError {}
 
 /// One 16×16×16 section: block IDs (bytes, vanilla <256), meta nibbles,
-/// block/sky light nibbles. 10 KiB of arrays (Agent 35).
+/// block/sky light nibbles. 10 KiB of arrays.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Section {
     pub y: u8,
@@ -231,7 +231,7 @@ impl Chunk {
     }
 }
 
-/// Read-only world view (frozen semantics, Agent 1 §2.2).
+/// Read-only world view (frozen semantics).
 /// Missing chunk vs loaded-but-absent-section is distinguished via
 /// `is_chunk_loaded`; block/light defaults are documented per method.
 pub trait WorldAccess {
@@ -250,7 +250,7 @@ pub trait WorldAccess {
 
 pub trait WorldAccessMut: WorldAccess {
     /// Fails with ChunkNotLoaded if the chunk is absent (game glue owns
-    /// blocking provide semantics, Agent 9 — never silently air-drop).
+    /// blocking provide semantics — never silently air-drop).
     fn set_block(&mut self, pos: BlockPos, s: BlockState) -> Result<(), WorldError>;
     fn set_sky_light(&mut self, pos: BlockPos, v: u8) -> Result<(), WorldError>;
     fn set_block_light(&mut self, pos: BlockPos, v: u8) -> Result<(), WorldError>;
@@ -261,7 +261,7 @@ pub trait ChunkStorage: WorldAccessMut {
     fn remove_chunk(&mut self, pos: ChunkPos) -> Option<Chunk>;
 }
 
-/// HashMap-backed single-owner store (v1 threading model, Agent 1 D6).
+/// HashMap-backed single-owner store (v1 threading model).
 #[derive(Debug, Default, Clone)]
 pub struct ChunkStore {
     chunks: HashMap<ChunkPos, Chunk>,
@@ -289,7 +289,7 @@ impl ChunkStore {
         self.chunks.get_mut(&pos)
     }
     /// All loaded chunk positions, sorted ascending by `(x, z)`
-    /// (Wave 7 I7: the eviction/fluid-scan enumeration API — the
+    /// (the eviction/fluid-scan enumeration API — the
     /// store previously exposed no way to list loaded chunks).
     pub fn loaded_positions(&self) -> Vec<ChunkPos> {
         let mut positions: Vec<ChunkPos> = self.chunks.keys().copied().collect();
@@ -518,7 +518,7 @@ mod tests {
 
     #[test]
     fn loaded_positions_sorted_by_x_then_z() {
-        // Wave 7 I7: enumeration for eviction candidates + the fluid
+        // Enumeration for eviction candidates + the fluid
         // cache scan; sorted `(x, z)` asc regardless of insert order.
         let mut store = ChunkStore::new();
         assert!(store.loaded_positions().is_empty());

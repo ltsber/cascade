@@ -1,5 +1,5 @@
-//! Chunk mesher (Agent 7 behavioral spec, see RESEARCH.md "Agent 7").
-//! Replaces the N19 empty stub.
+//! Chunk mesher.
+//! Replaces the earlier empty stub.
 //!
 //! # Exact signatures used (for central wiring)
 //!
@@ -22,11 +22,11 @@
 //! `mesh_chunk` is frozen for the glow backend call site
 //! (`glow_renderer.rs::prepare_chunk`, one line, unchanged); it
 //! delegates with `models == None`, i.e. the placeholder path below,
-//! byte-identical to pre-B3 behaviour. `mesh_chunk_with_models` is
-//! the B3 entry point: pass `Some(&set)` where `set` is a
+//! byte-identical to the previous behaviour. `mesh_chunk_with_models` is
+//! the entry point: pass `Some(&set)` where `set` is a
 //! `crate::block_models::BlockModelSet` loaded once from the assets
 //! tree (`BlockModelSet::load_from_prepared`). **Integrator TODO**
-//! (glow_renderer.rs is outside B3's file set): store an
+//! (glow_renderer.rs is outside this module's file set): store an
 //! `Option<BlockModelSet>` on `GlowRenderer` next to `atlas_index`,
 //! add `set_block_models(...)` mirroring `set_atlas_index`, load the
 //! set in play.rs next to the atlas, and change the one call in
@@ -34,7 +34,7 @@
 //! `mesher::mesh_chunk_with_models(chunk, nbrs, &opts,
 //! &self.atlas_index, self.block_models.as_ref())`. Until then the
 //! glow path keeps the placeholder — no signature break, no global
-//! state (B2 provides no `OnceLock` singleton, deliberately).
+//! state (there is no `OnceLock` singleton, deliberately).
 //!
 //! * `MeshedChunk { solid, cutout_mipped, cutout, translucent }` holds
 //!   one `crate::Mesh` per render layer, because the landed
@@ -46,9 +46,9 @@
 //!   [`mesh_chunk_merged`], merges the four buckets in painter's order
 //!   into a single `Mesh` for a one-line interim adaptation.
 //! * `atlas` is `crate::atlas::AtlasIndex`, not `crate::AtlasImage`:
-//!   the landed `AtlasImage` is a bare RGBA pixel buffer with no
+//!   the `AtlasImage` is a bare RGBA pixel buffer with no
 //!   sprite rectangles, so it cannot answer UV lookups. `AtlasIndex`
-//!   is the landed sprite-name -> rect type (`atlas.rs`).
+//!   is the sprite-name -> rect type (`atlas.rs`).
 //! * Requires `pub mod atlas;` in `lib.rs` (not yet declared when
 //!   this file was written; `atlas.rs` exists but is orphaned).
 //!
@@ -59,9 +59,9 @@
 //!   `uv` u16-normalized (0..=65535) with v=1 at the *top* of a
 //!   sprite, `light = [block_light, sky_light]` raw nibbles 0..=15
 //!   (averaged where smooth lighting applies), `normal` i8.
-//! * `RenderOpts` is the landed `{ graphics, smooth_lighting,
+//! * `RenderOpts` is the frozen `{ graphics, smooth_lighting,
 //!   mipmap_levels }`. There is no ambient-occlusion toggle field, so
-//!   the Agent 7 AO condition reduces to the dispatch form:
+//!   the AO condition reduces to the dispatch form:
 //!   `smooth_lighting && block_light(own) == 0`. Fancy/fast leaves
 //!   behaviour keys off `graphics == GraphicsMode::Fancy`.
 //!   `mipmap_levels` is not consulted by the mesher (the
@@ -70,7 +70,7 @@
 //!
 //! # Simplifications / TODO registry join (v1 placeholders)
 //!
-//! * **Real block models (B3)**: when a `BlockModelSet` is supplied
+//! * **Real block models**: when a `BlockModelSet` is supplied
 //!   via [`mesh_chunk_with_models`], each non-fluid block resolves
 //!   its blockstate variant (meta/family rules in
 //!   `Mesher::explicit_blockstate` + generic fallbacks in
@@ -79,7 +79,7 @@
 //!   `cullface` culling (cull iff the neighbour in the cull
 //!   direction hides the face per `should_cull`), `tintindex` biome
 //!   tint dispatch, element `shade`, model `ambientocclusion`, and
-//!   per-vertex AO/light via B2's `ao_sample_offsets` feeding the
+//!   per-vertex AO/light via the `ao_sample_offsets` helper feeding the
 //!   same averaging core as the cube path. Blocks the set cannot
 //!   resolve (unknown id, unmapped family, missing variant/model)
 //!   fall back to the placeholder path unchanged: cube via
@@ -89,8 +89,8 @@
 //!   fluid models are not blockstate elements).
 //! * **Grass overlay coplanar fix kept**: the real grass model
 //!   overlay element is coplanar with the side faces; the model
-//!   path offsets overlay quads 0.005 along their normal (the Wave 7
-//!   placeholder fix) to avoid z-fighting. Documented deviation.
+//!   path offsets overlay quads 0.005 along their normal (the placeholder fix) to avoid z-fighting.
+//!   Documented deviation.
 //! * **Stair shape / fence+wall heights simplified**: stair corner
 //!   shapes (`outer_*`/`inner_*`) need neighbour-stair context and
 //!   degrade to `shape=straight`; fence/pane connections *are*
@@ -99,8 +99,8 @@
 //!   resolves `snowy=false` (snow cover is not in meta).
 //! * **AO corner-gating quirk skipped**: vanilla only consults the
 //!   diagonal (corner) cell under specific conditions (a known
-//!   off-by-one, RESEARCH Agent 7). v1 always consults it; replicate
-//!   only after differential test T2 pins it down.
+//!   off-by-one). v1 always consults it; replicate
+//!   only after differential testing pins it down.
 //! * **Partial side quads skip interpolation**: fluid side quads with
 //!   sloped tops use flat per-quad lighting sampled at the owning
 //!   cell; vanilla bilinearly interpolates. Skipped in v1.
@@ -119,12 +119,12 @@
 //!   grass colormap texel `(1 - temp, 1 - rain * temp)` with a
 //!   documented linear mix. Replace with a real lookup once the
 //!   atlas layer exposes colormap pixels. Spruce/birch/water/swamp
-//!   tints are the Agent 7 constants.
+//!   tints are the constants.
 //! * **Fluid corner heights use a weighted mean** of the same-family
 //!   fluid cells meeting at each corner, x10 weight at level 0 /
 //!   falling (meta >= 8), dry cells ignored. Formula-faithful to the
-//!   Agent 7 summary (deficit `(lvl + 1) / 9`, top -0.001, raw side
-//!   heights inset 0.001, single-sided sides since Wave 7, lower-half V) but a
+//!   summary (deficit `(lvl + 1) / 9`, top -0.001, raw side
+//!   heights inset 0.001, single-sided sides, lower-half V) but a
 //!   simplification of vanilla's exact corner reduction; verify
 //!   against differential screenshots before claiming parity.
 //! * Leaves are never AO occluders in fancy mode (not opaque cubes);
@@ -142,7 +142,7 @@ use std::collections::HashMap;
 // ---------------------------------------------------------------------------
 
 /// All layer buckets produced for one chunk by [`mesh_chunk`].
-/// Each field is a landed `crate::Mesh` (world-space vertices).
+/// Each field is a `crate::Mesh` (world-space vertices).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MeshedChunk {
     pub solid: Mesh,
@@ -280,7 +280,7 @@ impl FaceDir {
         [(o[0] * 127) as i8, (o[1] * 127) as i8, (o[2] * 127) as i8]
     }
 
-    /// Directional face shade (Agent 7 / Agent 8): down 0.5, up 1.0,
+    /// Directional face shade: down 0.5, up 1.0,
     /// north/south 0.8, east/west 0.6.
     pub const fn shade(self) -> f32 {
         match self {
@@ -387,7 +387,7 @@ pub fn cube_model(state: BlockState) -> &'static [FaceTemplate] {
 }
 
 /// Block IDs whose real shape is not a full cube. With no model
-/// resolving for them they emit nothing (pre-B3 behaviour);
+/// resolving for them they emit nothing (the previous behaviour);
 /// anything not listed and not a fluid is drawn as a placeholder
 /// cube. Partial list of well-known 1.8.9 non-cubes.
 pub fn is_non_cube_placeholder(id: BlockId) -> bool {
@@ -757,7 +757,7 @@ fn should_cull(current: BlockState, neighbour: BlockState, opts: &RenderOpts) ->
 // ---------------------------------------------------------------------------
 //
 // `WorldAccess` has no biome temperature/rainfall API, so this is a
-// local match on the raw biome byte (1.8.9 IDs, Agent 11 corrected
+// local match on the raw biome byte (1.8.9 IDs, corrected
 // table). Mutated biomes (raw >= 128) recurse into their parent
 // (raw - 128). Unknown IDs fall back to Plains (0.8, 0.4). Values are
 // approximate vanilla biome constants for tinting only; the registry
@@ -887,7 +887,7 @@ fn tint_for(state: BlockState, dir: FaceDir, centre_raw: u8, temp: f32, rain: f3
 
 fn grass_tint_color(centre_raw: u8, temp: f32, rain: f32) -> [f32; 3] {
     if is_swamp_raw(centre_raw) {
-        return hex_rgb(0x005C_694E); // swamp grass #5C694E (Agent 7)
+        return hex_rgb(0x005C_694E); // swamp grass #5C694E
     }
     let c = grass_tint(temp, rain);
     rgb8(c[0], c[1], c[2])
@@ -895,7 +895,7 @@ fn grass_tint_color(centre_raw: u8, temp: f32, rain: f32) -> [f32; 3] {
 
 fn leaves_tint_color(state: BlockState, centre_raw: u8, temp: f32, rain: f32) -> [f32; 3] {
     if is_swamp_raw(centre_raw) {
-        return hex_rgb(0x0049_6137); // swamp foliage #496137 (Agent 7)
+        return hex_rgb(0x0049_6137); // swamp foliage #496137
     }
     match state.meta() & 3 {
         1 => hex_rgb(0x0061_9961), // spruce #619961
@@ -910,13 +910,13 @@ fn leaves_tint_color(state: BlockState, centre_raw: u8, temp: f32, rain: f32) ->
 }
 
 // ---------------------------------------------------------------------------
-// Fluids (Agent 7 section 8, simplified but formula-faithful)
+// Fluids (simplified but formula-faithful)
 // ---------------------------------------------------------------------------
 
 /// Height of one fluid cell by itself: falling (meta >= 8) -> 1.0;
 /// otherwise `1 - (lvl + 1) / 9` where `lvl = meta & 7` (level 0
 /// source -> 8/9 = 0.888..., level 7 -> 1/9). This is the
-/// `(lvl + 1) / 9` deficit from the spec. `None` for non-fluids /
+/// `(lvl + 1) / 9` deficit. `None` for non-fluids /
 /// different-family cells.
 fn fluid_cell_height(state: BlockState, family: u8) -> Option<f32> {
     if fluid_family(state.id().get()) != Some(family) {
@@ -932,7 +932,7 @@ fn fluid_cell_height(state: BlockState, family: u8) -> Option<f32> {
 }
 
 /// Weight of a corner candidate: x10 at level 0 or falling (>= 8),
-/// else 1 (Agent 7).
+/// else 1.
 fn fluid_cell_weight(state: BlockState) -> f32 {
     let meta = state.meta();
     if meta == 0 || meta >= 8 {
@@ -951,7 +951,7 @@ struct Mesher<'a> {
     nbrs: &'a dyn WorldAccess,
     opts: &'a RenderOpts,
     atlas: &'a AtlasIndex,
-    /// Real block models (B3); `None` = placeholder-only path.
+    /// Real block models; `None` = placeholder-only path.
     models: Option<&'a BlockModelSet>,
     /// Mixed-brightness cache: world pos -> (sky, block), clamped 0..15.
     light_cache: HashMap<BlockPos, (f32, f32)>,
@@ -990,8 +990,8 @@ impl<'a> Mesher<'a> {
         v
     }
 
-    /// 3x3 XZ-averaged biome temp/rain around world (x, z) (Agent 7:
-    /// average first, then sample the colormap once).
+    /// 3x3 XZ-averaged biome temp/rain around world (x, z),
+    /// averaging first and then sampling the colormap once.
     fn biome_temp_rain_avg(&self, x: i32, z: i32) -> (f32, f32) {
         let mut t = 0.0f32;
         let mut r = 0.0f32;
@@ -1149,7 +1149,7 @@ impl<'a> Mesher<'a> {
         };
 
         // AO path iff smooth lighting && the block's own block light
-        // is 0 (Agent 7; landed RenderOpts has no AO toggle field).
+        // is 0 (RenderOpts has no AO toggle field).
         let own_block_light = self.nbrs.block_light(pos);
         let ao_path = self.opts.smooth_lighting && own_block_light == 0;
 
@@ -1183,7 +1183,7 @@ impl<'a> Mesher<'a> {
             // Grass block special case (two-element model): a second,
             // tinted overlay element on the four sides only, in the
             // cutout-mipped layer (tintindex 0). Placeholder geometry
-            // is the full side inset outward by 0.005 (Wave 7, was
+            // is the full side inset outward by 0.005 (was
             // 0.002 — depth precision with `FAR` reduced; vanilla's
             // overlay element is a partial strip; registry join will
             // supply the real element).
@@ -1217,7 +1217,7 @@ impl<'a> Mesher<'a> {
     }
 
     // -----------------------------------------------------------------
-    // Real block models (B3): resolution + quad emission. Reuses the
+    // Real block models: resolution + quad emission. Reuses the
     // cube path's tint/light/AO machinery; fluids never enter here.
     // -----------------------------------------------------------------
 
@@ -1251,7 +1251,7 @@ impl<'a> Mesher<'a> {
     }
 
     /// Per-vertex AO/light for one model quad corner. Axis-aligned
-    /// quads use B2's `ao_sample_offsets` (centre/side/corner cells)
+    /// quads use the shared `ao_sample_offsets` (centre/side/corner cells)
     /// through the shared averaging core; diagonal quads fall back
     /// to the dominant-axis `ao_and_light` approximation.
     fn quad_ao_and_light(
@@ -1303,7 +1303,7 @@ impl<'a> Mesher<'a> {
     }
 
     /// Render layer for one built quad: state layer by default, the
-    /// grass overlay goes to CutoutMipped (pre-B3 pin), plant-like
+    /// grass overlay goes to CutoutMipped (previous pin), plant-like
     /// cutout shapes to CutoutMipped, other alpha-test shapes
     /// (torch, rails, ladder, signs…) to Cutout. v1 approximation —
     /// the registry will own authoritative layers.
@@ -1874,11 +1874,11 @@ impl<'a> Mesher<'a> {
         // side, V restricted to the lower half of the sprite
         // (0 .. 0.5). Flat lighting at own cell; partial-side
         // interpolation skipped in v1 (module docs).
-        // Wave 7: the reversed (inside-facing) back quad is deleted —
+        // The reversed (inside-facing) back quad is deleted —
         // under the renderer's global no-cull (`CULL_FACE` disabled in
         // the glow backend) a front+back pair at the same position
         // only double-blends the translucent side. Coupling: enabling
-        // CULL_FACE must restore back quad, KD#17 residual.
+        // CULL_FACE must restore the back quad (known residual).
         let own_light = self.light_at(pos);
         type FluidSide = (FaceDir, (i32, i32), (i32, i32));
         let sides: [FluidSide; 4] = [
@@ -1960,7 +1960,7 @@ impl<'a> Mesher<'a> {
 /// snapshot), bakes directional shading (0.5/1.0/0.8/0.6) and biome
 /// tints into vertex colour, and either flat neighbour-cell lighting
 /// or the smooth per-vertex AO path (iff `opts.smooth_lighting &&
-/// block_light(pos) == 0`; the landed `RenderOpts` has no AO toggle).
+/// block_light(pos) == 0`; the `RenderOpts` has no AO toggle).
 /// Fluids (ids 8..=11) use the corner-height algorithm in the module
 /// docs. Vertices are world-space per the frozen `Vertex` contract.
 pub fn mesh_chunk(
@@ -1972,7 +1972,7 @@ pub fn mesh_chunk(
     mesh_chunk_with_models(chunk, nbrs, opts, atlas, None)
 }
 
-/// Mesh one chunk with real block models (B3 entry point).
+/// Mesh one chunk with real block models (entry point).
 ///
 /// `models` is a once-loaded [`BlockModelSet`] (see
 /// `block_models::BlockModelSet::load_from_prepared`); pass `None`
@@ -2234,7 +2234,7 @@ mod tests {
             "water top y {max_y}, want ~{expect_top}"
         );
         assert!((max_y - 10.889).abs() < 0.002, "water top ~.889: {max_y}");
-        // 1 top + 1 bottom + 4 sides x 1 (single-sided since Wave 7;
+        // 1 top + 1 bottom + 4 sides x 1 (single-sided;
         // the reversed back quads double-blended under no-cull) = 6.
         assert_eq!(quads(&out.translucent), 6);
     }
@@ -2267,7 +2267,7 @@ mod tests {
             .vertices
             .iter()
             .any(|v| v.color[1] > v.color[0] && v.color[1] > v.color[2] && v.color[0] < 200));
-        // Overlay offset pinned at 0.005 (Wave 7, was 0.002): the
+        // Overlay offset pinned at 0.005 (was 0.002): the
         // east overlay sits at x = 9 + 0.005 and the south at
         // z = 9 + 0.005 for the block at (8,10,8); no vert remains
         // at the old 0.002 offset planes.
@@ -2776,7 +2776,7 @@ mod tests {
         assert_eq!(tex(130, 0, FaceDir::North), "missingno");
     }
 
-    // -- B3 real-model integration --------------------------------------
+    // -- real-model integration --------------------------------------
     //
     // Synthetic model tree replicating vanilla 1.8.9 geometry for
     // slab / stairs / fence / torch / grass (element boxes and face
@@ -3289,7 +3289,7 @@ mod tests {
                 .join("../../local-assets/vanilla-1.8.9"),
         };
         if !root.join("assets/minecraft/blockstates").is_dir() {
-            return; // soft-skip without runtime assets (as in B2)
+            return; // soft-skip without runtime assets
         }
         let set = BlockModelSet::load_from_prepared(&root).unwrap();
         let mut c = Chunk::new(ChunkPos::new(0, 0));

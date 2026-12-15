@@ -330,7 +330,7 @@ pub fn gui_scale(framebuffer_w: u32, framebuffer_h: u32, setting: u8, unicode: b
 // Main menu
 // ---------------------------------------------------------------------
 
-/// Title screen state. Geometry (vanilla 1.8.9, spec section 5.3):
+/// Title screen state. Geometry (vanilla 1.8.9):
 /// five rows anchored at `j = height / 4 + 48` with pitch 24 —
 /// three 200x20 rows, then Options... / Quit Game as a 98-wide pair.
 #[derive(Clone, Debug, Default)]

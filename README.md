@@ -2,107 +2,108 @@
 
 [![Stars](https://img.shields.io/github/stars/ltsber/cascade?style=flat-square)](https://github.com/ltsber/cascade/stargazers)
 [![Forks](https://img.shields.io/github/forks/ltsber/cascade?style=flat-square)](https://github.com/ltsber/cascade/network/members)
+[![CI](https://img.shields.io/github/actions/workflow/status/ltsber/cascade/ci.yml?style=flat-square)](https://github.com/ltsber/cascade/actions)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](LICENSE)
 [![Latest release](https://img.shields.io/github/v/release/ltsber/cascade?style=flat-square)](https://github.com/ltsber/cascade/releases)
 [![Downloads](https://img.shields.io/github/downloads/ltsber/cascade/total?style=flat-square)](https://github.com/ltsber/cascade/releases)
 
-**Minecraft Java Edition 1.8.9, reimplemented in Rust — no Java at runtime.**
+**Minecraft Java Edition 1.8.9, reimplemented from scratch in Rust — no Java at runtime.**
 
-> 🚧 **Status: under active development — this project is NOT finished and
-> is still in the building stage.** The launcher works (asset preparation
-> from your own 1.8.9 install), and a playable singleplayer slice exists
-> (first-person movement, break/place blocks, generated terrain), but most
-> systems are incomplete: world generation is not yet bit-identical to the
-> original for a given seed, there is no survival gameplay loop, menus/
-> multiplayer/audio/mods are in progress. Expect missing features and
-> rough edges. See `TODO.md` / `KNOWN_DIFFERENCES.md` for the honest
-> tracker, and `docs/PROGRESS.md` for wave-by-wave status.
+![Gameplay](showcase/gameplay.gif)
 
-> NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH
-> MOJANG OR MICROSOFT. Minecraft is a trademark of Mojang Synergies AB; its
-> code and assets belong to Mojang and Microsoft under the
-> [Minecraft EULA](https://www.minecraft.net/en-us/eula).
+Cascade aims for exact compatibility with the original 1.8.9 client: identical
+world generation for a given seed, vanilla movement and block physics,
+Protocol 47 multiplayer, and Anvil saves the original can read. It's a
+singleplayer-playable work in progress, not a finished product — see
+[Status](#status) for what's implemented and what isn't yet.
 
-## Assets, legally
+| | |
+|---|---|
+| ![Terrain](showcase/terrain.png) | ![Animals](showcase/animals.png) |
+| ![Spawn area](showcase/hero.png) | ![Pause menu](showcase/menu.png) |
 
-Cascade ships **no Minecraft files** — no Mojang code, textures, sounds, or
-worlds in this repository (enforced by `tools/check_public_tree.py` in CI).
+## Quick start
 
-To run Cascade you need **your own copy of Minecraft Java Edition 1.8.9**
-(e.g. installed via Prism launcher, Official Minecraft launcher, MultiMC or any other launcher you already use). Cascade Launcher then builds the
-local game files on *your* machine from *your* installation.
+You need your own copy of Minecraft Java Edition 1.8.9 (any launcher you
+already use). Cascade ships no Mojang files; it prepares assets locally from
+your installation and reads them at runtime.
 
-## Launcher
+```bash
+# 1. Prepare assets locally (or use the launcher GUI, see below)
+python3 tools/extract_assets.py
 
-**Cascade Launcher is the primary way to set up Cascade.** It finds your
-existing 1.8.9 installation (or accepts a path you paste), merges the client
-JAR assets and asset-index objects into `local-assets/vanilla-1.8.9/`
-(git-ignored), verifies hashes, and can apply Cascade patch bundles. It
-ships no Minecraft files, downloads nothing from Mojang, and never executes
-Java/Mojang code. See [`docs/LAUNCHER.md`](docs/LAUNCHER.md) for the full
-first-run flow, patch bundles, and troubleshooting.
+# 2. Build and run
+cargo build --release -p mc189-game -p cascade-launcher
+./target/release/cascade --play
+```
 
-Download a launcher build from this repository's Releases page, or build
+The launcher does the same asset preparation with a GUI and can also be run
 from source:
 
 ```bash
-cargo build -p cascade-launcher
 cargo run -p cascade-launcher
 ```
 
-### CLI fallback (developers)
+Controls: `WASD` move, mouse look, `Space` jump, `Shift` sneak, `F` toggle
+fly, `G` toggle creative/survival, `1–9`/scroll select hotbar, middle-click
+pick block (creative), `Esc` menu. Seed and gamemode can be passed on the
+command line: `./target/release/cascade --play --seed 42 --gamemode survival`.
 
-The prepare script remains as the command-line fallback for developers; it
-performs the same merge the launcher performs:
+## What's implemented
+
+- **World**: generated terrain with flowing water, chunk streaming with
+  distance-based eviction, sky-light fill and relighting on block edits.
+- **Blocks**: all 198 block IDs (0–197) with vanilla properties — hardness,
+  blast resistance, harvest tools, drops — encoded in Rust. Rendering uses
+  the real 1.8.9 blockstate/model JSON (340 blockstates, 1080 models):
+  slabs, stairs, fences and torches get their actual shapes, with per-face
+  textures, tintindex and cullface rules.
+- **Gameplay**: first-person movement (walk/sprint/sneak/swim/fly), timed
+  block breaking with crack overlay and particles (stone by hand takes
+  150 ticks, as in the original), block placing, eating, hearts/hunger HUD.
+- **Animals**: pig, sheep, cow, chicken, rabbit, horse family, wolf, ocelot,
+  squid, bat and mooshroom with models, AI goals, breeding, taming,
+  milking/shearing, and natural spawning.
+- **Exact primitives**: bit-exact `java.util.Random` streams (including the
+  `nextInt(1)` draw behaviour), wrapping arithmetic, and the GenLayer biome
+  pipeline rebuilt to match the original's layer graph.
+
+## Status
+
+Under active development. Singleplayer creative/survival is playable;
+world generation is being fitted stage by stage against the original
+(biomes and noise construction match for tested seeds; terrain density,
+caves, decoration and structures are next). Multiplayer currently covers
+server status ping and offline-mode login; audio and mod support are
+planned. Expect rough edges — nothing is marked compatible without
+differential testing against the original game.
+
+**Legal:** Cascade contains no Mojang code, textures, sounds or worlds, and
+CI enforces this over both the tree and the full git history
+(`tools/check_public_tree.py`). Assets are copied from your own installation
+to a local, git-ignored directory at setup time. NOT AN OFFICIAL MINECRAFT
+PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.
+
+## Build & test
 
 ```bash
-python3 tools/extract_assets.py            # merges client JAR assets +
-                                           # asset-index objects into
-                                           # local-assets/vanilla-1.8.9/ (git-ignored)
-python3 tools/extract_assets.py --dry-run  # preview counts/hashes only
-```
-
-Both paths verify asset-object SHA-1 hashes against the index and write a
-manifest with the source JAR/index hashes, and `tools/check_public_tree.py`
-(in CI) rejects game artifacts in the tree and in git history. For **1.8.9**
-the legacy asset index `1.8.json` splits the game files in two: textures,
-models, and blockstates live in the client JAR, while sounds and other
-languages live in the object store — preparation merges both. The prepare
-step is a pure file copy that **never executes Mojang code/Java**.
-
-Extracted files in `local-assets/` are yours, for your machine only.
-Never commit or redistribute them.
-
-## Build / test
-
-```bash
-cargo test --workspace        # jobs capped at 2 (.cargo/config.toml)
+cargo test --workspace          # 988+ tests
+cargo clippy --workspace --all-targets -- -D warnings
 python3 tools/check_public_tree.py --history
 ```
 
-Faithful-reimplementation rules (exact 1.8.9 world generation incl. seeds,
-Anvil save compatibility, Protocol 47 multiplayer, native Rust mods) and
-the no-shortcuts process are in `TODO.md`. Architecture in
-`ARCHITECTURE.md`; per-subsystem research in `RESEARCH.md` and the
-`COMPATIBILITY.md` / `KNOWN_DIFFERENCES.md` trackers. Nothing is marked
-compatible without differential evidence against the original game.
-
 ## Layout
 
-- `crates/mc189-core` — leaf value types (positions, IDs, BlockState)
-- `crates/mc189-java-math` — exact `java.util.Random` stream
-- `crates/mc189-nbt` — NBT wire format
-- `crates/mc189-worldgen` — 1.8.9 world generation (candidate noise so far)
-- more crates per `ARCHITECTURE.md` (world, anvil, assets, registry,
-  protocol47, render, sim, gui, audio, mods, game)
-
-## Performance goals
-
-**500 FPS at spawn (radius 3, uncapped) is the parity goal**
-(the original Java client reaches ~500 FPS there on this machine);
-**2,000–4,000 FPS is a stretch goal** pursued only at minimal settings
-(tiny render distance, fancy graphics off) — it is not claimed for
-full-radius play. See `docs/waves/wave-02-fps-runbook.md` for the
-measurement method and `docs/PROGRESS.md` for current numbers.
+- `crates/mc189-core` — positions, IDs, block states
+- `crates/mc189-java-math` — exact `java.util.Random` implementation
+- `crates/mc189-worldgen` — terrain/biome generation
+- `crates/mc189-world`, `crates/mc189-anvil` — chunk storage, Anvil/NBT I/O
+- `crates/mc189-registry` — block/item/entity data tables
+- `crates/mc189-render` — atlas, mesher, glow/OpenGL renderer, entity models
+- `crates/mc189-sim` — player physics, entities, animals, fluids, breaking
+- `crates/mc189-protocol47` — wire protocol (offline login)
+- `crates/mc189-assets` — local asset resolution
+- `crates/mc189-game` — the playable client (`cascade` binary)
+- `crates/cascade-launcher` — setup/launcher GUI
 
 License: MIT for Cascade's own code (see `LICENSE`).

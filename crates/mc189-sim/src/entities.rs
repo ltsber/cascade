@@ -1,9 +1,8 @@
 //! Entity core: entity value type, kind registry (three namespaces),
 //! goal/target AI task lists, and spawn/despawn rules.
 //!
-//! Spec: RESEARCH.md "Agent 17 — mob AI" + "Agent 16 — entity registry".
 //!
-//! THREE namespaces never merge (Agent 16):
+//! THREE namespaces never merge:
 //! - registry/internalId — save-game `id` strings + numeric internal ids.
 //! - `SpawnMob` (wire `0x0F`) type `u8` — equal to internalId for mobs.
 //! - `SpawnObject` (wire `0x0E`) type `i8` — DIFFERENT numbering
@@ -13,7 +12,7 @@
 //! Player / XPOrb / Painting / Lightning bypass the type byte entirely
 //! (own packets), so [`EntityKind::from_spawn_type`] never returns them.
 //!
-//! Uncertainties carried from Agent 16 (do not "fix" silently):
+//! Uncertainties carried over (do not "fix" silently):
 //! - The minecraft-data 1.8 file lists minecart object types 10/11/12 all
 //!   as `MinecartRideable` / internal 42 — duplicates, untrusted. Vanilla
 //!   distinguishes rideable/chest/furnace minecarts by SpawnObject type
@@ -113,7 +112,7 @@ impl Entity {
     }
 
     /// Named / persistence-required entities never distance-despawn.
-    /// Callers must additionally OR in the species rules from Agent 17
+    /// Callers must additionally OR in the species rules
     /// (passives, villagers, golems, tamed, passengers, item-holders)
     /// when computing the `persistent` argument of [`can_despawn`].
     pub fn is_persistent(&self) -> bool {
@@ -126,7 +125,7 @@ impl Entity {
 // ---------------------------------------------------------------------------
 
 /// Which wire namespace a [`EntityKind::from_spawn_type`] lookup is in.
-/// The two namespaces never merge (Agent 16).
+/// The two namespaces never merge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpawnNamespace {
     Mob,
@@ -170,7 +169,7 @@ pub enum EntityKind {
 
 impl EntityKind {
     /// Registry (save-game `id`) name. Corrections over the raw
-    /// minecraft-data file, per Agent 16: `Horse` not `EntityHorse`,
+    /// minecraft-data file: `Horse` not `EntityHorse`,
     /// `Ocelot` not `Ozelot`. Aliases worth knowing: PigZombie is the
     /// zombie-pigman, LavaSlime the magma cube, VillagerGolem the iron
     /// golem, WitherBoss the wither, MushroomCow the mooshroom.
@@ -249,7 +248,7 @@ impl EntityKind {
         }
     }
 
-    /// Follow range (Agent 17): zombie 40, enderman 64, ghast/blaze
+    /// Follow range: zombie 40, enderman 64, ghast/blaze
     /// 100, most others 16. Non-mobs return 16.
     pub fn follow_range(&self) -> f32 {
         match self {
@@ -324,7 +323,7 @@ impl EntityKind {
             71 => EntityKind::ItemFrame,
             72 => EntityKind::EyeOfEnderSignal,
             73 => EntityKind::ThrownPotion,
-            // Agent 16 flag: file's duplicate obj 74 for FallingSand is
+            // Flag: file's duplicate obj 74 for FallingSand is
             // suspect (70 above is the trusted entry); mapped identically.
             74 => EntityKind::FallingSand,
             75 => EntityKind::ThrownExpBottle,
@@ -337,7 +336,7 @@ impl EntityKind {
     }
 }
 
-/// SpawnMob/internal-id row (1.8 sizes, file-direct per Agent 16).
+/// SpawnMob/internal-id row (1.8 sizes, file-direct).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MobInfo {
     pub spawn_type: u16,
@@ -521,7 +520,7 @@ const MOB_TABLE: &[MobInfo] = &[
         width: 0.7,
         height: 1.9,
     },
-    // Agent 16 corrections over the file: Ocelot not Ozelot, Horse not
+    // Corrections over the file: Ocelot not Ozelot, Horse not
     // EntityHorse (file typos). VillagerGolem is the file's registry
     // name for the iron golem.
     MobInfo {
@@ -769,7 +768,7 @@ pub fn object_internal_id(type_id: i8) -> Option<u16> {
 }
 
 // ---------------------------------------------------------------------------
-// Spawn / despawn rules (Agent 17)
+// Spawn / despawn rules
 // ---------------------------------------------------------------------------
 
 pub const SPAWN_CAP_MONSTER: usize = 70;
@@ -796,7 +795,7 @@ pub fn spawn_caps(eligible_chunks: usize) -> (usize, usize, usize, usize) {
     )
 }
 
-/// Distance-despawn rule (Agent 17): instant above 128 blocks,
+/// Distance-despawn rule: instant above 128 blocks,
 /// 1-in-800 per tick between 32 and 128, never at or below 32.
 /// Named/tamed/passenger/item-holder entities — and passives,
 /// villagers and golems — never distance-despawn; the caller folds
@@ -825,7 +824,7 @@ pub fn entity_can_despawn(entity: &Entity, dist: f64, rand: &mut JavaRandom) -> 
     can_despawn(dist, entity.is_persistent(), rand)
 }
 
-/// Placement gate (Agent 17): spawn sphere 24..=128 blocks from the
+/// Placement gate: spawn sphere 24..=128 blocks from the
 /// player. `light_ok` is caller-computed per category (monster
 /// light <= 7, creature light >= 9, bat light <= 3 with y <= 63,
 /// squid in water y 46..=62, slime chunks y < 40 — those biome/Y
@@ -866,7 +865,7 @@ pub fn pitch_towards(from: [f64; 3], to: [f64; 3]) -> f32 {
 }
 
 // ---------------------------------------------------------------------------
-// AI context, goals, targets (Agent 17: goal + target task lists,
+// AI context, goals, targets (goal + target task lists,
 // lower priority NUMBER first, mutex bits)
 // ---------------------------------------------------------------------------
 
@@ -897,13 +896,13 @@ pub struct AiContext<'a> {
     pub damage_dealt: f32,
     pub arrows_fired: u32,
     pub rng: Option<&'a mut JavaRandom>,
-    // Additive Wave-4 animal probes/pose (spec §5; bridge in animals.rs
+    // Additive animal probes/pose (bridge in animals.rs
     // copies probes in before the scheduler and pose outputs back after).
     pub ahead_blocked: bool,
     pub standing_on_grass: bool,
     pub head_yaw_add: f32,
     pub head_pitch: f32,
-    // Additive Wave-5 animal fields (wave-05-spec §3.3; bridge in
+    // Additive animal fields (bridge in
     // animals.rs fills all of these per tick, goals may read/write
     // `hanging` only). `ceiling_dist` defaults to the 16.0 cap ("no
     // solid found"), matching the bridge probe's no-hit value.
@@ -917,11 +916,11 @@ pub struct AiContext<'a> {
     pub prey_pos: Option<[f64; 3]>,
     /// Solid-above-head distance for the bat probe, capped at 16.0.
     pub ceiling_dist: f32,
-    // Additive Wave-5 R2-C2 field (killer bunny): bridge-computed in
-    // animals.rs (rabbit variant 7 + `entity.named`, spec §6.1.2);
+    // Additive field (killer bunny): bridge-computed in
+    // animals.rs (rabbit variant 7 + `entity.named`);
     // gates `animal_goals::KillerBunnyAttack`. Default false.
     pub killer_bunny: bool,
-    // Additive Wave-6 field (wave-06-spec §3.3): bridge-computed in
+    // Additive field: bridge-computed in
     // animals.rs from `AnimalTickInput.walk_bounds` — true when the
     // point 2.0 blocks ahead of the feet centre along yaw lies outside
     // the walk rect. Default false in both constructors.
@@ -1026,7 +1025,7 @@ pub trait Goal {
     fn tick(&mut self, ctx: &mut AiContext);
 }
 
-/// Swim: buoyancy while in water (Agent 17 passive default).
+/// Swim: buoyancy while in water (passive default).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Swim;
 
@@ -1195,7 +1194,7 @@ impl Goal for AttackOnCollide {
 }
 
 /// ArrowAttack (skeleton): fires every `interval` ticks (40 normal,
-/// 20 on Hard per Agent 17) at targets within 15 blocks; backs off
+/// 20 on Hard) at targets within 15 blocks; backs off
 /// inside 4 blocks (strafe/sun-flee stubbed). Shots are counted in
 /// `ctx.arrows_fired`.
 pub const ARROW_ATTACK_RANGE: f64 = 15.0;
@@ -1412,7 +1411,7 @@ impl Goal for AvoidEntity {
     }
 }
 
-/// Target task (Agent 17 target list): picks/refreshes
+/// Target task (target list): picks/refreshes
 /// `ctx.target`. Same priority/mutex discipline as [`Goal`];
 /// `can_use` is side-effect free, effects land in `tick`.
 pub trait TargetTask {
@@ -1653,7 +1652,7 @@ mod tests {
         assert_eq!(EntityKind::Mob(58).eye_height(2.9), 2.55);
         let e = Entity::mob(9, 58, [0.0, 0.0, 0.0]);
         assert_eq!((e.width, e.height, e.eye_height), (0.6, 2.9, 2.55));
-        // Follow ranges (Agent 17).
+        // Follow ranges.
         assert_eq!(EntityKind::Mob(54).follow_range(), 40.0);
         assert_eq!(EntityKind::Mob(58).follow_range(), 64.0);
         assert_eq!(EntityKind::Mob(56).follow_range(), 100.0);

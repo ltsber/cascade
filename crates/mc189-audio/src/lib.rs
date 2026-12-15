@@ -1,6 +1,6 @@
 //! Audio registry and mixing math for Minecraft 1.8.9.
 //!
-//! This crate is the pure-logic core of 1.8.9 audio (Agent20 spec):
+//! This crate is the pure-logic core of 1.8.9 audio:
 //!
 //! * [`registry`] parses the asset-index `sounds.json` (246 vanilla
 //!   events, 578 ogg files), expands `type: "event"` references, and
@@ -27,9 +27,9 @@
 //!
 //! 1. Add optional `symphonia` (ogg/vorbis only) and `cpal` 0.16
 //!    dependencies gated behind `playback = ["dep:symphonia",
-//!    "dep:cpal"]`. Both were noted by Agent20 as locally cached;
+//!    "dep:cpal"]`. Both were noted as locally cached;
 //!    the first fetch still triggers the deliberate MSRV/lockfile
-//!    decision (D38-1) before anything is added.
+//!    decision before anything is added.
 //! 2. Add `#[cfg(feature = "playback")]` decode/output modules:
 //!    `stream: true` voices are chunk-decoded and never whole-file
 //!    decoded; other voices decode to memory on spawn. The output

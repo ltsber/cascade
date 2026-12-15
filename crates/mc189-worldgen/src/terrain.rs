@@ -5,7 +5,7 @@
 //! (unpopulated, unlit) [`mc189_world::Chunk`]:
 //!
 //! 1. a density lattice spaced [`LATTICE_SPACING_XZ`]×[`LATTICE_SPACING_Y`]
-//!    blocks (candidate 4×8, Agent 10 MED — WORLDGEN.md P0 #5),
+//!    blocks (candidate 4×8, MED),
 //! 2. per-lattice-point biome height blending (baseHeight/heightVariation
 //!    averaged over the kernel documented on [`KERNEL_OFFSETS`]),
 //! 3. a density value combining a vertical gradient toward the blended
@@ -28,13 +28,13 @@
 //! Structure follows the task specification for this module; every
 //! tuning literal (scales, biases, thresholds, depths, chances) lives
 //! in the named const block at the top of this file and is marked
-//! `P0 UNVERIFIED (WORLDGEN.md)` — they are placeholders chosen to give
-//! plausible terrain shapes, NOT sourced 1.8.9 values. WORLDGEN.md P0
-//! #5 lists the density lattice spacing, interpolation easing, selector
+//! `UNVERIFIED` — they are placeholders chosen to give plausible
+//! terrain shapes, NOT sourced 1.8.9 values. The unknowns list
+//! includes the density lattice spacing, interpolation easing, selector
 //! blending, depth term and all literal offsets/scales as exactly the
 //! unknowns to recover by fitting golden heightmaps. Bedrock roughness
-//! is P1 there. No constant below may be cited as 1.8.9 behaviour until
-//! the differential harness (TESTING.md / WORLDGEN.md golden procedure)
+//! is unverified there too. No constant below may be cited as 1.8.9
+//! behaviour until the differential harness (golden procedure)
 //! confirms it.
 //!
 //! ## Heightmap convention (flagged)
@@ -49,13 +49,13 @@
 //! ## Bedrock RNG seeding (documented candidate)
 //!
 //! Bedrock rolls use a fresh [`JavaRandom`] per chunk seeded with the
-//! population-style mixing documented in WORLDGEN.md:
+//! population-style mixing documented here:
 //! `(chunkX*a + chunkZ*b) XOR worldSeed`, where `a`/`b` are the first
 //! two `nextLong()` draws from `Random(worldSeed)`, forced odd.
 //! Wrapping (Java `long`) arithmetic throughout. Roll consumption
 //! order is fixed and documented on [`TerrainGenerator::generate_chunk`].
 //! Whether vanilla bedrock actually draws from this stream at this
-//! pipeline point is P1-unverified; the formula replaces a guessed
+//! pipeline point is unverified; the formula replaces a guessed
 //! stream with the one stream-mixing rule this project has locked in.
 
 use mc189_core::{BiomeId, BlockId, BlockState, ChunkPos};
@@ -66,12 +66,12 @@ use crate::biome::{biome_info, BiomeGrid, BiomeInfo};
 use crate::noise::{NoiseOctaves, ShuffleVariant};
 
 // ---------------------------------------------------------------------------
-// Named constants. Tuning literals are P0 UNVERIFIED (WORLDGEN.md) unless
+// Named constants. Tuning literals are UNVERIFIED unless
 // noted as locked/structural. Nothing tunable may appear as a bare literal
 // in the function bodies below.
 // ---------------------------------------------------------------------------
 
-/// Sea level. LOCKED by WORLDGEN.md ("Sea level 63") — not a P0 unknown.
+/// Sea level. LOCKED ("Sea level 63") — not an unknown.
 pub const SEA_LEVEL: i32 = 63;
 
 // Structural dimensions (chunk/section geometry, not tuning).
@@ -80,16 +80,16 @@ const WORLD_HEIGHT: usize = 256;
 const CHUNK_VOLUME: usize = CHUNK_LEN * CHUNK_LEN * WORLD_HEIGHT;
 
 // Octave counts (task-prescribed candidate structure; construction ORDER
-// of these noise objects is P0 #3, see TerrainGenerator::with_shuffle_variant).
-const LOW_OCTAVES: usize = 16; // P0 UNVERIFIED (WORLDGEN.md)
-const HIGH_OCTAVES: usize = 16; // P0 UNVERIFIED (WORLDGEN.md)
-const SELECTOR_OCTAVES: usize = 8; // P0 UNVERIFIED (WORLDGEN.md)
-const DEPTH_OCTAVES: usize = 16; // P0 UNVERIFIED (WORLDGEN.md)
-const SURFACE_OCTAVES: usize = 4; // P0 UNVERIFIED (WORLDGEN.md) — candidate 4-octave surface noise for underwater block choice
+// of these noise objects is unverified, see TerrainGenerator::with_shuffle_variant).
+const LOW_OCTAVES: usize = 16; // UNVERIFIED
+const HIGH_OCTAVES: usize = 16; // UNVERIFIED
+const SELECTOR_OCTAVES: usize = 8; // UNVERIFIED
+const DEPTH_OCTAVES: usize = 16; // UNVERIFIED
+const SURFACE_OCTAVES: usize = 4; // UNVERIFIED — candidate 4-octave surface noise for underwater block choice
 
-// Density lattice spacing: candidate XZ 4 / Y 8 (Agent 10 MED).
-const LATTICE_SPACING_XZ: i32 = 4; // P0 UNVERIFIED (WORLDGEN.md)
-const LATTICE_SPACING_Y: i32 = 8; // P0 UNVERIFIED (WORLDGEN.md)
+// Density lattice spacing: candidate XZ 4 / Y 8 (MED).
+const LATTICE_SPACING_XZ: i32 = 4; // UNVERIFIED
+const LATTICE_SPACING_Y: i32 = 8; // UNVERIFIED
 /// Lattice nodes per chunk axis: blocks span 0..16 at spacing 4, so nodes
 /// sit at local 0,4,8,12,16 (the last node is the next chunk's first node).
 const NODES_XZ: usize = 5;
@@ -99,51 +99,51 @@ const NODES_Y: usize = 33;
 // Biome height blending kernel: equal-weight average over the four
 // corners at (±2, ±2) blocks around each lattice point. This is the
 // documented candidate kernel for this module; the true 1.8.9 kernel
-// (neighbourhood size and weights) is a P0 unknown to golden-fit.
-const KERNEL_OFFSETS: [(i32, i32); 4] = [(-2, -2), (-2, 2), (2, -2), (2, 2)]; // P0 UNVERIFIED (WORLDGEN.md)
-const KERNEL_WEIGHTS: [f64; 4] = [0.25, 0.25, 0.25, 0.25]; // P0 UNVERIFIED (WORLDGEN.md)
+// (neighbourhood size and weights) is an unknown to golden-fit.
+const KERNEL_OFFSETS: [(i32, i32); 4] = [(-2, -2), (-2, 2), (2, -2), (2, 2)]; // UNVERIFIED
+const KERNEL_WEIGHTS: [f64; 4] = [0.25, 0.25, 0.25, 0.25]; // UNVERIFIED
 
 // Biome heights are expected on the vanilla f32 scale (e.g. plains
 // baseHeight 0.125, ocean -1.0 — see crate::biome). These scales turn
 // that unitless height into blocks / density units.
-const BASE_HEIGHT_SCALE: f64 = 16.0; // P0 UNVERIFIED (WORLDGEN.md)
-const HEIGHT_VAR_SCALE: f64 = 32.0; // P0 UNVERIFIED (WORLDGEN.md)
-const DEFAULT_BIOME_BASE_HEIGHT: f64 = 0.0; // P0 UNVERIFIED (WORLDGEN.md) — fallback when biome_info returns None
-const DEFAULT_BIOME_HEIGHT_VARIATION: f64 = 0.0; // P0 UNVERIFIED (WORLDGEN.md)
+const BASE_HEIGHT_SCALE: f64 = 16.0; // UNVERIFIED
+const HEIGHT_VAR_SCALE: f64 = 32.0; // UNVERIFIED
+const DEFAULT_BIOME_BASE_HEIGHT: f64 = 0.0; // UNVERIFIED — fallback when biome_info returns None
+const DEFAULT_BIOME_HEIGHT_VARIATION: f64 = 0.0; // UNVERIFIED
 
 // Density composition.
-const VERTICAL_GRADIENT: f64 = 0.125; // P0 UNVERIFIED (WORLDGEN.md) — density gained per block below the blended centre height
-const SHAPE_BASE_BIAS: f64 = 0.0; // P0 UNVERIFIED (WORLDGEN.md) — shape-noise coefficient independent of biome heightVariation
-const DEPTH_BIAS: f64 = 0.35; // P0 UNVERIFIED (WORLDGEN.md) — depth-noise shift added to density
-const SELECTOR_BLEND_MIN: f64 = -1.0; // P0 UNVERIFIED (WORLDGEN.md) — selector ≤ this ⇒ pure low noise
-const SELECTOR_BLEND_MAX: f64 = 1.0; // P0 UNVERIFIED (WORLDGEN.md) — selector ≥ this ⇒ pure high noise
+const VERTICAL_GRADIENT: f64 = 0.125; // UNVERIFIED — density gained per block below the blended centre height
+const SHAPE_BASE_BIAS: f64 = 0.0; // UNVERIFIED — shape-noise coefficient independent of biome heightVariation
+const DEPTH_BIAS: f64 = 0.35; // UNVERIFIED — depth-noise shift added to density
+const SELECTOR_BLEND_MIN: f64 = -1.0; // UNVERIFIED — selector ≤ this ⇒ pure low noise
+const SELECTOR_BLEND_MAX: f64 = 1.0; // UNVERIFIED — selector ≥ this ⇒ pure high noise
 
 // Noise sampling scales (frequency multipliers fed to NoiseOctaves).
-const LOW_SCALE: f64 = 1.0 / 512.0; // P0 UNVERIFIED (WORLDGEN.md)
-const LOW_Y_SCALE_FACTOR: f64 = 1.0; // P0 UNVERIFIED (WORLDGEN.md)
-const HIGH_SCALE: f64 = 1.0 / 256.0; // P0 UNVERIFIED (WORLDGEN.md)
-const HIGH_Y_SCALE_FACTOR: f64 = 1.0; // P0 UNVERIFIED (WORLDGEN.md)
-const SELECTOR_SCALE: f64 = 1.0 / 512.0; // P0 UNVERIFIED (WORLDGEN.md)
-const DEPTH_SCALE: f64 = 1.0 / 512.0; // P0 UNVERIFIED (WORLDGEN.md)
-const DEPTH_Y_SCALE_FACTOR: f64 = 1.0; // P0 UNVERIFIED (WORLDGEN.md)
-const SURFACE_SCALE: f64 = 1.0 / 256.0; // P0 UNVERIFIED (WORLDGEN.md)
+const LOW_SCALE: f64 = 1.0 / 512.0; // UNVERIFIED
+const LOW_Y_SCALE_FACTOR: f64 = 1.0; // UNVERIFIED
+const HIGH_SCALE: f64 = 1.0 / 256.0; // UNVERIFIED
+const HIGH_Y_SCALE_FACTOR: f64 = 1.0; // UNVERIFIED
+const SELECTOR_SCALE: f64 = 1.0 / 512.0; // UNVERIFIED
+const DEPTH_SCALE: f64 = 1.0 / 512.0; // UNVERIFIED
+const DEPTH_Y_SCALE_FACTOR: f64 = 1.0; // UNVERIFIED
+const SURFACE_SCALE: f64 = 1.0 / 256.0; // UNVERIFIED
 const NOISE_AMP_DEFAULT: f64 = 1.0; // structural: NoiseOctaves unit amplitude
 
 // Surface replacement.
-const FILLER_DEPTH: i32 = 3; // P0 UNVERIFIED (WORLDGEN.md) — filler blocks below the top block (top+filler = 4 deep total), then stone
-const BEACH_MIN_OFFSET: i32 = -3; // P0 UNVERIFIED (WORLDGEN.md) — columns with top in [SEA_LEVEL+this, SEA_LEVEL+BEACH_MAX_OFFSET] are beach
-const BEACH_MAX_OFFSET: i32 = 1; // P0 UNVERIFIED (WORLDGEN.md)
-const UNDERWATER_GRAVEL_THRESHOLD: f64 = -0.35; // P0 UNVERIFIED (WORLDGEN.md) — surface noise below this ⇒ gravel floor
-const UNDERWATER_SAND_THRESHOLD: f64 = 0.15; // P0 UNVERIFIED (WORLDGEN.md) — surface noise below this (and not gravel) ⇒ sand floor; above ⇒ dirt floor
+const FILLER_DEPTH: i32 = 3; // UNVERIFIED — filler blocks below the top block (top+filler = 4 deep total), then stone
+const BEACH_MIN_OFFSET: i32 = -3; // UNVERIFIED — columns with top in [SEA_LEVEL+this, SEA_LEVEL+BEACH_MAX_OFFSET] are beach
+const BEACH_MAX_OFFSET: i32 = 1; // UNVERIFIED
+const UNDERWATER_GRAVEL_THRESHOLD: f64 = -0.35; // UNVERIFIED — surface noise below this ⇒ gravel floor
+const UNDERWATER_SAND_THRESHOLD: f64 = 0.15; // UNVERIFIED — surface noise below this (and not gravel) ⇒ sand floor; above ⇒ dirt floor
 
 // Bedrock: y=0 unconditional; y=1..=4 by a decaying-chance formula.
 // The decreasing profile is the documented candidate shape; its exact
-// coefficients are P1-unverified (WORLDGEN.md "bedrock-roughness formula").
-const BEDROCK_MAX_Y: i32 = 4; // P0 UNVERIFIED (WORLDGEN.md)
-const BEDROCK_Y1_CHANCE: f64 = 0.5; // P0 UNVERIFIED (WORLDGEN.md)
-const BEDROCK_CHANCE_DECAY: f64 = 0.5; // P0 UNVERIFIED (WORLDGEN.md) — chance(y) = BEDROCK_Y1_CHANCE * DECAY^(y-1) for y in 1..=4
+// coefficients are unverified ("bedrock-roughness formula").
+const BEDROCK_MAX_Y: i32 = 4; // UNVERIFIED
+const BEDROCK_Y1_CHANCE: f64 = 0.5; // UNVERIFIED
+const BEDROCK_CHANCE_DECAY: f64 = 0.5; // UNVERIFIED — chance(y) = BEDROCK_Y1_CHANCE * DECAY^(y-1) for y in 1..=4
 
-// Population-style per-chunk seed mixing (WORLDGEN.md locked formula:
+// Population-style per-chunk seed mixing (locked formula:
 // first two nextLong() from Random(worldSeed), forced odd). The odd
 // forcing itself is part of that locked formula, not a tuning literal.
 const POPULATION_SEED_ODD_MASK: i64 = 1;
@@ -153,7 +153,7 @@ const POPULATION_SEED_ODD_MASK: i64 = 1;
 pub const HEIGHTMAP_TOP_SOLID_PLUS_ONE: bool = true;
 
 // Vanilla 1.8.9 numeric block IDs used by base terrain. These IDs are
-// established well outside the WORLDGEN.md P0 list; states are meta 0
+// established well outside the list; states are meta 0
 // unless noted (red sand is sand meta 1 in 1.8.9).
 const BLOCK_STONE: BlockId = BlockId::new(1);
 const BLOCK_DIRT: BlockId = BlockId::new(3);
@@ -209,19 +209,19 @@ pub struct TerrainGenerator {
 
 impl TerrainGenerator {
     /// Candidate generator using the `ForwardRemaining` permutation
-    /// shuffle (the candidate recorded in noise.rs / WORLDGEN.md P0 #1).
+    /// shuffle (the candidate recorded in noise.rs).
     pub fn new(seed: i64, large_biomes: bool) -> Self {
         Self::with_shuffle_variant(seed, large_biomes, ShuffleVariant::ForwardRemaining)
     }
 
     /// Generator with an explicit shuffle variant, so golden fitting can
-    /// discriminate the P0 #1 permutation candidates without code edits.
+    /// discriminate the permutation candidates without code edits.
     ///
-    /// Noise-object construction order (P0 #3, UNVERIFIED): from a single
+    /// Noise-object construction order (UNVERIFIED): from a single
     /// `JavaRandom(seed)` stream, in order — low (16), high (16),
     /// selector (8), depth (16), surface (4). Each `NoiseOctaves::new`
     /// consumes one `nextLong()` per octave from that stream (candidate
-    /// seeding, P0 #2). Changing this order changes every octave seed.
+    /// seeding). Changing this order changes every octave seed.
     pub fn with_shuffle_variant(seed: i64, large_biomes: bool, variant: ShuffleVariant) -> Self {
         let mut rand = JavaRandom::new(seed);
         let low = NoiseOctaves::new(&mut rand, LOW_OCTAVES, variant);
@@ -231,7 +231,7 @@ impl TerrainGenerator {
         let surface = NoiseOctaves::new(&mut rand, SURFACE_OCTAVES, variant);
 
         // Population-seed multipliers (independent Random(seed) stream):
-        // first two nextLong() draws, forced odd (WORLDGEN.md).
+        // first two nextLong() draws, forced odd.
         let mut pop_rand = JavaRandom::new(seed);
         let pop_a = pop_rand.next_long() | POPULATION_SEED_ODD_MASK;
         let pop_b = pop_rand.next_long() | POPULATION_SEED_ODD_MASK;
@@ -310,7 +310,7 @@ impl TerrainGenerator {
     }
 
     /// Density at one lattice node. Candidate composition (all literal
-    /// coefficients are the P0 consts at the top of this file):
+    /// coefficients are the consts at the top of this file):
     ///
     /// ```text
     /// selector = selectorNoise(x, 0, z)                    (8 octaves)

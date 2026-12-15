@@ -1,24 +1,23 @@
-//! Wave-4 I6 species surface for cow + chicken (spec
-//! `docs/waves/wave-04-spec.md` §8): the pixel-derived part tables'
+//! Species surface for cow + chicken: the pixel-derived part tables'
 //! canonical re-exports, the cow/chicken pose helpers (chicken
-//! fall-flap + idle peck), and the §8 derivation-gate evidence table.
+//! fall-flap + idle peck), and the derivation-gate evidence table.
 //!
-//! Spec ownership note: §8 places the cow/chicken part tables in
+//! Ownership note: places the cow/chicken part tables in
 //! this file (`cow_model()`, `chicken_model()`, pose helpers). The
-//! I2 core builder in [`crate::model`] landed first and carries the
-//! same tables there; this file defines the §8 tables locally and a
+//! Core builder in [`crate::model`] implemented first and carries the
+//! same tables there; this file defines the tables locally and a
 //! test (`tables_match_model_rs`) pins them value-equal to
 //! `model::`'s copies so the duplication cannot drift silently
-//! (same pattern as I5's `model_pig_sheep.rs`). The builder itself
+//! (same pattern as in `model_pig_sheep.rs`). The builder itself
 //! (`build_part_mesh`, `PartBox`/`PartPose`, painted-front /
 //! base-rotation conventions) is reused, not forked — see
 //! `model.rs` module docs.
 //!
-//! # Derivation evidence (I6 own decode, 2026-12-15)
+//! # Derivation evidence (own decode, 2026-12-15)
 //!
 //! Method: Pillow decode of the runtime 64x32 PNGs
 //! (`entity/cow/cow.png`, `entity/chicken.png` — runtime-only, never
-//! committed, spec F1); per-face-rect alpha occupancy + dominant
+//! committed); per-face-rect alpha occupancy + dominant
 //! colours for every candidate unfold, plus an exhaustive
 //! "opaque-but-uncovered pixel" sweep over both textures. Unfold
 //! arithmetic: width `2*dx+2*dz`, height `dz+dy`, must fit 64x32.
@@ -29,20 +28,20 @@
 //!
 //! | Part | Resolved size (dx,dy,dz) | Tex | Conf | Pixel evidence (this decode) |
 //! |---|---|---|---|---|
-//! | Cow head | 8,8,6 | (0,0) | HIGH | all 6 faces 100% opaque; eyes pure black (6,9),(13,9) + nostrils (8,12),(11,12) on north rect (6,6,8,8). Spec candidate (8,8,8) rejected: its faces are 75–100% (west/north 75%) |
+//! | Cow head | 8,8,6 | (0,0) | HIGH | all 6 faces 100% opaque; eyes pure black (6,9),(13,9) + nostrils (8,12),(11,12) on north rect (6,6,8,8). Candidate (8,8,8) rejected: its faces are 75–100% (west/north 75%) |
 //! | Cow muzzle | — (painted, no box) | on head | MED-HIGH | pink (253,179,179)/(206,145,145) wraps the head front corners at (2..4,7..9) west and (15..16,7..9) east; nostrils are the black px above. No separate tex rect exists (sweep, below) ⇒ **deviation from a separate muzzle/nose part**: muzzle painting only |
-//! | Cow horns x2 | 1,3,1 | (22,0) shared | HIGH dims / LOW tilt | all faces 100%; grey px rows0–3 cols22–25 (top (84,84,84) at (23,0)). Base Rz -/+0.35 by side is RECALL (kept from `model.rs`) |
-//! | Cow body | 12,18,10 | (18,4) | HIGH | all faces 100%; unfold 44x28 exactly fills cols18–61 rows4–31. Spec candidate (10,20,14)@(18,4) rejected: unfold 48x34 overflows 64x32 and side faces are 70% |
+//! | Cow horns x2 | 1,3,1 | (22,0) shared | HIGH dims / LOW tilt | all faces 100%; grey px rows0–3 cols22–25 (top (84,84,84) at (23,0)). Base Rz -/+0.35 by side is LOW (kept from `model.rs`) |
+//! | Cow body | 12,18,10 | (18,4) | HIGH | all faces 100%; unfold 44x28 exactly fills cols18–61 rows4–31. Candidate (10,20,14)@(18,4) rejected: unfold 48x34 overflows 64x32 and side faces are 70% |
 //! | Cow legs x4 | 4,12,4 | (0,16) shared | HIGH | all faces 100%; hoof-dark (25,25,25) row31 cols0–11 (+ (86,86,86) at 13–14) |
-//! | Cow udder | 5,6,1 | (52,0) | LOW | top/bottom/west/north 100% pink (247,175,175) frame, centre (206,145,145)/(150,106,106); east+south 0% (attachment faces). Spec candidate (6,4,6)@(52,0) overflows (24x10 past x=64). One stray pink px at (63,0) sits outside this unfold; slab placement under the rear belly is recalled geometry — Wave-6 arbiter |
+//! | Cow udder | 5,6,1 | (52,0) | LOW | top/bottom/west/north 100% pink (247,175,175) frame, centre (206,145,145)/(150,106,106); east+south 0% (attachment faces). Candidate (6,4,6)@(52,0) overflows (24x10 past x=64). One stray pink px at (63,0) sits outside this unfold; slab placement under the rear belly is recalled geometry — arbiter |
 //! | Chicken body | 6,8,6 | (0,9) | HIGH | all faces 100% white/grey (211/226); no tail rect remains (see deviations) |
-//! | Chicken head | 4,6,3 | (0,0) | MED-HIGH | top 100%, west/north/east/south 100%, bottom 0% (neck attachment); eyes black (3,4),(6,4) on north rect; red wattle spill (255,0,0) at (4..5,7..8) on north. Spec candidate (5,6,5) rejected: faces 40–93% |
-//! | Chicken beak | 4,2,2 | (14,0) | HIGH | all faces 100%; orange-tan (193,147,67) top/west/north, (150,114,52) bottom/east/south. Spec offset (14,4) rejected — that rect is the wattle |
-//! | Chicken wattle | 4,2,2 | (14,4) | MED-HIGH | top/west/north/east 100% pure red (255,0,0); bottom+south 0% (attachment). Spec candidate (2,2,1)@(14,7) rejected: faces 0–100% mixed |
-//! | Chicken wings x2 | 1,4,6 | (24,13) | HIGH | all faces 100% (top (30,13,1,6), sides rows19–22 cols24–37). Spec offset (0,22) rejected: 0–16% faces. One shared tex rect; the two wing parts mirror each other, pivot at the top inner edge for roll flap |
-//! | Chicken legs x2 | 1,2,1 | (32,0) shared | LOW-MED | pale yellow (224,204,105): top (33,0) 100%, west/north/east 100%; south+bottom 0%. Spec candidate (1,3,1)@(17,13) rejected (top 0%, faces 66%). Unresolved: separate pale 1x5 line at col36 rows3–7 fits no unfold — not modelled, flagged LOW |
+//! | Chicken head | 4,6,3 | (0,0) | MED-HIGH | top 100%, west/north/east/south 100%, bottom 0% (neck attachment); eyes black (3,4),(6,4) on north rect; red wattle spill (255,0,0) at (4..5,7..8) on north. Candidate (5,6,5) rejected: faces 40–93% |
+//! | Chicken beak | 4,2,2 | (14,0) | HIGH | all faces 100%; orange-tan (193,147,67) top/west/north, (150,114,52) bottom/east/south. Candidate offset (14,4) rejected — that rect is the wattle |
+//! | Chicken wattle | 4,2,2 | (14,4) | MED-HIGH | top/west/north/east 100% pure red (255,0,0); bottom+south 0% (attachment). Candidate (2,2,1)@(14,7) rejected: faces 0–100% mixed |
+//! | Chicken wings x2 | 1,4,6 | (24,13) | HIGH | all faces 100% (top (30,13,1,6), sides rows19–22 cols24–37). Candidate offset (0,22) rejected: 0–16% faces. One shared tex rect; the two wing parts mirror each other, pivot at the top inner edge for roll flap |
+//! | Chicken legs x2 | 1,2,1 | (32,0) shared | LOW-MED | pale yellow (224,204,105): top (33,0) 100%, west/north/east 100%; south+bottom 0%. Candidate (1,3,1)@(17,13) rejected (top 0%, faces 66%). Unresolved: separate pale 1x5 line at col36 rows3–7 fits no unfold — not modelled, flagged LOW |
 //!
-//! Deviations recorded, never silently guessed (spec §8 gate):
+//! Deviations recorded, never silently guessed (gate):
 //! - **Cow muzzle/nose**: no separate part — the muzzle is painted on
 //!   the head box (evidence above); a separate box would need a tex
 //!   rect that does not exist in the 64x32 texture.
@@ -50,11 +49,11 @@
 //!   accounted for by the resolved unfolds except the col36 line;
 //!   cols38–63 rows13–22 and all of rows23–31 are fully transparent,
 //!   so there is no tail texture rect. Tail feathers, if any, are
-//!   painted on the body box. Wave-6 screenshot-compare is arbiter.
+//!   painted on the body box. Screenshot-compare is arbiter.
 //! - **Babies**: uniform `pose.scale = baby_scale (0.5)` only. The
-//!   §5 "×1.35 head-parts" baby ratio is not applied here:
-//!   `head_scale` exists (W6) but is carried at 1.0 for all species
-//!   (no arbiter support); uniform 0.5 only (spec R-7 deviation).
+//!   "×1.35 head-parts" baby ratio is not applied here:
+//!   `head_scale` exists but is carried at 1.0 for all species
+//!   (no arbiter support); uniform 0.5 only (documented deviation).
 //!
 //! Placement pivots/offsets are the `model.rs` tables' recalled
 //! vanilla-style values constrained by the measured dims above;
@@ -167,7 +166,7 @@ pub fn cow_model() -> Vec<PartBox> {
             0,
             TEX_COW,
         ),
-        // Horn base tilt Rz -/+0.35 (RECALL-LOW) composed after Ry(pi):
+        // Horn base tilt Rz -/+0.35 (LOW) composed after Ry(pi):
         // +x horn tilts its top toward +x, mirrored -x horn outward.
         pb(
             PART_HORN_LEFT,
@@ -304,11 +303,11 @@ pub fn chicken_model() -> Vec<PartBox> {
     ]
 }
 
-/// Chicken wing-flap amplitude in radians (spec §8: `sin(tick*0.6)*0.9`).
+/// Chicken wing-flap amplitude in radians (`sin(tick*0.6)*0.9`).
 pub const CHICKEN_FLAP_AMPLITUDE: f32 = 0.9;
-/// Chicken peck dip amplitude in radians (spec §8: 0.5).
+/// Chicken peck dip amplitude in radians (0.5).
 pub const CHICKEN_PECK_PITCH: f32 = 0.5;
-/// Deterministic peck cycle length in ticks (spec §8: ~every 60–180
+/// Deterministic peck cycle length in ticks (~every 60–180
 /// ticks via tick hash; `model::chicken_pose` uses a fixed 150-tick
 /// cycle with no rng in render).
 pub const CHICKEN_PECK_CYCLE_TICKS: u64 = 150;
@@ -323,7 +322,7 @@ pub fn chicken_falling(vel_y: f64, on_ground: bool) -> bool {
 }
 
 /// Pose scale for an age class: adults 1.0, babies `baby_scale`
-/// (0.5, spec §5/§8). Uniform only — see the baby head-ratio
+/// (0.5). Uniform only — see the baby head-ratio
 /// deviation in the module docs.
 pub fn species_scale(is_baby: bool) -> f32 {
     if is_baby {
@@ -333,14 +332,14 @@ pub fn species_scale(is_baby: bool) -> f32 {
     }
 }
 
-/// Cow pose (spec §8: head neutral): diagonal quadruped gait
+/// Cow pose (head neutral): diagonal quadruped gait
 /// `sin(walk_phase)*0.65` on FL/BR negated on FR/BL, head yaw/pitch
 /// passed through, no graze, no wing roll (`model::quadruped_pose`).
 pub fn cow_pose(walk_phase: f64, head_yaw: f32, head_pitch: f32, scale: f32) -> PartPose {
     crate::model::quadruped_pose(walk_phase, head_yaw, head_pitch, 0.0, scale)
 }
 
-/// Chicken pose (spec §8): wing flap `sin(tick*0.6)*0.9` **only**
+/// Chicken pose: wing flap `sin(tick*0.6)*0.9` **only**
 /// while `falling` (0 otherwise — wings rotate out/under roll about
 /// their own pivots in the builder), plus the deterministic idle
 /// peck dip. Legs swing symmetrically on slots 0/1 (the FL/FR ids
@@ -386,7 +385,7 @@ mod tests {
 
     #[test]
     fn tables_match_model_rs() {
-        // Anti-drift pin: I2's model.rs tables and I6's §8 tables must
+        // Anti-drift pin: the `model.rs` tables and the tables here must
         // stay value-identical (see module docs).
         assert_eq!(cow_model(), crate::model::cow_model());
         assert_eq!(chicken_model(), crate::model::chicken_model());

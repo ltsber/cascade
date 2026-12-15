@@ -1,9 +1,9 @@
-//! Wave-4 I5 — pig + sheep model tables and pose helper (spec §7).
+//! Pig + sheep model tables and pose helper.
 //!
-//! Spec ownership note: §7 places the pig/sheep part tables in this file
-//! (`pig_model()`, `sheep_model(sheared)`, `pig_sheep_pose`). The I2 core
-//! builder in [`crate::model`] landed first and carries the same tables
-//! there; this file defines the §7 tables locally and a test
+//! Ownership note: places the pig/sheep part tables in this file
+//! (`pig_model()`, `sheep_model(sheared)`, `pig_sheep_pose`). The core
+//! builder in [`crate::model`] implemented first and carries the same tables
+//! there; this file defines the tables locally and a test
 //! (`tables_match_model_rs`) pins them value-equal to `model::`'s copies
 //! so the duplication cannot drift silently. The builder itself
 //! ([`crate::model::build_part_mesh`], `PartBox`/`PartPose`, face table,
@@ -15,30 +15,30 @@
 //! Method: alpha occupancy per row + per-face-rect occupancy + dominant
 //! colours / exact marker pixels, decoding `entity/pig/pig.png`,
 //! `entity/sheep/sheep.png`, `entity/sheep/sheep_fur.png` (all 64x32).
-//! Face rects use the spec §4 unfold (size `(dx,dy,dz)`, origin `(u,v)`).
+//! Face rects use the unfold (size `(dx,dy,dz)`, origin `(u,v)`).
 //! "Occ" = opaque share of the face rect.
 //!
 //! | Part | Size (dx,dy,dz) | Tex off | Conf | Pixel evidence (measured) |
 //! |---|---|---|---|---|
-//! | Pig head | 8,8,8 | (0,0) pig | **HIGH** (spec MED-HIGH confirmed) | unfold 32x16 cols0-31 rows0-15, all 6 faces occ 100%; eyes near-black `(2,0,1)` at (8,11),(15,11) on north rect (8,8,8,8) = painted front |
-//! | Pig snout | 4,3,1 | (16,16) pig | **HIGH** (spec LOW upgraded) | unfold 10x4 cols16-25 rows16-19; every face occ 100% except south 0% (back against head); nostrils dark pink `(145,75,74)`@(17,18), `(156,81,80)`@(20,18) on north rect (17,17,4,3); surrounding pink ~(237-242,186-197,188-197) |
+//! | Pig head | 8,8,8 | (0,0) pig | **HIGH** (MED-HIGH confirmed) | unfold 32x16 cols0-31 rows0-15, all 6 faces occ 100%; eyes near-black `(2,0,1)` at (8,11),(15,11) on north rect (8,8,8,8) = painted front |
+//! | Pig snout | 4,3,1 | (16,16) pig | **HIGH** (LOW upgraded) | unfold 10x4 cols16-25 rows16-19; every face occ 100% except south 0% (back against head); nostrils dark pink `(145,75,74)`@(17,18), `(156,81,80)`@(20,18) on north rect (17,17,4,3); surrounding pink ~(237-242,186-197,188-197) |
 //! | Pig ears | — none — | — | **HIGH (absence)** | 0 opaque pixels outside head+snout+legs+body unfolds (full-image scan). There is no separate ear box in the texture; ear-like painting, if any, is on the head box. No ear `PartBox` emitted (prompt's "ears" resolved against pixels) |
-//! | Pig body | 10,16,8 | (28,8) pig | **HIGH** (spec LOW-conflict resolved) | Spec candidate (10,10,16): unfold 52x26 cols28-79 rows8-33 **overflows** 64x32, faces partial (bottom 60%, west 80%, east clips) => rejected. Resolved (10,16,8): unfold 36x24 cols28-63 rows8-31, all faces occ 100%, pink dominant. Axis-swap hypothesis in spec confirmed: dy=16 is the length, dz=8 the height. Base `Rx(-90deg)` => world 10 wide x 8 tall x 16 long, y 6..14 |
+//! | Pig body | 10,16,8 | (28,8) pig | **HIGH** (LOW-conflict resolved) | Candidate (10,10,16): unfold 52x26 cols28-79 rows8-33 **overflows** 64x32, faces partial (bottom 60%, west 80%, east clips) => rejected. Resolved (10,16,8): unfold 36x24 cols28-63 rows8-31, all faces occ 100%, pink dominant. Axis-swap hypothesis confirmed: dy=16 is the length, dz=8 the height. Base `Rx(-90deg)` => world 10 wide x 8 tall x 16 long, y 6..14 |
 //! | Pig legs x4 | 4,6,4 | (0,16) shared | **HIGH** | unfold 16x10 cols0-15 rows16-25; top cols4-11 rows16-19, sides rows20-25, all faces occ 100%; bottom dark `(137,71,70)` hoof shade in (8,16,4,4) |
-//! | Pig saddle overlay (Wave-5 §8.4) | 10,16,8 (= body tex dims) | (28,8) on pig_saddle, layer=2 | **HIGH (mapping)** | `pig_saddle.png` 64x32, 106 opaque px all inside the body unfold (28,8,36,24): south rect 48% (= world top under `Rx(-90deg)`, the saddle seat cols53-63 rows20-28), west 12%, east 12% (side straps), top/bottom/north 0%. Unfold-mapped, so the overlay is emitted (not omitted); transparent texels are discarded by the entity alpha test |
-//! | Sheep head | 6,6,8 | (0,0) sheep | **HIGH** (spec MED confirmed) | unfold 28x14 cols0-27 rows0-13, all faces occ 100%; eyes `(8,8,8)`@(8,10), `(0,0,0)`@(13,10) on north rect (8,8,6,6); greys ~(215,215,215), north tan `(142,114,94)` face paint |
-//! | Sheep body core | 8,16,6 | (28,8) sheep | **MED-HIGH** | Spec candidate (10,16,20): unfold 60x36 cols28-87 rows8-43 overflows, faces <=68% => rejected. Resolved: side strip cols28-55 rows14-29 (28x16 => 2dx+2dz=28, dy=16), top strip rows8-13 => dz=6, dx=8; all faces occ 100%, tan `(193,168,149)`/`(186,157,135)` dominant. Alternative (9,17,5) misplaces every strip boundary by 1px (its west face row 13 is transparent) => rejected. **Unresolved LOW remnant:** extra opaque 2x6 strip cols50-51 rows8-13 in both sheep textures (tan in core, white in fur), outside the (8,16,6) top/bottom rects (cols34-49). Fits a (1,6,1)-ish ear box only with most faces unpainted and no recalled part; ears **omitted, LOW**, Wave-6 screenshot arbiter |
+//! | Pig saddle overlay | 10,16,8 (= body tex dims) | (28,8) on pig_saddle, layer=2 | **HIGH (mapping)** | `pig_saddle.png` 64x32, 106 opaque px all inside the body unfold (28,8,36,24): south rect 48% (= world top under `Rx(-90deg)`, the saddle seat cols53-63 rows20-28), west 12%, east 12% (side straps), top/bottom/north 0%. Unfold-mapped, so the overlay is emitted (not omitted); transparent texels are discarded by the entity alpha test |
+//! | Sheep head | 6,6,8 | (0,0) sheep | **HIGH** (MED confirmed) | unfold 28x14 cols0-27 rows0-13, all faces occ 100%; eyes `(8,8,8)`@(8,10), `(0,0,0)`@(13,10) on north rect (8,8,6,6); greys ~(215,215,215), north tan `(142,114,94)` face paint |
+//! | Sheep body core | 8,16,6 | (28,8) sheep | **MED-HIGH** | Candidate (10,16,20): unfold 60x36 cols28-87 rows8-43 overflows, faces <=68% => rejected. Resolved: side strip cols28-55 rows14-29 (28x16 => 2dx+2dz=28, dy=16), top strip rows8-13 => dz=6, dx=8; all faces occ 100%, tan `(193,168,149)`/`(186,157,135)` dominant. Alternative (9,17,5) misplaces every strip boundary by 1px (its west face row 13 is transparent) => rejected. **Unresolved LOW remnant:** extra opaque 2x6 strip cols50-51 rows8-13 in both sheep textures (tan in core, white in fur), outside the (8,16,6) top/bottom rects (cols34-49). Fits a (1,6,1)-ish ear box only with most faces unpainted and no recalled part; ears **omitted, LOW**, screenshot arbiter |
 //! | Sheep legs x4 | 4,12,4 | (0,16) shared | **HIGH** | unfold 16x16 cols0-15 rows16-31; top rows16-19, sides rows20-31 (dy=12), all faces occ 100%; bottom/hoof dark `(84,72,63)` |
-//! | Sheep wool body | 8,16,6 (= core tex dims) | (28,8) sheep_fur, layer=1 | **HIGH (texture)** | fur alpha rect cols28-55 rows8-29 identical to core, all faces occ 100%, white greys (231-253). Stored size = texture dims; builder `layer=1` growth (+1px/side) makes geometry exactly +2px/axis vs core (the spec "+2/axis (+1/side)" margin) |
+//! | Sheep wool body | 8,16,6 (= core tex dims) | (28,8) sheep_fur, layer=1 | **HIGH (texture)** | fur alpha rect cols28-55 rows8-29 identical to core, all faces occ 100%, white greys (231-253). Stored size = texture dims; builder `layer=1` growth (+1px/side) makes geometry exactly +2px/axis vs core (the "+2/axis (+1/side)" margin) |
 //! | Sheep wool head | 6,6,6 | (0,0) sheep_fur, layer=1 | **HIGH (texture)** | fur head: top cols6-17 rows0-5, sides cols0-23 rows6-11 => (6,6,6), all faces occ 100%. Core dims (6,6,8) on fur fail (bottom 75%, west/north/east 66.7%, south 22%) => rejected. Layer=1 growth => 8x8x8 geometry vs core head 6 wide x 6 tall x 8 long |
-//! | Sheep wool legs | — none — | — | HIGH (absence by spec) | fur leg rect (0,16) is painted white, but spec §7 wool overlay is body+head only; no wool leg parts emitted |
+//! | Sheep wool legs | — none — | — | HIGH (absent) | fur leg rect (0,16) is painted white, but wool overlay is body+head only; no wool leg parts emitted |
 //!
 //! Placement pivots/offsets (px, ground-up) are the recalled vanilla-style
 //! values constrained by the measured dims and AABB heights (already
 //! carried by `model::pig_model`/`sheep_model`, which this file mirrors
 //! and pins by test): pig top 14px (~0.9 blocks), sheep head top 20px
 //! (~1.25; wool head top 21px ~1.31 vs 1.3 AABB). Model-overhang vs AABB
-//! is vanilla-like, KD-noted per spec §7. Wave 6 screenshot-compare is
+//! is vanilla-like. Screenshot-compare is
 //! the arbiter for every LOW row above (sheep 2x6 strip / ears).
 
 use crate::model::{
@@ -263,19 +263,19 @@ pub fn sheep_model(sheared: bool) -> Vec<PartBox> {
     parts
 }
 
-/// Sheep graze head pitch in radians (head down), spec §6.8 / §7. Mirrors
+/// Sheep graze head pitch in radians (head down). Mirrors
 /// `mc189_sim::animal_goals::GRAZE_HEAD_PITCH` (the Graze goal writes this
-/// into `AiContext.head_pitch`, which the I3 bridge copies into
+/// into `AiContext.head_pitch`, which the bridge copies into
 /// `AnimalRenderState.head_pitch`); duplicated as a literal because
 /// mc189-render must not depend on mc189-sim. A test pins the value 0.85.
 pub const GRAZE_PITCH: f32 = 0.85;
 
-/// Pose for pig/sheep from primitive render-state fields (spec §7:
+/// Pose for pig/sheep from primitive render-state fields:
 /// diagonal leg pairs `sin(walk_phase) * 0.65` rad — FL/BR together,
 /// FR/BL negated — head yaw/pitch passed through, graze pitch added by
-/// the builder to head pitch).
+/// the builder to head pitch.
 ///
-/// This is the renderer-side form of spec §7's
+/// This is the renderer-side form of the sim's
 /// `pig_sheep_pose(state: &AnimalRenderState)`: mc189-render cannot name
 /// the sim's `AnimalRenderState` (no dependency edge render -> sim), so
 /// callers pass the fields they need (`walk_phase`, `head_yaw`,
@@ -296,7 +296,7 @@ pub fn pig_sheep_pose(
 }
 
 /// Convenience pose from render-state fields: `scale` is the species
-/// baby scale (0.5, spec §5) for babies, 1.0 for adults; grazing is
+/// baby scale (0.5) for babies, 1.0 for adults; grazing is
 /// carried by `head_pitch` (see [`pig_sheep_pose`] docs).
 pub fn pig_sheep_pose_for_state(
     walk_phase: f64,
@@ -309,12 +309,12 @@ pub fn pig_sheep_pose_for_state(
 }
 
 /// Entity atlas sprite name for the pig saddle overlay texture
-/// (`entity/pig/pig_saddle.png`, 64x32; Wave-5 allowlist, spec §1.3/§4).
+/// (`entity/pig/pig_saddle.png`, 64x32; allowlist, /).
 pub const TEX_PIG_SADDLE: &str = "entity/pig/pig_saddle";
 
-/// Pig saddle overlay parts (Wave-5 spec §8.4): the pig body box
-/// duplicated on [`TEX_PIG_SADDLE`] with `layer=2`. Per the I2 layer
-/// contract (spec §5), `layer>=2` ⇒ geometry identical to layer 0 with
+/// Pig saddle overlay parts: the pig body box
+/// duplicated on [`TEX_PIG_SADDLE`] with `layer=2`. Per the layer
+/// contract, `layer>=2` ⇒ geometry identical to layer 0 with
 /// UVs from the stored size — so the saddle seat/straps paint exactly
 /// onto the body box and the transparent texels are discarded by the
 /// entity alpha test. Pixel evidence: module-doc derivation table
@@ -364,7 +364,7 @@ mod tests {
         parts.iter().copied().filter(|p| p.id == id).collect()
     }
 
-    /// Spec §4 face rects for a part, recomputed here (builder's table
+    /// Face rects for a part, recomputed here (builder's table
     /// is private): [top, bottom, west, north, east, south].
     fn face_rects(p: &PartBox) -> [[u32; 4]; 6] {
         let d: Vec<u32> = p.size.iter().map(|s| s.round().max(0.0) as u32).collect();
@@ -403,7 +403,7 @@ mod tests {
                 );
             }
         }
-        // Resolved dims pinned (spec candidates rejected — module docs).
+        // Resolved dims pinned (candidates rejected — module docs).
         let pig_body = only(&pig_model(), PART_BODY)[0];
         assert_eq!(pig_body.size, [10.0, 16.0, 8.0]);
         assert_eq!(unfold_rect(&pig_body), [28, 8, 36, 24]);
@@ -417,7 +417,7 @@ mod tests {
 
     #[test]
     fn tables_match_model_rs() {
-        // Anti-drift pin: I2's model.rs tables and I5's §7 tables must
+        // Anti-drift pin: the `model.rs` tables and the tables here must
         // stay value-identical (see module docs).
         assert_eq!(pig_model(), crate::model::pig_model());
         assert_eq!(sheep_model(true), crate::model::sheep_model(true));
@@ -466,7 +466,7 @@ mod tests {
 
     #[test]
     fn wool_overlay_larger_than_core_by_spec_margin() {
-        // Spec margin: core +2/axis (+1/side) geometry. Builder growth
+        // Margin: core +2/axis (+1/side) geometry. Builder growth
         // (layer=1) must extend every axis by exactly 1px per side.
         let model = sheep_model(false);
         for (wool_id, core_id) in [(PART_WOOL_BODY, PART_BODY), (PART_WOOL_HEAD, PART_HEAD)] {
@@ -631,7 +631,7 @@ mod tests {
 
     #[test]
     fn pig_saddle_overlay_is_body_box_layer2() {
-        // Wave-5 §8.4: one overlay part, body geometry, layer 2.
+        // One overlay part, body geometry, layer 2.
         let saddle = pig_saddle_parts();
         assert_eq!(saddle.len(), 1);
         let s = saddle[0];
@@ -641,7 +641,7 @@ mod tests {
         assert_eq!(s.texture, TEX_PIG_SADDLE);
         assert!(
             crate::atlas::ENTITY_ATLAS_ALLOWLIST.contains(&TEX_PIG_SADDLE),
-            "pig_saddle resolves in the entity atlas allowlist (I1)"
+            "pig_saddle resolves in the entity atlas allowlist"
         );
         assert!(fits_in_texture(&s, 64, 32), "saddle unfold must fit 64x32");
         // Geometry identical to the core body box (layer>=2 contract):

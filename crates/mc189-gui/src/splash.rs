@@ -1,8 +1,8 @@
 //! Vanilla 1.8.9 splash text: loading `splashes.txt` and picking one
 //! splash per home-screen (main menu) visit.
 //!
-//! Source asset (runtime only, never bundled — `docs/HOME_SCREEN_SPEC.md`
-//! §3.3): `assets/minecraft/texts/splashes.txt` in the user's prepared
+//! Source asset (runtime only, never bundled):
+//! `assets/minecraft/texts/splashes.txt` in the user's prepared
 //! tree — 359 CRLF lines, no trailing newline, first `As seen on TV!`,
 //! last `GNU Terry Pratchett`. Vanilla loads it line by line at startup
 //! and picks one line uniformly at random each time the main menu is

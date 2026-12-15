@@ -931,14 +931,15 @@ pub const BLOCKS: [BlockDef; 198] = [
 ];
 
 // ============================================================================
-// Block properties (Agent B1): hardness / blast / harvest / drops / flags
+// Block properties: hardness / blast / harvest / drops / flags
 // for all 198 IDs `0..=197`, parallel to [`BLOCKS`] (indexed by block ID).
 //
 // This is a *parallel* table, not extra fields on `BlockDef` (which lives
 // in `lib.rs` and is frozen): `BLOCK_PROPERTIES[id]` describes the same
-// block as `BLOCKS[id]`. B4 (breaking/drops logic) consumes both.
+// block as `BLOCKS[id]`. The breaking/drops logic consumes both.
 //
-// ## Breaking-time contract for B4 (formula lives here, code in B4)
+// ## Breaking-time contract for `BLOCK_PROPERTIES` (formula lives here;
+// the code is in `mc189-sim::breaking`)
 //
 // Vanilla 1.8.9 `PlayerInteractionManager` dig progress, per tick:
 //
@@ -954,7 +955,8 @@ pub const BLOCKS: [BlockDef; 198] = [
 //   ticks       = ceil(hardness * (30|100) / strength)
 // strength = 1 for hand / wrong tool class; material speed for the
 //   *effective* tool class (wood 2, stone 4, iron 6, diamond 8, gold 12)
-//   -- efficiency / haste / fatigue / water / airborne modifiers are B4's.
+//   -- efficiency / haste / fatigue / water / airborne modifiers are
+//   applied in the breaking logic.
 // ```
 //
 // Pin examples (asserted in tests): stone by hand 150 ticks (7.5 s),
@@ -973,7 +975,7 @@ pub const BLOCKS: [BlockDef; 198] = [
 // effective shovel; planks: required `None`, effective axe).
 // Sword/shears have no harvest level in vanilla; level is 0 there.
 //
-// ## Drop contract for B4
+// ## Drop contract for `BLOCK_PROPERTIES`
 //
 // Unless noted: each `DropEntry` in `drops` rolls count uniformly in
 // `[min_count, max_count]` with probability `chance_milli` / 1000,
@@ -996,11 +998,11 @@ pub const BLOCKS: [BlockDef; 198] = [
 //   `1..=fortune + 1` with 1 double-weighted). Crop/seed entries
 //   flagged true (wheat seeds, melon slices, carrots, potatoes,
 //   cocoa, nether wart) instead grant a Fortune bonus count;
-//   exact bonus shape per crop is B4's to implement.
+//   exact bonus shape per crop is left to implement.
 // - Meta-dependent counts `min..max` is NOT always a uniform roll:
 //   snow layer (78) count is exactly `meta + 1` layers (1..=8);
 //   double slabs (43, 125, 181) always drop 2 single slabs.
-//   Reeds/cactus drop 1 per broken segment (B4/world physics owns
+//   Reeds/cactus drop 1 per broken segment (the world physics owns
 //   the cascade). Bed/door blocks drop once for the two-half block.
 //   Upper halves (double plant 175) drop nothing. Crop entries are
 //   the *mature* values; immature crops drop only seeds (wheat) /
@@ -1018,8 +1020,8 @@ pub const BLOCKS: [BlockDef; 198] = [
 //   TNT/glass-panes 0 / 0.3, fluids 100). Non-iconic values follow
 //   vanilla's constructors (often `resistance = 5 * hardness`, the
 //   stone family pinned at 6, the wood family at 15, ores at 3,
-//   metal blocks at 6); treat unpinned blast values as RECALL-MEDIUM.
-// - RECALL-LOW (encoded best-known, may be off): dragon egg
+//   metal blocks at 6); treat unpinned blast values as MEDIUM.
+// - LOW (encoded best-known, may be off): dragon egg
 //   hardness 9 (122); skull/banner hardness (144/176/177);
 //   piston head / portal / end portal hardness -1 (34/90/119);
 //   fluids hardness/resistance 100 (8..=11); metal-block harvest
@@ -1043,7 +1045,7 @@ pub const BLOCKS: [BlockDef; 198] = [
 //   All other variant families share one hardness across metas.
 // - `light_emission` for the end portal frame (120) is
 //   meta-dependent (eye inserted or not); encoded 0 (no eye).
-//   RECALL-MEDIUM: end portal 15 (119), beacon 15 (138),
+//   MEDIUM: end portal 15 (119), beacon 15 (138),
 //   brown mushroom 1 (39).
 // - `opaque` = vanilla `isOpaqueCube` (full-cube light blocker),
 //   not "has a full-cube model" (chests/stairs/ice pack are not
@@ -4302,7 +4304,7 @@ mod property_tests {
             (46, 0, 0),                 // TNT 0 / 0
             (20, 300, 300),             // glass 0.3 / 0.3
             (56, 3000, 3000),           // diamond ore 3.0 / 3
-            (82, 600, 600),             // clay 0.6 (blast RECALL-LOW)
+            (82, 600, 600),             // clay 0.6 (blast LOW)
             (130, 22500, 112500),       // ender chest 22.5 / 112.5
             (172, 1250, 6250),          // hardened clay 1.25 / 6.25
         ];
@@ -4528,7 +4530,7 @@ mod property_tests {
 
     #[test]
     fn breaking_time_formula_contract_examples() {
-        // Recompute ticks with the documented B4 contract formula:
+        // Recompute ticks with the documented contract formula:
         // ticks = ceil(hardness * (30 if harvestable else 100) / strength)
         fn ticks(hardness_milli: i32, harvestable: bool, strength: f32) -> u32 {
             let h = hardness_milli as f32 / 1000.0;

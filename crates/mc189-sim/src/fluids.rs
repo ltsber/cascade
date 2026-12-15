@@ -1,4 +1,4 @@
-//! Pure fluid-flow simulation (Wave 7 I4, spec §7), vanilla 1.8.9
+//! Pure fluid-flow simulation, vanilla 1.8.9
 //! metas: flowing water 8 / still water 9, flowing lava 10 / still
 //! lava 11; meta 0..=7 is the spread level, meta >= 8 (`FALLING_META`)
 //! is falling. This module only computes writes from a snapshot:
@@ -7,7 +7,7 @@
 //! one call sees the same pre-tick world (one step per period, no
 //! chaining within a tick). No RNG, integer-only, deterministic.
 //!
-//! Caller contract (integrator, spec §11): supply every fluid cell
+//! Caller contract (integrator): supply every fluid cell
 //! position in `cells` (e.g. a rescanned fluid cache) and an `access`
 //! that answers for any neighbour position, including just outside
 //! the scanned region. Region edges are the adapter's decision: a
@@ -16,7 +16,7 @@
 //! drops/applies it grouped by chunk; solid => flow stops). Writes
 //! only ever target `y in 0..=255`.
 //!
-//! Per-cell rules (spec §7, neighbour order `+x,-x,+z,-z`):
+//! Per-cell rules (neighbour order `+x,-x,+z,-z`):
 //! - Gating: water cells act only when `tick % 5 == 0`, lava only
 //!   when `tick % 30 == 0` (tick 0 is a period boundary for both).
 //!   Level inputs: a still/source cell and a falling cell both have
@@ -24,8 +24,8 @@
 //! - Interact (exclusive for the cell): flowing into an other-family
 //!   fluid converts the *target* — lava into water => obsidian
 //!   (49,0), water into lava => stone (1,0); the vanilla
-//!   still/flowing distinctions (and cobblestone) are deferred per
-//!   spec §7. Down-interact is checked before sideways-interact.
+//!   still/flowing distinctions (and cobblestone) are deferred.
+//!   Down-interact is checked before sideways-interact.
 //!   At a lava tick both families act on the same snapshot, so a
 //!   lava/water pair in contact converts both cells this tick.
 //! - Down: air below => below becomes flowing meta 8 (falling).
@@ -78,7 +78,7 @@ const PRIO_DOWN: u8 = 1;
 const PRIO_SELF: u8 = 2;
 const PRIO_SIDE: u8 = 3;
 
-/// Horizontal neighbour offsets in spec order: (+x,-x,+z,-z).
+/// Horizontal neighbour offsets in this order: (+x,-x,+z,-z).
 const SIDE_DIRS: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
 
 /// One snapshot write produced by [`tick_fluids`]; `AIR` = removal.
@@ -133,7 +133,7 @@ fn spread_level(state: BlockState, family: u8) -> u8 {
     }
 }
 
-/// Minimum feeder level for the cell at `pos` (spec §7): same-family
+/// Minimum feeder level for the cell at `pos`: same-family
 /// above contributes its level (falling => 0), horizontal same-family
 /// neighbours contribute spread-level + 1 when that is <= 7.
 fn expected_level(

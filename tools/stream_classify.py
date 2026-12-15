@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Classify cascade-stream windows under the restated hitch bound.
 
-Encodes docs/waves/wave-02-fps-runbook.md bound as restated in
-docs/waves/wave-03-spec.md sections 5 and I7 (G1-G3 / D1 only; the
+Encodes the streaming hitch bound (G1-G3 / D1 only; the
 G4/G5/G6/D2 settle and cross-run oracles are not evaluated here).
 
-Window definitions (spec section 5):
+Window definitions:
   * One window = one ``cascade-stream:`` line (120 frames, play.rs probe).
     ``cascade-stream-settled:`` and ``cascade-fps:`` lines are not windows.
   * w1 (the first parsed window) is excluded from every bound clause and
@@ -26,7 +25,7 @@ Debug clauses (budgeted streaming):
       (equivalently: every w2+ window ``max_ms < 500``).
       Debug hitches>50 is unbounded.
 
-Load rule (spec section 5): a certifying run needs load1 <2.0 before
+Load rule: a certifying run needs load1 <2.0 before
 and <3.0 at every sample during; otherwise INCONCLUSIVE-contended.
 This tool takes single load samples: ``--load1`` is the during-run
 (maximum sampled) load1, so ``--load1 >= 3.0`` is INCONCLUSIVE
@@ -263,12 +262,12 @@ def classify(windows, malformed_lines, profile, load1, load1_before) -> Result:
     if load1 is not None and load1 >= LOAD_DURING_LIMIT:
         result.contended_reasons.append(
             f"load1={load1:g} >= {LOAD_DURING_LIMIT:g} "
-            "(spec section 5: <3.0 at every sample during)"
+            "(<3.0 at every sample during)"
         )
     if load1_before is not None and load1_before >= LOAD_BEFORE_LIMIT:
         result.contended_reasons.append(
             f"load1-before={load1_before:g} >= {LOAD_BEFORE_LIMIT:g} "
-            "(spec section 5: <2.0 before)"
+            "(<2.0 before)"
         )
 
     if profile == "release":
@@ -523,7 +522,7 @@ def render_table(result: Result, source: str) -> str:
     if result.load_unknown and result.verdict in ("PASS", "FAIL"):
         lines.append(
             "load-note: load unknown - bound verdict shown; a certifying "
-            "run per spec section 5 also needs load1 <2.0 before and "
+            "run also needs load1 <2.0 before and "
             "<3.0 at every sample during"
         )
     lines.append(f"VERDICT: {result.verdict_label}")
@@ -823,7 +822,7 @@ def _build_parser() -> _Parser:
     parser = _Parser(
         description=(
             "Classify cascade-stream windows under the restated bound "
-            "(wave-03 spec section 5: G1-G3 release, D1 debug)."
+            "(G1-G3 release, D1 debug)."
         )
     )
     parser.add_argument(

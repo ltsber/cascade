@@ -1,4 +1,4 @@
-//! Pinned CANDIDATE golden-hash baselines for `mc189-worldgen` (Wave 1, D1 gap G1).
+//! Pinned CANDIDATE golden-hash baselines for `mc189-worldgen`.
 //!
 //! ## Candidate baselines, NOT vanilla goldens
 //!
@@ -12,7 +12,7 @@
 //! Their purpose is regression detection only: any later change to
 //! generation (intentional or accidental) that alters a chunk's blocks,
 //! biome bytes, or heightmap must change at least one of these hashes and
-//! fail a test here, bit-for-bit. When Waves 16-25 fit the P0/P1
+//! fail a test here, bit-for-bit. When the fitting stages fit the
 //! constants against real vanilla goldens, the generator output is
 //! *expected* to change; the pinned values in this file must then be
 //! updated deliberately (in the same change that incorporates a verified
@@ -27,9 +27,9 @@
 //! [`mc189_world::Chunk`] values produced by `TerrainGenerator` in this
 //! process.
 //!
-//! The algorithm implemented here was written from the spec-v1
+//! The algorithm implemented here was written from the format-v1
 //! documentation in `examples/golden_hash.rs` (module docs, "Hash
-//! algorithm (spec v1)"), with which it must agree bit-for-bit:
+//! algorithm (v1)"), with which it must agree bit-for-bit:
 //!
 //! 1. Byte-wise FNV-1a 64: start at the offset basis
 //!    `0xcbf29ce484222325`; for each byte `b`, in order,
@@ -49,7 +49,7 @@
 //!
 //! Agreement between this file and the example's claimed values is
 //! therefore a genuine cross-check: two separately written
-//! implementations of the same spec, applied to independently generated
+//! implementations of the same format, applied to independently generated
 //! chunks, must produce identical hashes. If a pin below fails, do not
 //! adjust the expected value to match silently — the mismatch (computed
 //! vs claimed) is the finding, and which implementation is wrong is for
@@ -65,22 +65,21 @@
 //! cargo test --offline -p mc189-worldgen --test golden_baselines
 //! ```
 //!
-//! See also `docs/waves/wave-01-golden-baselines.md`.
 
 use mc189_core::ChunkPos;
 use mc189_world::Chunk;
 use mc189_worldgen::terrain::TerrainGenerator;
 
 // ---------------------------------------------------------------------------
-// Independent FNV-1a 64 implementation (spec v1; see module docs above).
-// Written for this test file from the algorithm spec only.
+// Independent FNV-1a 64 implementation (v1; see module docs above).
+// Written for this test file from the algorithm only.
 // ---------------------------------------------------------------------------
 
 /// FNV-1a 64 offset basis (published constant).
 const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
 /// FNV-1a 64 prime (published constant).
 const FNV_PRIME: u64 = 0x00000100000001b3;
-/// Spec-v1 domain separator folded before any chunk content.
+/// Format-v1 domain separator folded before any chunk content.
 const HASH_DOMAIN: &[u8] = b"mc189-golden-hash-v1";
 
 /// Minimal streaming FNV-1a hasher owned by this test file.
@@ -110,7 +109,7 @@ impl GoldenHasher {
     }
 }
 
-/// Hash one chunk under spec v1, from scratch, in stream order:
+/// Hash one chunk under format v1, from scratch, in stream order:
 /// domain, `0x00`, blocks `[id, meta]` (y/z/x scan), `0x00`, biome
 /// storage bytes, `0x00`, little-endian heightmap entries.
 fn golden_hash_v1(chunk: &Chunk) -> u64 {

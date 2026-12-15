@@ -1,4 +1,4 @@
-//! Patches screen (Agent 5).
+//! Patches screen.
 //!
 //! A patch is a local bundle folder holding a `patch.json` manifest plus a
 //! `files/` payload. Checking a patch loads the manifest and plans it

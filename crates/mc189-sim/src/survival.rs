@@ -1,6 +1,6 @@
 //! Survival mechanics for Minecraft 1.8.9: health/damage pipeline, hunger
-//! (`FoodStats`), and experience points. Formulas follow RESEARCH.md
-//! "Agent 42 — combat/survival", with the Agent 45 bytecode correction on
+//! (`FoodStats`), and experience points. Formulas follow the
+//! combat/survival notes, with the bytecode correction on
 //! natural-regeneration exhaustion.
 //!
 //! # Damage pipeline (documented order, pinned by tests)
@@ -46,25 +46,25 @@
 //!
 //! # Documented discrepancies
 //!
-//! * **Starve / Drown / InWall armor bypass (Agent42 §10.3 discrepancy):**
-//!   RESEARCH.md's Agent 42 section does not assign armor-bypass flags to
+//! * **Starve / Drown / InWall armor bypass (discrepancy):**
+//!   The available notes do not assign armor-bypass flags to
 //!   these three sources. Vanilla 1.8.9 `DamageSource` sets
 //!   `damageBypassesArmor` on all three, so `bypasses_armor()` returns
 //!   `true` for them here (which also makes them unblockable under the
-//!   pipeline rule above). If Agent 42's "behavioral bypass" reading was
+//!   pipeline rule above). If the bypass reading was
 //!   intended instead (flag `false`, armor ignored elsewhere), flipping
 //!   these three arms of `bypasses_armor` is the single change needed.
-//! * **Regeneration exhaustion (Agent42 vs Agent45):** Agent 42 reported
-//!   `+6.0` exhaustion per HP regenerated; Agent 45's bytecode-level read
+//! * **Regeneration exhaustion:** one reading reported
+//!   `+6.0` exhaustion per HP regenerated; the bytecode-level read
 //!   of `FoodStats` says `+3.0`. **DISCREPANCY TO VERIFY** — this module
-//!   implements the Agent 45 value (`3.0`) as instructed.
+//!   implements the bytecode value (`3.0`).
 //!
 //! # Eating (1.8.9 `ItemFood` + `EntityPlayer` use timer)
 //!
 //! Food data lives here because the registry crate has no food fields yet
 //! (`mc189-registry` `ItemDef` is only `{id, name, lang_key}` and its
-//! `ITEMS` table is an empty stub — gap noted for a later wave; do not
-//! edit the registry from this agent). [`FOOD_TABLE`] / [`food_def_for`]
+//! `ITEMS` table is an empty stub — gap noted for a later work; do not
+//! edit the registry from here). [`FOOD_TABLE`] / [`food_def_for`]
 //! are the authoritative 1.8.9 `Item`/`ItemFood` constructor values
 //! (`heal_amount`, `saturation_modifier`, `is_wolf_food`) with
 //! per-effect rolls; saturation *points* gained on eating are
@@ -86,7 +86,7 @@
 //! touches [`EatingState`], so an integrator may interleave damage and
 //! eating ticks freely (pinned by test).
 //!
-//! Integrator (`play.rs`, NOT this agent) touchpoints: track RMB hold;
+//! Integrator (`play.rs`) touchpoints: track RMB hold;
 //! on press edge call [`can_start_eat`] then [`start_eat`] (or the
 //! damage-aware [`start_eating`] with the selected stack); each tick
 //! while held call `tick_eating` with `&mut inventory.slots[selected]`;
@@ -177,7 +177,7 @@ impl DamageSource {
     ///
     /// Fall / Magic / Wither bypass armor but still take Resistance and EPF
     /// (they are not absolute). OutOfWorld bypasses everything. Starve /
-    /// Drown / InWall: see the module-level Agent42 §10.3 discrepancy note.
+    /// Drown / InWall: see the module-level discrepancy note.
     pub fn bypasses_armor(self) -> bool {
         matches!(
             self,
@@ -272,7 +272,7 @@ pub fn epf_for_level(kind: ProtectionKind, level: u32, src: &DamageSource) -> i3
 }
 
 /// Base fall damage before EPF: `fall_distance - 3 - jump_boost_level`,
-/// floored at `0` (RESEARCH.md Agent 42). Fractional distances are
+/// floored at `0`. Fractional distances are
 /// preserved (no ceiling) in this 1.8.9 model.
 pub fn fall_damage_amount(fall_distance: f32, jump_boost_level: u32) -> f32 {
     (fall_distance - 3.0 - jump_boost_level as f32).max(0.0)
@@ -432,7 +432,7 @@ impl FoodState {
     /// Add exhaustion. Every full 4.0 drains 1 saturation if any remains,
     /// otherwise 1 food level; on Peaceful saturation still drains but
     /// food never decreases via exhaustion. Loops for large amounts
-    /// (Agent 42 / task spec), rather than vanilla's single-step per call.
+    /// rather than vanilla's single-step per call.
     pub fn add_exhaustion(&mut self, amount: f32, difficulty: Difficulty) {
         // NaN: partial_cmp is None, so != Greater retains the early return.
         if amount.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
@@ -463,7 +463,7 @@ impl FoodState {
         self.food > 6
     }
 
-    /// One `FoodStats.onUpdate` tick (Agent 45 bytecode version; no RNG
+    /// One `FoodStats.onUpdate` tick (bytecode version; no RNG
     /// is involved). Returns an event only on the tick health changes.
     ///
     /// * Peaceful: food forced to 20; heal 1 HP every 20 ticks while
@@ -471,7 +471,7 @@ impl FoodState {
     /// * Natural regen (`regen_enabled`, the `naturalRegeneration`
     ///   gamerule): at food >= 18 and health < max, heal 1 HP every
     ///   80 ticks at +3.0 exhaustion per heal. DISCREPANCY TO VERIFY:
-    ///   Agent 42 reported +6.0/HP; Agent 45 bytecode says +3.0 — +3.0 is
+    ///   One reading reported +6.0/HP; bytecode says +3.0 — +3.0 is
     ///   implemented here.
     /// * Starvation: at food <= 0, every 80 ticks apply 1 HP of starve
     ///   damage, floored at Easy 10 / Normal 1 / Hard 0 HP. The timer
@@ -508,7 +508,7 @@ impl FoodState {
                 self.food_timer = 0;
                 let healed = (max_health - *health).min(1.0);
                 *health += healed;
-                // DISCREPANCY TO VERIFY (Agent42 +6.0 vs Agent45 +3.0): +3.0.
+                // DISCREPANCY TO VERIFY (+6.0 vs +3.0): +3.0.
                 self.add_exhaustion(3.0, difficulty);
                 return Some(FoodTickEvent::Healed(healed));
             }
@@ -1057,7 +1057,7 @@ pub fn can_eat(def: &FoodDef, food: &FoodState) -> bool {
     def.always_eat || food.food < 20
 }
 
-/// Spec entry point: may eating start for `item_id` (damage 0 row)?
+/// Entry point: may eating start for `item_id` (damage 0 row)?
 /// True iff the item is a known food and (`always_eat` or hunger < 20).
 /// For damage-variant items (349 fish, 322 enchanted golden apple)
 /// use [`can_start_eat_with_damage`] or [`start_eating`] on the stack.
@@ -1118,7 +1118,7 @@ impl EatingState {
     }
 }
 
-/// Spec entry point: begin eating `item_id` (damage 0 row) if
+/// Entry point: begin eating `item_id` (damage 0 row) if
 /// [`can_start_eat`] allows it; `None` otherwise (not food, or too
 /// full). Pure validation — no state changes; the integrator stores
 /// the returned [`EatingState`] in an `Option`.
@@ -1277,7 +1277,7 @@ pub fn tick_eating(
 
 /// One survival tick against the structured [`HealthState`]: thin
 /// adapter over [`FoodState::on_update_tick`] (80-tick regen at
-/// food >= 18 with +3.0 exhaustion — Agent 45 bytecode; 80-tick
+/// food >= 18 with +3.0 exhaustion — bytecode; 80-tick
 /// starve at food 0 floored by difficulty; Peaceful refill/heal).
 /// Health changes are already applied to `health.health`. Hurt
 /// timers are NOT ticked here (the player tick owns them). Gate with
@@ -1558,7 +1558,7 @@ mod tests {
 
     #[test]
     fn starve_drown_inwall_bypass_armor_behavioral_flags() {
-        // Pinned choice per module docs (vanilla flags; Agent42 §10.3
+        // Pinned choice per module docs (vanilla flags;
         // discrepancy): all three bypass armor.
         for src in [
             DamageSource::Starve,
@@ -1790,7 +1790,7 @@ mod tests {
 
     #[test]
     fn natural_regen_heals_1_per_80_ticks_at_plus_3_exhaustion() {
-        // Agent45 value +3.0 (DISCREPANCY TO VERIFY vs Agent42 +6.0).
+        // Bytecode value +3.0 (DISCREPANCY TO VERIFY vs +6.0 reported).
         let mut f = FoodState::new(20, 5.0);
         let mut hp = 10.0f32;
         for _ in 0..79 {
@@ -2366,7 +2366,7 @@ mod tests {
 
     #[test]
     fn tick_survival_regen_starve_cadence_via_health_state() {
-        // Regen: 1 HP per 80 ticks at food 20 (existing Agent45 model).
+        // Regen: 1 HP per 80 ticks at food 20 (existing model).
         let mut food = FoodState::new(20, 5.0);
         let mut health = HealthState::new(20.0);
         health.health = 10.0;

@@ -1,5 +1,4 @@
-//! Structure placement candidates and the `data/*.dat` persistence model
-//! (Agent 40, RESEARCH.md).
+//! Structure placement candidates and the `data/*.dat` persistence model.
 //!
 //! Persistence: a structure start is stored under the root compound as
 //! `"" -> "data" -> "Features"`, i.e. `{data:{Features:{"[chunk_x,chunk_z]":
@@ -19,8 +18,8 @@
 //!
 //! Placement: village / scattered / monument use a candidate 32-chunk grid
 //! with a `nextInt(24)` offset per axis, gated by the biome at the
-//! candidate chunk. **All salts below are `0` placeholders (P0
-//! UNVERIFIED).** Agent 40's salt fitting was negative: the remembered
+//! candidate chunk. **All salts below are `0` placeholders
+//! (UNVERIFIED).** Salt fitting was negative: the remembered
 //! generic cell-seed formula does not reproduce the two empirical starts
 //! (village `(17, -19)` for seed `-3369461037977538742`; monument
 //! `(-15, 9)` for seed `3364116392406593341`). Do not hardcode a fit from
@@ -37,7 +36,7 @@ use mc189_nbt::Tag;
 
 // ---------------------------------------------------------------------------
 // Placement constants. Every salt/multiplier is a candidate placeholder
-// until a golden fit proves it (WORLDGEN.md P0 #10).
+// until a golden fit proves it.
 // ---------------------------------------------------------------------------
 
 /// Grid spacing in chunks for village/scattered/monument candidates.
@@ -55,15 +54,15 @@ pub const CELL_MULTIPLIER_X: i64 = 341_873_128_712;
 /// status as [`CELL_MULTIPLIER_X`].
 pub const CELL_MULTIPLIER_Z: i64 = 132_897_987_541;
 
-/// Per-kind salt added into the cell seed. Placeholder `0` (P0
-/// UNVERIFIED): the real per-type salts/multipliers are unknown.
+/// Per-kind salt added into the cell seed. Placeholder `0`
+/// (UNVERIFIED): the real per-type salts/multipliers are unknown.
 pub const SALT_VILLAGE: i64 = 0;
-/// Placeholder `0` (P0 UNVERIFIED). There is one scattered generator in
+/// Placeholder `0` (UNVERIFIED). There is one scattered generator in
 /// 1.8.9 (no per-type salts): the sub-kind is chosen by candidate biome.
 pub const SALT_SCATTERED: i64 = 0;
-/// Placeholder `0` (P0 UNVERIFIED).
+/// Placeholder `0` (UNVERIFIED).
 pub const SALT_MONUMENT: i64 = 0;
-/// Placeholder `0` (P0 UNVERIFIED), added to the world seed before draws.
+/// Placeholder `0` (UNVERIFIED), added to the world seed before draws.
 pub const SALT_STRONGHOLD: i64 = 0;
 
 /// Raw biome ids used by the placement gates (mutants, stored as
@@ -81,7 +80,7 @@ pub const BIOME_DEEP_OCEAN: BiomeId = BiomeId(24);
 /// Mineshaft gate bound: `nextInt(80) < max(|chunk_x|, |chunk_z|)`.
 pub const MINESHAFT_INT_BOUND: i32 = 80;
 /// Mineshaft probability after the gate passes: `nextDouble() < 0.004`
-/// (Agent 40 [M]). WORLDGEN.md records a conflicting `0.001` candidate;
+/// ([M]). A conflicting `0.001` candidate is recorded;
 /// treat `0.004` as UNVERIFIED until golden-fitted.
 pub const MINESHAFT_DOUBLE_CHANCE: f64 = 0.004;
 
@@ -485,7 +484,7 @@ fn salt_for(kind: StructureKind) -> Option<i64> {
 /// `seed = cell_x*MULT_X + cell_z*MULT_Z + world_seed + salt` (wrapping,
 /// Java `long`), then `nextInt(24)` for X and again for Z from a fresh
 /// `Random(seed)`. Draw order (X before Z) is part of the candidate
-/// formula and of the outstanding P0 fit. Returns `None` for the
+/// formula and of the outstanding fit. Returns `None` for the
 /// non-grid kinds.
 pub fn cell_candidate_chunk(
     seed: i64,
@@ -520,7 +519,7 @@ pub fn cell_candidate_chunk(
 /// - Scattered: biome in a scattered family (see
 ///   [`scattered_kind_for_biome`]); one roll for all sub-kinds.
 /// - Monument: candidate-centre biome Deep Ocean (24). Ocean
-///   preconditions beyond the centre check are simplified away (P0).
+///   preconditions beyond the centre check are simplified away.
 /// - Mineshaft/Stronghold: always `None`; see [`mineshaft_chance`] and
 ///   [`stronghold_positions`].
 pub fn structure_at_cell(
@@ -576,7 +575,7 @@ pub fn mineshaft_chance(chunk_x: i32, chunk_z: i32, rand: &mut JavaRandom) -> bo
 // ---------------------------------------------------------------------------
 
 /// The 3 stronghold chunk positions for a world seed. **UNVERIFIED**
-/// candidate formula (distance/angle draws, P0): fresh
+/// candidate formula (distance/angle draws): fresh
 /// `Random(seed + SALT_STRONGHOLD)`; first draw is an angle offset
 /// `nextDouble() * 2pi`, then per stronghold (index `0..3`) a distance
 /// draw `1408 + nextInt(1281)` blocks at angle
@@ -1167,12 +1166,12 @@ mod tests {
         }
     }
 
-    /// Empirical golden (Agent 40): seed `-3369461037977538742` stored a
+    /// Empirical golden: seed `-3369461037977538742` stored a
     /// Village start at chunk `(17, -19)` (cell `(0, -1)`). Expected to
-    /// FAIL with the placeholder salt until the P0 salt fit lands; the
+    /// FAIL with the placeholder salt until the salt fit lands; the
     /// non-ignored tests pin only in-cell range and determinism.
     #[test]
-    #[ignore = "P0 pending salt fit: placeholder salts do not reproduce empirical starts"]
+    #[ignore = "pending salt fit: placeholder salts do not reproduce empirical starts"]
     fn golden_village_empirical_start() {
         assert_eq!(
             structure_at_cell(
@@ -1186,11 +1185,11 @@ mod tests {
         );
     }
 
-    /// Empirical golden (Agent 40): seed `3364116392406593341` stored a
+    /// Empirical golden: seed `3364116392406593341` stored a
     /// Monument start at chunk `(-15, 9)` (cell `(-1, 0)`). Expected to
-    /// FAIL with the placeholder salt until the P0 salt fit lands.
+    /// FAIL with the placeholder salt until the salt fit lands.
     #[test]
-    #[ignore = "P0 pending salt fit: placeholder salts do not reproduce empirical starts"]
+    #[ignore = "pending salt fit: placeholder salts do not reproduce empirical starts"]
     fn golden_monument_empirical_start() {
         assert_eq!(
             structure_at_cell(

@@ -9,6 +9,6 @@ description = "Gameplay simulation for Minecraft 1.8.9 reimplementation (player 
 [dependencies]
 mc189-core = { path = "../mc189-core" }
 mc189-java-math = { path = "../mc189-java-math" }
-# Added during integration: inventory (N14) exposes mc189_nbt::Tag in its
+# inventory exposes mc189_nbt::Tag in its
 # public item-stack API, so the crate does not compile without it.
 mc189-nbt = { path = "../mc189-nbt" }

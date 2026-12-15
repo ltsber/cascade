@@ -6,8 +6,8 @@
 //! raycast) lives in the sibling `voxel` module (`VoxelWorld`);
 //! this file owns only the client shell and streaming pump.
 
-// B5 break particles + crack overlay (`particles.rs` in this
-// directory; declared here with an explicit path so the B5 change
+// Break particles + crack overlay (`particles.rs` in this
+// directory; declared here with an explicit path so the change
 // touches only `particles.rs` + these play hooks — the integrator
 // may move this declaration to `main.rs` as `mod particles;`).
 #[path = "particles.rs"]
@@ -77,7 +77,7 @@ const LOAD_RADIUS: i32 = 3;
 /// machine streaming is capped at radius 6 (13x13) for perf.
 const MAX_STREAM_RADIUS: i32 = 6;
 const TICK_SECS: f64 = 0.05;
-/// Scripted-walk teleport targets (`CASCADE_STREAM_WALK=1`, PERF2 §5.6.2):
+/// Scripted-walk teleport targets (`CASCADE_STREAM_WALK=1`, PERF2):
 /// straight, straight, diagonal-ish, multi-chunk jump.
 const STREAM_WALK_TARGETS: [ChunkPos; 4] = [
     ChunkPos::new(1, 0),
@@ -85,7 +85,7 @@ const STREAM_WALK_TARGETS: [ChunkPos; 4] = [
     ChunkPos::new(3, 3),
     ChunkPos::new(6, 3),
 ];
-/// One dynamic hotbar slot (B6 pick-block / debug-give): display
+/// One dynamic hotbar slot (pick-block / debug-give): display
 /// name, numeric id (block id <= 255, or a food item id > 255 for
 /// the appended test foods), and block metadata (0 for foods and
 /// for the default slots; preserved for picked/given blocks so
@@ -151,7 +151,7 @@ fn default_hotbar_counts() -> Vec<u32> {
 }
 
 /// Vanilla 1.8.9 block registry short names, ids 0..=197 in order,
-/// transcribed from B1's `mc189-registry::blocks::BLOCKS`
+/// transcribed from `mc189-registry::blocks::BLOCKS`
 /// (`crates/mc189-registry/src/blocks.rs`; verified there, e.g.
 /// 166 = `"barrier"`, 90 = `"portal"`, 51 = `"fire"`, 2 = `"grass"`).
 /// `mc189-game` has no `mc189-registry` dependency yet and this
@@ -363,7 +363,7 @@ const BLOCK_REGISTRY_NAMES: [&str; 198] = [
 /// Display name for a block id+meta: a default-slot display name
 /// when the id+meta match a default exactly (so grass keeps
 /// "Grass Block", oak planks keep "Oak Planks", ...), otherwise
-/// the B1 registry short name title-cased word by word
+/// the registry short name title-cased word by word
 /// (`"gold_ore"` -> "Gold Ore", `"barrier"` -> "Barrier"), and
 /// `Block <id>` outside the 0..=197 registry table.
 fn block_display_name(id: u16, meta: u8) -> String {
@@ -1141,7 +1141,7 @@ fn hud_hotbar_rows(hotbar: &[HotbarSlot], hotbar_counts: &[u32]) -> [Option<(u16
 }
 
 // ---------------------------------------------------------------------------
-// Wave-4 animals (spec §9): env hooks, showcase spawn, surface scan.
+// Animals: env hooks, showcase spawn, surface scan.
 // Integration owned here only; simulation stays in mc189-sim
 // (`AnimalWorld`), part tables/poses in mc189-render (`model*`).
 // ---------------------------------------------------------------------------
@@ -1154,7 +1154,7 @@ fn env_is_one(raw: Option<String>) -> bool {
 
 /// `CASCADE_TEMPT_ITEM=<id>` parse: trimmed decimal u16; absent,
 /// empty, garbage, negative or overflowing input yields `None`
-/// (debug showcase affordance — the hotbar has no wheat, spec §1.4).
+/// (debug showcase affordance — the hotbar has no wheat).
 fn parse_tempt_item(raw: Option<&str>) -> Option<u16> {
     raw.and_then(|v| v.trim().parse::<u16>().ok())
 }
@@ -1179,7 +1179,7 @@ fn tempt_item_for(
     }
 }
 
-/// Held item fed to [`AnimalWorld::interact`] (spec §10.3): the
+/// Held item fed to [`AnimalWorld::interact`]: the
 /// `CASCADE_TEMPT_ITEM` override wins; otherwise the selected slot's
 /// id when its stack is non-empty — block slots report their block
 /// id too (interact tables simply will not match, documented there),
@@ -1204,9 +1204,9 @@ fn held_item_for_interact(
 
 /// Whether an [`InteractOutcome`] carries a `consume` flag (the
 /// unit variants `Milked`/`SitToggled`/`Bucked`/`Disturbed`/`None`/
-/// `NotApplicable` never do). Wave-6 `Stewed{consume}` (bowl) and
+/// `NotApplicable` never do). `Stewed{consume}` (bowl) and
 /// `MooshroomSheared{consume}` (shears, always false from the sim)
-/// join the same rule (spec §10.1).
+/// join the same rule.
 fn outcome_consumes(outcome: InteractOutcome) -> bool {
     match outcome {
         InteractOutcome::FedLove { consume }
@@ -1228,8 +1228,8 @@ fn outcome_consumes(outcome: InteractOutcome) -> bool {
     }
 }
 
-/// Apply an interact outcome to the hotbar counts + give counters
-/// (spec §10.3/§10.4), returning a log note (empty when there is
+/// Apply an interact outcome to the hotbar counts + give counters,
+/// returning a log note (empty when there is
 /// nothing to note).
 ///
 /// - `consume`: decrement the selected stack iff there is no
@@ -1239,13 +1239,13 @@ fn outcome_consumes(outcome: InteractOutcome) -> bool {
 ///   1.8.9, meta distinguishes and stacks here are id-only, so the
 ///   net count is unchanged; the give is counted + logged.
 /// - `Sheared`: wool (35) has no slot to land in (no item entities
-///   / inventory yet, Wave 39+) — counted as dropped + logged.
-/// - `Stewed` (Wave 6 §10.1): the generic consume rule above eats
+///   / inventory yet) — counted as dropped + logged.
+/// - `Stewed`: the generic consume rule above eats
 ///   the bowl iff the selected slot actually holds it and there is
 ///   no `CASCADE_TEMPT_ITEM` override; stew (282) has no slot to
 ///   land in (id-only hotbar, no inventory yet), so the give is
 ///   counted + logged as `gives=282(mushroom_stew)`.
-/// - `MooshroomSheared` (Wave 6 §10.1): 5 × red mushroom (40) has
+/// - `MooshroomSheared`: 5 × red mushroom (40) has
 ///   no slot to land in either — counted as dropped (+5) + logged
 ///   as `gives=40(red_mushroom)x5 dropped`.
 #[allow(clippy::too_many_arguments)]
@@ -1294,7 +1294,7 @@ fn apply_interact_outcome(
     }
 }
 
-/// B7 dropped-item credit (hotbar-only inventory): increment the
+/// Dropped-item credit (hotbar-only inventory): increment the
 /// first hotbar stack already holding `item` by `count`; `true`
 /// iff credited. Only non-block stacks carry meaningful counts
 /// here (the food slots), and a laid egg (344) can only match a
@@ -1318,19 +1318,19 @@ fn credit_dropped_item(hotbar: &[HotbarSlot], counts: &mut [u32], item: u16, cou
 }
 
 /// `CASCADE_ANIMAL_VARIANT=<u8>` parse: trimmed decimal; absent,
-/// empty, garbage or overflowing input yields 0 (spec §10.1).
+/// empty, garbage or overflowing input yields 0.
 fn parse_animal_variant(raw: Option<&str>) -> u8 {
     raw.and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(0)
 }
 
 /// `CASCADE_ANIMAL_MARKINGS=<u8>` parse: like
 /// [`parse_animal_variant`], then clamped to the 0..=4 markings
-/// table (spec §10.1 "markings likewise clamped").
+/// table ("markings likewise clamped").
 fn parse_animal_markings(raw: Option<&str>) -> u8 {
     parse_animal_variant(raw).min(4)
 }
 
-/// Continuous render scale from the snapshot (spec §3.2): babies
+/// Continuous render scale from the snapshot: babies
 /// interpolate `baby_scale..1.0` by `growth_progress` (0 = newborn,
 /// 1 = adult), adults are exactly 1.0. Non-finite progress reads
 /// as adult. Love hearts are vanilla particles — skipped (no
@@ -1366,7 +1366,7 @@ fn surface_y(world: &VoxelWorld, x: f64, z: f64) -> f64 {
     ANIMAL_SURFACE_FALLBACK_Y
 }
 
-/// Showcase spawn plan (spec §9): adult pig/sheep/cow/chicken plus a
+/// Showcase spawn plan: adult pig/sheep/cow/chicken plus a
 /// baby pig, at (±2.5 / ±5-block) offsets in the x/z plane. Staying
 /// within ±5 of the spawn centre `[8.5, _, 8.5]` keeps every animal
 /// inside the synchronously loaded centre chunk at startup.
@@ -1390,8 +1390,8 @@ fn yaw_deg_facing(from: [f64; 2], to: [f64; 2]) -> f32 {
 /// `centre` (the player spawn point): feet Y per animal from
 /// [`surface_y`], species scheduler installed via `get_mut` (a
 /// freshly spawned animal has an empty scheduler and would
-/// otherwise idle in place — I4 note), persistence required so the
-/// showcase never despawns (spec §5 step 7), yaw facing `centre`.
+/// otherwise idle in place), persistence required so the
+/// showcase never despawns (step 7), yaw facing `centre`.
 /// Returns the spawned ids in plan order.
 fn spawn_showcase_animals(
     animals: &mut AnimalWorld,
@@ -1414,7 +1414,7 @@ fn spawn_showcase_animals(
     ids
 }
 
-/// One Wave-5 showcase spawn (spec §10.1): kind, x/z offset from
+/// One showcase spawn: kind, x/z offset from
 /// the spawn centre, baby flag, skin `variant` (rabbit skin /
 /// horse coat / cat morph), horse-family `markings`, a `tamed`
 /// debug flag (none in the default plan; the scheduler choice
@@ -1431,7 +1431,7 @@ struct Animal2Spawn {
     y_offset: f64,
 }
 
-/// Wave-5 showcase plan (spec §10.1): rabbit adult+baby, horse,
+/// Showcase plan: rabbit adult+baby, horse,
 /// donkey, wild wolf, wild ocelot, squid, bat — at ±2.5/±5-block
 /// offsets, all inside the synchronously loaded centre chunk from
 /// `[8.5, _, 8.5]`. Variants: adult rabbit brown (7 = caerbannog
@@ -1439,7 +1439,7 @@ struct Animal2Spawn {
 /// (1, contrast showcase), horse coat/markings from the env params
 /// (clamped here: coat 0..=6, markings 0..=4), donkey inherits the
 /// markings env, everything else variant 0. Wolf/ocelot spawn
-/// wild (tame arrives through the RMB interact path, §10.3).
+/// wild (tame arrives through the RMB interact path).
 /// Offsets put the predators (wolf, ocelot) in the −z corners and
 /// their prey (rabbits, bat) in the opposite +x corners: the
 /// wolf's 16-block prey aggro exceeds any in-chunk separation, so
@@ -1497,7 +1497,7 @@ fn animal2_spawn_plan(horse_variant: u8, markings: u8, killer_bunny: bool) -> [A
             y_offset: 0.0,
         },
         // Squid at the surface column (dry-flop on land — the
-        // headless pool fixture is the swim arbiter, spec §10.1).
+        // headless pool fixture is the swim arbiter).
         Animal2Spawn {
             kind: AnimalKind::Squid,
             offset: [2.5, -5.0],
@@ -1522,12 +1522,12 @@ fn animal2_spawn_plan(horse_variant: u8, markings: u8, killer_bunny: bool) -> [A
     ]
 }
 
-/// Spawn the Wave-5 showcase into `animals` around `centre`:
+/// Spawn the showcase into `animals` around `centre`:
 /// [`animal2_spawn_plan`] entries via `spawn_with_variant`, species
 /// scheduler installed (`tamed_scheduler` for any tame-flagged
 /// entry — wolf/ocelot), `persistence_required` so the showcase
 /// never despawns, yaw facing `centre`. The killer-bunny adult
-/// rabbit additionally gets `entity.named` (the §6.1.2 hostility
+/// rabbit additionally gets `entity.named` (the hostility
 /// gate). Returns the spawned ids in plan order.
 fn spawn_showcase_animals2(
     animals: &mut AnimalWorld,
@@ -1569,16 +1569,16 @@ fn spawn_showcase_animals2(
     ids
 }
 
-/// Wave-6 SHOWCASE III plan (spec §10.1): adult + baby mooshroom at
+/// SHOWCASE III plan: adult + baby mooshroom at
 /// centre ±2.5 in x (and +2.5 in z, in front of the spawn view like
-/// the W4/W5 plans, so both sit inside the synchronously loaded
+/// the earlier plans, so both sit inside the synchronously loaded
 /// centre chunk from `[8.5, _, 8.5]`).
 const ANIMAL3_SPAWNS: [(AnimalKind, [f64; 2], bool); 2] = [
     (AnimalKind::Mooshroom, [2.5, 2.5], false),
     (AnimalKind::Mooshroom, [-2.5, 2.5], true),
 ];
 
-/// Spawn the Wave-6 showcase III into `animals` around `centre`:
+/// Spawn the showcase III into `animals` around `centre`:
 /// [`ANIMAL3_SPAWNS`] via `spawn`, species scheduler installed,
 /// `persistence_required` so the showcase never despawns, yaw
 /// facing `centre`. Returns the spawned ids in plan order.
@@ -1604,12 +1604,12 @@ fn spawn_showcase_animals3(
 }
 
 // ---------------------------------------------------------------------------
-// Wave-6 natural spawning (spec §10.2): `SpawnWorld` adapter over
+// Natural spawning: `SpawnWorld` adapter over
 // `VoxelWorld`, loaded-desired chunk list, walk bounds. The director
 // itself lives in mc189-sim (`animal_spawn`); play only probes.
 // ---------------------------------------------------------------------------
 
-/// [`SpawnWorld`] adapter over the chunk store (spec §10.2): block
+/// [`SpawnWorld`] adapter over the chunk store: block
 /// id from `store.block`, biome raw byte from `store.biome`, light
 /// = max(sky, block) light at the cell, chunk loaded = the store's
 /// `is_chunk_loaded`. Unloaded cells read air / biome 0 / light 0
@@ -1639,7 +1639,7 @@ impl SpawnWorld for SpawnWorldAdapter<'_> {
 }
 
 /// Sorted-unique `(cx, cz)` list of the desired chunks around
-/// `centre` at `radius` that are actually loaded (spec §10.2: the
+/// `centre` at `radius` that are actually loaded (the
 /// director's `loaded_chunks` argument and the walk-bounds source).
 fn loaded_desired_chunk_list(world: &VoxelWorld, centre: ChunkPos, radius: i32) -> Vec<(i32, i32)> {
     let mut loaded: Vec<(i32, i32)> = desired_chunks(centre, radius)
@@ -1652,7 +1652,7 @@ fn loaded_desired_chunk_list(world: &VoxelWorld, centre: ChunkPos, radius: i32) 
     loaded
 }
 
-/// Walk rect covering `chunks` (spec §10.2): x from the smallest
+/// Walk rect covering `chunks`: x from the smallest
 /// chunk's west edge (`cx*16`) to the largest chunk's east edge
 /// (`cx*16+16`, the continuous edge past its last block column;
 /// the probe treats rect edges as inclusive-inside). Empty ⇒
@@ -1675,7 +1675,7 @@ fn walk_bounds_for_loaded_chunks(chunks: &[(i32, i32)]) -> Option<WalkBounds> {
     })
 }
 
-/// Drop tracked ids the world no longer holds (spec §10.4 / R4-2:
+/// Drop tracked ids the world no longer holds:
 /// silent despawns leave stale ids behind; `Died` already removes
 /// its id, this prune catches everything else). Runs atop
 /// `tick_animals` every tick.
@@ -1684,11 +1684,11 @@ fn prune_animal_ids(ids: &mut Vec<u32>, animals: &AnimalWorld) {
 }
 
 // ---------------------------------------------------------------------------
-// Wave-6 pose-shot envs (spec §3.6/§10.3): one posed specimen for
-// the I8 screenshot arbiter harness (`tools/pose_shot.py`).
+// Pose-shot envs: one posed specimen for
+// the screenshot arbiter harness (`tools/pose_shot.py`).
 // ---------------------------------------------------------------------------
 
-/// `CASCADE_POSE` value (spec §3.6): the frozen pose a pose-shot
+/// `CASCADE_POSE` value: the frozen pose a pose-shot
 /// specimen is rendered in. Absent/garbage parses to `Idle`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PoseKind {
@@ -1728,7 +1728,7 @@ impl PoseKind {
 }
 
 /// One parsed `CASCADE_POSE_SHOT=<kind>:<adult|baby>` specimen
-/// (spec §3.6): kind + its lowercase token, age, pose, yaw and the
+/// kind + its lowercase token, age, pose, yaw and the
 /// exit budget, plus the spawned animal id and tick bookkeeping.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct PoseShot {
@@ -1752,7 +1752,7 @@ struct PoseShot {
     exit_sent: bool,
 }
 
-/// The 15 lowercase pose-shot kind tokens (spec §3.6, spawn-id
+/// The 15 lowercase pose-shot kind tokens (spawn-id
 /// order of `AnimalKind::all()`, multiword kinds in snake_case —
 /// the exact spelling `tools/pose_shot.py` sends).
 const POSE_KIND_TOKENS: [(&str, AnimalKind); 15] = [
@@ -1773,7 +1773,7 @@ const POSE_KIND_TOKENS: [(&str, AnimalKind); 15] = [
     ("rabbit", AnimalKind::Rabbit),
 ];
 
-/// `CASCADE_POSE_SHOT=<kind>:<adult|baby>` parse (spec §3.6):
+/// `CASCADE_POSE_SHOT=<kind>:<adult|baby>` parse:
 /// exact lowercase token + age; anything else (unknown kind/age,
 /// missing colon, uppercase, extras) yields `None` (pose-shot off,
 /// logged by the caller).
@@ -1790,7 +1790,7 @@ fn parse_pose_shot_token(raw: &str) -> Option<(AnimalKind, &'static str, bool)> 
         .map(|(name, kind)| (*kind, *name, baby))
 }
 
-/// `CASCADE_POSE_YAW_DEG=<f32>` parse (spec §3.6): trimmed decimal;
+/// `CASCADE_POSE_YAW_DEG=<f32>` parse: trimmed decimal;
 /// absent, garbage or non-finite input yields 0.0 (facing south).
 fn parse_pose_yaw_deg(raw: Option<&str>) -> f32 {
     raw.and_then(|v| v.trim().parse::<f32>().ok())
@@ -1798,7 +1798,7 @@ fn parse_pose_yaw_deg(raw: Option<&str>) -> f32 {
         .unwrap_or(0.0)
 }
 
-/// `CASCADE_POSE_SHOT_EXIT_TICKS=<u64>` parse (spec §3.6): trimmed
+/// `CASCADE_POSE_SHOT_EXIT_TICKS=<u64>` parse: trimmed
 /// decimal; absent/garbage yields the 40-tick default; 0 = never.
 fn parse_pose_exit_ticks(raw: Option<&str>) -> u64 {
     raw.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(40)
@@ -1812,7 +1812,7 @@ fn fmt_pose_yaw(yaw: f32) -> String {
     format!("{yaw}")
 }
 
-/// Pure render-snapshot pose override (spec §10.3): walk ⇒
+/// Pure render-snapshot pose override: walk ⇒
 /// `walk_phase = 2.0`, graze ⇒ `head_pitch = 0.85`, sit ⇒
 /// `sitting`, hang ⇒ `hanging`, fly ⇒ clears `hanging`, swim ⇒
 /// `vel_y = 0.05`; idle is the identity. Applied only to the
@@ -1831,7 +1831,7 @@ fn pose_override(mut state: AnimalRenderState, pose: PoseKind) -> AnimalRenderSt
 }
 
 /// Ray vs feet-centre AABB pick over fabricated entries
-/// `(id, feet_pos, width, height)` (spec §10.3 geometry core):
+/// `(id, feet_pos, width, height)` (geometry core):
 /// nearest entry whose box (`pos ± width/2`, `pos.y..pos.y+height`)
 /// the unit-normalised ray from `eye` along `dir` enters within
 /// `reach` blocks wins; ties keep the earlier entry. A ray
@@ -1897,10 +1897,10 @@ fn pick_animal_from_entries(
     best.map(|(id, _)| id)
 }
 
-/// Nearest animal intersected by the ray within `reach` (spec
-/// §10.3): entries are built from the tracked spawn-order `ids`
+/// Nearest animal intersected by the ray within `reach`:
+/// entries are built from the tracked spawn-order `ids`
 /// through [`AnimalWorld::get`], using each animal's
-/// `effective_width/height` (the continuous baby scale, §3.2) —
+/// `effective_width/height` (the continuous baby scale) —
 /// missing/dead ids are skipped. `ids` is maintained by the
 /// showcase spawns plus `Born` appends / `Died` removals in
 /// `tick_animals`, mirroring the world's spawn order.
@@ -1930,7 +1930,7 @@ fn pick_animal(
 }
 
 /// Per-kind count suffix for the `cascade-animals:` probe line
-/// (spec §10.2, additive): `Kind=n` for nonzero counts over the
+/// (additive): `Kind=n` for nonzero counts over the
 /// tracked `ids`, in [`AnimalKind::all`] order; `none` when empty.
 fn animal_kind_count_suffix(animals: &AnimalWorld, ids: &[u32]) -> String {
     let mut parts: Vec<String> = Vec::new();
@@ -1950,11 +1950,11 @@ fn animal_kind_count_suffix(animals: &AnimalWorld, ids: &[u32]) -> String {
     }
 }
 
-/// Build the single entity atlas (pitch 128, Wave-5 spec §4 — the
+/// Build the single entity atlas (pitch 128 — the
 /// 42-sprite allowlist needs the larger cell) from the resolved
 /// prepared-assets root ([`load_atlas`] result). `None` on any
 /// build error (logged once by the caller context): animals are
-/// then simply not built/drawn, the world still boots (spec §9).
+/// then simply not built/drawn, the world still boots.
 fn load_entity_atlas(dir: &std::path::Path) -> Option<(AtlasImage, AtlasIndex)> {
     match build_entity_atlas(dir, 128) {
         Ok(pair) => Some(pair),
@@ -1968,7 +1968,7 @@ fn load_entity_atlas(dir: &std::path::Path) -> Option<(AtlasImage, AtlasIndex)> 
     }
 }
 
-/// Load the real block-model set (B3) from the resolved prepared
+/// Load the real block-model set from the resolved prepared
 /// root (the [`load_atlas`] result), next to the atlas load in
 /// `PlayApp::new`. Soft-skip exactly like the atlas/entity-atlas
 /// paths: no asset tree or a failed load logs once and yields
@@ -2011,18 +2011,18 @@ fn load_block_models(prepared_root: Option<&Path>) -> Option<BlockModelSet> {
 /// while `hurt_ticks > 0`, entity yaw passed to the builder for
 /// world rotation. Texture dims are per-kind
 /// `SpeciesParams.tex_w/tex_h` (horse family 128x128, bat 64x64,
-/// the rest 64x32; spec §10.2). Wave-5 state arms: pig saddle
+/// the rest 64x32). State arms: pig saddle
 /// overlay when saddled; horse coat/markings/armor layers (saddle
-/// is state-only — no saddle texture exists, I6 KD); wolf
+/// is state-only — no saddle texture exists); wolf
 /// tame/angry texture swap + collar overlay + sit pose via
-/// `wolf_pose` with the snapshot's `health_frac` (Wave-6 §10.4;
-/// was a hardcoded 1.0 before the field landed); ocelot
+/// `wolf_pose` with the snapshot's `health_frac`;
+/// it was a hardcoded 1.0 before the field existed); ocelot
 /// wild/tamed morph by `variant`; bat hang inversion
 /// (`body_pitch = π`, from `state.hanging`) and squid tentacle
-/// swing + `vel_y` tilt via their pose helpers. Wave-6 mooshroom
+/// swing + `vel_y` tilt via their pose helpers. Mooshroom
 /// arm: the cow-clone table at the mooshroom texture
-/// (`model_mooshroom`, painted-only caps per §8.1). LIMIT (spec
-/// §10.4): the wolf `collar_color` is not tinted — `build_part_mesh`
+/// (`model_mooshroom`, painted-only caps). LIMIT:
+/// The wolf `collar_color` is not tinted — `build_part_mesh`
 /// has no per-part tint hook, so the collar overlay always samples
 /// its texture as-is. Love hearts are particles — skipped.
 fn build_animal_mesh(state: &AnimalRenderState, atlas: &AtlasImage, index: &AtlasIndex) -> Mesh {
@@ -2362,9 +2362,9 @@ fn load_atlas() -> (AtlasImage, AtlasIndex, Option<PathBuf>) {
         // 16px tile, and Skip omitted them entirely, so every fluid
         // meshed to the missingno checkerboard. FirstFrame keeps the
         // top-left 16x16 = first animation frame as a usable still.
-        // Wave 7 I7/KD#16a: 4px edge-extruded gutter per tile (D-d:
+        // 4px edge-extruded gutter per tile (
         // block atlas gutter 4 + mipped always; the procedural
-        // fallback below stays gutterless — KD residual). Rect
+        // fallback below stays gutterless — residual). Rect
         // semantics are unchanged (native dims; positions shift).
         let builder = AtlasBuilder::new(16, 4)
             .with_too_large_policy(TooLargePolicy::FirstFrame)
@@ -2390,7 +2390,7 @@ fn load_atlas() -> (AtlasImage, AtlasIndex, Option<PathBuf>) {
 
 // ---------------------------------------------------------------------------
 // Chunk streaming: generate + prepare (sky-light fill lives in
-// `VoxelWorld::load_chunk`, voxel module — Wave 2 dedupe)
+// `VoxelWorld::load_chunk`, voxel module — dedupe)
 // ---------------------------------------------------------------------------
 
 /// The `(2*radius+1)^2` square of chunk positions around `center`
@@ -2463,25 +2463,25 @@ fn queues_pending(gen: &[ChunkPos], prep: &[ChunkPos], reprep: &[ChunkPos]) -> b
     !gen.is_empty() || !prep.is_empty() || !reprep.is_empty()
 }
 
-/// Stream-eviction hysteresis margin (chunks, Wave 7 I7 spec §3/§10,
-/// frozen decision D-e): a loaded chunk is evicted only when its
+/// Stream-eviction hysteresis margin (chunks,
+/// frozen decision): a loaded chunk is evicted only when its
 /// Chebyshev distance from the stream centre exceeds
 /// `radius + EVICT_MARGIN`, so small oscillations across the
 /// desired-square border do not thrash generate/evict cycles.
 const EVICT_MARGIN: i32 = 2;
 
-/// Loaded chunks to evict for `centre` at stream `radius` (Wave 7
-/// I7, spec §10): every loaded chunk whose Chebyshev distance from
+/// Loaded chunks to evict for `centre` at stream `radius`:
+/// every loaded chunk whose Chebyshev distance from
 /// `centre` is `> radius + EVICT_MARGIN`, sorted `(x, z)` ascending
 /// and deduped. Pure (i64-widened comparisons; input order does not
 /// matter).
 ///
-/// EDIT LOSS (D-e): eviction drops the chunk from the store
+/// EDIT LOSS: eviction drops the chunk from the store
 /// entirely — block edits, fluid writes and light repairs inside
 /// evicted chunks are discarded, and a later revisit regenerates
-/// pristine terrain (edit persistence is Waves 52–61). The margin
+/// pristine terrain (edit persistence is future work). The margin
 /// above mitigates thrash but cannot prevent loss on a genuine
-/// departure; this is the documented KD#18 trade.
+/// departure; this is the documented trade.
 fn eviction_candidates(loaded: &[ChunkPos], centre: ChunkPos, radius: i32) -> Vec<ChunkPos> {
     let limit = i64::from(radius) + i64::from(EVICT_MARGIN);
     let mut candidates: Vec<ChunkPos> = loaded
@@ -2498,10 +2498,10 @@ fn eviction_candidates(loaded: &[ChunkPos], centre: ChunkPos, radius: i32) -> Ve
     candidates
 }
 
-/// Water translucent draw order (Wave 7 I8, spec §11): `prepared`
+/// Water translucent draw order: `prepared`
 /// sorted back-to-front by XZ distance² from `camera` to each
 /// chunk centre (`cx*16+8`, `cz*16+8`), descending; ties broken by
-/// `(x, z)` ascending. Pure; F3 allows f64 dist² comparisons only
+/// `(x, z)` ascending. Pure; allows f64 dist² comparisons only
 /// for ordering (no state is derived from them). An empty input
 /// yields an empty order; a camera inside a chunk's centre puts
 /// that chunk last (distance 0).
@@ -2524,7 +2524,7 @@ fn translucent_order(prepared: &[ChunkPos], camera: [f64; 3]) -> Vec<ChunkPos> {
     ordered
 }
 
-/// One fluid-hook step over `world` (Wave 7 I8, spec §11; factored
+/// One fluid-hook step over `world` (factored
 /// out of `PlayApp::step_fluids` so the adapter read/write path is
 /// unit-testable without a GL context): snapshot `fluid_cells()`,
 /// run [`mc189_sim::fluids::tick_fluids`] with the store-block
@@ -2571,7 +2571,7 @@ fn fluid_step(world: &mut VoxelWorld, tick: u64) -> (usize, Vec<BlockPos>) {
     (applied, affected)
 }
 
-/// Place the Wave-7 fluid-demo basin (spec §11, `CASCADE_FLOW_DEMO=1`;
+/// Place the fluid-demo basin (`CASCADE_FLOW_DEMO=1`;
 /// chunk (0,0) only): stone floor at `y = gy-1` over x 11..=14,
 /// z 6..=10; stone pillar at (14, gy..=gy+2, 8); still-water source
 /// (9,0) on the pillar top at (14, gy+3, 8). `gy` is
@@ -2592,7 +2592,7 @@ fn place_flow_demo(world: &mut VoxelWorld, gy: i32) -> BlockPos {
     BlockPos::new(14, gy - 1, 8)
 }
 
-/// Player fell below the world (Wave 7 I7 void guard, spec §10):
+/// Player fell below the world (void guard):
 /// `y < VOID_FALL_Y` respawns; `-32 <= y < 0` takes 4 HP of absolute
 /// void damage per tick (immune modes skip the damage but never
 /// the respawn); `y >= 0` is normal play.
@@ -2604,10 +2604,10 @@ enum VoidAction {
 }
 
 /// Respawn threshold (blocks): below this feet-Y the void guard
-/// respawns instead of damaging (spec §3 `VOID_FALL_Y`).
+/// respawns instead of damaging (`VOID_FALL_Y`).
 const VOID_FALL_Y: f64 = -32.0;
 
-/// Pure void-guard decision (spec §3 `voidfall_action(f64, bool)`;
+/// Pure void-guard decision (`voidfall_action(f64, bool)`;
 /// the bool is `GameMode::damage_immune` — Creative/Spectator):
 /// `y < -32` ⇒ Respawn (always, immune or not); `-32 <= y < 0` ⇒
 /// Damage unless immune; otherwise None. NaN `y` ⇒ None (both
@@ -2624,10 +2624,11 @@ fn voidfall_action(y: f64, damage_immune: bool) -> VoidAction {
 }
 
 /// Retain pending reprepares across a streaming-centre change,
-/// re-sorted nearest-first around the new centre (R1 fix,
-/// superseding Wave-2 C5; Wave 7 I7 adds the `is_loaded` prune).
+/// re-sorted nearest-first around the new centre (fix,
+/// superseding the earlier approach; adds the `is_loaded` prune).
 ///
-/// C5 cleared this queue when Chebyshev(old, new) > 1 on the
+/// The previous approach cleared this queue when
+/// Chebyshev(old, new) > 1 on the
 /// theory that a later generation scan would re-enqueue anything
 /// that matters. That scan only queues *unmeshed* chunks
 /// (`pending_prepare`), so a cleared entry for an already-meshed
@@ -2643,7 +2644,7 @@ fn voidfall_action(y: f64, damage_immune: bool) -> VoidAction {
 /// `prepare_chunk_now` on an edit/prepare of the same chunk). So
 /// `pending_reprepare` is always a subset of the loaded-meshed
 /// set — far-off entries merely sit past nearer work (re-sorted
-/// here) until the priority pump reaches them. Wave 7 I7 bounds
+/// here) until the priority pump reaches them. It bounds
 /// the loaded set itself: [`eviction_candidates`] evicts chunks
 /// beyond `radius + EVICT_MARGIN` on every centre/radius rebuild,
 /// and the `is_loaded` prune here drops any entry whose chunk was
@@ -2664,7 +2665,7 @@ fn retain_pending_reprepare(
     sort_nearest(pending_reprepare, pc);
 }
 
-/// Parse `CASCADE_STREAM_JOBS` (Wave 2 clarification C2): None / empty /
+/// Parse `CASCADE_STREAM_JOBS`: None / empty /
 /// non-numeric -> 1 (default budgeted mode), `"0"` -> 0 (legacy
 /// unlimited synchronous drain), `1..=8` as-is, larger -> 8.
 fn parse_stream_jobs(value: Option<String>) -> usize {
@@ -2678,7 +2679,7 @@ fn parse_stream_jobs(value: Option<String>) -> usize {
     }
 }
 
-/// Scripted-walk teleport height (clarification C4): target chunk's
+/// Scripted-walk teleport height: target chunk's
 /// `height_at`; >0 -> h+2.0, ==0 (ungenerated) -> 74.0 (the spawn
 /// fallback height plus the same +2.0).
 fn walk_target_y(height: u16) -> f64 {
@@ -2697,7 +2698,7 @@ fn walk_teleport_pos(target: ChunkPos, height: u16) -> [f64; 3] {
     ]
 }
 
-/// Walk-script target for a monotonic frame number (PERF2 §5.6.2:
+/// Walk-script target for a monotonic frame number (PERF2:
 /// frames 180/420/660/900 -> (1,0)/(2,0)/(3,3)/(6,3)).
 fn walk_target_for_frame(frame_count: u64) -> Option<ChunkPos> {
     match frame_count {
@@ -2782,8 +2783,8 @@ fn grab_cursor(ctx: &Context) {
 /// raw valuators, same timestamp) to that selection, so egui sums each
 /// physical motion twice: measured delivered motion was exactly
 /// 2.000x the sent counts for both XTest-injected and evdev (uinput)
-/// relative moves, warp on or off (Wave 3 I3, `/tmp/opencode/w3mouse/`
-/// logs summarised in the wave report). Halve on X11 so one raw count
+/// relative moves, warp on or off (raw-motion logs summarised
+/// in the report). Halve on X11 so one raw count
 /// turns 0.0023 rad net. Wayland has no such pair: unchanged.
 fn look_delta(motion_x: f32, motion_y: f32, wayland: bool) -> (f32, f32) {
     let scale = if wayland { 0.0023 } else { 0.0023 * 0.5 };
@@ -2802,7 +2803,7 @@ struct PlayApp {
     /// `VoxelWorld` (`load_chunk`/`is_loaded`/`block`/`set_block`).
     world: VoxelWorld,
     prepared: Vec<ChunkPos>,
-    /// Budgeted streaming queues (PERF2 §5.4), all nearest-first
+    /// Budgeted streaming queues (PERF2), all nearest-first
     /// around `stream_center` and deduped via `contains`: chunks
     /// desired but not yet generated / generated but not yet meshed /
     /// meshed neighbours whose border changed (lowest priority).
@@ -2814,7 +2815,7 @@ struct PlayApp {
     /// settings render distance via [`effective_stream_radius`]).
     /// A radius change rebuilds the queues like a centre change.
     stream_radius: i32,
-    /// Per-update streaming job budget (`CASCADE_STREAM_JOBS`, C2);
+    /// Per-update streaming job budget (`CASCADE_STREAM_JOBS`);
     /// 0 = legacy unlimited drain in a single update.
     stream_jobs: usize,
     /// `CASCADE_STREAM_BUDGET=1` probe enable.
@@ -2826,7 +2827,7 @@ struct PlayApp {
     /// are non-empty by construction).
     stream_was_pending: bool,
     // Stream probe counters: per-window (reset every 120 frames)
-    // plus cumulative totals since start (C3) and the monotonic
+    // plus cumulative totals since start and the monotonic
     // frame counter (`probe_frames` resets, so it cannot drive the
     // walk script or `at_frame=`).
     probe_max_ms: f64,
@@ -2874,23 +2875,23 @@ struct PlayApp {
     /// First-person hand animation (bob/swing/eat; `hand.eating`
     /// mirrors `eating.is_some()` while RMB is held).
     hand: HandState,
-    /// Block-break particle bursts (B5 `particles` module; updated
+    /// Block-break particle bursts (`particles` module; updated
     /// per rendered frame, spawned on every completed break —
-    /// creative insta-break and B4-timed survival alike).
+    /// creative insta-break and timed survival alike).
     particles: particles::ParticleSystem,
-    /// B4 breaking state (`mc189-sim::breaking::BreakingState`):
+    /// Breaking state (`mc189-sim::breaking::BreakingState`):
     /// the block being mined and its accumulated damage. Driven at
-    /// 20 Hz from the break site below; cleared by the B4 tick on
+    /// 20 Hz from the break site below; cleared by the tick on
     /// release/target change/completion/refusal.
     breaking_state: Option<BreakingState>,
-    /// RNG for B4 completion drop rolls (drop tables are empty in
+    /// RNG for completion drop rolls (drop tables are empty in
     /// this slice — see `particles::breaking_info_for` — so this
-    /// currently consumes no draws; kept as the B4 seam).
+    /// currently consumes no draws; kept as the seam).
     breaking_rng: JavaRandom,
     /// Frame-dt accumulator pacing `tick_breaking` to the vanilla
     /// 20 Hz tick rate (reset on release/completion/refusal).
     breaking_tick_acc: f32,
-    /// Crack-overlay progress mirrored from B4 `Progress` events:
+    /// Crack-overlay progress mirrored from `Progress` events:
     /// the block being cracked and its damage 0..1. `None` when no
     /// timed break is in progress (or progress is still 0, e.g.
     /// unbreakable bedrock — no overlay then).
@@ -2902,7 +2903,7 @@ struct PlayApp {
     /// first candidate tree that built); the default tree path
     /// when the procedural fallback atlas is in use.
     assets_root: PathBuf,
-    /// Dynamic hotbar slots (B6: initialised from
+    /// Dynamic hotbar slots (initialised from
     /// [`HOTBAR_DEFAULTS`]; creative pick-block and the
     /// `CASCADE_GIVE_BLOCK` debug give replace the selected
     /// slot's entry at runtime).
@@ -2914,7 +2915,7 @@ struct PlayApp {
     /// `CASCADE_START_FOOD` test override in [`starting_food`]).
     food: FoodState,
     /// Health pool, 20.0 max; `tick_survival` drives regen/starve.
-    /// Wave 7 I7 wired the first damage source: the void guard
+    /// Wired the first damage source: the void guard
     /// (`apply_void_guard`) applies absolute `OutOfWorld` damage
     /// below y=0 (see `voidfall_action`).
     health: HealthState,
@@ -2924,8 +2925,8 @@ struct PlayApp {
     /// foods roll no chance effects; kept for API parity with
     /// `survival::tick_eating`).
     eat_rng: JavaRandom,
-    /// Wave-4 animals (spec §9): one world seeded from the run seed
-    /// (F5 determinism source is `AnimalWorld::new(seed)`); empty
+    /// Animals: one world seeded from the run seed
+    /// (determinism source is `AnimalWorld::new(seed)`); empty
     /// unless the showcase env spawned animals into it.
     animals: AnimalWorld,
     /// Separate entity atlas (pitch 128); `None` when the prepared
@@ -2933,15 +2934,15 @@ struct PlayApp {
     entity_atlas: Option<(AtlasImage, AtlasIndex)>,
     /// `CASCADE_SPAWN_ANIMALS=1` showcase enable.
     spawn_animals: bool,
-    /// `CASCADE_SPAWN_ANIMALS2=1` Wave-5 showcase enable.
+    /// `CASCADE_SPAWN_ANIMALS2=1` showcase enable.
     spawn_animals2: bool,
-    /// `CASCADE_SPAWN_ANIMALS3=1` Wave-6 showcase enable.
+    /// `CASCADE_SPAWN_ANIMALS3=1` showcase enable.
     spawn_animals3: bool,
-    /// Natural-spawn director (`CASCADE_NATURAL_SPAWN=1`, spec
-    /// §10.2): `SpawnDirector::new(seed ^ 0x53504157)` when the env
+    /// Natural-spawn director (`CASCADE_NATURAL_SPAWN=1`):
+    /// `SpawnDirector::new(seed ^ 0x53504157)` when the env
     /// gate is on, `None` (director unused, zero draws) when off.
     spawn_director: Option<SpawnDirector>,
-    /// Parsed pose-shot specimen (`CASCADE_POSE_SHOT`, spec §10.3).
+    /// Parsed pose-shot specimen (`CASCADE_POSE_SHOT`).
     pose_shot: Option<PoseShot>,
     /// Spawn-order animal ids (showcase spawns, then `Born`
     /// appends / `Died` removals in `tick_animals`): the id list
@@ -2949,16 +2950,16 @@ struct PlayApp {
     /// `AnimalWorld::get` (`AnimalRenderState` carries no id).
     animal_ids: Vec<u32>,
     /// Wool given by shearing but dropped (no slot/item-entity
-    /// system yet — spec §10.4 KD#W5-1); counted + logged.
+    /// system yet); counted + logged.
     animal_wool_dropped: u32,
     /// Milk buckets given by milking (325 stays 325 in the slot —
-    /// id-only stacks; the give is counted + logged, spec §10.4).
+    /// id-only stacks; the give is counted + logged).
     animal_milk_given: u32,
     /// Mushroom stews given by bowl-on-mooshroom (282 has no slot
-    /// to land in; counted + logged, spec §10.1).
+    /// to land in; counted + logged).
     animal_stew_given: u32,
     /// Red mushrooms dropped by mooshroom shearing (40 ×5 per
-    /// shear; no slot to land in, counted + logged, spec §10.1).
+    /// shear; no slot to land in, counted + logged).
     animal_red_mushroom_dropped: u32,
     /// `CASCADE_ANIMALS_LOG=1`: log animal events + 120-frame probe.
     animals_log: bool,
@@ -2968,7 +2969,7 @@ struct PlayApp {
     animal_first_pig: Option<u32>,
     /// Frames since the last `cascade-animals:` probe line.
     animals_probe_frames: u32,
-    /// Wave-7 fluid hook (spec §11): simulation tick counter fed to
+    /// Fluid hook: simulation tick counter fed to
     /// `tick_fluids` (its water/lava period gating keys off this),
     /// advanced once per 20 Hz tick (frozen under screens with the
     /// rest of the tick loop; runs in pose mode).
@@ -2995,10 +2996,10 @@ impl PlayApp {
         seed: i64,
         gamemode_arg: Option<GameMode>,
     ) -> Result<Self, mc189_render::RenderError> {
-        // Pre-frame wake kick (Wave 2 I5): schedule a repaint
+        // Pre-frame wake kick: schedule a repaint
         // before any frame exists. `update` already calls
         // `request_repaint` every frame, but that cannot fire
-        // until a first `RedrawRequested` arrives; PERF2 §1.2
+        // until a first `RedrawRequested` arrives; PERF2
         // observed bare launches sitting frameless (asleep in
         // `poll_schedule_timeout`) until a click. Requesting here
         // goes through egui's repaint callback -> eframe's
@@ -3013,7 +3014,7 @@ impl PlayApp {
         let (atlas_image, atlas_index, assets_root) = load_atlas();
         renderer.set_atlas(&atlas_image);
         renderer.set_atlas_index(atlas_index);
-        // B3 block models from the same resolved prepared root
+        // Block models from the same resolved prepared root
         // (soft-skip to placeholder meshes when absent — see
         // `load_block_models`).
         renderer.set_block_models(load_block_models(assets_root.as_deref()));
@@ -3021,14 +3022,14 @@ impl PlayApp {
 
         let generator = TerrainGenerator::new(seed, false);
         let mut world = VoxelWorld::new();
-        // Progressive startup (PERF2 §5.4.4): synchronously generate +
+        // Progressive startup (PERF2): synchronously generate +
         // light ONLY the centre chunk (spawn `height_at(8, 8)` needs
         // exactly it); the other 48 desired chunks stream in through
         // the per-frame budget. With `CASCADE_STREAM_JOBS=0` the
         // first update drains the queues synchronously (the old
         // freeze shifts into that frame; settled state identical).
         // `load_chunk` performs generate + sky-light fill (voxel
-        // module; Wave 2 dedupe — former local light fill deleted).
+        // module; dedupe — former local light fill deleted).
         let center = ChunkPos::new(0, 0);
         world.load_chunk(&generator, center);
         // Persisted settings + gamemode (`~/.config/cascade/settings.json`,
@@ -3056,7 +3057,7 @@ impl PlayApp {
             height as f64 + 1.0
         };
 
-        // Wave-4 animals (spec §9): env hooks, entity atlas beside
+        // Animals: env hooks, entity atlas beside
         // `load_atlas()` (same resolved prepared root), seeded world
         // (`seed` is the run/world seed also feeding terrain), and
         // the showcase spawn on the synchronously loaded centre
@@ -3064,10 +3065,10 @@ impl PlayApp {
         let spawn_animals = env_is_one(std::env::var("CASCADE_SPAWN_ANIMALS").ok());
         let spawn_animals2 = env_is_one(std::env::var("CASCADE_SPAWN_ANIMALS2").ok());
         let spawn_animals3 = env_is_one(std::env::var("CASCADE_SPAWN_ANIMALS3").ok());
-        // Wave-6 natural spawn gate (spec §10.2): exact "1" only,
+        // Natural spawn gate: exact "1" only,
         // default OFF.
         let natural_spawn = env_is_one(std::env::var("CASCADE_NATURAL_SPAWN").ok());
-        // Wave-6 pose-shot parse (§3.6/§10.3), once: unknown kind or
+        // Pose-shot parse, once: unknown kind or
         // age ⇒ pose-shot off + log line.
         let pose_shot_spec = match std::env::var("CASCADE_POSE_SHOT").ok() {
             Some(raw) => match parse_pose_shot_token(&raw) {
@@ -3094,11 +3095,11 @@ impl PlayApp {
         let animal_markings =
             parse_animal_markings(std::env::var("CASCADE_ANIMAL_MARKINGS").ok().as_deref());
         let animals_log = env_is_one(std::env::var("CASCADE_ANIMALS_LOG").ok());
-        // Wave-7 fluid hook/demo gates (spec §11): exact "1" only.
+        // Fluid hook/demo gates: exact "1" only.
         let flow_log = env_is_one(std::env::var("CASCADE_FLOW_LOG").ok());
         let flow_demo = env_is_one(std::env::var("CASCADE_FLOW_DEMO").ok());
         let tempt_item = parse_tempt_item(std::env::var("CASCADE_TEMPT_ITEM").ok().as_deref());
-        // B6 debug give (`CASCADE_GIVE_BLOCK=<id>[:<meta>]`): set the
+        // Debug give (`CASCADE_GIVE_BLOCK=<id>[:<meta>]`): set the
         // startup-selected slot (slot 1, index 0) to the given block
         // so unobtainable blocks (barrier 166, portal 90, fire 51,
         // still liquids, ...) are testable. Invalid values are
@@ -3132,8 +3133,8 @@ impl PlayApp {
                 None
             }
         };
-        // Upload the entity atlas once at startup (Wave-4 I7/I2
-        // binding): `RenderLayer::Entity` draws sample this texture
+        // Upload the entity atlas once at startup (atlas binding):
+        // `RenderLayer::Entity` draws sample this texture
         // on TEXTURE0, every other layer the block atlas (glow
         // rebinds TEXTURE0 on every draw). `build_entity_atlas`
         // soft-skips missing files, so a `Some` here may legitimately
@@ -3169,14 +3170,14 @@ impl PlayApp {
             );
             animal_ids.extend(ids.iter().copied());
             eprintln!(
-                "cascade play: spawned {} Wave-5 showcase animals (ids {}, entity_atlas={}, variant={}, markings={}, killer_bunny={})",
+                "cascade play: spawned {} showcase animals (ids {}, entity_atlas={}, variant={}, markings={}, killer_bunny={})",
                 ids.len(),
                 ids.iter()
                     .map(|i| i.to_string())
                     .collect::<Vec<_>>()
                     .join(","),
                 entity_atlas.is_some(),
-                // R4-1 (§10.4): log the clamped values the plan
+                // Log the clamped values the plan
                 // actually spawns with, not the raw env numbers.
                 animal_variant.min(6),
                 animal_markings.min(4),
@@ -3187,7 +3188,7 @@ impl PlayApp {
             let ids = spawn_showcase_animals3(&mut animals, &world, [8.5, spawn_y, 8.5]);
             animal_ids.extend(ids.iter().copied());
             eprintln!(
-                "cascade play: spawned {} Wave-6 showcase animals (ids {}, entity_atlas={})",
+                "cascade play: spawned {} showcase animals (ids {}, entity_atlas={})",
                 ids.len(),
                 ids.iter()
                     .map(|i| i.to_string())
@@ -3196,9 +3197,9 @@ impl PlayApp {
                 entity_atlas.is_some(),
             );
         }
-        // Pose-shot specimen (§10.3): [centre + (0, surface, 4.0)]
+        // Pose-shot specimen: [centre + (0, surface, 4.0)]
         // with the env yaw, species scheduler + persistence. The
-        // ready line is the I8 harness handshake (printed once,
+        // ready line is the harness handshake (printed once,
         // here in `new()`).
         let mut pose_shot: Option<PoseShot> = None;
         if let Some((kind, kind_name, baby)) = pose_shot_spec {
@@ -3309,7 +3310,7 @@ impl PlayApp {
             probe_frames: 0,
             probe_secs: 0.0,
         };
-        // Wave-7 fluid demo (spec §11): after the centre sync-load,
+        // Fluid demo: after the centre sync-load,
         // place the basin in chunk (0,0) and reprepare that chunk
         // once. Done post-construction because `reprepare_block`
         // needs the renderer's `PreparedMesh` path on `self`; the
@@ -3337,7 +3338,7 @@ impl PlayApp {
         }
     }
 
-    /// Mesh `pos` right now (PERF2 §5.4.6): the shared path for pump
+    /// Mesh `pos` right now (PERF2): the shared path for pump
     /// prepare jobs and for break/place edits. Removes `pos` from
     /// both pending mesh queues (its mesh is fresh; a queued job
     /// would be pure waste) and pushes it into `prepared` iff this
@@ -3352,9 +3353,8 @@ impl PlayApp {
         }
     }
 
-    /// Rebuild the streaming queues for a new player chunk (PERF2
-    /// §5.4.2 + clarification C1; C5 superseded by R1 — see
-    /// `retain_pending_reprepare`). Only runs when `pc` changed;
+    /// Rebuild the streaming queues for a new player chunk. Only
+    /// runs when `pc` changed;
     /// pumping itself runs every frame.
     fn rebuild_stream_queues(&mut self, pc: ChunkPos) {
         // Radius-aware (settings-wire): rebuild on centre change OR
@@ -3365,7 +3365,7 @@ impl PlayApp {
         }
         self.stream_radius = radius;
         let desired = desired_chunks(pc, radius);
-        // Wave 7 I7 eviction (KD#18; spec §10 order (2), after
+        // Eviction (order (2), after
         // radius/desired, before the queue rebuild): unload every
         // loaded chunk beyond `radius + EVICT_MARGIN` (Chebyshev),
         // delete its GPU mesh, and prune it from `prepared` and
@@ -3373,15 +3373,15 @@ impl PlayApp {
         // entries for evicted chunks are not desired at the new
         // centre so the retains below would drop them anyway; they
         // are pruned here too so no queue ever references an
-        // unloaded chunk after this call. EDIT LOSS (D-e): edits in
+        // unloaded chunk after this call. EDIT LOSS: edits in
         // evicted chunks are discarded (see `eviction_candidates`).
-        // Animals in evicted chunks are NOT despawned here (spec
-        // §10 has no such step): they stay in `AnimalWorld`, their
+        // Animals in evicted chunks are NOT despawned here (there
+        // is no such step): they stay in `AnimalWorld`, their
         // walk bounds recompute next `tick_animals` from the
         // loaded-desired set, and the void sweep kills any that
         // fall out of the world (`prune_animal_ids` then cleans
         // the id). `stream_center` (set below) + this prune keep
-        // the F3 invariant `pending_reprepare ⊆ loaded`.
+        // the invariant `pending_reprepare ⊆ loaded`.
         let loaded = self.world.store.loaded_positions();
         let evict = eviction_candidates(&loaded, pc, radius);
         if !evict.is_empty() {
@@ -3410,16 +3410,16 @@ impl PlayApp {
                 push_unique(&mut self.pending_gen, p);
             }
         }
-        // R1 (supersedes C5): retain pending reprepares across the
+        // Retain pending reprepares across the
         // jump — clearing them strands already-meshed chunks whose
-        // borders changed (see `retain_pending_reprepare`). Wave 7
-        // I7: the `is_loaded` predicate prunes entries for chunks
+        // borders changed (see `retain_pending_reprepare`).
+        // The `is_loaded` predicate prunes entries for chunks
         // evicted above (defence in depth atop the retain-out).
         retain_pending_reprepare(&mut self.pending_reprepare, pc, &|p| {
             self.world.is_loaded(p)
         });
         self.stream_center = pc;
-        // C1 ("symmetric prepare-retain"): also drop unmeshed chunks
+        // Also drop unmeshed chunks
         // that fell out of the desired square; they re-queue on
         // revisit via the loaded-unmeshed scan below.
         self.pending_prepare.retain(|p| desired.contains(p));
@@ -3435,14 +3435,14 @@ impl PlayApp {
         sort_nearest(&mut self.pending_prepare, pc);
     }
 
-    /// Run up to the per-frame job budget (PERF2 §5.4.3): priority
+    /// Run up to the per-frame job budget (PERF2): priority
     /// prepare > generate > reprepare, one job each, nearest-first.
     /// `stream_jobs == 0` drains all queues in the calling update
     /// (legacy synchronous behaviour). Returns jobs executed. There
     /// is deliberately no neighbours-loaded gate: a chunk meshed
     /// before a neighbour exists is re-enqueued for reprepare when
     /// that neighbour is generated, so the settled mesh converges
-    /// to the synchronous result (§5.1c).
+    /// to the synchronous result.
     fn pump_streaming(&mut self, pc: ChunkPos) -> u64 {
         self.rebuild_stream_queues(pc);
         // A rebuild can make the queues non-empty and this same call
@@ -3470,7 +3470,7 @@ impl PlayApp {
             } else if let Some(&pos) = self.pending_gen.first() {
                 self.pending_gen.remove(0);
                 // Generate + sky-light fill + insert in one call
-                // (voxel module; Wave 2 dedupe).
+                // (voxel module; dedupe).
                 self.world.load_chunk(&self.generator, pos);
                 let center = self.stream_center;
                 push_unique_sorted(&mut self.pending_prepare, pos, center);
@@ -3542,7 +3542,7 @@ impl PlayApp {
         }
         for t in targets {
             if self.world.is_loaded(t) {
-                // Immediate and unbudgeted (PERF2 §5.4.6): edits show
+                // Immediate and unbudgeted (PERF2): edits show
                 // the same frame; also dequeues the edited chunk.
                 self.prepare_chunk_now(t);
             }
@@ -3648,7 +3648,7 @@ impl PlayApp {
             let scale = if len > 1e-6 { speed / len } else { 0.0 };
             self.player.vel = [wish[0] * scale, wish[1] * scale, wish[2] * scale];
             // VoxelWorld itself impls BlockWorld (voxel module;
-            // Wave 2 dedupe — former local adapter deleted).
+            // Dedupe — former local adapter deleted).
             move_entity(&mut self.player, &self.world);
         } else {
             let input = Input {
@@ -3662,7 +3662,7 @@ impl PlayApp {
         }
     }
 
-    /// Void respawn (Wave 7 I7, spec §10): back to spawn column
+    /// Void respawn: back to spawn column
     /// `[8.5, surface_y, 8.5]` with zero velocity and full health.
     /// `surface_y` falls back to 72 when the spawn chunk is not
     /// loaded (e.g. evicted); streaming then loads (0,0) around the
@@ -3675,17 +3675,17 @@ impl PlayApp {
         eprintln!("cascade-void: respawn pos=[8.5, {y}, 8.5] health=20");
     }
 
-    /// Player void guard (Wave 7 I7, spec §10), run in the 20 Hz
+    /// Player void guard, run in the 20 Hz
     /// loop right after `step_player`. Decision table is the pure
     /// [`voidfall_action`]: Respawn below -32 (all modes); Damage
     /// (-32 <= y < 0, non-immune modes only) applies 4.0 absolute
     /// `OutOfWorld` damage with a default (unmitigated) context —
     /// absolute sources skip the EPF roll entirely, so `eat_rng`
-    /// draws nothing (F3 zero-draw pin, unit-tested). Death by
+    /// draws nothing (zero-draw pin, unit-tested). Death by
     /// void damage respawns the same tick. Creative/Spectator are
     /// `damage_immune`: they never take the Damage branch (no
     /// health change) but still Respawn at -32, so nobody falls
-    /// forever (documented spec deviation from vanilla creative
+    /// forever (documented deviation from vanilla creative
     /// void-immunity).
     fn apply_void_guard(&mut self) {
         match voidfall_action(self.player.pos[1], self.gamemode.damage_immune()) {
@@ -3711,7 +3711,7 @@ impl PlayApp {
         }
     }
 
-    /// Wave-7 fluid hook (spec §11): one `fluid_step` per 20 Hz tick
+    /// Fluid hook: one `fluid_step` per 20 Hz tick
     /// (called after `tick_animals`; frozen under screens because
     /// the whole tick loop is gated, runs in pose mode), then one
     /// `reprepare_block` per affected chunk (batched: all writes in
@@ -3734,13 +3734,13 @@ impl PlayApp {
         }
     }
 
-    /// One animal sim tick (spec §9/§10.2): inside the existing
+    /// One animal sim tick: inside the existing
     /// 20 Hz accumulator, after player/hand ticks. `VoxelWorld`
     /// already impls `BlockWorld`. Pause freeze comes from the
     /// caller: the accumulator loop is gated on `!screens_active`
     /// (SETTINGS-WIRE pattern, verified at the call site), so no
     /// animal tick runs while a screen is open. Events: `Died`
-    /// always logs one line (with the I8 sound-event name,
+    /// always logs one line (with the sound-event name,
     /// log-only — no audio); everything else logs only under
     /// `CASCADE_ANIMALS_LOG=1`. An empty world (env off) returns
     /// no events. `Born` babies already carry a species scheduler
@@ -3751,16 +3751,16 @@ impl PlayApp {
     /// tamed scheduler table (the bridge's tame roll already
     /// installs it — this guarantees the swap on the event).
     fn tick_animals(&mut self, sneaking: bool) {
-        // R4-2 prune (§10.4): silent despawns leave stale ids;
+        // Prune: silent despawns leave stale ids;
         // drop them before anything resolves through `animal_ids`.
         prune_animal_ids(&mut self.animal_ids, &self.animals);
-        // Walk bounds every tick (spec §10.2, independent of the
+        // Walk bounds every tick (independent of the
         // natural-spawn env): the rect of the loaded-desired chunk
         // set around the stream centre/radius (empty ⇒ `None`).
         let loaded_chunks =
             loaded_desired_chunk_list(&self.world, self.stream_center, self.stream_radius);
         let walk_bounds = walk_bounds_for_loaded_chunks(&loaded_chunks);
-        // Natural spawning (spec §10.2): director tick BEFORE
+        // Natural spawning: director tick BEFORE
         // `tick_with_input`, per sim tick. Frozen while a screen
         // is open because the caller gates this whole method on
         // the `!screens_active` accumulator loop. Env-off ⇒ the
@@ -3784,7 +3784,7 @@ impl PlayApp {
                 }
             }
         }
-        // Pose-shot auto-exit bookkeeping (§10.3): one count per
+        // Pose-shot auto-exit bookkeeping: one count per
         // animal tick; the `Close` viewport command itself is sent
         // from `update` (which owns `ctx`) once the budget lapses.
         if let Some(shot) = &mut self.pose_shot {
@@ -3856,7 +3856,7 @@ impl PlayApp {
                 _ => {}
             }
         }
-        // B7 hooks (sim landed; play wiring here, after
+        // Hooks (sim side; play wiring here, after
         // `tick_with_input`): (a) drain sheep-graze block changes
         // and apply each via `set_block_and_relight`, then the
         // player-edit `reprepare_block` path (border-aware
@@ -3900,7 +3900,7 @@ impl PlayApp {
                 );
             }
         }
-        // Pose-shot stationary anchor (§10.3 + task): undo the
+        // Pose-shot stationary anchor: undo the
         // specimen's tick displacement (back to its spawn anchor,
         // env yaw, zero velocity) so the forced camera still sees
         // it at capture time even for fast/flying kinds. The
@@ -3912,7 +3912,7 @@ impl PlayApp {
                 state.entity.vel = [0.0, 0.0, 0.0];
             }
         }
-        // Wave 7 I7 animal void sweep (spec §10): any animal below
+        // Animal void sweep: any animal below
         // VOID_FALL_Y takes lethal damage here (end of tick, after
         // the pose anchor reset above so the specimen is never
         // swept for its tick displacement). `hurt` queues the
@@ -3937,7 +3937,7 @@ impl PlayApp {
     /// the glow backend rebinds TEXTURE0 on every draw, so the block
     /// atlas is restored for any later block draw in the same frame.
     /// Skips all work when the entity atlas is absent or no animals
-    /// exist (spec §9).
+    /// exist.
     fn build_animal_meshes(&mut self, cam: [f64; 3]) -> (usize, usize) {
         if !(self.spawn_animals
             || self.spawn_animals2
@@ -3954,7 +3954,7 @@ impl PlayApp {
             return (0, 0);
         }
         let states = self.animals.render_states(cam, 64.0);
-        // Pose-shot specimen snapshot match (§10.3): the specimen's
+        // Pose-shot specimen snapshot match: the specimen's
         // live feet position identifies its snapshot (render states
         // carry no id); only that state gets `pose_override`.
         let pose_specimen = self
@@ -3996,11 +3996,11 @@ impl eframe::App for PlayApp {
         }
         // Hand eat-blend easing runs per rendered frame.
         self.hand.update_frame(dt);
-        // Break particles age per rendered frame (B5).
+        // Break particles age per rendered frame.
         self.particles.update(dt);
         if self.stream_log {
             // Per-frame hitch accounting over raw frame intervals
-            // (PERF2 §5.6.1); the interval ending now contains the
+            // (PERF2); the interval ending now contains the
             // previous frame's pump work.
             let raw_ms = raw_secs * 1000.0;
             if raw_ms > self.probe_max_ms {
@@ -4131,7 +4131,7 @@ impl eframe::App for PlayApp {
         let attack_down = bind_down(self.settings.keybinds.attack, &snap);
         let use_pressed = bind_pressed(self.settings.keybinds.use_item, &snap);
         let use_down = bind_down(self.settings.keybinds.use_item, &snap);
-        // B6 pick-block: vanilla middle-click (the default `pick_item`
+        // Pick-block: vanilla middle-click (the default `pick_item`
         // bind is Mouse(2); honouring the configured bind as well
         // keeps a rebound pick key working). Edge only; consumed
         // below while captured, Creative-gated in `apply_pick_block`.
@@ -4191,7 +4191,7 @@ impl eframe::App for PlayApp {
             // absolute `CursorMoved` - it cannot inject spurious look.
             ctx.send_viewport_cmd(ViewportCommand::CursorPosition(rect.center()));
         }
-        // Pose-shot (§10.3): input is ignored — the mouse-look
+        // Pose-shot: input is ignored — the mouse-look
         // application below is skipped while a specimen is armed
         // (the forced pose is re-asserted before the tick loop).
         if was_captured && self.captured && !screens_active && self.pose_shot.is_none() {
@@ -4245,11 +4245,11 @@ impl eframe::App for PlayApp {
         }
 
         if self.stream_walk && !screens_active {
-            // Scripted teleports (PERF2 §5.6.2 + C4), before the
+            // Scripted teleports (PERF2), before the
             // player tick: frames 180/420/660/900 jump to
             // (1,0)/(2,0)/(3,3)/(6,3) in fly mode with zero velocity.
             // The target chunk may be ungenerated (intended stress
-            // case; height falls back per C4). Never exits.
+            // case; height falls back accordingly). Never exits.
             if let Some(target) = walk_target_for_frame(self.frame_count) {
                 let height = self
                     .world
@@ -4261,13 +4261,13 @@ impl eframe::App for PlayApp {
             }
         }
 
-        // Animal RMB precedence (spec §10.3): raycast animals
+        // Animal RMB precedence: raycast animals
         // *before* the tick loop's eat drive and the block
         // place/eat block below. Picked on the use edge while the
         // bind is held (`use_down`): the press frame routes to
         // `interact` instead of place/eat, and holding use while
         // aiming at an animal never starts eating. Reach is the
-        // gamemode reach (§10.3), same conjuncts as `can_act`
+        // gamemode reach, same conjuncts as `can_act`
         // below (recomputed there for the branch guards).
         let animal_pick_now = if use_down && was_captured && !screens_active && !escape {
             pick_animal(
@@ -4288,7 +4288,7 @@ impl eframe::App for PlayApp {
         // does not burst through stale ticks; streaming + rendering
         // continue below.
         //
-        // Pose-shot (§10.3): the player is forced every frame to
+        // Pose-shot: the player is forced every frame to
         // the centre column surface (feet at `surface_y`, so the
         // eye sits at `surface_y + 1.62`), yaw 0 / pitch 0 facing
         // the specimen 4 blocks south, velocity zeroed, and
@@ -4320,7 +4320,7 @@ impl eframe::App for PlayApp {
                 sneak && !pose_active,
                 sprint && !pose_active,
             );
-            // Wave 7 I7 void guard (spec §10): damage/respawn the
+            // Void guard: damage/respawn the
             // same tick the player crosses below y<0 / y<-32.
             self.apply_void_guard();
             // Hand walk-bob + swing countdown advance per tick.
@@ -4345,7 +4345,7 @@ impl eframe::App for PlayApp {
             // Gamemode gate: Creative/Spectator freeze hunger/health
             // entirely (vanilla; `hunger_affects`), so neither the
             // survival tick nor eating runs there. Survival breaking
-            // is timed via the B4 tick below (see the break site).
+            // is timed via the tick below (see the break site).
             if self.gamemode.hunger_affects() {
                 mc189_sim::survival::tick_survival(
                     &mut self.food,
@@ -4354,7 +4354,7 @@ impl eframe::App for PlayApp {
                     true,
                 );
             }
-            // Animal pick wins over eat (spec §10.3): while aiming
+            // Animal pick wins over eat: while aiming
             // at an animal with use held, the eat drive does not run
             // this frame (an in-progress eat pauses, then resumes
             // once the aim leaves the animal — or is cancelled by
@@ -4383,12 +4383,12 @@ impl eframe::App for PlayApp {
                 }
                 self.hand.eating = self.eating.is_some();
             }
-            // Wave-4/5 animals per sim tick (spec §9/§10.2, same
+            // Animals per sim tick (same
             // accumulator — no second timer; sneak feeds the
             // ocelot tempt/tame gates). Frozen while a screen is
             // open because this whole loop is `!screens_active`.
             self.tick_animals(sneak && !pose_active);
-            // Wave 7 I8 fluid hook (spec §11): after animals, same
+            // Fluid hook: after animals, same
             // tick; frozen under screens by this loop's gate, runs
             // in pose mode. Period gating lives in `tick_fluids`.
             self.step_fluids();
@@ -4398,7 +4398,7 @@ impl eframe::App for PlayApp {
         if ticks == 8 || screens_active {
             self.accumulator = 0.0;
         }
-        // Pose-shot auto-exit (§10.3): once the tick budget lapses
+        // Pose-shot auto-exit: once the tick budget lapses
         // (0 = never), close the window so the harness's own
         // process exits naturally after the capture.
         let pose_exit_due = match &mut self.pose_shot {
@@ -4421,7 +4421,7 @@ impl eframe::App for PlayApp {
         )
         .chunk_pos();
         // Budgeted streaming pump at the old `ensure_chunks` site:
-        // after player ticks, before break/place (PERF2 §5.4.3).
+        // after player ticks, before break/place (PERF2).
         let stream_t0 = self.stream_log.then_some(Instant::now());
         let jobs_done = self.pump_streaming(pc);
         if let Some(t0) = stream_t0 {
@@ -4436,13 +4436,13 @@ impl eframe::App for PlayApp {
         // before this frame (the capturing click must not edit) and
         // no screen is open. Clicks ride the attack/use binds;
         // reach and break/place permission come from the gamemode.
-        // Creative insta-breaks on the click edge (below, with a B5
+        // Creative insta-breaks on the click edge (below, with a
         // particle burst); survival timed breaking runs on the held
-        // attack bind via the B4 `tick_breaking` tick after this
+        // attack bind via the `tick_breaking` tick after this
         // chain (see `particles::breaking_info_for`); drops are not
         // spawned in any mode (no drop entities yet).
         let can_act = was_captured && !escape && !screens_active;
-        // Voxel raycast (voxel module; Wave 2 dedupe). `RayHit`
+        // Voxel raycast (voxel module; dedupe). `RayHit`
         // carries `dist`, which the edit path ignores; call-site
         // guards below are unchanged. Degenerate start-inside
         // normal differs deliberately (see voxel parity tests). Held
@@ -4465,7 +4465,7 @@ impl eframe::App for PlayApp {
         } else {
             None
         };
-        // B6 pick-block (vanilla Creative-only): middle-click while
+        // Pick-block (vanilla Creative-only): middle-click while
         // captured copies the raycast target block (id+meta) into
         // the selected slot. Independent of the attack/use chain
         // below (no swing, no edit); in Survival/Adventure/
@@ -4542,7 +4542,7 @@ impl eframe::App for PlayApp {
                 }
             }
         } else if use_pressed && can_act && animal_pick_press.is_some() {
-            // Animal interact wins over place/eat (spec §10.3):
+            // Animal interact wins over place/eat:
             // the pick was computed before the tick loop (eat
             // gated on it); on the use edge the picked animal
             // consumes the press whatever the outcome (including
@@ -4583,7 +4583,7 @@ impl eframe::App for PlayApp {
         {
             // Use bind with a food selected drives eating instead
             // (tick loop above) — no place, no swing. Block slots
-            // place with their stored meta (B6: a picked/given
+            // place with their stored meta (a picked/given
             // block places its picked meta; default slots are
             // meta 0). Block ids are <= 255 by construction
             // (defaults / pick from the world / validated give).
@@ -4616,10 +4616,9 @@ impl eframe::App for PlayApp {
             }
         }
 
-        // B5/B4 timed breaking (`mc189-sim::breaking::tick_breaking`
-        // — landed concurrently with B5's first draft, see
-        // `particles::breaking_info_for`). Timed modes only, attack
-        // held on a raycast target: pace the B4 tick at the vanilla
+        // Timed breaking (`mc189-sim::breaking::tick_breaking`,
+        // see `particles::breaking_info_for`). Timed modes only, attack
+        // held on a raycast target: pace the tick at the vanilla
         // 20 Hz rate with a frame-dt accumulator, publish
         // `breaking_progress` for the crack overlay below, and on
         // `Completed` break the block + spawn the burst (same site
@@ -4663,7 +4662,7 @@ impl eframe::App for PlayApp {
                         tool: HeldTool::from_item_id(self.hotbar[self.selected].id),
                         gamemode: self.gamemode,
                         // No CanDestroy NBT source exists yet (adventure
-                        // stays deny-by-default inside the B4 gate).
+                        // stays deny-by-default inside the gate).
                         item_allows_break: false,
                     };
                     match mc189_sim::breaking::tick_breaking(
@@ -4672,7 +4671,7 @@ impl eframe::App for PlayApp {
                         &mut self.breaking_rng,
                     ) {
                         BreakEvent::Progress(p) => {
-                            // p == 0 is B4's unbreakable-forever report
+                            // p == 0 is the unbreakable report
                             // (bedrock): no crack overlay for it.
                             self.breaking_progress = if p > 0.0 { Some((pos, p)) } else { None };
                         }
@@ -4685,7 +4684,7 @@ impl eframe::App for PlayApp {
                                     c.drops, c.pos
                                 );
                             }
-                            // B4 contract: verify the world still holds
+                            // Contract: verify the world still holds
                             // the completed target before setting air.
                             if self.world.block(c.pos) == c.target {
                                 let light = [
@@ -4727,7 +4726,7 @@ impl eframe::App for PlayApp {
             }
         }
 
-        // Settled edge (PERF2 §5.6.1 + C3 cumulative totals): emit
+        // Settled edge (with cumulative totals): emit
         // once when the queues transition non-empty -> empty. Checked
         // after edits too, since `prepare_chunk_now` can dequeue the
         // last pending chunk outside the pump.
@@ -4746,7 +4745,7 @@ impl eframe::App for PlayApp {
                 self.probe_jobs_total,
                 self.probe_stream_ms_total,
             );
-            // Wave 3 I5 per-chunk vertex dump (env-gated, default off;
+            // Per-chunk vertex dump (env-gated, default off;
             // inert when unset): one additive line per desired chunk
             // at settle so a legacy-vs-budgeted diff names the culprit
             // chunk/layer. Unmeshed desired chunks emit zero counts.
@@ -4797,7 +4796,7 @@ impl eframe::App for PlayApp {
             sky_brightness: 1.0,
         };
         self.renderer.begin_frame(&cam, &env);
-        // Wave 7 I8 two-pass translucent (spec §11, KD#17): opaque
+        // Two-pass translucent: opaque
         // layers for every prepared chunk first (`prepared` vec
         // order, as before), then the Translucent layer
         // back-to-front by chunk-centre distance to the camera, so
@@ -4810,7 +4809,7 @@ impl eframe::App for PlayApp {
         for pos in translucent_order(&self.prepared, cam.pos) {
             self.renderer.draw_chunk_translucent(pos);
         }
-        // Wave-4 animals (spec §9): meshes are built and drawn here
+        // Animals: meshes are built and drawn here
         // (64-block cull inside `render_states`), after the chunk
         // draws and before the hand draw/`present`. `draw_mesh`
         // rebinds TEXTURE0 per draw, so the following Cutout hand
@@ -4841,7 +4840,7 @@ impl eframe::App for PlayApp {
                 );
             }
         }
-        // B5 crack overlay + break particles (Translucent,
+        // Crack overlay + break particles (Translucent,
         // depth-tested, after chunks/animals, before the hand).
         if let Some((pos, progress)) = self.breaking_progress {
             let mesh =
@@ -4862,7 +4861,7 @@ impl eframe::App for PlayApp {
         // frame from the eye pose. Depth-tested against the world
         // in this pass (Cutout layer) — no separate hand depth
         // clear, so a wall closer than the hand occludes it.
-        // B6: the picked/given block flows through this same path.
+        // The picked/given block flows through this same path.
         // `hand::held_item_uvs` resolves faces from the block id at
         // meta 0 (its API carries no meta), so a meta-picked block
         // (e.g. wool 35:14) still places its meta but renders the
@@ -4954,7 +4953,7 @@ impl eframe::App for PlayApp {
             true,
         );
 
-        // Pose-shot (§10.3): the click-to-capture overlay is
+        // Pose-shot: the click-to-capture overlay is
         // suppressed — it would cover the centred specimen in
         // harness captures (input is ignored in pose mode, so the
         // prompt has no purpose there).
@@ -5074,7 +5073,7 @@ impl eframe::App for PlayApp {
 /// Run the playable slice. Returns a process exit code: 0 on clean
 /// shutdown, 1 if renderer/window creation fails.
 pub fn run(seed: i64, gamemode: Option<GameMode>) -> i32 {
-    // Initially active/visible, best-effort (Wave 2 I5): on X11
+    // Initially active/visible, best-effort: on X11
     // winit documents `active` as Unsupported (egui-winit already
     // defaults it to true) and eframe's glow integration forces
     // the root window hidden until after the first paint, so
@@ -5123,7 +5122,8 @@ mod tests {
 
     #[test]
     fn parse_stream_jobs_table() {
-        // Wave 2 clarification C2 / spec §I1 table.
+        // Input table: None/empty/garbage -> 1, "0" -> 0, 1..=8 as-is,
+        // larger -> 8.
         assert_eq!(parse_stream_jobs(None), 1);
         assert_eq!(parse_stream_jobs(Some(String::new())), 1);
         assert_eq!(parse_stream_jobs(Some("abc".to_string())), 1);
@@ -5445,16 +5445,16 @@ mod tests {
 
     #[test]
     fn pending_reprepare_retained_across_multi_chunk_teleport() {
-        // R1 regression: a centre jump of Chebyshev > 1 (here
+        // Regression: a centre jump of Chebyshev > 1 (here
         // (0,0) -> (6,3), distance 6) must not drop pending
-        // reprepares. The old C5 clear dropped them, and the
+        // reprepares. The old clear dropped them, and the
         // rebuild prepare-scan only re-queues *unmeshed* chunks,
         // so an already-meshed stale chunk was stranded forever.
         let mut reprepare = Vec::new();
         for pos in [cp(0, 0), cp(1, 0), cp(-1, 1)] {
             assert!(push_unique_sorted(&mut reprepare, pos, cp(0, 0)));
         }
-        // Wave 7 I7: all entries still loaded (predicate true).
+        // All entries still loaded (predicate true).
         retain_pending_reprepare(&mut reprepare, cp(6, 3), &|_| true);
         // Nothing dropped; re-sorted nearest-first to the new centre.
         assert_eq!(reprepare, vec![cp(1, 0), cp(0, 0), cp(-1, 1)]);
@@ -5495,8 +5495,8 @@ mod tests {
 
     #[test]
     fn retain_pending_reprepare_prunes_unloaded_entries() {
-        // Wave 7 I7 (spec §10): the `is_loaded` predicate drops
-        // entries for evicted/unloaded chunks, keeping the F3
+        // The `is_loaded` predicate drops
+        // entries for evicted/unloaded chunks, keeping the
         // invariant `pending_reprepare ⊆ loaded` after the prune;
         // survivors are re-sorted nearest-first to the new centre.
         let mut reprepare = vec![cp(0, 0), cp(9, 9), cp(1, 0), cp(5, 5)];
@@ -5513,9 +5513,9 @@ mod tests {
 
     #[test]
     fn eviction_candidates_margin_boundary_and_sort() {
-        // Wave 7 I7 (spec §10): Chebyshev > radius(3) + margin(2)
+        // Chebyshev > radius(3) + margin(2)
         // ⇒ strictly beyond 5 evicts; distance exactly 5 keeps.
-        assert_eq!(EVICT_MARGIN, 2, "frozen Wave-7 eviction margin (§3)");
+        assert_eq!(EVICT_MARGIN, 2, "frozen eviction margin");
         let loaded = [
             cp(6, 0),  // d=6 evict
             cp(5, 0),  // d=5 keep (boundary)
@@ -5566,7 +5566,7 @@ mod tests {
 
     #[test]
     fn translucent_order_back_to_front_ties_and_centre() {
-        // Wave 7 I8 (spec §11): descending chunk-centre (XZ)
+        // Descending chunk-centre (XZ)
         // dist² to the camera; ties by (x, z) ascending.
         assert!(translucent_order(&[], [8.5, 64.0, 8.5]).is_empty());
         // Camera inside chunk (0,0)'s centre column: that chunk
@@ -5592,7 +5592,7 @@ mod tests {
 
     #[test]
     fn voidfall_action_table() {
-        // Wave 7 I7 (spec §10): Damage band [-32, 0), Respawn
+        // Damage band [-32, 0), Respawn
         // below -32; immune modes skip Damage only.
         assert_eq!(voidfall_action(64.0, false), VoidAction::None);
         assert_eq!(voidfall_action(0.0, false), VoidAction::None);
@@ -5609,12 +5609,12 @@ mod tests {
         assert_eq!(voidfall_action(-32.1, true), VoidAction::Respawn);
         // Degenerate height never triggers the guard.
         assert_eq!(voidfall_action(f64::NAN, false), VoidAction::None);
-        assert_eq!(VOID_FALL_Y, -32.0, "frozen Wave-7 void line (§3)");
+        assert_eq!(VOID_FALL_Y, -32.0, "frozen void line");
     }
 
     #[test]
     fn void_damage_is_absolute_and_draws_no_rng() {
-        // Wave 7 I7/F3 zero-draw pin (spec §2/§10): OutOfWorld is
+        // Zero-draw pin: OutOfWorld is
         // absolute, so `apply_damage` skips the EPF roll and the
         // eat_rng stream is untouched — health drops exactly 4.
         let mut health = HealthState::new(20.0);
@@ -5650,7 +5650,7 @@ mod tests {
 
     #[test]
     fn fluid_step_applies_writes_and_gates_water_period() {
-        // Wave 7 I8 adapter (spec §11): a still-water source above
+        // Adapter: a still-water source above
         // air falls one cell on its period tick (tick % 5 == 0) and
         // is inert off-period; writes land through `set_block`
         // (fluid-dirty ⇒ the next snapshot sees new cells).
@@ -5711,7 +5711,7 @@ mod tests {
 
     #[test]
     fn flow_demo_basin_placement() {
-        // Wave 7 I8 demo geometry (spec §11) on the flat fixture
+        // Demo geometry on the flat fixture
         // (surface 64.0 ⇒ gy = 64): floor row gy-1, pillar
         // gy..=gy+2 at (14,*,8), source (9,0) at gy+3; the returned
         // reprepare anchor is a floor cell in chunk (0,0).
@@ -5761,7 +5761,7 @@ mod tests {
 
     #[test]
     fn look_delta_x11_halves_duplicated_motion() {
-        // Wave 3 I3: X11 delivered motion is 2.000x the raw counts
+        // X11 delivered motion is 2.000x the raw counts
         // (slave+master RawMotion copies), so 200 delivered units
         // (100 raw counts) must turn the nominal 100 * 0.0023 rad.
         let (dx, dy) = look_delta(200.0, -200.0, false);
@@ -5929,7 +5929,7 @@ mod tests {
         ] {
             assert_eq!(parse_give_block(Some(bad)), None, "{bad:?}");
         }
-        // Apply: barrier (166, B1 registry-verified) into slot 1.
+        // Apply: barrier (166, registry-verified) into slot 1.
         let mut hotbar = default_hotbar();
         let mut counts = default_hotbar_counts();
         assert!(apply_give_block(&mut hotbar, &mut counts, 0, 166, 0));
@@ -5965,7 +5965,7 @@ mod tests {
 
     #[test]
     fn block_display_name_registry_anchors() {
-        // B1 BLOCKS anchors (id -> registry name), meta-0 defaults
+        // BLOCKS anchors (id -> registry name), meta-0 defaults
         // keep their hotbar display names.
         assert_eq!(BLOCK_REGISTRY_NAMES.len(), 198);
         assert_eq!(BLOCK_REGISTRY_NAMES[166], "barrier");
@@ -6438,7 +6438,7 @@ mod tests {
             falling: false,
             tick: 0,
             sheared: false,
-            // Wave-5 additions (spec §3.4).
+            // Additions.
             variant: 0,
             markings: 0,
             tamed: false,
@@ -6530,7 +6530,7 @@ mod tests {
         );
     }
 
-    /// Full-literal render-state factory for the Wave-5 mesh tests
+    /// Full-literal render-state factory for the mesh tests
     /// (adult defaults; callers override the state arms).
     fn render_state_for(kind: AnimalKind) -> AnimalRenderState {
         AnimalRenderState {
@@ -6603,12 +6603,9 @@ mod tests {
         assert_eq!(plan[3].markings, 4);
         assert_eq!(plan[0].variant, 0);
         assert_eq!(plan[1].variant, 1);
-        assert!(
-            plan.iter().all(|e| !e.tamed),
-            "spec: no tame-flagged spawns"
-        );
+        assert!(plan.iter().all(|e| !e.tamed), "no tame-flagged spawns");
         // Bat is the only lifted spawn; every offset stays in the
-        // centre chunk from [8.5, 8.5] like the W4 plan.
+        // centre chunk from [8.5, 8.5] like the plan.
         assert_eq!(plan[7].y_offset, 6.0);
         assert!(plan[..7].iter().all(|e| e.y_offset == 0.0));
         for e in &plan {
@@ -6666,7 +6663,7 @@ mod tests {
             held_item_for_interact(Some(352), 11, &hotbar, &counts),
             Some(352)
         );
-        // Block slot reports its block id (spec §10.3).
+        // Block slot reports its block id.
         assert_eq!(held_item_for_interact(None, 0, &hotbar, &counts), Some(1));
         // Food slot reports its food id.
         assert_eq!(
@@ -6764,9 +6761,9 @@ mod tests {
         assert_eq!(wool, 1);
         assert!(note.contains("gives=35(wool)"), "{note}");
         assert!(note.contains("dropped"), "{note}");
-        // Wave-6 Stewed: bowl (320) is not any HOTBAR slot id, so
+        // Stewed: bowl (320) is not any HOTBAR slot id, so
         // the consume rule cannot decrement here (slot mismatch);
-        // the stew give is counted + logged regardless (§10.1).
+        // the stew give is counted + logged regardless.
         // With the tempt override the debug bowl is never spent.
         assert!(outcome_consumes(InteractOutcome::Stewed { consume: true }));
         let note = apply_interact_outcome(
@@ -6784,8 +6781,8 @@ mod tests {
         assert_eq!(stew, 1);
         assert_eq!(counts[0], HOTBAR_INITIAL_COUNTS[0]);
         assert!(note.contains("gives=282(mushroom_stew)"), "{note}");
-        // Wave-6 MooshroomSheared: 5 red mushrooms dropped per
-        // shear, repeatable (§10.1, sim keeps it a mooshroom).
+        // MooshroomSheared: 5 red mushrooms dropped per
+        // shear, repeatable (sim keeps it a mooshroom).
         assert!(!outcome_consumes(InteractOutcome::MooshroomSheared {
             consume: false
         }));
@@ -6911,7 +6908,7 @@ mod tests {
     }
 
     #[test]
-    fn build_animal_mesh_wave5_kinds_and_state_arms() {
+    fn build_animal_mesh_all_kinds_and_state_arms() {
         use std::collections::BTreeMap;
         let mut rects = BTreeMap::new();
         for name in [
@@ -7041,7 +7038,7 @@ mod tests {
             .iter()
             .zip(&wolf_stand.vertices)
             .any(|(a, b)| a.pos != b.pos));
-        // Wave-6 (§10.4): the snapshot health_frac now drives the
+        // The snapshot health_frac now drives the
         // sitting wolf's tail droop — a 0-health sitting wolf
         // poses differently from a full-health one (was hardcoded
         // 1.0; `wolf_sit` above is the health_frac=1.0 arm).
@@ -7061,7 +7058,7 @@ mod tests {
             .iter()
             .zip(&wolf_sit.vertices)
             .any(|(a, b)| a.pos != b.pos));
-        // Wave-6 mooshroom arm: the 9-part cow clone at 64x32.
+        // Mooshroom arm: the 9-part cow clone at 64x32.
         assert_eq!(
             verts(&render_state_for(AnimalKind::Mooshroom)),
             9 * 24,
@@ -7088,7 +7085,7 @@ mod tests {
 
     #[test]
     fn animal3_spawn_plan_shape_and_spawn_installs() {
-        // Spec §10.1: adult + baby mooshroom at centre ±2.5x.
+        // Adult + baby mooshroom at centre ±2.5x.
         assert_eq!(ANIMAL3_SPAWNS.len(), 2);
         assert!(ANIMAL3_SPAWNS
             .iter()
@@ -7123,7 +7120,7 @@ mod tests {
 
     #[test]
     fn pose_shot_token_table_15_kinds_and_garbage() {
-        // All 15 lowercase tokens × both ages (spec §3.6), in
+        // All 15 lowercase tokens × both ages, in
         // `AnimalKind::all()` spawn-id order.
         let token_kinds: Vec<AnimalKind> = POSE_KIND_TOKENS.iter().map(|(_, k)| *k).collect();
         assert_eq!(token_kinds, AnimalKind::all().to_vec());
@@ -7239,7 +7236,7 @@ mod tests {
     #[test]
     fn spawn_adapter_loaded_list_and_walk_bounds() {
         let world = animal_test_world(); // chunk (0,0) only, stone y<64
-                                         // Adapter probes over the store (§10.2).
+                                         // Adapter probes over the store.
         let adapter = SpawnWorldAdapter(&world);
         assert_eq!(adapter.spawn_block_id(8, 63, 8), 1, "stone top");
         assert_eq!(adapter.spawn_block_id(8, 64, 8), 0, "air above");
@@ -7255,7 +7252,7 @@ mod tests {
         // Loaded-desired list: only the loaded centre chunk.
         assert_eq!(loaded_desired_chunk_list(&world, cp(0, 0), 1), vec![(0, 0)]);
         assert!(loaded_desired_chunk_list(&world, cp(9, 9), 2).is_empty());
-        // Walk rect (§10.2): chunk-block edges, empty ⇒ None.
+        // Walk rect: chunk-block edges, empty ⇒ None.
         assert_eq!(walk_bounds_for_loaded_chunks(&[]), None);
         assert_eq!(
             walk_bounds_for_loaded_chunks(&[(0, 0)]),

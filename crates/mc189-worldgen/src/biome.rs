@@ -1,9 +1,6 @@
-//! GenLayer-style biome grid for 1.8.9 — R1 rewrite, stage 1.
+//! GenLayer-style biome grid for 1.8.9 — rewrite, stage 1.
 //!
-//! Implements the vanilla layer-graph *structure* reconstructed in
-//! `docs/waves/worldgen-deep-research.md` §2.2 (see also
-//! `docs/waves/worldgen-r1.md` for the implemented sequence, constant
-//! provenance and what remains PUBLIC-KNOWLEDGE-LOW): a flag-only island
+//! Implements the vanilla layer-graph *structure*: a flag-only island
 //! continent, neighbour-aware magnify zooms, mid-chain biome-ID
 //! assignment, hills+mutant, shore, deep-ocean conversion, a river mask
 //! branch mixed over the main chain, and smoothing. Per-cell randomness
@@ -15,18 +12,19 @@
 //!
 //! HONESTY BOX — what is verified vs not:
 //! * The 61-biome ID set, village set {Plains 1, Desert 2, Savanna 35},
-//!   and the corrected 23..39 naming follow RESEARCH.md "Agent 11".
-//!   The table below is unchanged by R1 (heights are R3 fitting work).
+//!   and the corrected 23..39 naming.
+//!   The table below is unchanged by the fitting stages (heights are
+//!   fitting work).
 //! * Layer *order* and zoom *semantics* (magnify quadrants) are
-//!   PUBLIC-KNOWLEDGE MED/MED-HIGH (deep-research §2.2 + gai batch).
+//!   PUBLIC-KNOWLEDGE MED/MED-HIGH.
 //!   Exact per-layer seed offsets, the AddSnow flag producers, group
 //!   tables, hills/mutant/river probabilities and the Smooth rule are
 //!   named constants marked LOW below — golden-fit against fresh
 //!   vanilla chunks is owed for every one of them; none is verified.
-//!   The pre-R1 invented SplitMix-hash + ancestor-walk pipeline is gone.
+//!   The earlier invented SplitMix-hash + ancestor-walk pipeline is gone.
 //! * `temperature`/`rainfall` are wiki/source-memory values (MEDIUM;
-//!   e.g. Jungle T=0.95 per Agent 11). `base_height`/`height_variation`
-//!   are MEDIUM with per-category defaults (deep-research §5) — R3 fit.
+//!   e.g. Jungle T=0.95). `base_height`/`height_variation`
+//!   are MEDIUM with per-category defaults — a fitting stage.
 //! * `top_block`/`filler_block` are the vanilla constructor top/filler
 //!   blockstates (MEDIUM); surface overlays (snow layer, underwater
 //!   gravel/sand/clay, mesa bands) are terrain-gen behaviour, not these
@@ -36,29 +34,29 @@ use mc189_core::{BiomeId, BlockId, BlockState};
 use mc189_java_math::JavaRandom;
 
 // ---------------------------------------------------------------------------
-// R1 GenLayer constants. Provenance/confidence is stated at each definition;
-// LOW items are golden-fit knobs (docs/waves/worldgen-r1.md).
+// GenLayer constants. Provenance/confidence is stated at each definition;
+// LOW items are golden-fit knobs.
 // ---------------------------------------------------------------------------
 
 /// Continent (island-layer) cell size in blocks, normal biomes
-/// (PUBLIC-KNOWLEDGE MED, deep-research §2.2 item 13; also the pre-R1
+/// (PUBLIC-KNOWLEDGE MED, item 13; also the earlier
 /// candidate value, retained).
 const SEQ_CONTINENT_CELL_NORMAL: i32 = 256;
 /// Large-biome continent cell factor (x4 linear => 1024; MED, same source).
 const SEQ_CONTINENT_CELL_LARGE_FACTOR: i32 = 4;
 /// Total magnify zooms on the main chain: 256 / 2^8 = 1 block (normal),
-/// 1024 / 2^10 = 1 (large). MED (deep-research §2.2 item 13).
+/// 1024 / 2^10 = 1 (large). MED (item 13).
 const SEQ_ZOOM_COUNT_NORMAL: usize = 8;
 const SEQ_ZOOM_COUNT_LARGE: usize = 10;
 
-/// GenLayer LCG multiplier (PUBLIC-KNOWLEDGE MED-HIGH, deep-research §2.2:
-/// `6364136223846793005`, gai-corroborated).
+/// GenLayer LCG multiplier (PUBLIC-KNOWLEDGE MED-HIGH):
+/// `6364136223846793005`, corroborated.
 const GENLAYER_LCG_MULTIPLIER: i64 = 6364136223846793005;
 /// GenLayer LCG addend (MED-HIGH, same source: `1442695040888963407`).
 const GENLAYER_LCG_ADDEND: i64 = 1442695040888963407;
 
 /// Pre-biome flag values (stage-1 candidate scheme; the flag *producers*
-/// are LOW, the BiomeTerrain switch arms PUBLIC-KNOWLEDGE MED per gai).
+/// are LOW, the BiomeTerrain switch arms PUBLIC-KNOWLEDGE MED).
 const FLAG_OCEAN: i32 = 0;
 const FLAG_WARM_LAND: i32 = 1;
 const FLAG_TEMPERATE_LAND: i32 = 2;
@@ -67,13 +65,12 @@ const FLAG_ICE_LAND: i32 = 4;
 const FLAG_MUSHROOM_LAND: i32 = 5;
 
 /// Island land roll: land iff `nextInt(ISLAND_LAND_BOUND) == 0`
-/// (bound 10: PUBLIC-KNOWLEDGE MED, gai GenLayerIsland answer). Note: the
-/// gai-claimed origin force-land special case is deliberately NOT
+/// (bound 10: PUBLIC-KNOWLEDGE MED, GenLayerIsland answer). Note: the claimed origin force-land special case is deliberately NOT
 /// implemented — it contradicts the parent-evidence spawn golden
 /// (Deep Ocean at seed 3364116392406593341); fit owed.
 const ISLAND_LAND_BOUND: i32 = 10;
 /// AddIsland erosion roll for land cells with a zero diagonal neighbour:
-/// erodes to ocean iff `nextInt(..) == 0` (bound 5, LOW-MED, gai).
+/// erodes to ocean iff `nextInt(..) == 0` (bound 5, LOW-MED).
 const ADD_ISLAND_ERODE_BOUND: i32 = 5;
 /// AddSnow coastal rolls, in draw order (bounds 5/4/3 for the ice/cold/
 /// temperate flags; LOW stage-1 candidates, fit from goldens).
@@ -82,33 +79,33 @@ const ADD_SNOW_COLD_BOUND: i32 = 4;
 const ADD_SNOW_TEMPERATE_BOUND: i32 = 3;
 /// AddSnow interior temperate roll bound (LOW candidate).
 const ADD_SNOW_TEMPERATE_INTERIOR_BOUND: i32 = 3;
-/// AddMushroomIsland roll bound (LOW-MED shape, gai; bound candidate 100).
+/// AddMushroomIsland roll bound (LOW-MED shape; bound candidate 100).
 const ADD_MUSHROOM_BOUND: i32 = 100;
 /// BiomeTerrain warm-group rare roll (Mesa/Jungle) bound (LOW candidate).
 const WARM_RARE_BOUND: i32 = 3;
-/// Hills trigger roll bound: hills form iff `nextInt(..) == 0` (MED, gai).
+/// Hills trigger roll bound: hills form iff `nextInt(..) == 0` (MED).
 const HILLS_TRIGGER_BOUND: i32 = 3;
-/// Hills clean-neighbourhood roll bound (MED, gai).
+/// Hills clean-neighbourhood roll bound (MED).
 const HILLS_CLEAN_BOUND: i32 = 8;
 /// Mutant (+128) roll bound inside Hills: mutant iff `nextInt(..) == 0`
-/// (LOW candidate bound 100; deep-research §2.2: "rare mutant rolls").
+/// (LOW candidate bound 100; "rare mutant rolls").
 const MUTANT_BOUND: i32 = 100;
 /// RiverInit seed roll: seed iff `nextInt(RIVER_INIT_BOUND) == 0`
 /// (LOW candidate 50).
 const RIVER_INIT_BOUND: i32 = 50;
 /// Temperature at/below which a river cell may become Frozen River when
 /// the underlying biome is not already in the enable-snow set (retained
-/// pre-R1 candidate threshold 0.05; LOW).
+/// earlier candidate threshold 0.05; LOW).
 const SEQ_FROZEN_RIVER_TEMP_MAX: f32 = 0.05;
 
-/// BiomeTerrain warm-group table (PUBLIC-KNOWLEDGE MED-LOW, gai: Desert
+/// BiomeTerrain warm-group table (PUBLIC-KNOWLEDGE MED-LOW: Desert
 /// x3, Savanna x2, Plains; Mesa/Jungle via the rare roll in
 /// `biome_terrain_cell`).
 const WARM_BIOMES: [i32; 6] = [2, 2, 2, 35, 35, 1];
-/// BiomeTerrain temperate-group table (gai name `coldBiomes`; MED):
+/// BiomeTerrain temperate-group table (name `coldBiomes`; MED):
 /// Forest, Roofed Forest, Extreme Hills, Plains, Birch Forest, Swamp.
 const COLD_BIOMES: [i32; 6] = [4, 29, 3, 1, 27, 6];
-/// BiomeTerrain cold-group table (gai name `snowBiomes`; LOW-MED — gai
+/// BiomeTerrain cold-group table (name `snowBiomes`; LOW-MED:
 /// answers disagreed on the IcePlains:ColdTaiga ratio, 3:1 vs 4:2; the
 /// 3:1 array from the later answer is taken, fit owed).
 const SNOW_BIOMES: [i32; 4] = [12, 12, 12, 30];
@@ -199,7 +196,7 @@ const STAINED_HARDENED_CLAY: BlockState = bs(159, 1);
 
 /// Complete 61-biome table, sorted by logical (unsigned) biome ID:
 /// base IDs 0..=39 plus mutants 129-134, 140, 149, 151, 155-158, 160-167
-/// (parent + 128, Agent 11 corrected table in RESEARCH.md).
+/// (parent + 128, corrected table).
 ///
 /// Confidence: names village set and mutant set are as sourced as the
 /// repo allows; temperature/rainfall MEDIUM (wiki/source memory);
@@ -207,7 +204,7 @@ const STAINED_HARDENED_CLAY: BlockState = bs(159, 1);
 /// (Ocean -1.0/0.1, DeepOcean -1.8/0.1 candidate, River -0.5/0.0,
 /// Beach 0.0/0.025, Plains-ish 0.125/0.05, Forest/Taiga/Jungle/Savanna
 /// family 0.1/0.1, Hills/Extreme/Plateau 0.45/0.5, Swamp -0.1/0.1,
-/// MushroomIsland 0.9/1.0 candidate) — WORLDGEN.md P0 #6, golden-fit.
+/// MushroomIsland 0.9/1.0 candidate); golden-fit.
 /// Snow biomes list grass/dirt: the snow layer/noise overlay is produced
 /// by surface generation, not by the constructor top/filler fields.
 pub const BIOME_TABLE: [(u8, BiomeInfo); 61] = [
@@ -317,7 +314,7 @@ pub const BIOME_TABLE: [(u8, BiomeInfo); 61] = [
             BiomeCategory::River,
         ),
     ),
-    // Hell = Nether (wiki/Agent-11 style name; registered "Hell").
+    // Hell = Nether (the wiki style name; registered "Hell").
     (
         8,
         info(
@@ -920,7 +917,7 @@ pub const BIOME_TABLE: [(u8, BiomeInfo); 61] = [
         ),
     ),
     // ID 161 temperature is unresolved in the sources (0.25 in wiki-style
-    // tables vs 0.3 in source-derived tables, RESEARCH.md Agent 11);
+    // tables vs 0.3 in source-derived tables);
     // 0.25 used here, flagged, not settled.
     (
         161,
@@ -1016,7 +1013,7 @@ pub const BIOME_TABLE: [(u8, BiomeInfo); 61] = [
 ];
 
 /// Look up static biome data by raw biome ID. Returns `None` for
-/// unregistered IDs (consumers fall back to Ocean per Agent 11; this
+/// unregistered IDs (consumers fall back to Ocean; this
 /// function itself never substitutes a value).
 pub fn biome_info(id: BiomeId) -> Option<BiomeInfo> {
     let raw = id.to_raw_u8();
@@ -1027,16 +1024,16 @@ pub fn biome_info(id: BiomeId) -> Option<BiomeInfo> {
 }
 
 /// Village-eligible biomes in 1.8.9 are exactly Plains (1), Desert (2)
-/// and Savanna (35) — not hills/plateau/taiga/snow/mutant variants
-/// (Agent 11). Mutants such as Sunflower Plains (129) do NOT qualify.
+/// and Savanna (35) — not hills/plateau/taiga/snow/mutant variants.
+/// Mutants such as Sunflower Plains (129) do NOT qualify.
 pub const fn is_village_biome(id: BiomeId) -> bool {
     matches!(id.to_raw_u8(), 1 | 2 | 35)
 }
 
 // ---------------------------------------------------------------------------
-// R1 GenLayer pipeline (rectangle/array layers evaluated on demand).
+// GenLayer pipeline (rectangle/array layers evaluated on demand).
 //
-// Implemented sequence (coarse -> fine; deep-research §2.2 items 1-13;
+// Implemented sequence (coarse -> fine; items 1-13;
 // order MED, zoom placement/counts MED, exact seed offsets and LOW
 // probabilities fit-from-goldens):
 //
@@ -1110,8 +1107,8 @@ fn equal_or_mesa_plateau(a: i32, b: i32) -> bool {
     a == b || (matches!(a, 38 | 39) && matches!(b, 38 | 39))
 }
 
-/// Zoom magnify quadrant choice (PUBLIC-KNOWLEDGE MED-HIGH, gai magnify
-/// answer + deep-research §2.2): `a` is the parent cell at the 2x2
+/// Zoom magnify quadrant choice (PUBLIC-KNOWLEDGE MED-HIGH):
+/// `a` is the parent cell at the 2x2
 /// group's origin, `b` east, `c` south, `d` south-east; `(qx, qz)` is
 /// the child quadrant inside the group. The (0,0) corner always copies
 /// `a`. Edge quadrants pick between `a` and the neighbour: normal zoom
@@ -1171,7 +1168,7 @@ fn zoom_child_value(
     }
 }
 
-/// AddIsland cell (PUBLIC-KNOWLEDGE MED, gai): a land centre erodes to
+/// AddIsland cell (PUBLIC-KNOWLEDGE MED): a land centre erodes to
 /// ocean with prob 1/`ADD_ISLAND_ERODE_BOUND` when any diagonal neighbour
 /// is ocean; an ocean centre next to land becomes land (value 1) with
 /// prob 1/(nonzero_diagonals + 1) — a single draw after counting.
@@ -1224,7 +1221,7 @@ fn add_snow_cell(centre: i32, n: i32, s: i32, e: i32, w: i32, rng: &mut JavaRand
     }
 }
 
-/// AddMushroomIsland cell (LOW-MED shape, gai): an ocean centre whose
+/// AddMushroomIsland cell (LOW-MED shape): an ocean centre whose
 /// four cardinal neighbours are all ocean becomes the mushroom flag
 /// with prob 1/`ADD_MUSHROOM_BOUND`.
 fn add_mushroom_cell(centre: i32, n: i32, s: i32, e: i32, w: i32, rng: &mut JavaRandom) -> i32 {
@@ -1242,7 +1239,7 @@ fn add_mushroom_cell(centre: i32, n: i32, s: i32, e: i32, w: i32, rng: &mut Java
 }
 
 /// BiomeTerrain cell: the first layer where biome IDs exist
-/// (PUBLIC-KNOWLEDGE MED switch arms, gai; group tables above).
+/// (PUBLIC-KNOWLEDGE MED switch arms; group tables above).
 /// Flag 0 -> Ocean; 1 -> warm group (Plains slot may rare-roll to
 /// Mesa/Jungle); 2 -> temperate group; 3 -> cold group; 4 -> Ice
 /// Plains directly; 5 -> Mushroom Island. Unknown flags fall back to
@@ -1272,8 +1269,8 @@ fn biome_terrain_cell(flag: i32, rng: &mut JavaRandom) -> i32 {
 }
 
 /// Hills variant mapping when the hills trigger fires
-/// (PUBLIC-KNOWLEDGE MED arms per gai; savanna/mesa-plateau split arms
-/// LOW-MED from the pre-R1 candidate mapping). Extreme Hills with no
+/// (PUBLIC-KNOWLEDGE MED arms; savanna/mesa-plateau split arms
+/// LOW-MED from the earlier candidate mapping). Extreme Hills with no
 /// Extreme-Hills cardinal neighbour becomes Extreme Hills+ (34);
 /// Roofed Forest downgrades to Plains (no Roofed Hills biome exists);
 /// Mesa Plateau forms downgrade to Mesa (37) when a cardinal neighbour
@@ -1318,7 +1315,7 @@ fn hills_variant_of(centre: i32, n: i32, s: i32, e: i32, w: i32, rng: &mut JavaR
     }
 }
 
-/// Hills cell (PUBLIC-KNOWLEDGE MED trigger, gai): triggers when
+/// Hills cell (PUBLIC-KNOWLEDGE MED trigger): triggers when
 /// `nextInt(3) == 0`, or when that fails and all cardinal neighbours are
 /// equal-or-mesa-plateau to the centre and `nextInt(8) == 0`. Ocean
 /// centres never trigger (mushroom islands come from the flag layer).
@@ -1345,7 +1342,7 @@ fn hills_cell(centre: i32, n: i32, s: i32, e: i32, w: i32, rng: &mut JavaRandom)
     out
 }
 
-/// Shore cell (PUBLIC-KNOWLEDGE MED, gai): oceanic centres stay.
+/// Shore cell (PUBLIC-KNOWLEDGE MED): oceanic centres stay.
 /// Mushroom Island -> Mushroom Shore next to ocean; Jungle family ->
 /// Jungle Edge next to ocean/river/extreme-hills/stone-beach; Extreme
 /// Hills family -> Stone Beach next to ocean; cold land -> Cold Beach
@@ -1399,8 +1396,8 @@ fn shore_cell(centre: i32, n: i32, s: i32, e: i32, w: i32) -> i32 {
 
 /// DeepOcean cell: an Ocean (0) centre whose four cardinal neighbours
 /// are all Ocean converts to Deep Ocean (24), unconditionally
-/// (deep-research §2.2 item 11; a gai-suggested `nextInt(6)` roll was
-/// unverified and is recorded as a fit knob in worldgen-r1.md).
+/// (item 11; a suggested `nextInt(6)` roll was
+/// unverified and is recorded as a fit knob).
 fn deep_ocean_cell(centre: i32, n: i32, s: i32, e: i32, w: i32) -> i32 {
     if centre == 0 && n == 0 && s == 0 && e == 0 && w == 0 {
         24
@@ -1461,7 +1458,7 @@ fn biome_enable_snow(id: i32) -> bool {
     false
 }
 
-/// RiverMix cell (PUBLIC-KNOWLEDGE MED, gai): a non-zero river mask
+/// RiverMix cell (PUBLIC-KNOWLEDGE MED): a non-zero river mask
 /// replaces the main biome with River (7), or Frozen River (11) when
 /// the main biome is snow-enabled — except oceanic and mushroom-family
 /// main biomes, which are never replaced.
@@ -1477,7 +1474,7 @@ fn river_mix_cell(main: i32, river: i32) -> i32 {
     }
 }
 
-/// One layer of the R1 GenLayer graph.
+/// One layer of the GenLayer graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LayerKind {
     Island,
@@ -1530,13 +1527,13 @@ impl ChainBuilder {
         river_parent: Option<usize>,
     ) -> usize {
         // Stage-1 offset scheme (LOW, golden-fit owed): zoom layers take
-        // the 2000-series (PUBLIC-KNOWLEDGE MED, gai-constructor-seed
+        // the 2000-series (PUBLIC-KNOWLEDGE MED, constructor-seed
         // answers), Hills/Shore/DeepOcean/RiverNormalise/Smooth the
         // 1000-series, RiverInit/RiverMix 100, and the remaining layers
         // unique sequential small offsets. Vanilla constructor numbers
         // are not verified; this scheme was selected over plain
         // sequential offsets against the seed-3364116392406593341
-        // Deep-Ocean spawn golden (see worldgen-r1.md).
+        // Deep-Ocean spawn golden.
         let seed_offset = match kind {
             LayerKind::Zoom { .. } => {
                 let off = 2000 + self.zoom_counter;
@@ -1655,7 +1652,7 @@ fn magnify_cell(grid: &ParentGrid<'_>, cx: i64, cz: i64, fuzzy: bool, rng: &mut 
     zoom_child_value(a, b, c, d, cx.rem_euclid(2), cz.rem_euclid(2), fuzzy, rng)
 }
 
-/// The R1 layer graph for one world seed. Built on demand per
+/// The layer graph for one world seed. Built on demand per
 /// `BiomeGrid::biome_at` call (the grid is ~35 layers; building it is
 /// cheap and keeps the public `BiomeGrid` shape unchanged).
 struct LayerGraph {
@@ -1685,8 +1682,8 @@ impl LayerGraph {
     /// (`state * 6364136223846793005 + 1442695040888963407`), own seed
     /// additionally mixed with `x*x * MULTIPLIER`, parent seed with
     /// `z*z * MULTIPLIER`, XORed, then fed to `java.util.Random`.
-    /// PUBLIC-KNOWLEDGE MED-HIGH for the constants and x*x/z*x shape
-    /// (deep-research §2.2, gai); exact parent-null handling (parent
+    /// PUBLIC-KNOWLEDGE MED-HIGH for the constants and x*x/z*x shape.
+    /// Exact parent-null handling (parent
     /// seed 0 for Island) and the RiverMix parent choice are LOW.
     fn chunk_random(&self, idx: usize, x: i32, z: i32) -> JavaRandom {
         let layer = &self.layers[idx];
@@ -1882,7 +1879,7 @@ fn count_parent_chain_zooms(graph: &LayerGraph, tip: usize) -> usize {
 /// A seeded biome grid. `large` selects large biomes (continent cells
 /// x4 linear, two extra main-chain zooms; candidate scaling,
 /// PUBLIC-KNOWLEDGE MED — vanilla adjusts the zoom count, exact form
-/// golden-fit). Public shape is unchanged from the pre-R1 candidate so
+/// golden-fit). Public shape is unchanged from the earlier candidate so
 /// `terrain.rs` and other callers compile unmodified:
 /// `BiomeGrid::new(seed, large)` + `biome_at(x, z) -> BiomeId`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2033,7 +2030,7 @@ mod tests {
         assert_eq!(mesa.top_block, RED_SAND);
         assert_eq!(mesa.filler_block, STAINED_HARDENED_CLAY);
 
-        // Agent 11 correction: Jungle temperature is 0.95, not 1.2.
+        // Correction: Jungle temperature is 0.95, not 1.2.
         assert_eq!(biome_info(bid(21)).unwrap().temperature, 0.95);
         assert_eq!(biome_info(bid(23)).unwrap().name, "Jungle Edge");
         assert_eq!(biome_info(bid(24)).unwrap().name, "Deep Ocean");
@@ -2088,11 +2085,11 @@ mod tests {
         assert!(river > 0, "river present");
     }
 
-    // --- R1 stage-1 harness tests (worldgen-r1.md) -------------------------
+    // --- stage-1 harness tests -------------------------
 
     #[test]
     fn spawn_seed_is_deep_ocean_majority() {
-        // R0-lite stage-mask gate (deep-research §7 stage 1): the parent
+        // Stage-mask gate (stage 1): the parent
         // SEEDCHECK golden for seed 3364116392406593341 has a uniform
         // Deep Ocean spawn area. Assert DeepOcean dominance in a
         // radius-16 sample around (0, 0) and a registered biome at every

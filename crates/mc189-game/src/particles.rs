@@ -1,4 +1,4 @@
-//! Block break particles + crack (destroy-stage) overlay — Agent B5.
+//! Block break particles + crack (destroy-stage) overlay.
 //!
 //! Two vanilla 1.8.9 render features, built as ordinary world-space
 //! [`Mesh`]es for the existing `Renderer::draw_mesh` path (the same
@@ -12,7 +12,7 @@
 //!    `EntityRenderer.renderBlockDamage` shape) with depth testing on.
 //!    Stage mapping is the brief's formula
 //!    `floor(progress * 10).clamp(0, 9)` ([`crack_stage`], HIGH),
-//!    delegated to B4's `mc189_sim::breaking::crack_stage` (the sim
+//!    delegated to `mc189_sim::breaking::crack_stage` (the sim
 //!    owns breaking progress; this module only renders it).
 //!    The `destroy_stage_0..9` sprites are regular `blocks/` category
 //!    files, so the production atlas collector (`collect_category` in
@@ -40,7 +40,7 @@
 //!    are per-second constants tuned to the same observable burst
 //!    spread (~0.5 block) rather than transcribed per-tick values, and
 //!    the hit-puff particles vanilla emits while damaging a block are
-//!    not spawned (only the completion burst, per the B5 brief).
+//!    not spawned (only the completion burst, per the brief).
 
 use mc189_core::{BlockPos, BlockState};
 use mc189_java_math::JavaRandom;
@@ -80,7 +80,7 @@ const CRACK_TEXTURE_NAMES: [&str; 10] = [
 
 /// Destroy-stage index for damage progress `progress` (0 = untouched,
 /// 1 = complete): `floor(progress * 10)` clamped to 0..=9. Delegates
-/// to B4's `mc189_sim::breaking::crack_stage` so the sim and this
+/// to `mc189_sim::breaking::crack_stage` so the sim and this
 /// overlay can never disagree on the mapping (NaN/negative -> 0,
 /// >= 1 including +infinity -> 9 there).
 pub fn crack_stage(progress: f32) -> u8 {
@@ -164,36 +164,36 @@ pub fn build_crack_overlay_mesh(pos: BlockPos, progress: f32, atlas: &AtlasIndex
 }
 
 // ---------------------------------------------------------------------------
-// Breaking info mapping (B4 contract seam)
+// Breaking info mapping (contract seam)
 // ---------------------------------------------------------------------------
 //
-// B4 owns the breaking simulation (`BreakingState` / `tick_breaking`
+// The breaking simulation (`BreakingState` / `tick_breaking`
 // / `BreakEvent` in `mc189-sim::breaking`). That module landed
 // concurrently with this file's first draft, which used a local
 // placeholder step; the placeholder has been replaced by the real
-// B4 tick (play.rs drives it at 20 Hz and feeds its `Progress`
+// The tick (play.rs drives it at 20 Hz and feeds its `Progress`
 // events into `breaking_progress` + `build_crack_overlay_mesh`).
-// B4 deliberately defines its own input contract —
+// It deliberately defines its own input contract —
 // `BreakingBlockInfo {hardness, tool, min_level, speed_tool,
 // surface, drops, silk_drop}` — because the registry exposes no
-// hardness/harvest fields yet (see the B4 module docs for the
+// hardness/harvest fields yet (see the module docs for the
 // integrator mapping note). `breaking_info_for` below is that
 // mapping for the common blocks: vanilla 1.8.9 hardness +
 // required/effective tool (HIGH confidence for the listed ids).
 // `drops`/`silk_drop` are intentionally empty until the registry
 // drop tables + a drop/inventory landing exist (this slice spawns
 // no item entities in any mode — play.rs logs non-empty completion
-// drops when they appear); fill the tables here once and B4's
+// drops when they appear); fill the tables here once and the
 // completion payload carries them with no other change.
 
 const NO_DROPS: &[DropSpec] = &[];
 
-/// B4 input row for `state`: vanilla hardness + required harvest
+/// Input row for `state`: vanilla hardness + required harvest
 /// tool / effective speed tool. Air and fluids map to the trivial
 /// hardness-0 hand row (`tick_breaking` refuses them defensively
 /// before progress, and the play raycast excludes them anyway);
 /// bedrock is hardness -1 (unbreakable in survival, instant in
-/// creative per B4). Unknown ids fall back to hardness 1.0,
+/// creative by default). Unknown ids fall back to hardness 1.0,
 /// hand-harvested (documented default).
 pub fn breaking_info_for(state: BlockState) -> BreakingBlockInfo<'static> {
     use ToolKind as T;
@@ -771,7 +771,7 @@ mod tests {
         }
         assert_near(last, 14.0 / 15.0, 1e-5, "dirt progress after 14 ticks");
         assert_eq!(crack_stage(last), 9);
-        // B4 progress feeds this module's overlay directly.
+        // Progress feeds this module's overlay directly.
         let mesh = build_crack_overlay_mesh(pos, last, &test_atlas());
         assert_eq!(mesh.vertices.len(), 24);
         // Tick 15 completes: state cleared, empty drops (no-drop slice).

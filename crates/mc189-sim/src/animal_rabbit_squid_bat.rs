@@ -1,29 +1,29 @@
-//! Wave-5 I5 — rabbit + squid + bat species data and scheduler
-//! convenience (spec `docs/waves/wave-05-spec.md` §8.1–§8.3, foods §3.5).
+//! Rabbit + squid + bat species data and scheduler
+//! convenience.
 //!
-//! # Canonical-home note (spec F8/§3.1)
+//! # Canonical-home note
 //!
 //! The canonical `SpeciesParams` consts (`RABBIT_PARAMS`/
 //! `SQUID_PARAMS`/`BAT_PARAMS`) live **only** in `crate::animals`
-//! (I3) and are re-exported here per spec §8.1. The plain consts
+//! and are re-exported here. The plain consts
 //! below (spawn type, MOB_TABLE size, health, foods, speeds) mirror
 //! the canonical fields and are pinned value-equal to them by test
-//! (W4 anti-drift pattern), plus against the frozen
+//! (anti-drift pattern), plus against the frozen
 //! `crate::entities::mob_size` table.
 //!
-//! Schedulers delegate to I4's `species_scheduler` factory (§7.2
-//! rows); goal-tuning consts (§7.1) are re-exported from
-//! `crate::animal_goals` so the goal implementations and this file
-//! share one set of numbers (no drift possible).
+//! Schedulers delegate to the `species_scheduler` factory in
+//! `crate::animal_goals`; goal-tuning consts are re-exported from
+//! there so the goal implementations and this file share one set
+//! of numbers (no drift possible).
 
 use crate::animal_goals::species_scheduler;
 use crate::entities::AiScheduler;
 
-/// Canonical species params (single home: `crate::animals`, spec F8).
+/// Canonical species params (single home: `crate::animals`).
 pub use crate::animals::{BAT_PARAMS, RABBIT_PARAMS, SQUID_PARAMS};
 
 // ---------------------------------------------------------------------------
-// Common species data (spec §1.1 MOB_TABLE sizes, §3.5 health — RECALL)
+// Common species data (MOB_TABLE sizes, health)
 // ---------------------------------------------------------------------------
 
 /// Rabbit spawn type id (MOB_TABLE 101).
@@ -46,21 +46,21 @@ pub const BAT_WIDTH: f32 = 0.5;
 /// Bat AABB height (MOB_TABLE, frozen).
 pub const BAT_HEIGHT: f32 = 0.9;
 
-/// Rabbit health (spec §3.5 RECALL candidate).
+/// Rabbit health (candidate).
 pub const RABBIT_HEALTH: f32 = 3.0;
-/// Squid health (spec §3.5 RECALL candidate).
+/// Squid health (candidate).
 pub const SQUID_HEALTH: f32 = 10.0;
-/// Bat health (spec §3.5 RECALL candidate).
+/// Bat health (candidate).
 pub const BAT_HEALTH: f32 = 6.0;
 
 /// Rabbit walk/hop speed (canonical `RABBIT_PARAMS.walk_speed` mirror,
-/// pinned by test; F7 range 0.20–0.24 blocks/tick).
+/// pinned by test; range 0.20–0.24 blocks/tick).
 pub const RABBIT_WALK_SPEED: f32 = 0.20;
-/// Rabbit panic speed candidate (spec §8.1).
+/// Rabbit panic speed candidate.
 pub const RABBIT_PANIC_SPEED: f32 = 0.45;
 
 // ---------------------------------------------------------------------------
-// Rabbit (§8.1): variants, foods, hop tuning
+// Rabbit: variants, foods, hop tuning
 // ---------------------------------------------------------------------------
 
 /// Rabbit skin variant: brown (id 0; also the out-of-range fallback).
@@ -111,45 +111,45 @@ pub fn rabbit_variant_name(variant: u8) -> &'static str {
     RABBIT_VARIANT_NAMES[usize::from(clamp_rabbit_variant(variant))]
 }
 
-/// Killer-bunny predicate (spec §6.1.2): variant 7 (caerbannog) **and**
-/// named. Pure form — the bridge passes `entity.named` (I3, Wave 5).
+/// Killer-bunny predicate: variant 7 (caerbannog) **and**
+/// named. Pure form — the bridge passes `entity.named`.
 pub fn is_killer_bunny(variant: u8, named: bool) -> bool {
     variant == RABBIT_CAERBANNOG && named
 }
 
-/// Rabbit tempt foods (spec §3.5): golden carrot 396, carrot 391,
+/// Rabbit tempt foods: golden carrot 396, carrot 391,
 /// dandelion 37.
 pub const RABBIT_TEMPT_FOODS: &[u16] = &[391, 396, 37];
-/// Rabbit breed (love) foods (spec §3.5): carrot 391, golden carrot 396.
+/// Rabbit breed (love) foods: carrot 391, golden carrot 396.
 pub const RABBIT_BREED_FOODS: &[u16] = &[391, 396];
 
-// Hop tuning re-exported from the I4 `HopMove` goal (§7.1): launch
+// Hop tuning re-exported from the `HopMove` goal: launch
 // velocity on ground contact, crouch-rest bouts, airborne drift.
-/// Airborne horizontal drift factor during a hop (§7.1).
+/// Airborne horizontal drift factor during a hop.
 pub use crate::animal_goals::HOP_AIR_DRIFT_FACTOR;
-/// Maximum hop-bout ticks (I4 `HopMove`).
+/// Maximum hop-bout ticks (`HopMove`).
 pub use crate::animal_goals::HOP_BOUT_MAX_TICKS;
-/// Minimum hop-bout ticks (I4 `HopMove`).
+/// Minimum hop-bout ticks (`HopMove`).
 pub use crate::animal_goals::HOP_BOUT_MIN_TICKS;
-/// Maximum crouch-rest ticks between hop bouts (§7.1).
+/// Maximum crouch-rest ticks between hop bouts.
 pub use crate::animal_goals::HOP_CROUCH_MAX_TICKS as HOP_REST_MAX_TICKS;
-/// Minimum crouch-rest ticks between hop bouts (§7.1).
+/// Minimum crouch-rest ticks between hop bouts.
 pub use crate::animal_goals::HOP_CROUCH_MIN_TICKS as HOP_REST_MIN_TICKS;
 pub use crate::animal_goals::HOP_VEL_Y as HOP_LAUNCH_VEL_Y;
 
-/// Rabbit AI scheduler (spec §7.2 row): Swim, Panic, MateNear,
+/// Rabbit AI scheduler (row): Swim, Panic, MateNear,
 /// Tempt×3 (391/396/37), FollowParent, HopMove, IdleLook,
-/// WatchClosest, Graze — via the shared I4 factory. Install via
+/// WatchClosest, Graze — via the shared factory. Install via
 /// `state.scheduler = rabbit_scheduler()` (spawn starts empty).
 pub fn rabbit_scheduler() -> AiScheduler {
     species_scheduler(&RABBIT_PARAMS)
 }
 
 // ---------------------------------------------------------------------------
-// Squid (§8.2): swim tuning
+// Squid: swim tuning
 // ---------------------------------------------------------------------------
 
-// Rise/sink tuning re-exported from the I4 `SquidSwim` goal (§7.1).
+// Rise/sink tuning re-exported from the `SquidSwim` goal.
 /// Maximum rise-bout ticks.
 pub use crate::animal_goals::SQUID_RISE_MAX_TICKS;
 /// Minimum rise-bout ticks.
@@ -167,19 +167,19 @@ pub use crate::animal_goals::SQUID_SINK_SPEED;
 /// Sink-phase vertical velocity (blocks/tick).
 pub use crate::animal_goals::SQUID_SINK_VEL_Y;
 
-/// Squid AI scheduler (spec §7.2 row: `SquidSwim`, WatchClosest{6};
-/// dry-flop is ordinary gravity settle, spec §8.2) via the shared I4
+/// Squid AI scheduler (row: `SquidSwim`, WatchClosest{6};
+/// dry-flop is ordinary gravity settle) via the shared
 /// factory. Install via `state.scheduler = squid_scheduler()`.
 pub fn squid_scheduler() -> AiScheduler {
     species_scheduler(&SQUID_PARAMS)
 }
 
 // ---------------------------------------------------------------------------
-// Bat (§8.3): hang/flight tuning
+// Bat: hang/flight tuning
 // ---------------------------------------------------------------------------
 
-// Hang/flight tuning re-exported from the I4 `BatFlutter` goal (§7.1;
-// the bridge owns the hang snap + `hanging` copy-back, spec §6.1).
+// Hang/flight tuning re-exported from the `BatFlutter` goal (
+// the bridge owns the hang snap + `hanging` copy-back).
 /// Maximum fly-bout ticks.
 pub use crate::animal_goals::BAT_BOUT_MAX_TICKS;
 /// Minimum fly-bout ticks before hang re-entry rolls.
@@ -197,8 +197,8 @@ pub use crate::animal_goals::BAT_PROVOKE_DIST;
 /// Vertical bob amplitude `sin(tick·0.3)·amp`.
 pub use crate::animal_goals::BAT_VEL_Y_AMPLITUDE as BAT_VERT_AMP;
 
-/// Bat AI scheduler (spec §7.2 row: `BatFlutter`, WatchClosest{6})
-/// via the shared I4 factory. Install via
+/// Bat AI scheduler (row: `BatFlutter`, WatchClosest{6})
+/// via the shared factory. Install via
 /// `state.scheduler = bat_scheduler()`.
 pub fn bat_scheduler() -> AiScheduler {
     species_scheduler(&BAT_PARAMS)
@@ -211,7 +211,7 @@ mod tests {
     #[test]
     fn species_sizes_match_mob_table_and_canonical() {
         // Anti-drift pin vs the frozen MOB_TABLE (entities.rs) and
-        // value-equal to I3's canonical consts (W4 pattern, module docs).
+        // value-equal to the canonical consts (pattern, module docs).
         for (spawn, w, h) in [
             (RABBIT_SPAWN_TYPE, RABBIT_WIDTH, RABBIT_HEIGHT),
             (SQUID_SPAWN_TYPE, SQUID_WIDTH, SQUID_HEIGHT),
@@ -284,7 +284,7 @@ mod tests {
         assert_eq!(clamp_rabbit_variant(8), RABBIT_BROWN);
         assert_eq!(clamp_rabbit_variant(u8::MAX), RABBIT_BROWN);
         assert_eq!(rabbit_variant_name(255), "brown");
-        // Killer bunny iff variant 7 AND named (spec §6.1.2).
+        // Killer bunny iff variant 7 AND named.
         assert!(is_killer_bunny(RABBIT_CAERBANNOG, true));
         assert!(!is_killer_bunny(RABBIT_CAERBANNOG, false));
         assert!(!is_killer_bunny(RABBIT_BROWN, true));
@@ -295,14 +295,11 @@ mod tests {
     fn rabbit_food_tables_match_spec_3_5() {
         assert_eq!(RABBIT_TEMPT_FOODS, &[391, 396, 37]); // carrot, golden carrot, dandelion
         assert_eq!(RABBIT_BREED_FOODS, &[391, 396]);
-        // Breed foods are a subset of tempt foods (spec §3.5).
+        // Breed foods are a subset of tempt foods.
         for f in RABBIT_BREED_FOODS {
             assert!(RABBIT_TEMPT_FOODS.contains(f), "breed food {f} tempts");
         }
-        assert!(
-            (0.20..=0.24).contains(&RABBIT_WALK_SPEED),
-            "walk in F7 range"
-        );
+        assert!((0.20..=0.24).contains(&RABBIT_WALK_SPEED), "walk in range");
         assert_eq!(RABBIT_WALK_SPEED, 0.20);
         assert_eq!(RABBIT_PANIC_SPEED, 0.45);
     }
@@ -310,11 +307,11 @@ mod tests {
     #[test]
     fn scheduler_shapes_pinned() {
         // Rabbit via species_scheduler: Swim, Panic, KillerBunnyAttack
-        // (R2 C2), MateNear, Tempt*3, FollowParent, HopMove, IdleLook,
+        // , MateNear, Tempt*3, FollowParent, HopMove, IdleLook,
         // WatchClosest, Graze = 12 (counts pin the factory delegation).
         assert_eq!(rabbit_scheduler().goals.len(), 12);
         // Squid: SquidSwim + WatchClosest = 2; Bat: BatFlutter +
-        // WatchClosest = 2 (shared I4 factory rows, §7.2).
+        // WatchClosest = 2 (shared factory rows).
         assert_eq!(squid_scheduler().goals.len(), 2);
         assert_eq!(bat_scheduler().goals.len(), 2);
     }

@@ -369,7 +369,7 @@ fn sneak_clamp_axis(body: &PlayerBody, world: &dyn BlockWorld, axis: usize, mut 
 /// `[min_x, min_y, min_z, max_x, max_y, max_z]` per box (block origin
 /// `(x, y, z)` plus the local shape). Empty = no entity collision.
 ///
-/// Categories (Agent 14/15 §3.2 table): full cube (the default for any
+/// Categories (table): full cube (the default for any
 /// non-air block not listed below), half slabs, straight stairs
 /// (base + back upper half), fence/wall posts 1.5 high, fence gates
 /// (open = none), doors 0.1875 thick, trapdoors, soul sand 0.875 high,

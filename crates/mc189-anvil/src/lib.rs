@@ -9,7 +9,7 @@
 //!   `Blocks`/`Data`/`BlockLight`/`SkyLight` byte arrays are copied
 //!   verbatim into the world [`mc189_world::Section`] arrays — nibble
 //!   packing is NOT flipped: even index = low nibble here and in Anvil
-//!   storage (Agent 8/10 candidate, see `mc189-world` crate docs).
+//!   storage (candidate; see `mc189-world` crate docs).
 //!   Unknown `Level` keys ride in `Chunk::extra_nbt` verbatim.
 //! - [`read_level_dat`] parses a (gzip or raw) `level.dat` root
 //!   `{FML, Forge, Data}` into [`LevelData`]: typed `Data` fields

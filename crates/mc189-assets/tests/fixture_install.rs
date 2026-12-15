@@ -10,12 +10,12 @@
 //! file hand-rolls the two primitives it needs:
 //!   * a minimal STORED (method 0) zip writer + CRC32 for the fake client
 //!     JAR (validated against the `zip` crate by the prepare test once
-//!     Agent 1 lands, and structurally parsed here), and
+//!     and structurally parsed here), and
 //!   * precomputed SHA-1/SHA-256 hex constants for the fixed fixture
 //!     byte strings (recompute with `sha1sum`/`sha256sum` if edited).
 //!
 //! Gating, checked against the sources on disk: `detect.rs`,
-//! `prepare.rs` (Agent 1) and `patch.rs` (Agent 2) are all implemented,
+//! `prepare.rs` and `patch.rs` are all implemented,
 //! so every test in this file runs. (This file was first drafted while
 //! prepare/patch were still `NotImplemented` stubs; their tests were
 //! `#[ignore]`d then and un-ignored once the implementations landed.)
@@ -191,7 +191,7 @@ fn stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
 /// walks the central directory from the EOCD and returns entry names,
 /// asserting every entry is STORED. This is std-only self-validation;
 /// acceptance by the real `zip` crate is exercised via `zip::ZipArchive`
-/// in `prepare_assets` (Agent 1), and was additionally cross-checked
+/// in `prepare_assets`, and was additionally cross-checked
 /// out-of-tree against zip 2.6.1 when this test was written.
 fn stored_zip_central_names(zip: &[u8]) -> Vec<String> {
     assert!(zip.len() >= 22, "zip too small");
@@ -329,7 +329,7 @@ fn detect_finds_custom_install_from_root_and_jar() {
     assert_eq!(by_jar.first().unwrap().kind, InstallKind::Custom);
 }
 
-// --- Agent 1: prepare_assets (implemented; jar + index merge) --------------
+// --- prepare_assets (implemented; jar + index merge) --------------
 
 #[test]
 fn prepare_merges_jar_and_index_objects_and_writes_manifest() {
@@ -388,7 +388,7 @@ fn prepare_merges_jar_and_index_objects_and_writes_manifest() {
     assert_eq!(report.manifest_path.as_deref(), Some(manifest.as_path()));
 }
 
-// --- Agent 2: patch plan/apply (implemented; manifest + files/ payload) ----
+// --- patch plan/apply (implemented; manifest + files/ payload) ----
 
 #[test]
 fn patch_plan_apply_then_up_to_date() {

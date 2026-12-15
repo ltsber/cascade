@@ -1,18 +1,17 @@
-//! Item registry table — **owned by Agent N5** (placeholder stub).
+//! Item registry table (placeholder stub).
 //!
-//! This file is intentionally near-empty: Agent N5 replaces its contents
-//! with the real vanilla item table (IDs 256..=431 plus music discs
+//! This file is intentionally near-empty: its contents will be
+//! replaced with the real vanilla item table (IDs 256..=431 plus music discs
 //! 2256..=2267). The stub exists only so `crate::VanillaRegistry::item`
-//! and `by_name` compile and are already wired to search [`ITEMS`]
-//! before N5 lands.
+//! and `by_name` compile and are already wired to search [`ITEMS`].
 //!
-//! Contract for N5: keep the public names `ItemDef` and `ITEMS` (fields
+//! Contract: keep the public names `ItemDef` and `ITEMS` (fields
 //! `id`, `name`, `lang_key`) or update `lib.rs` accordingly. `name`
 //! should be the 1.8.9 registry short name (e.g. `"wooden_door"`).
 
 use mc189_core::ItemId;
 
-/// One vanilla item definition. Placeholder shape owned by N5;
+/// One vanilla item definition. Placeholder shape;
 /// extend fields freely in `items.rs` when landing the real table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ItemDef {
@@ -25,5 +24,5 @@ pub struct ItemDef {
 }
 
 /// All vanilla items, indexed by nothing in particular (linear search).
-/// EMPTY placeholder until N5 lands the real table.
+/// EMPTY placeholder until the real table lands.
 pub const ITEMS: &[ItemDef] = &[];

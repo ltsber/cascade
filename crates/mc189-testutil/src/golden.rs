@@ -1,4 +1,4 @@
-//! Chunk golden files: one file per seed+dimension (Agent 32).
+//! Chunk golden files: one file per seed+dimension.
 //!
 //! Canonical text format v1 (hashes committed, raw data local):
 //!
@@ -20,7 +20,7 @@
 //!   16 sections in a chunk column is present; decimal or `0x` hex) and
 //!   the seven hashes `terrain_hash` (semantic terrain),
 //!   `chunk_hash` (semantic chunk), `storage_hash` (storage encoding —
-//!   fenced from the semantic hashes, Agent 32), `biome_hash`,
+//!   fenced from the semantic hashes), `biome_hash`,
 //!   `heightmap_hash`, `features_hash`, `structures_hash`.
 //! - `section` lines follow their chunk and carry that section's hash.
 //! - Blank lines and `#` comments are ignored. Hashes are 64 lowercase

@@ -1,4 +1,4 @@
-//! VarInt/VarLong codec + packet cursor (Agent A owns hardening/extends).
+//! VarInt/VarLong codec + packet cursor.
 
 use super::ProtoError;
 use std::io::Read;

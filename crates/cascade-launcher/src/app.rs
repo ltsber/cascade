@@ -1,4 +1,4 @@
-//! Cascade Launcher app shell (Agent 3 owns navigation wiring).
+//! Cascade Launcher app shell.
 use crate::settings::LauncherSettings;
 use crate::theme;
 use crate::worker::{PrepareHandle, WorkerEvent};

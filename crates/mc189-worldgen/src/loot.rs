@@ -1,7 +1,7 @@
 //! Exact 1.8.9 chest loot, enchanted-book rolls, mob drops, fishing and a
-//! few block-drop helpers (Agent 44 tables).
+//! few block-drop helpers (tables).
 //!
-//! Behavioral spec only: every table below is the factual 1.8.9
+//! Behavior only: every table below is the factual 1.8.9
 //! `WeightedRandomChestContent` data and every function reproduces the
 //! original game's `java.util.Random` consumption order exactly, because
 //! downstream world generation shares one stream with these rolls.
@@ -1316,7 +1316,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn table_totals_match_agent44() {
+    fn table_totals_match_pinned_totals() {
         assert_eq!(total_weight(DUNGEON), 108);
         assert_eq!(total_weight(TEMPLE), 73);
         assert_eq!(total_weight(BLACKSMITH), 94);

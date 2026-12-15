@@ -1,6 +1,6 @@
 //! 1.8.9 light propagation (v1): sky + block channels, 0..=15.
 //!
-//! Model (Agent 8 core, modern rows filtered out — no tinted glass /
+//! Model (core, modern rows filtered out — no tinted glass /
 //! copper / shroomlights / 1.18+ heights, and no modern face-join
 //! occlusion: 1.8.9 has none, so none is implemented here):
 //!
@@ -21,7 +21,7 @@
 //!
 //! UNVERIFIED — filter decrement: leaves/water/ice/slime/web (the
 //! SKY_FILTER class) attenuate by [`SKY_FILTER_PENALTY`] extra beyond
-//! the base step of 1. RESEARCH Agent 8 records the *total*
+//! the base step of 1. The *total*
 //! sky decrement through such blocks as disputed (candidates 1/2/3,
 //! i.e. extra penalty 0/1/2 under the formula above) pending
 //! stored-array scans. v1 uses extra penalty 1 (total 2 per step);
@@ -29,7 +29,7 @@
 //!
 //! Storage nibble order here is the Anvil/section order of
 //! `crate::Section` (even idx = LOW nibble). Protocol-47 wire packing
-//! may differ (Agent 25 flag) — do not unify the two contexts.
+//! may differ — do not unify the two contexts.
 //!
 //! Scope limits of v1: `compute_light_for_chunk` snapshots blocks over
 //! the centre chunk plus its 3x3 neighbours (unloaded neighbours read
@@ -167,7 +167,7 @@ fn channel_opacity(state: BlockState, sky_channel: bool) -> u8 {
     }
 }
 
-/// Light emitted by a block state (1.8.9 classic table, Agent 8
+/// Light emitted by a block state (1.8.9 classic table,
 /// filtered to 1.8.9 IDs — modern emitters are absent, hence 0).
 ///
 /// Note on 75: vanilla ID 75 is the *inactive* redstone torch and
@@ -257,7 +257,7 @@ fn snapshot_volume(store: &ChunkStore, pos: ChunkPos) -> Vec<BlockState> {
 /// filter/partial cell reduces the level by `1 + opacity` — the same
 /// total BFS charges for entering that cell (`src - 1 - penalty`), so
 /// column-seeded and laterally-lit cells agree (RN21 fix; the absolute
-/// total per filter layer remains UNVERIFIED P0). Transparent cells
+/// total per filter layer remains UNVERIFIED). Transparent cells
 /// (opacity 0) do not reduce the column.
 fn seed_sky_columns(blocks: &[BlockState], sky: &mut [u8]) {
     for lz in 0..VOLUME {

@@ -1,26 +1,25 @@
-//! Wave-6 I6 — natural animal spawn director (spec `docs/waves/wave-06-spec.md`
-//! §3.5, §9.2–§9.5).
+//! Natural animal spawn director.
 //!
 //! The director is a pure sim-side state machine over an
 //! [`AnimalWorld`] plus a caller-supplied [`SpawnWorld`] probe (block
 //! id / biome / light / chunk-loaded). It deliberately lives in
 //! `mc189-sim` with a raw-`u8` biome table: sim has no worldgen
-//! dependency (F4), and the 61-biome spawn families below are the
-//! frozen W6 local rules (§9.4 — biome *membership* restrictions are
-//! HIGH confidence; weights/groups are RECALL-LOW-MED and the tests
-//! pin this table, §15 R-2).
+//! dependency, and the 61-biome spawn families below are the
+//! frozen local rules (biome *membership* restrictions are
+//! HIGH confidence; weights/groups are LOW-MED and the tests
+//! pin this table).
 //!
-//! ## Frozen algorithm (§9.2, per tick; categories Creature → Water → Ambient)
+//! ## Frozen algorithm (per tick; categories Creature → Water → Ambient)
 //!
-//! 1. Eligible chunks := the caller's `loaded_chunks` (spec
+//! 1. Eligible chunks := the caller's `loaded_chunks` (
 //!    precondition: sorted-unique; this function sorts/dedups a copy
 //!    so the precondition is enforced rather than assumed) filtered
 //!    by [`SpawnWorld::spawn_chunk_loaded`] and by 2D centre distance
 //!    `(cx·16+8, cz·16+8)` to the player in `[24, 128]` (inclusive —
-//!    the §9.2 KD 2D rule).
+//!    the 2D rule).
 //! 2. `caps = spawn_caps(eligible.len())` ([`crate::entities::spawn_caps`]):
 //!    creature/water/ambient caps scale by eligible chunks over 289.
-//!    Wave-7 B7 deviation (flagged, small radii only): each category
+//!    Deviation (flagged, small radii only): each category
 //!    cap is floored at 1 when at least one chunk is eligible — the
 //!    raw floor yields 0 at tiny eligible counts (measured: RD2,
 //!    21 eligible ⇒ creature cap 0 ⇒ 0 spawns in 6000 ticks), so no
@@ -29,8 +28,7 @@
 //!    Live counts come from `AnimalWorld::ids()` + [`spawn_category`];
 //!    a category at/over cap is skipped with **zero draws**. The cap
 //!    is checked once per category attempt, so a group may take its
-//!    category over the cap; the next tick's gate then blocks (§9.2
-//!    step 2 order).
+//!    category over the cap; the next tick's gate then blocks (step 2 order).
 //! 3. At most one attempt per category per tick, in category order:
 //!    chunk `next_int_bound(n)`, then x `next_int_bound(16)`, then z
 //!    `next_int_bound(16)` (block offsets inside the chunk). An empty
@@ -40,7 +38,7 @@
 //! 5. Group size: `min` when `min == max` (no draw), else
 //!    `min + next_int_bound(max − min + 1)`.
 //! 6. Member 0 spawns at the attempt `(x, z)` (bat: after a
-//!    `next_int_bound(64)` y draw) iff that position validates (§9.3);
+//!    `next_int_bound(64)` y draw) iff that position validates;
 //!    an invalid leader aborts the whole category attempt (no further
 //!    draws this category this tick). Members `1..group` each get at
 //!    most 3 tries with fresh `(x, z)` (bat: fresh y draw after x/z
@@ -55,7 +53,7 @@
 //!    `next_int_bound(7)` (0..=6 — never the killer variant 7); every
 //!    other kind draws nothing and gets `(0, 0)`.
 //!
-//! ## Validity (§9.3)
+//! ## Validity
 //!
 //! - Land (pig/sheep/cow/mooshroom/chicken/rabbit/horse/donkey/
 //!   wolf/ocelot): chunk loaded; top-down ground = first non-air
@@ -71,14 +69,14 @@
 //!   is air-or-water; chunk loaded; 3D ring check; **no light rule**.
 //! - Bat: `y = next_int_bound(64)` per try; feet+head air;
 //!   `spawn_light(feet) ≤ 3`; chunk loaded; 3D ring check; **no
-//!   ceiling rule** (KD, §15).
+//!   ceiling rule**.
 //!
-//! ## Stream independence (F5)
+//! ## Stream independence
 //!
 //! All director draws come from the director's own [`JavaRandom`]
 //! (seeded in [`SpawnDirector::new`]); attempt/validation/variant
 //! draws never touch `AnimalWorld`'s stream. The one documented
-//! exception (§2/F5) is inside `AnimalWorld::spawn_with_variant`
+//! exception is inside `AnimalWorld::spawn_with_variant`
 //! itself: spawning a *chicken* draws one `next_int_bound(6000)` egg
 //! timer from the world stream, exactly as a caller-side `spawn()`
 //! does. The tests prove both halves (interleaved attempts leave an
@@ -87,7 +85,7 @@
 //! consume no world-stream draws, shown via a following chicken egg
 //! timer).
 //!
-//! The caller gates natural spawning (W6 §10: default OFF behind
+//! The caller gates natural spawning (default OFF behind
 //! `CASCADE_NATURAL_SPAWN=1` in play.rs); when not called, the
 //! director draws nothing and changes nothing.
 
@@ -96,7 +94,7 @@ use crate::animals::{AnimalKind, AnimalWorld};
 use crate::entities::{spawn_caps, spawn_position_valid};
 use mc189_java_math::JavaRandom;
 
-/// World probes the director needs (spec §3.5). Block ids are raw
+/// World probes the director needs. Block ids are raw
 /// 1.8.9 ids (air = 0); `spawn_light` is the combined (max of sky and
 /// block) light at the cell, `0..=15`. Implementations must be
 /// total (unloaded/out-of-range cells return air/0-style answers
@@ -110,7 +108,7 @@ pub trait SpawnWorld {
 }
 
 /// Spawn-cap category (mirrors the `spawn_caps` tuple slots;
-/// monster has no W6 director attempt — no hostiles yet, §9.2).
+/// monster has no director attempt — no hostiles yet).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SpawnCategory {
     Creature,
@@ -118,7 +116,7 @@ pub enum SpawnCategory {
     Ambient,
 }
 
-/// One weighted row of a biome spawn list (§9.4).
+/// One weighted row of a biome spawn list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpawnEntry {
     pub kind: AnimalKind,
@@ -150,7 +148,7 @@ pub fn spawn_category(kind: AnimalKind) -> Option<SpawnCategory> {
 }
 
 // ---------------------------------------------------------------------------
-// Biome table (§9.4 — frozen ours; tests pin THIS table)
+// Biome table (frozen ours; tests pin THIS table)
 // ---------------------------------------------------------------------------
 
 const fn entry(kind: AnimalKind, weight: u32, min_group: u8, max_group: u8) -> SpawnEntry {
@@ -166,7 +164,7 @@ const fn entry(kind: AnimalKind, weight: u32, min_group: u8, max_group: u8) -> S
 /// outside ocean/river, and every row of an unlisted biome id).
 const EMPTY: &[SpawnEntry] = &[];
 
-/// Plains/savanna creature row (§9.4 order is the table order).
+/// Plains/savanna creature row (order is the table order).
 const PLAINS_CREATURE: &[SpawnEntry] = &[
     entry(AnimalKind::Sheep, 12, 4, 4),
     entry(AnimalKind::Pig, 10, 4, 4),
@@ -189,7 +187,7 @@ const FOREST_CREATURE: &[SpawnEntry] = &[
     entry(AnimalKind::Chicken, 10, 4, 4),
     entry(AnimalKind::Cow, 8, 4, 4),
 ];
-/// Birch = forest set + rabbit (§9.4), rabbit appended last.
+/// Birch = forest set + rabbit, rabbit appended last.
 const BIRCH_CREATURE: &[SpawnEntry] = &[
     entry(AnimalKind::Sheep, 12, 4, 4),
     entry(AnimalKind::Pig, 10, 4, 4),
@@ -204,7 +202,7 @@ const TAIGA_CREATURE: &[SpawnEntry] = &[
     entry(AnimalKind::Chicken, 10, 4, 4),
     entry(AnimalKind::Wolf, 5, 1, 4),
 ];
-/// Cold-taiga creature row (§9.4 listing order).
+/// Cold-taiga creature row (listing order).
 const COLD_TAIGA_CREATURE: &[SpawnEntry] = &[
     entry(AnimalKind::Wolf, 5, 1, 4),
     entry(AnimalKind::Sheep, 12, 4, 4),
@@ -239,11 +237,11 @@ const ROOFED_CREATURE: &[SpawnEntry] = &[
 ];
 /// Water row for ocean + river (the squid home, HIGH).
 const WATER_CREATURE: &[SpawnEntry] = &[entry(AnimalKind::Squid, 10, 1, 3)];
-/// Ambient row for every one of the 61 family biomes (§9.4,
-/// RECALL-LOW including mushroom/ocean).
+/// Ambient row for every one of the 61 family biomes
+/// (LOW including mushroom/ocean).
 const AMBIENT: &[SpawnEntry] = &[entry(AnimalKind::Bat, 10, 1, 8)];
 
-/// The 61 biome ids covered by §9.4 families (plains 2, savanna 4,
+/// The 61 biome ids covered by families (plains 2, savanna 4,
 /// desert 3, forest 3, birch 4, taiga 7, cold taiga 3, snow 3,
 /// jungle 3, jungle edge 2, swamp 2, extreme hills 5, beach 3,
 /// river 2, ocean 3, mesa 6, mushroom 2, roofed 2, dead 2).
@@ -269,7 +267,7 @@ const ALL_BIOME_IDS: [u8; 61] = [
     8, 9, // dead (hell)
 ];
 
-/// Frozen §9.4 spawn list for a raw biome id and category.
+/// Frozen spawn list for a raw biome id and category.
 /// Unlisted biome ids (outside the 61-id family set) return an
 /// empty list for every category, ambient included.
 pub fn biome_spawn_list(biome_raw: u8, cat: SpawnCategory) -> &'static [SpawnEntry] {
@@ -289,7 +287,7 @@ pub fn biome_spawn_list(biome_raw: u8, cat: SpawnCategory) -> &'static [SpawnEnt
             14 | 15 => MUSHROOM_CREATURE,
             29 | 157 => ROOFED_CREATURE,
             // beach {16,25,26}, river {7,11}, ocean {0,10,24} and
-            // dead {8,9} have no creature row (§9.4 ∅), as does
+            // dead {8,9} have no creature row (∅), as does
             // every unlisted id.
             _ => EMPTY,
         },
@@ -308,7 +306,7 @@ pub fn biome_spawn_list(biome_raw: u8, cat: SpawnCategory) -> &'static [SpawnEnt
 }
 
 // ---------------------------------------------------------------------------
-// Validity helpers (§9.3)
+// Validity helpers
 // ---------------------------------------------------------------------------
 
 /// Raw block ids used by the validity gates.
@@ -326,7 +324,7 @@ const SCAN_BOTTOM_Y: i32 = 0;
 
 /// Whether `ground_id` (the *effective* ground — snow layer already
 /// resolved to the cell below) is an allowed standing block for
-/// `kind` (§9.3 sets).
+/// `kind` (allowed sets).
 fn ground_allows(kind: AnimalKind, ground_id: u16) -> bool {
     match kind {
         AnimalKind::Rabbit | AnimalKind::Horse | AnimalKind::Donkey => {
@@ -340,7 +338,7 @@ fn ground_allows(kind: AnimalKind, ground_id: u16) -> bool {
 /// Top-down land placement: returns the feet y (ground+1) iff the
 /// first non-air cell from the top is an allowed ground for `kind`
 /// (snow layer 78 ⇒ cell below) and feet+head cells are air.
-/// Light and ring checks are the caller's (§9.3 lists them jointly;
+/// Light and ring checks are the caller's (lists them jointly;
 /// keeping this helper to pure block geometry lets tests pin the
 /// ground table independently of light fixtures).
 fn land_feet_y(w: &dyn SpawnWorld, kind: AnimalKind, x: i32, z: i32) -> Option<i32> {
@@ -376,7 +374,7 @@ fn land_feet_y(w: &dyn SpawnWorld, kind: AnimalKind, x: i32, z: i32) -> Option<i
     None
 }
 
-/// Squid placement (§9.3): feet y of the highest water cell iff it
+/// Squid placement: feet y of the highest water cell iff it
 /// lies in `[46, 62]` and the cell above it is air-or-water.
 fn squid_feet_y(w: &dyn SpawnWorld, x: i32, z: i32) -> Option<i32> {
     let mut y = SCAN_TOP_Y;
@@ -407,7 +405,7 @@ fn spawn_dist_3d(player_pos: [f64; 3], x: i32, y: i32, z: i32) -> f64 {
     (dx * dx + dy * dy + dz * dz).sqrt()
 }
 
-/// Validate one candidate position (§9.3) and return the spawn
+/// Validate one candidate position and return the spawn
 /// position `[bx+0.5, feet_y, bz+0.5]` on success. `bat_y` is the
 /// already-drawn y for bats (`Some` iff `kind == Bat`); land/squid
 /// kinds ignore it (their y comes from the top-down scan).
@@ -453,7 +451,7 @@ fn validate_position(
     Some([f64::from(bx) + 0.5, f64::from(feet_y), f64::from(bz) + 0.5])
 }
 
-/// Eligible chunks (§9.2 step 1): sort+dedup the caller's list
+/// Eligible chunks (step 1): sort+dedup the caller's list
 /// (enforcing the sorted-unique precondition), keep chunks the
 /// world reports loaded whose 2D centre distance to the player is
 /// in `[24, 128]`.
@@ -478,7 +476,7 @@ fn eligible_chunks(
         .collect()
 }
 
-/// Wave-7 B7 effective cap (see module docs step 2): the frozen
+/// Effective cap (see module docs step 2): the frozen
 /// [`spawn_caps`] floor, raised to 1 when any chunk is eligible so
 /// spawns are not impossible at small render distances. Zero stays
 /// zero only when nothing is eligible (no draws then, as before).
@@ -491,7 +489,7 @@ fn effective_cap(floor_cap: usize, eligible_len: usize) -> usize {
 }
 
 /// Live count of one category via `ids()` + [`spawn_category`]
-/// (§9.2 step 2).
+/// (step 2).
 fn category_count(a: &AnimalWorld, cat: SpawnCategory) -> usize {
     a.ids()
         .iter()
@@ -502,7 +500,7 @@ fn category_count(a: &AnimalWorld, cat: SpawnCategory) -> usize {
         .count()
 }
 
-/// Post-validation variant draws (§9.2 step 7): Horse coat
+/// Post-validation variant draws (step 7): Horse coat
 /// `next_int_bound(7)` then markings `next_int_bound(5)`; Rabbit
 /// `next_int_bound(7)` (0..=6, never killer); else `(0, 0)` with no
 /// draws.
@@ -531,7 +529,7 @@ fn weighted_pick(list: &[SpawnEntry], pick: u32) -> Option<SpawnEntry> {
 // Director
 // ---------------------------------------------------------------------------
 
-/// Natural-spawn director with its own [`JavaRandom`] stream (F5).
+/// Natural-spawn director with its own [`JavaRandom`] stream.
 /// See the module docs for the frozen per-tick algorithm.
 pub struct SpawnDirector {
     rng: JavaRandom,
@@ -546,7 +544,7 @@ impl SpawnDirector {
         }
     }
 
-    /// One spawn tick (§9.2): categories Creature → WaterCreature →
+    /// One spawn tick: categories Creature → WaterCreature →
     /// Ambient, at most one attempt each, capped by
     /// [`spawn_caps`] at the eligible-chunk count. Returns the ids
     /// spawned this tick, in spawn order.
@@ -559,7 +557,7 @@ impl SpawnDirector {
     ) -> Vec<u32> {
         let eligible = eligible_chunks(loaded_chunks, w, player_pos);
         // spawn_caps: (monster, creature, water_creature, ambient);
-        // the monster slot has no W6 attempt (§9.2 step 1).
+        // the monster slot has no attempt (step 1).
         let (_monster, creature_cap, water_cap, ambient_cap) = spawn_caps(eligible.len());
         let creature_cap = effective_cap(creature_cap, eligible.len());
         let water_cap = effective_cap(water_cap, eligible.len());
@@ -571,7 +569,7 @@ impl SpawnDirector {
             (SpawnCategory::Ambient, ambient_cap),
         ] {
             if category_count(a, cat) >= cap {
-                continue; // at/over cap: zero draws (§9.2 step 2)
+                continue; // at/over cap: zero draws (step 2)
             }
             // eligible is non-empty here: cap 0 when eligible is
             // empty (count >= 0 always), so we never reach a draw.
@@ -601,7 +599,7 @@ impl SpawnDirector {
                         as u8
             };
             // Member 0 at the attempt position (bat y drawn now,
-            // after the group draw — §9.2 steps 4–6 order).
+            // after the group draw — steps 4–6 order).
             let bat_y = if entry.kind == AnimalKind::Bat {
                 Some(self.rng.next_int_bound(64))
             } else {
@@ -634,7 +632,7 @@ impl SpawnDirector {
         spawned
     }
 
-    /// Validate-then-spawn one member (§9.2 step 7): variant draws
+    /// Validate-then-spawn one member (step 7): variant draws
     /// (director stream) happen here, after validation by the
     /// caller; the spawn itself goes through
     /// `spawn_with_variant` with the wild scheduler installed and
@@ -671,7 +669,7 @@ mod tests {
         Flat(u16),
         /// Grass at y=62, snow layer (78) at y=63, air above.
         SnowOver(u16),
-        /// All air (bat cave with no ceiling — §9.3 has no ceiling rule).
+        /// All air (bat cave with no ceiling — there is no ceiling rule).
         Air,
         /// Stone bed up to `bed`, water `bed+1..=top`, air above.
         Water { bed: i32, top: i32 },
@@ -785,12 +783,12 @@ mod tests {
 
     #[test]
     fn biome_family_coverage_61_ids_and_never_natural() {
-        // 61 unique family ids (§9.4), no panics anywhere.
+        // 61 unique family ids, no panics anywhere.
         let mut ids = ALL_BIOME_IDS.to_vec();
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), 61);
-        // Frozen family→creature rows pin the §9.4 transcription.
+        // Frozen family→creature rows pin the transcription.
         let plains: &[(AnimalKind, u32, u8, u8)] = &[
             (AnimalKind::Sheep, 12, 4, 4),
             (AnimalKind::Pig, 10, 4, 4),
@@ -1084,7 +1082,7 @@ mod tests {
         // Tick level: only-inside chunks never spawn; only-beyond
         // never spawn (many ticks, generous caps in the beyond case
         // means eligibility — not the cap — is what blocks).
-        // Wave-7 B7 note: the inside fixture is just [(0,0)] —
+        // Note: the inside fixture is just [(0,0)] —
         // (1,0)'s centre is 24.7 from PLAYER, i.e. eligible, and
         // only the old raw-zero cap kept it spawn-free.
         for chunks in [vec![(0, 0)], vec![(9, 0), (10, 0), (-9, 0)]] {
@@ -1210,7 +1208,7 @@ mod tests {
     fn cap_enforcement_zero_and_filled() {
         // Raw floor caps at 19 eligible chunks are all zero
         // (floor(10·19/289)=0, floor(5·19/289)=0, floor(15·19/289)=0)
-        // — `spawn_caps` itself is unchanged. Wave-7 B7 deviation:
+        // — `spawn_caps` itself is unchanged. Deviation:
         // the director's effective caps floor at 1 when any chunk is
         // eligible, so this fixture now spawns; the zero case that
         // still draws nothing is *no eligible chunks* (below).
@@ -1233,7 +1231,7 @@ mod tests {
         assert!(spawned_any, "min-cap-1 must spawn at 19 eligible chunks");
 
         // No eligible chunks ⇒ effective caps 0 ⇒ spawn nothing and
-        // consume no director draws (the pre-B7 zero-draw contract,
+        // consume no director draws (the earlier zero-draw contract,
         // now keyed on eligibility rather than the raw floor).
         // Chunk (0,0) centre (8,8) is ~10.6 from PLAYER (< 24 ⇒
         // ineligible; note (1,0) at 24.7 WOULD be eligible).
@@ -1444,7 +1442,7 @@ mod tests {
 
     #[test]
     fn small_radius_density_rd2_rd3_rd6() {
-        // Wave-7 B7 density fixture (task spec): square loaded sets
+        // Density fixture: square loaded sets
         // of radius 2/3/6 chunks around the player, plains grass at
         // light 15, 6000 seeded director ticks, animals not ticked
         // (caps saturate). Measured pre-fix (2026-12-15): RD2

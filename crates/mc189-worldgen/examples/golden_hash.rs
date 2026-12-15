@@ -6,13 +6,13 @@
 //! ## Candidate baselines, NOT vanilla goldens
 //!
 //! The terrain generator this harness hashes is a CANDIDATE (unverified
-//! vs vanilla 1.8.9; see `WORLDGEN.md` P0 and `terrain.rs` module docs).
+//! vs vanilla 1.8.9; see the `terrain.rs` module docs).
 //! Every hash printed here therefore records a **candidate baseline**:
 //! the current output of the current candidate generator, frozen so that
 //! ANY later change to generation is detected bit-for-bit. These values
 //! are NOT vanilla goldens and must never be cited as 1.8.9 behaviour
 //! until a differential harness compares Rust chunks against
-//! original-generated chunks. Waves 16-25 fit P0/P1 constants against
+//! original-generated chunks. Fitting the constants against
 //! real vanilla goldens; this tool supplies the regression half of that
 //! loop (before/after hashes must change only where a fit intends).
 //!
@@ -77,7 +77,7 @@
 //! does not run its unit tests; the `--example golden_hash` form above
 //! (or `--examples`) is required for those.
 //!
-//! ## Hash algorithm (spec v1) — format `H1`
+//! ## Hash algorithm (v1) — format `H1`
 //!
 //! Byte-wise FNV-1a 64 (hand-rolled here; no `DefaultHasher`/SipHash,
 //! whose stream is not a stable format contract): start from the FNV
@@ -86,9 +86,9 @@
 //! for a chunk is exactly, in order:
 //!
 //! 1. ASCII domain separator `mc189-golden-hash-v1` (20 bytes), then
-//!    one `0x00` byte. (If this spec ever changes, bump the version in
+//!    one `0x00` byte. (If this format ever changes, bump the version in
 //!    the domain string AND re-pin [`EMPTY_CHUNK_HASH`]; hashes from
-//!    different spec versions are incomparable.)
+//!    different format versions are incomparable.)
 //! 2. Blocks: for `y` in `0..256`, then `z` in `0..16`, then `x` in
 //!    `0..16`: the block-state id byte, then the meta byte
 //!    (`Chunk::get(x, y, z)`, absent section = air `(0, 0)`).
@@ -126,11 +126,11 @@ use mc189_worldgen::terrain::TerrainGenerator;
 pub const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 /// FNV-1a 64 prime (`2^40 + 2^8 + 0xb3`).
 pub const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-/// Domain separator folded first (spec v1; see module docs).
+/// Domain separator folded first (v1; see module docs).
 pub const HASH_DOMAIN: &[u8] = b"mc189-golden-hash-v1";
 
 /// Pinned hash of an empty chunk (`Chunk::new(ChunkPos::new(0, 0))`:
-/// all-air blocks, zero biomes, zero heightmap) under spec v1.
+/// all-air blocks, zero biomes, zero heightmap) under format v1.
 /// Obtained by running `--empty-hash` (and cross-checked with an
 /// independent Python reimplementation of the folded byte stream);
 /// `--self-check` and the unit tests assert against this pin so any
@@ -158,7 +158,7 @@ pub fn hash_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Deterministic content hash of a chunk: spec v1 in the module docs.
+/// Deterministic content hash of a chunk: format v1 in the module docs.
 /// Every block state `(id, meta)` in `y` (0..256), `z` (0..16),
 /// `x` (0..16) scan order, then all biome bytes, then all heightmap
 /// entries. See [`EMPTY_CHUNK_HASH`] for the empty-chunk pin.
@@ -202,7 +202,7 @@ golden_hash — candidate-baseline chunk hash harness for mc189-worldgen
 
 NOTE: hashes are CANDIDATE baselines of the current (unverified vs
 vanilla) generator, NOT vanilla goldens. See the module docs in
-crates/mc189-worldgen/examples/golden_hash.rs for the hash spec (v1).
+crates/mc189-worldgen/examples/golden_hash.rs for the hash format (v1).
 
 USAGE:
   golden_hash [--seeds LIST] [--seed I64]... [SEED_LIST ...]

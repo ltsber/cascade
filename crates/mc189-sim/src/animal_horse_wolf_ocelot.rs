@@ -1,27 +1,27 @@
-//! Wave-5 I6 — horse family + wolf + ocelot/cat sim-side tables:
+//! Horse family + wolf + ocelot/cat sim-side tables:
 //! scheduler wrappers, tame-roll mirrors, horse-stat rolls and lookup
-//! helpers (spec `docs/waves/wave-05-spec.md` §9, §3.5, §6.3, §9.3).
+//! helpers.
 //!
-//! Canonical-home note (F8): I3's [`crate::animals`] owns the frozen
+//! Canonical-home note: [`crate::animals`] owns the frozen
 //! `SpeciesParams` consts (`HORSE_PARAMS` … `OCELOT_PARAMS`, returned
 //! by `AnimalKind::params()`); this file re-exports them (single
-//! home, no W4-style duplicates for the new species) and adds the
-//! §9.2 wrappers/helpers. Tests pin the re-exported numbers against
-//! `MOB_TABLE` sizes and the §3.5 tables.
+//! home, no duplicate definitions for the new species) and adds the
+//! wrappers/helpers. Tests pin the re-exported numbers against
+//! `MOB_TABLE` sizes and the tables.
 //!
 //! Bridge ownership (unchanged): the actual rolls happen inside
-//! `AnimalWorld::interact` (§6.3) on the world's single `JavaRandom`
-//! stream (F5) — [`roll_horse_tame`]/[`roll_tame`] here are the
+//! `AnimalWorld::interact` on the world's single `JavaRandom`
+//! stream — [`roll_horse_tame`]/[`roll_tame`] here are the
 //! documented mirrors of those formulas for callers/tests that hold
 //! their own stream (draw shapes: one `next_float()` per roll; cat
-//! morph: one `next_int_bound(3)` on tame success, §9.2).
+//! morph: one `next_int_bound(3)` on tame success).
 //!
 //! Horse stats: vanilla 1.8.9 horses roll per-instance movement
-//! attributes at spawn. Spec §3.2 froze no stat fields on
+//! attributes at spawn. No stat fields are frozen on
 //! `AnimalState`, so [`HorseStats`] is a standalone roll helper here
 //! (draw order speed → jump → health, one `next_float()` each);
-//! wiring it into spawn needs an I3 `AnimalState` addition — noted
-//! deviation, ranges are RECALL candidates (see [`HorseStats::roll`]).
+//! wiring it into spawn needs an `AnimalState` addition — noted
+//! deviation, ranges are candidates (see [`HorseStats::roll`]).
 
 use crate::animal_goals::{species_scheduler, tamed_scheduler};
 use crate::animals::AnimalKind;
@@ -30,7 +30,7 @@ use mc189_java_math::JavaRandom;
 
 /// Canonical donkey params.
 pub use crate::animals::DONKEY_PARAMS;
-/// Canonical horse params (single home: `animals.rs`, F8).
+/// Canonical horse params (single home: `animals.rs`).
 pub use crate::animals::HORSE_PARAMS;
 /// Canonical mule params.
 pub use crate::animals::MULE_PARAMS;
@@ -44,7 +44,7 @@ pub use crate::animals::WOLF_PARAMS;
 pub use crate::animals::ZOMBIE_HORSE_PARAMS;
 
 // ---------------------------------------------------------------------------
-// Item ids (raw 1.8.9 registry ids, spec §3.5 HIGH)
+// Item ids (raw 1.8.9 registry ids, HIGH)
 // ---------------------------------------------------------------------------
 
 /// Bone (wolf tame item).
@@ -53,7 +53,7 @@ pub const ITEM_BONE: u16 = 352;
 pub const ITEM_RAW_FISH: u16 = 349;
 /// Raw salmon (ocelot tempt/breed/heal).
 pub const ITEM_RAW_SALMON: u16 = 460;
-/// Saddle (equip flag only in W5 — no saddle texture exists, §9.1).
+/// Saddle (equip flag only — no saddle texture exists).
 pub const ITEM_SADDLE: u16 = 329;
 /// Iron horse armor.
 pub const ITEM_IRON_HORSE_ARMOR: u16 = 418;
@@ -61,15 +61,15 @@ pub const ITEM_IRON_HORSE_ARMOR: u16 = 418;
 pub const ITEM_DIAMOND_HORSE_ARMOR: u16 = 419;
 /// Gold horse armor.
 pub const ITEM_GOLD_HORSE_ARMOR: u16 = 420;
-/// Dye (wolf collar cycle item, §6.3).
+/// Dye (wolf collar cycle item).
 pub const ITEM_DYE: u16 = 351;
 
 // ---------------------------------------------------------------------------
-// Variant / markings / armor / morph indices (spec §3.2)
+// Variant / markings / armor / morph indices
 // ---------------------------------------------------------------------------
 
 /// Horse coat variant (render-side mirror of `mc189_render`'s
-/// `HORSE_COAT_TEXTURES` order — keep in sync manually, W4 graze-pitch
+/// `HORSE_COAT_TEXTURES` order — keep in sync manually, graze-pitch
 /// precedent; render tests pin the render half).
 pub const HORSE_COAT_BLACK: u8 = 0;
 /// Coat: brown (derivation-reference coat).
@@ -114,10 +114,10 @@ pub const CAT_MORPH_RED: u8 = 1;
 pub const CAT_MORPH_SIAMESE: u8 = 2;
 
 // ---------------------------------------------------------------------------
-// Scheduler wrappers (spec §7.2 rows via the I4 factories)
+// Scheduler wrappers (rows via the factories)
 // ---------------------------------------------------------------------------
 
-/// Horse AI scheduler via the I4 factory: Swim, Panic, MateNear,
+/// Horse AI scheduler via the factory: Swim, Panic, MateNear,
 /// Tempt (golden carrot), FollowParent, WanderLand, IdleLook,
 /// WatchClosest, Graze. Install via `state.scheduler = horse_scheduler()`
 /// (spawn starts with an empty scheduler).
@@ -157,7 +157,7 @@ pub fn wolf_scheduler() -> AiScheduler {
     species_scheduler(&WOLF_PARAMS)
 }
 
-/// Tamed-wolf AI scheduler (installed by the bridge on tame, §6.3):
+/// Tamed-wolf AI scheduler (installed by the bridge on tame):
 /// Swim, AttackOnCollide, FollowOwner, WanderLand, IdleLook,
 /// WatchClosest.
 pub fn wolf_tamed_scheduler() -> AiScheduler {
@@ -179,7 +179,7 @@ pub fn ocelot_tamed_scheduler() -> AiScheduler {
 }
 
 // ---------------------------------------------------------------------------
-// Kind classification helpers (spec §6.3/§9.1/§9.3)
+// Kind classification helpers
 // ---------------------------------------------------------------------------
 
 /// True for the five spawn-100 horse-family kinds.
@@ -195,13 +195,13 @@ pub fn is_horse_family(kind: AnimalKind) -> bool {
 }
 
 /// True for the undead horse kinds (skeleton/zombie: not tameable,
-/// not saddle/armor-equippable in W5 — spec §9.3 KD).
+/// not saddle/armor-equippable).
 pub fn is_undead_horse(kind: AnimalKind) -> bool {
     matches!(kind, AnimalKind::SkeletonHorse | AnimalKind::ZombieHorse)
 }
 
 /// True when the saddle item applies (living horse family only; the
-/// equip itself is state-only in W5 — no saddle texture exists).
+/// equip itself is state-only — no saddle texture exists).
 pub fn can_saddle_kind(kind: AnimalKind) -> bool {
     is_horse_family(kind) && !is_undead_horse(kind)
 }
@@ -213,7 +213,7 @@ pub fn can_armor_kind(kind: AnimalKind) -> bool {
 
 /// Horse-armor tier for an armor item id (418 iron → 1, 420 gold →
 /// 2, 419 diamond → 3); `None` for non-armor items. Mirrors the
-/// §6.3 `Armored` mapping.
+/// `Armored` mapping.
 pub fn armor_tier_for_item(item: u16) -> Option<u8> {
     match item {
         ITEM_IRON_HORSE_ARMOR => Some(ARMOR_IRON),
@@ -223,7 +223,7 @@ pub fn armor_tier_for_item(item: u16) -> Option<u8> {
     }
 }
 
-/// HP restored by `item` under `params.heal_foods` (§3.5), if any.
+/// HP restored by `item` under `params.heal_foods`, if any.
 pub fn heal_for(params: &crate::animals::SpeciesParams, item: u16) -> Option<f32> {
     params
         .heal_foods
@@ -233,16 +233,16 @@ pub fn heal_for(params: &crate::animals::SpeciesParams, item: u16) -> Option<f32
 }
 
 /// Next wolf collar colour after a dye use: deterministic meta-less
-/// cycle `(c + 1) % 16` (spec §6.3 KD; real item meta is Wave 39+).
+/// cycle `(c + 1) % 16` (real item meta is later work).
 pub fn wolf_collar_next(collar_color: u8) -> u8 {
     (collar_color.wrapping_add(1)) % 16
 }
 
 // ---------------------------------------------------------------------------
-// Tame rolls (documented mirrors of the bridge formulas, spec §6.3/§9.3)
+// Tame rolls (documented mirrors of the bridge formulas)
 // ---------------------------------------------------------------------------
 
-/// Horse tame success probability for the `attempts`-th try (§9.3):
+/// Horse tame success probability for the `attempts`-th try:
 /// `p = min(0.85, 0.25 + 0.05 * attempts)` — base is the canonical
 /// `tame_chance` (0.25) on the horse-family params. `attempts` is
 /// incremented per failed try and reset on success (bridge-side).
@@ -252,19 +252,19 @@ pub fn horse_tame_chance(attempts: u32) -> f32 {
 
 /// One horse tame roll: a single `next_float()` draw compared
 /// against [`horse_tame_chance`]. Mirrors the bridge's empty-hand /
-/// food interact attempt (§9.3).
+/// food interact attempt.
 pub fn roll_horse_tame(rng: &mut JavaRandom, attempts: u32) -> bool {
     rng.next_float() < horse_tame_chance(attempts)
 }
 
 /// One generic tame roll (wolf bone / ocelot fish, `p = tame_chance`
 /// from the canonical params, 1/3 each): a single `next_float()`
-/// draw. Mirrors the §6.3 tame-item branch.
+/// draw. Mirrors the tame-item branch.
 pub fn roll_tame(rng: &mut JavaRandom, chance: f32) -> bool {
     rng.next_float() < chance
 }
 
-/// Cat morph chosen at tame success (§9.2): one
+/// Cat morph chosen at tame success: one
 /// `next_int_bound(3)` draw → [`CAT_MORPH_BLACK`] /
 /// [`CAT_MORPH_RED`] / [`CAT_MORPH_SIAMESE`]. Mirrors the bridge
 /// tame-success draw.
@@ -273,18 +273,18 @@ pub fn roll_cat_morph(rng: &mut JavaRandom) -> u8 {
 }
 
 // ---------------------------------------------------------------------------
-// Per-instance horse stats (RECALL candidates; see module docs)
+// Per-instance horse stats (candidates; see module docs)
 // ---------------------------------------------------------------------------
 
 /// Rolled-at-spawn horse attributes (vanilla horses vary per
-/// instance). Ranges are RECALL-LOW candidates pinned here as our
-/// deterministic rule (spec R-5): speed factor 0.7..1.3 of the
+/// instance). Ranges are LOW candidates pinned here as our
+/// deterministic rule: speed factor 0.7..1.3 of the
 /// species walk speed, jump strength 0.4..1.0, max health 15..30.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HorseStats {
     /// Multiplier on the species walk speed (0.7..=1.3).
     pub speed_factor: f32,
-    /// Jump strength (0.4..=1.0, blocks-ish units of the W39 ride
+    /// Jump strength (0.4..=1.0, blocks-ish units of the ride
     /// system that will consume it).
     pub jump_strength: f32,
     /// Rolled max health (15..=30).
@@ -292,8 +292,8 @@ pub struct HorseStats {
 }
 
 impl HorseStats {
-    /// Roll one instance's stats from `rng`. Draw order (documented,
-    /// F5): speed `next_float()`, jump `next_float()`, health
+    /// Roll one instance's stats from `rng`. Draw order (documented):
+    /// speed `next_float()`, jump `next_float()`, health
     /// `next_float()` — three draws, always in this order.
     pub fn roll(rng: &mut JavaRandom) -> Self {
         let speed = 0.7 + 0.6 * rng.next_float();
@@ -327,7 +327,7 @@ mod tests {
         assert_eq!(ZOMBIE_HORSE_PARAMS, CANON_ZOMBIE);
         assert_eq!(WOLF_PARAMS, CANON_WOLF);
         assert_eq!(OCELOT_PARAMS, CANON_OCELOT);
-        // MOB_TABLE sizes + spec §3.5 numbers for every I6 species.
+        // MOB_TABLE sizes + numbers for every species.
         for p in [
             &HORSE_PARAMS,
             &DONKEY_PARAMS,
@@ -353,7 +353,7 @@ mod tests {
         assert_eq!(crate::entities::mob_size(98), Some((0.6, 0.8)));
         assert_eq!((WOLF_PARAMS.tex_w, WOLF_PARAMS.tex_h), (64, 32));
         assert_eq!((OCELOT_PARAMS.tex_w, OCELOT_PARAMS.tex_h), (64, 32));
-        // Food tables (spec §3.5).
+        // Food tables.
         assert_eq!(HORSE_PARAMS.tempt_foods, &[396]);
         assert_eq!(HORSE_PARAMS.breed_foods, &[296, 353, 260, 322, 396]);
         assert_eq!(
@@ -381,7 +381,7 @@ mod tests {
         assert_eq!(OCELOT_PARAMS.tempt_foods, &[ITEM_RAW_FISH, ITEM_RAW_SALMON]);
         assert_eq!(heal_for(&OCELOT_PARAMS, ITEM_RAW_FISH), Some(1.0));
         assert_eq!(heal_for(&HORSE_PARAMS, ITEM_SADDLE), None);
-        // Horse-family tame base + undead exclusions (spec §9.3).
+        // Horse-family tame base + undead exclusions.
         assert_eq!(HORSE_PARAMS.tame_chance, 0.25);
         assert_eq!(SKELETON_HORSE_PARAMS.tame_chance, 0.0);
         assert_eq!(ZOMBIE_HORSE_PARAMS.tame_item, None);
@@ -389,7 +389,7 @@ mod tests {
 
     #[test]
     fn scheduler_wrappers_match_factory_counts() {
-        // Factory rows (§7.2): Swim/Panic/[MateNear]/Tempt*n/
+        // Factory rows: Swim/Panic/[MateNear]/Tempt*n/
         // FollowParent/WanderLand/IdleLook/WatchClosest/Graze.
         assert_eq!(
             horse_scheduler().goals.len(),
@@ -408,7 +408,7 @@ mod tests {
             "undead: no MateNear/Tempt"
         );
         assert_eq!(zombie_horse_scheduler().goals.len(), 7);
-        // Wolf wild 5 / tamed 6; ocelot wild 9 / tamed 9 (§7.2).
+        // Wolf wild 5 / tamed 6; ocelot wild 9 / tamed 9.
         assert_eq!(wolf_scheduler().goals.len(), 5);
         assert_eq!(wolf_tamed_scheduler().goals.len(), 6);
         assert_eq!(ocelot_scheduler().goals.len(), 9);
@@ -430,7 +430,7 @@ mod tests {
 
     #[test]
     fn horse_tame_chance_curve_and_seeded_rolls() {
-        // §9.3 curve: p = min(0.85, 0.25 + 0.05 * attempts).
+        // Curve: p = min(0.85, 0.25 + 0.05 * attempts).
         assert!((horse_tame_chance(0) - 0.25).abs() < 1e-6);
         assert!((horse_tame_chance(1) - 0.30).abs() < 1e-6);
         assert!((horse_tame_chance(11) - 0.80).abs() < 1e-6);
@@ -539,7 +539,7 @@ mod tests {
         );
         assert_eq!(armor_tier_for_item(ITEM_SADDLE), None);
         assert_eq!(armor_tier_for_item(ITEM_BONE), None);
-        // Collar dye cycle (§6.3): +1 mod 16.
+        // Collar dye cycle: +1 mod 16.
         assert_eq!(wolf_collar_next(14), 15);
         assert_eq!(wolf_collar_next(15), 0);
         assert_eq!(wolf_collar_next(0), 1);

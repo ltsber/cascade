@@ -1,4 +1,4 @@
-//! Wave-4 entity model system (spec `docs/waves/wave-04-spec.md` §4/§7/§8):
+//! Entity model system:
 //! frozen [`PartBox`]/[`PartPose`] types, the box-to-[`Mesh`](crate::Mesh)
 //! builder, and the pig/sheep/cow/chicken part tables resolved against the
 //! actual runtime textures (see "Derivation evidence" below).
@@ -8,7 +8,7 @@
 //! - Model space is **pixels**, ground-up: origin at the feet centre, `+y`
 //!   up, `+z` front (the animal faces `+z` at yaw 0), `+x` = animal's left
 //!   hand side when facing `+z` (right-handed: `x cross y = z`). The builder
-//!   converts px/16 to blocks, then applies entity yaw exactly as spec §4:
+//!   converts px/16 to blocks, then applies entity yaw exactly as follows:
 //!   `wx = lx*cosY - lz*sinY; wz = lx*sinY + lz*cosY` (yaw 90deg => front
 //!   faces `-x`, matching `PlayerBody::forward_xz`), then adds `origin`.
 //! - For a part, `offset`..`offset+size` is the box in its **local
@@ -22,10 +22,10 @@
 //!   (right-handed) about `pivot`, then pose rotations about the relevant
 //!   pivot, then uniform `pose.scale` about the feet origin.
 //! - **Painted-front rule (pixel-derived, documented deviation from the
-//!   spec's implicit assumption):** in every Wave-4 texture the painted
+//!   implicit assumption):** in every texture the painted
 //!   front face (eyes/nostrils/beak) is the unfold *north* rect
 //!   `(u+dz, v+dz, dx, dy)`, not the south rect. The builder's face table
-//!   below follows spec §4 literally (world `+z` samples the south rect),
+//!   below follows literally (world `+z` samples the south rect),
 //!   so head-group parts (heads, snouts, beaks, wattles, horns) and the
 //!   chicken legs carry base `Ry(pi)` about their own box centre, which
 //!   turns the painted north face to `+z` without moving the box. The
@@ -47,14 +47,14 @@
 //!   is discarded by the entity layer's alpha test instead of showing a
 //!   wrong texture.
 //! - `mirror=true` swaps the east/west face rects and flips `u` inside
-//!   those two faces (spec §4); geometry is unchanged.
+//!   those two faces; geometry is unchanged.
 //! - `layer=1` is a **wool/growth overlay** (vanilla `ModelRenderer.addBox`
 //!   growth): geometry is expanded by 1px on every side (offset-1,
 //!   size+2) while UVs are computed from the stored `size`/`tex_offset`
 //!   (the texture dims). This is forced by the pixels: `sheep_fur` body
 //!   and leg alpha rects are *identical* to the core rects while the
 //!   in-game wool geometry is larger (see evidence table).
-//! - `layer>=2` is an **overlay with no growth** (Wave-5 spec §5):
+//! - `layer>=2` is an **overlay with no growth**:
 //!   geometry is identical to the same box at `layer=0` and UVs come
 //!   from the stored `size`/`tex_offset`. Horse markings/armor, the
 //!   wolf collar and the pig saddle reuse their core box definitions
@@ -69,7 +69,7 @@
 //!   `Rx(leg_swing[i])` — positive swing moves the foot toward `-z`
 //!   (rearward); wings about their own pivot by `Rz(+wing_roll)` for the
 //!   `+x` wing and `Rz(-wing_roll)` for the `-x` wing (symmetric flap
-//!   up). Wave-5 additions: tail parts (`PART_TAIL`) rotate by
+//!   up). Additions: tail parts (`PART_TAIL`) rotate by
 //!   `Ry(tail_wag)` about their own pivot; tentacle parts
 //!   (`PART_TENTACLE_0..=7`) rotate by `Rx(leg_swing[(id-20)%4])` about
 //!   their own pivot (the extended `leg_index` mapping — 8 tentacles
@@ -77,22 +77,22 @@
 //!   rotates **every** part by `Rx(body_pitch)` about the `PART_BODY`
 //!   pivot (the feet origin when no body part is present), after the
 //!   part-local pose above and before `scale`/entity yaw. At
-//!   `body_pitch=0` that stage is skipped, so Wave-4 zero-pose meshes
+//!   `body_pitch=0` that stage is skipped, so zero-pose meshes
 //!   are bit-identical. Bat wings reuse `PART_WING_LEFT/RIGHT` +
-//!   `wing_roll` (no new ids). Wave-6 addition: `head_scale` uniformly
+//!   `wing_roll` (no new ids). Addition: `head_scale` uniformly
 //!   scales head-group points about the `PART_HEAD` pivot **before**
 //!   `Ry(head_yaw) * Rx(head_pitch + graze_pitch)` (normals are
 //!   unchanged: a uniform scale does not rotate directions);
 //!   non-finite/<=0 reads as 1.0 and exactly 1.0 skips the stage, so
-//!   Wave-4/5 meshes are bit-identical. Mooshroom cap parts
-//!   (`PART_MUSHROOM_1..=3`, Wave 6) are body-attached, **not** head
+//!   meshes are bit-identical. Mooshroom cap parts
+//!   (`PART_MUSHROOM_1..=3`) are body-attached, **not** head
 //!   group: head yaw/pitch/scale leave them untouched, while their
 //!   base rotation still applies about their own pivot and they take
 //!   the all-parts `body_pitch` stage like every other part.
 //! - Face shading is baked by the rotated (post-base, post-pose,
 //!   pre-entity-yaw) normal's dominant axis: +Y 255, -Y 128, +/-Z 204,
 //!   +/-X 153, alpha 255; `hurt` multiplies RGB by (1.0, 0.3, 0.3).
-//!   `light=[15,15]` (fullbright, KD per spec). Normals are the fully
+//!   `light=[15,15]` (fullbright). Normals are the fully
 //!   rotated (including entity yaw) unit normals quantized to i8*127.
 //!
 //! # Derivation evidence (python/PIL decode of the 64x32 runtime PNGs)
@@ -109,31 +109,31 @@
 //! |---|---|---|---|---|
 //! | Pig head | 8,8,8 | (0,0) | HIGH | top rows0-7 cols8-23, sides rows8-15 cols0-31; eyes (black px) at (8,11),(15,11) = north-face edges |
 //! | Pig snout | 4,3,1 | (16,16) | HIGH | nostril px at (17,18),(20,18) on north rect; south rect 0% (back against head) |
-//! | Pig body | 10,16,8 | (28,8) | HIGH | alpha block cols28-63 rows8-31 = 36x24 unfold; top strip cols36-55 rows8-15 => dz=8, dx=10, dy=16. Spec candidate permutation (dz=16) overflows; resolved. Base Rx(-90deg): world 10 wide x 8 tall x 16 long |
+//! | Pig body | 10,16,8 | (28,8) | HIGH | alpha block cols28-63 rows8-31 = 36x24 unfold; top strip cols36-55 rows8-15 => dz=8, dx=10, dy=16. Candidate permutation (dz=16) overflows; resolved. Base Rx(-90deg): world 10 wide x 8 tall x 16 long |
 //! | Pig legs x4 | 4,6,4 | (0,16) | HIGH | top cols4-11 rows16-19, sides cols0-15 rows20-25 |
 //! | Sheep head | 6,6,8 | (0,0) | HIGH | top cols8-19 rows0-7, sides cols0-27 rows8-13; eyes at (8,10),(13,10) on north rect |
-//! | Sheep body | 8,16,6 | (28,8) | MED-HIGH | side strip cols28-55 rows14-29 (28x16), top strip cols34-51 rows8-13 => dz=6, dy=16, dx+dz=14. Alternative (9,17,5) misplaces every strip boundary by 1px. Unresolved: extra opaque 2x6 rect at (50,8) in both sheep textures (tan core / white fur), fits an ear box (1,6,1) with east/south/bottom unpainted — no such part is recalled and geometry would be a 6px stick, so ears are **omitted, LOW**, Wave-6 arbiter |
+//! | Sheep body | 8,16,6 | (28,8) | MED-HIGH | side strip cols28-55 rows14-29 (28x16), top strip cols34-51 rows8-13 => dz=6, dy=16, dx+dz=14. Alternative (9,17,5) misplaces every strip boundary by 1px. Unresolved: extra opaque 2x6 rect at (50,8) in both sheep textures (tan core / white fur), fits an ear box (1,6,1) with east/south/bottom unpainted — no such part is recalled and geometry would be a 6px stick, so ears are **omitted, LOW**, arbiter |
 //! | Sheep legs x4 | 4,12,4 | (0,16) | HIGH | top cols4-11 rows16-19, sides cols0-15 rows20-31 (dy=12) |
 //! | Sheep wool body | 8,16,6 (=core tex dims) | (28,8) on sheep_fur | HIGH (tex), growth rule above | fur body alpha rect identical to core (cols28-55 rows8-29, all faces 100%) |
 //! | Sheep wool head | 6,6,6 | (0,0) on sheep_fur | HIGH (tex) | fur head top cols6-17 rows0-5, sides cols0-23 rows6-11 => (6,6,6), differs from core (6,6,8); layer=1 growth gives 8x8x8 geometry |
-//! | Cow head | 8,8,6 | (0,0) | HIGH | top cols6-21 rows0-5 (dz=6), sides cols0-27 rows6-13; eyes (6,9),(13,9) + nostrils (8,12),(11,12) on north rect. Spec candidate dz=8 rejected. Muzzle is painted on this box (pink px (2..4,15..16, rows7-9) wrap the front corners, grey nose rows11-13) — **no separate muzzle part** |
-//! | Cow horns x2 | 1,3,1 | (22,0) shared | HIGH | rect 4x4 cols22-25 rows0-3: top row0 cols23-24, sides rows1-3 cols22-25, grey horn px rows2-3. Base Rz -/+0.35 by side (RECALL, LOW) |
-//! | Cow body | 12,18,10 | (18,4) | HIGH | alpha block cols18-61 rows4-31 (44x28); top strip rows4-13 cols28-51 (dz=10, dx=12), side strip rows14-31 (dy=18). Spec candidate (10,20,14) rejected. World: 12 wide x 10 tall x 18 long. Belly pink (30-35,26-31) sits on the north rect => north face is the underside under Rx(-90deg) (MED-HIGH); front/rear rect assignment MEDIUM |
+//! | Cow head | 8,8,6 | (0,0) | HIGH | top cols6-21 rows0-5 (dz=6), sides cols0-27 rows6-13; eyes (6,9),(13,9) + nostrils (8,12),(11,12) on north rect. Candidate dz=8 rejected. Muzzle is painted on this box (pink px (2..4,15..16, rows7-9) wrap the front corners, grey nose rows11-13) — **no separate muzzle part** |
+//! | Cow horns x2 | 1,3,1 | (22,0) shared | HIGH | rect 4x4 cols22-25 rows0-3: top row0 cols23-24, sides rows1-3 cols22-25, grey horn px rows2-3. Base Rz -/+0.35 by side (LOW) |
+//! | Cow body | 12,18,10 | (18,4) | HIGH | alpha block cols18-61 rows4-31 (44x28); top strip rows4-13 cols28-51 (dz=10, dx=12), side strip rows14-31 (dy=18). Candidate (10,20,14) rejected. World: 12 wide x 10 tall x 18 long. Belly pink (30-35,26-31) sits on the north rect => north face is the underside under Rx(-90deg) (MED-HIGH); front/rear rect assignment MEDIUM |
 //! | Cow legs x4 | 4,12,4 | (0,16) | HIGH | as sheep legs; hoof-dark row31 cols0-11 |
-//! | Cow udder | 5,6,1 | (52,0) | LOW | painted rect cols52-63 rows0-6 (12x7) fits unfold (5,6,1) exactly to the texture edge; north/west/top/bottom 100% pink (centre shading ce9191 cols53-56 rows2-5), east/south 0%. Slab placement under rear belly is recalled geometry — flagged, Wave-6 arbiter. (Belly pink inside the body texture above is separate painting.) |
+//! | Cow udder | 5,6,1 | (52,0) | LOW | painted rect cols52-63 rows0-6 (12x7) fits unfold (5,6,1) exactly to the texture edge; north/west/top/bottom 100% pink (centre shading ce9191 cols53-56 rows2-5), east/south 0%. Slab placement under rear belly is recalled geometry — flagged, arbiter. (Belly pink inside the body texture above is separate painting.) |
 //! | Chicken body | 6,8,6 | (0,9) | HIGH | top cols6-17 rows9-14, sides cols0-23 rows15-22 |
-//! | Chicken head | 4,6,3 | (0,0) | MED-HIGH | top face cols3-6 rows0-2 (dx4 x dz3), sides cols0-13 rows3-8 (west3+north4+east3+south4, dy=6); eyes (3,4),(6,4) on north rect; bottom rect 0% (neck). Spec candidate (5,6,5) rejected |
-//! | Chicken beak | 4,2,2 | (14,0) | HIGH | cols14-25 rows0-3 full: top rows0-1 cols16-23, sides rows2-3 cols14-25; orange-tan (193,147,67)/(150,114,52). Spec offset (14,4) rejected (that rect is the wattle) |
-//! | Chicken wattle | 4,2,2 | (14,4) | MED-HIGH | bright red (255,0,0): top cols16-19 rows4-5, sides cols14-21 rows6-7; bottom+south 0% (attachment). Spec candidate (2,2,1)@(14,7) rejected |
-//! | Chicken wings x2 | 1,4,6 | (24,13) | HIGH | top cols30-31 rows13-18 (dz=6, dx=1), sides cols24-37 rows19-22 (dy=4). Spec offset (0,22) rejected |
+//! | Chicken head | 4,6,3 | (0,0) | MED-HIGH | top face cols3-6 rows0-2 (dx4 x dz3), sides cols0-13 rows3-8 (west3+north4+east3+south4, dy=6); eyes (3,4),(6,4) on north rect; bottom rect 0% (neck). Candidate (5,6,5) rejected |
+//! | Chicken beak | 4,2,2 | (14,0) | HIGH | cols14-25 rows0-3 full: top rows0-1 cols16-23, sides rows2-3 cols14-25; orange-tan (193,147,67)/(150,114,52). Candidate offset (14,4) rejected (that rect is the wattle) |
+//! | Chicken wattle | 4,2,2 | (14,4) | MED-HIGH | bright red (255,0,0): top cols16-19 rows4-5, sides cols14-21 rows6-7; bottom+south 0% (attachment). Candidate (2,2,1)@(14,7) rejected |
+//! | Chicken wings x2 | 1,4,6 | (24,13) | HIGH | top cols30-31 rows13-18 (dz=6, dx=1), sides cols24-37 rows19-22 (dy=4). Candidate offset (0,22) rejected |
 //! | Chicken legs x2 | 1,2,1 | (32,0) shared | LOW-MED | pale yellow (224,204,105): top px (33,0), sides cols32-34 rows1-2; south+bottom 0%. Unresolved: separate pale 1x5 line at col36 rows3-7 (fits a lone west face) — not modelled, flagged LOW |
 //!
 //! Placement pivots/offsets (px) are recalled vanilla-style values
 //! constrained by the measured texture dims and the AABB heights
 //! (pig top 14px~0.9, sheep 20px~1.3 with head, cow body top 22px +
-//! head/horns overhang the 1.3 AABB — vanilla-like model overhang,
-//! KD-noted per spec §7; chicken top ~14px vs 0.7 AABB, KD-noted).
-//! Wave 6 screenshot-compare is the pixel-parity arbiter for every
+//! head/horns overhang the 1.3 AABB — vanilla-like model overhang;
+//! chicken top ~14px vs 0.7 AABB).
+//! Screenshot-compare is the pixel-parity arbiter for every
 //! LOW/MEDIUM row above; nothing LOW is silently presented as confirmed.
 
 use crate::{Mesh, Vertex};
@@ -170,39 +170,39 @@ pub const PART_WING_RIGHT: u8 = 13;
 pub const PART_WOOL_HEAD: u8 = 14;
 /// Part id: sheep wool body overlay (layer 1).
 pub const PART_WOOL_BODY: u8 = 15;
-/// Part id: tail (Wave 5; `Ry(tail_wag)` about its own pivot).
+/// Part id: tail (`Ry(tail_wag)` about its own pivot).
 pub const PART_TAIL: u8 = 16;
-/// Part id: ear on the animal's left (+x side) (head group, Wave 5).
+/// Part id: ear on the animal's left (+x side) (head group).
 pub const PART_EAR_LEFT: u8 = 17;
-/// Part id: ear on the animal's right (-x side) (head group, Wave 5).
+/// Part id: ear on the animal's right (-x side) (head group).
 pub const PART_EAR_RIGHT: u8 = 18;
-/// Part id: mane (head group, Wave 5).
+/// Part id: mane (head group).
 pub const PART_MANE: u8 = 19;
-/// Part id: squid tentacle 0 (Wave 5; swing slot `(id-20)%4`).
+/// Part id: squid tentacle 0 (swing slot `(id-20)%4`).
 pub const PART_TENTACLE_0: u8 = 20;
-/// Part id: squid tentacle 1 (Wave 5; swing slot `(id-20)%4`).
+/// Part id: squid tentacle 1 (swing slot `(id-20)%4`).
 pub const PART_TENTACLE_1: u8 = 21;
-/// Part id: squid tentacle 2 (Wave 5; swing slot `(id-20)%4`).
+/// Part id: squid tentacle 2 (swing slot `(id-20)%4`).
 pub const PART_TENTACLE_2: u8 = 22;
-/// Part id: squid tentacle 3 (Wave 5; swing slot `(id-20)%4`).
+/// Part id: squid tentacle 3 (swing slot `(id-20)%4`).
 pub const PART_TENTACLE_3: u8 = 23;
-/// Part id: squid tentacle 4 (Wave 5; swing slot `(id-20)%4`).
+/// Part id: squid tentacle 4 (swing slot `(id-20)%4`).
 pub const PART_TENTACLE_4: u8 = 24;
-/// Part id: squid tentacle 5 (Wave 5; swing slot `(id-20)%4`).
+/// Part id: squid tentacle 5 (swing slot `(id-20)%4`).
 pub const PART_TENTACLE_5: u8 = 25;
-/// Part id: squid tentacle 6 (Wave 5; swing slot `(id-20)%4`).
+/// Part id: squid tentacle 6 (swing slot `(id-20)%4`).
 pub const PART_TENTACLE_6: u8 = 26;
-/// Part id: squid tentacle 7 (Wave 5; swing slot `(id-20)%4`).
+/// Part id: squid tentacle 7 (swing slot `(id-20)%4`).
 pub const PART_TENTACLE_7: u8 = 27;
-/// Part id: wolf collar overlay (layer>=2, Wave 5; not head group).
+/// Part id: wolf collar overlay (layer>=2; not head group).
 pub const PART_COLLAR: u8 = 28;
-/// Part id: mooshroom cap 1 (Wave 6; body-attached, not head group —
+/// Part id: mooshroom cap 1 (body-attached, not head group —
 /// head yaw/pitch/`head_scale` do not move it; its base rotation is
 /// about its own pivot and it takes the `body_pitch` stage).
 pub const PART_MUSHROOM_1: u8 = 29;
-/// Part id: mooshroom cap 2 (Wave 6; body-attached, not head group).
+/// Part id: mooshroom cap 2 (body-attached, not head group).
 pub const PART_MUSHROOM_2: u8 = 30;
-/// Part id: mooshroom cap 3 (Wave 6; body-attached, not head group).
+/// Part id: mooshroom cap 3 (body-attached, not head group).
 pub const PART_MUSHROOM_3: u8 = 31;
 
 /// Entity atlas sprite name for the pig texture (atlas allowlist name).
@@ -213,17 +213,17 @@ pub const TEX_SHEEP: &str = "entity/sheep/sheep";
 pub const TEX_SHEEP_FUR: &str = "entity/sheep/sheep_fur";
 /// Entity atlas sprite name for the cow texture.
 pub const TEX_COW: &str = "entity/cow/cow";
-/// Entity atlas sprite name for the mooshroom texture (Wave 6;
-/// 64x32, alpha-identical to the cow texture per spec §1.3).
+/// Entity atlas sprite name for the mooshroom texture
+/// (64x32, alpha-identical to the cow texture).
 pub const TEX_MOOSHROOM: &str = "entity/cow/mooshroom";
 /// Entity atlas sprite name for the chicken texture.
 pub const TEX_CHICKEN: &str = "entity/chicken";
 
-/// One textured box part (frozen Wave-4 spec §4 fields).
+/// One textured box part (frozen fields).
 ///
 /// `offset`/`size`/`pivot` are model pixels (see module docs for the
 /// local-vs-ground-up frame rule for base-rotated parts); `tex_offset`
-/// is the unfold origin in the part's own texture (64x32 in Wave 4);
+/// is the unfold origin in the part's own texture (64x32);
 /// `rotation` is the base Euler in radians `[rx, ry, rz]` applied
 /// `Rz*Ry*Rx` about `pivot`; `layer` 0 = core, 1 = growth overlay
 /// (geometry +1px/side, UVs from stored `size`), >=2 = no-growth
@@ -242,10 +242,10 @@ pub struct PartBox {
     pub texture: &'static str,
 }
 
-/// Per-frame pose for [`build_part_mesh`] (frozen Wave-4 spec §4 fields).
+/// Per-frame pose for [`build_part_mesh`] (frozen fields).
 /// Angles are radians; `scale` is a uniform model scale about the feet
 /// origin (1.0 = adult). Non-finite angles read as 0 and a non-finite or
-/// non-positive `scale` reads as 1. Wave-6 `head_scale` follows the
+/// non-positive `scale` reads as 1. `head_scale` follows the
 /// same guard (non-finite/<=0 reads as 1.0, the bit-identical default).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PartPose {
@@ -257,15 +257,15 @@ pub struct PartPose {
     /// Extra downward head pitch (sheep graze); added to `head_pitch`.
     pub graze_pitch: f32,
     pub scale: f32,
-    /// Wave-5: `Rx` about the `PART_BODY` pivot applied to all parts
+    /// `Rx` about the `PART_BODY` pivot applied to all parts
     /// after part-local pose, before scale/yaw (bat hang `PI`, squid
     /// tilt, rabbit hop lean). 0.0 = no body rotation.
     pub body_pitch: f32,
-    /// Wave-5: `Ry` about each tail part's own pivot. 0.0 = no wag.
+    /// `Ry` about each tail part's own pivot. 0.0 = no wag.
     pub tail_wag: f32,
-    /// Wave-6: uniform scale of head-group points about the
+    /// Uniform scale of head-group points about the
     /// `PART_HEAD` pivot, applied before head yaw/pitch. 1.0 = no
-    /// scaling (the stage is skipped, so Wave-4/5 meshes are
+    /// scaling (the stage is skipped, so base meshes are
     /// bit-identical); non-finite or <= 0 reads as 1.0.
     pub head_scale: f32,
 }
@@ -297,7 +297,7 @@ pub fn unfold_rect(part: &PartBox) -> [u16; 4] {
 }
 
 /// True when the part's whole unfold fits inside a `tex_w`x`tex_h`
-/// texture (the Wave-4 derivation-gate arithmetic check).
+/// texture (the derivation-gate arithmetic check).
 pub fn fits_in_texture(part: &PartBox, tex_w: u32, tex_h: u32) -> bool {
     let [u, v, w, h] = unfold_rect(part);
     u as u32 + w as u32 <= tex_w && v as u32 + h as u32 <= tex_h
@@ -313,7 +313,7 @@ fn tex_dims(size: [f32; 3]) -> [u32; 3] {
 }
 
 /// Face texel rects `[top, bottom, west, north, east, south]`, each
-/// `[u, v, w, h]` in the part texture (spec §4 table).
+/// `[u, v, w, h]` in the part texture (table).
 fn face_rects(part: &PartBox) -> [[u32; 4]; 6] {
     let [dx, dy, dz] = tex_dims(part.size);
     let u = part.tex_offset[0] as u32;
@@ -354,7 +354,7 @@ fn rot_z(p: [f32; 3], a: f32) -> [f32; 3] {
     [p[0] * c - p[1] * s, p[0] * s + p[1] * c, p[2]]
 }
 
-/// `Rz*Ry*Rx` applied to a vector (spec §4 base-rotation order).
+/// `Rz*Ry*Rx` applied to a vector (base-rotation order).
 fn rot_euler(p: [f32; 3], e: [f32; 3]) -> [f32; 3] {
     rot_z(rot_y(rot_x(p, e[0]), e[1]), e[2])
 }
@@ -389,7 +389,7 @@ fn leg_index(id: u8) -> Option<usize> {
         PART_LEG_FR => Some(1),
         PART_LEG_BL => Some(2),
         PART_LEG_BR => Some(3),
-        // Wave-5 tentacles share the 4 swing slots in staggered pairs:
+        // Tentacles share the 4 swing slots in staggered pairs:
         // slot = (id - 20) % 4, rotated Rx about their own pivot.
         PART_TENTACLE_0 | PART_TENTACLE_4 => Some(0),
         PART_TENTACLE_1 | PART_TENTACLE_5 => Some(1),
@@ -430,10 +430,10 @@ fn pose_point(
     p: [f32; 3],
 ) -> [f32; 3] {
     let local = if is_head_group(part.id) {
-        // Wave-6 head-scale stage: uniform scale of the head-group
+        // Head-scale stage: uniform scale of the head-group
         // offset about the PART_HEAD pivot, before head yaw/pitch.
         // Skipped at exactly 1.0 (like the body_pitch==0 skip below)
-        // so Wave-4/5 meshes stay bit-identical; non-finite/<=0 => 1.0.
+        // so base meshes stay bit-identical; non-finite/<=0 => 1.0.
         let head_scale = if pose.head_scale.is_finite() && pose.head_scale > 0.0 {
             pose.head_scale
         } else {
@@ -463,9 +463,9 @@ fn pose_point(
     } else {
         p
     };
-    // Wave-5 body stage: Rx about the PART_BODY pivot, after the
+    // Body stage: Rx about the PART_BODY pivot, after the
     // part-local pose above, before scale/yaw in the builder. Skipped
-    // at exactly 0 so zero-pose (Wave-4) meshes are bit-identical.
+    // at exactly 0 so zero-pose meshes are bit-identical.
     let body_pitch = finite_or_zero(pose.body_pitch);
     if body_pitch != 0.0 {
         add(body_pivot, rot_x(sub(local, body_pivot), body_pitch))
@@ -601,11 +601,11 @@ const FACE_UV01: [[f32; 2]; 4] = [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]
 /// Every part emits 24 vertices / 36 indices (6 quads). `rects` maps a
 /// part's `texture` sprite name to its `[x, y, w, h]` atlas texel rect;
 /// `atlas_w`/`atlas_h` are the entity atlas dimensions and
-/// `tex_w`/`tex_h` the part texture dimensions (64x32 in Wave 4).
+/// `tex_w`/`tex_h` the part texture dimensions (64x32).
 /// `origin` is the feet-centre world position (blocks), `yaw_deg` the
 /// entity yaw in Minecraft degrees (0 = facing +z/south). See the module
 /// docs for the full convention pin.
-#[allow(clippy::too_many_arguments)] // frozen spec §4 signature
+#[allow(clippy::too_many_arguments)] // frozen signature
 pub fn build_part_mesh(
     parts: &[PartBox],
     pose: &PartPose,
@@ -623,7 +623,7 @@ pub fn build_part_mesh(
         .find(|p| p.id == PART_HEAD)
         .map(|p| p.pivot)
         .unwrap_or([0.0; 3]);
-    // Wave-5 body stage pivot: the (first) PART_BODY part's pivot, or
+    // Body stage pivot: the (first) PART_BODY part's pivot, or
     // the feet origin when a mesh carries no body part.
     let body_pivot = parts
         .iter()
@@ -707,7 +707,7 @@ pub fn build_part_mesh(
                 n_local
             };
             let color = shade_for(n_model, hurt);
-            // World normal: entity yaw (spec formula) applied to (x,z).
+            // World normal: entity yaw (formula) applied to (x,z).
             let n_world = [
                 n_model[0] * cy - n_model[2] * sy,
                 n_model[1],
@@ -788,7 +788,7 @@ const FRONT_PI: [f32; 3] = [0.0, core::f32::consts::PI, 0.0];
 const BODY_ROT: [f32; 3] = [-core::f32::consts::FRAC_PI_2, 0.0, 0.0];
 
 /// Pig part table (adult): dims/UVs HIGH confidence per module evidence;
-/// pivots recalled (±3,±5 legs per spec §7). Total height 14px (~0.9).
+/// pivots recalled (±3,±5 legs). Total height 14px (~0.9).
 pub fn pig_model() -> Vec<PartBox> {
     vec![
         pb(
@@ -1046,7 +1046,7 @@ pub fn cow_model() -> Vec<PartBox> {
             0,
             TEX_COW,
         ),
-        // Horn base tilt Rz -/+0.35 (RECALL-LOW) composed after Ry(pi):
+        // Horn base tilt Rz -/+0.35 (LOW) composed after Ry(pi):
         // +x horn tilts its top toward +x, mirrored -x horn outward.
         pb(
             PART_HORN_LEFT,
@@ -1183,7 +1183,7 @@ pub fn chicken_model() -> Vec<PartBox> {
 
 /// Quadruped pose from primitive walk/head inputs (render-side helper;
 /// sim state stays in mc189-sim). Diagonal leg pairs swing together:
-/// `sin(walk_phase) * 0.65` rad on FL/BR, negated on FR/BL (spec §7 gait
+/// `sin(walk_phase) * 0.65` rad on FL/BR, negated on FR/BL (gait
 /// candidate; sign convention in module docs).
 pub fn quadruped_pose(
     walk_phase: f64,
@@ -1210,7 +1210,7 @@ pub fn quadruped_pose(
     }
 }
 
-/// Chicken pose from primitives (spec §8 candidates): wing flap
+/// Chicken pose from primitives (candidates): wing flap
 /// `sin(tick*0.6)*0.9` only while falling (0 otherwise); peck dip of
 /// 0.5rad for 12 ticks in every deterministic 150-tick cycle (no rng in
 /// render). Legs use swing slots 0/1 (FL/FR ids).
@@ -1347,7 +1347,7 @@ mod tests {
     }
 
     #[test]
-    fn all_wave4_parts_fit_64x32() {
+    fn all_parts_fit_64x32() {
         let mut all: Vec<PartBox> = Vec::new();
         all.extend(pig_model());
         all.extend(sheep_model(false));
@@ -1466,7 +1466,7 @@ mod tests {
 
     #[test]
     fn marker_face_uv_table() {
-        // size (dx,dy,dz)=(2,3,4) at tex (10,5): spec rects are
+        // size (dx,dy,dz)=(2,3,4) at tex (10,5): the rects are
         // top(14,5,2,4) bottom(16,5,2,4) west(10,9,4,3) north(14,9,2,3)
         // east(16,9,4,3) south(20,9,2,3).
         let parts = [part(
@@ -1759,7 +1759,7 @@ mod tests {
             NO_ROT,
             false,
         )];
-        // yaw 90: local front-top corner (1,1,2) -> wx=-2, wz=1 (spec formula).
+        // yaw 90: local front-top corner (1,1,2) -> wx=-2, wz=1 (formula).
         let m = build_part_mesh(
             &parts,
             &PartPose::default(),
@@ -1915,7 +1915,7 @@ mod tests {
     }
 
     #[test]
-    fn wave5_part_ids_and_head_group_are_frozen() {
+    fn extra_part_ids_and_head_group_are_frozen() {
         assert_eq!(PART_TAIL, 16);
         assert_eq!(PART_EAR_LEFT, 17);
         assert_eq!(PART_EAR_RIGHT, 18);
@@ -1926,7 +1926,7 @@ mod tests {
         for i in 0..8u8 {
             assert_eq!(PART_TENTACLE_0 + i, 20 + i);
         }
-        // Ears and mane join the head group (spec §5); tail, collar
+        // Ears and mane join the head group; tail, collar
         // and tentacles do not.
         for id in [PART_HEAD, PART_EAR_LEFT, PART_EAR_RIGHT, PART_MANE] {
             assert!(is_head_group(id), "id {id} in head group");
@@ -1937,7 +1937,7 @@ mod tests {
     }
 
     #[test]
-    fn wave5_pose_fields_default_zero_in_pose_and_helpers() {
+    fn extra_pose_fields_default_zero_in_pose_and_helpers() {
         let d = PartPose::default();
         assert_eq!(d.body_pitch, 0.0);
         assert_eq!(d.tail_wag, 0.0);
@@ -2178,7 +2178,7 @@ mod tests {
     }
 
     #[test]
-    fn fits_in_texture_at_wave5_sizes() {
+    fn fits_in_texture_at_both_scales() {
         // Horse-scale part fits 128x128 exactly at the u edge
         // (64+64) but not 64x64 (unfold 64x48 at offset (64,64)).
         let horse = part(
@@ -2280,13 +2280,13 @@ mod tests {
     }
 
     #[test]
-    fn wave6_mushroom_ids_texture_and_head_group_are_frozen() {
+    fn mooshroom_ids_texture_and_head_group_are_frozen() {
         assert_eq!(PART_COLLAR, 28);
         assert_eq!(PART_MUSHROOM_1, 29);
         assert_eq!(PART_MUSHROOM_2, 30);
         assert_eq!(PART_MUSHROOM_3, 31);
         assert_eq!(TEX_MOOSHROOM, "entity/cow/mooshroom");
-        // Body-attached, not head group (spec §3.4): mushroom ids must
+        // Body-attached, not head group: mushroom ids must
         // not route through the head pivot under yaw/pitch/scale, and
         // carry no leg-swing slot.
         for id in [PART_MUSHROOM_1, PART_MUSHROOM_2, PART_MUSHROOM_3] {
@@ -2295,8 +2295,8 @@ mod tests {
         }
         assert!(is_head_group(PART_HEAD), "head itself stays in head group");
         // Representative cap boxes sampling the red body-top rect
-        // (28,4) on the 64x32 mooshroom texture fit (spec §5
-        // fits_in_texture check; the mooshroom part table is I5's).
+        // (28,4) on the 64x32 mooshroom texture fit (
+        // fits_in_texture check; the mooshroom part table is in `model_mooshroom.rs`).
         for (id, tex_offset) in [
             (PART_MUSHROOM_1, [28u16, 4]),
             (PART_MUSHROOM_2, [36, 4]),
@@ -2324,17 +2324,17 @@ mod tests {
     }
 
     #[test]
-    fn wave6_head_scale_defaults_to_one_in_pose_and_helpers() {
+    fn head_scale_defaults_to_one_in_pose_and_helpers() {
         assert_eq!(PartPose::default().head_scale, 1.0);
         assert_eq!(quadruped_pose(1.0, 0.1, 0.2, 0.3, 0.5).head_scale, 1.0);
         assert_eq!(chicken_pose(1.0, 0.1, 0.2, true, 7, 0.5).head_scale, 1.0);
     }
 
     #[test]
-    fn head_scale_one_is_bit_identical_to_wave5_meshes() {
+    fn head_scale_one_is_bit_identical_to_base_meshes() {
         // Explicit 1.0 (the Default) must not change a single f32: the
         // builder skips the scale stage exactly like body_pitch == 0,
-        // so every Wave-4/5 zero-pose (and posed) mesh is unchanged.
+        // so every base zero-pose (and posed) mesh is unchanged.
         let posed = PartPose {
             head_yaw: 0.3,
             head_pitch: 0.4,

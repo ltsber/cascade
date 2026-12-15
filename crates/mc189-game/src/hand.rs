@@ -1,4 +1,4 @@
-//! First-person hand + held-item rendering (Fix Agent C slice).
+//! First-person hand + held-item rendering.
 //!
 //! Vanilla 1.8.9 renders the right arm and the held item in view
 //! space (`ItemRenderer.renderItemInFirstPerson` / `renderPlayerArm`):
@@ -171,7 +171,7 @@ fn world_to_view(w: V3, basis: (V3, V3, V3)) -> V3 {
 /// [`HandState::trigger_swing`] on break/place clicks.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HandState {
-    /// Eating pose hook for the eat-state integrator (Agent B):
+    /// Eating pose hook for the eat-state integrator:
     /// set true while the player is eating/drinking; the pose
     /// blends toward the face over ~0.2 s. Defaults false.
     pub eating: bool,
@@ -1214,11 +1214,11 @@ mod tests {
 
     #[test]
     fn hand_forward_extent_guard() {
-        // Wave 7 spec §5.4 / R1 §B5: min forward extent (distance from
+        // Min forward extent (distance from
         // the eye plane along camera forward to the closest hand/item
         // vertex, from the real builder) must stay > 0.40 at idle/eat
         // and > 0.0 at swing peak. The swing-peak item reaches only
-        // ~0.06 (spec §1#12), below Camera::NEAR (0.1) — the documented
+        // ~0.06, below Camera::NEAR (0.1) — the documented
         // pre-existing near-clip — so its gate is being in front of
         // the eye plane at all, not clearing NEAR.
         let atlas = test_atlas();

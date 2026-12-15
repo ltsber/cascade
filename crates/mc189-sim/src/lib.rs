@@ -1,13 +1,13 @@
 //! Gameplay simulation layer for the Minecraft 1.8.9 reimplementation.
 //!
-//! Module ownership (parallel agents; this file is the player agent's):
+//! Modules:
 //! - [`collision`] — axis-separated AABB entity movement against
 //!   [`player::BlockWorld`] (`move_entity` / `move_entity_sneak`).
-//! - [`inventory`] — inventory agent's module.
-//! - [`entities`] — entities agent's module.
-//! - [`redstone`] — redstone agent's module.
-//! - [`survival`] — survival agent's module.
-//! - [`player`] — [`player::PlayerBody`] tick physics (this agent).
+//! - [`inventory`] — inventory and item-stack handling.
+//! - [`entities`] — entity core types and AI goals.
+//! - [`redstone`] — redstone power model.
+//! - [`survival`] — hunger, damage and food mechanics.
+//! - [`player`] — [`player::PlayerBody`] tick physics.
 
 pub mod animal_cow_chicken;
 pub mod animal_goals;

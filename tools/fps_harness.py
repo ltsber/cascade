@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""FPS/streaming harness in-tree (Wave 3 spec I8): port of the PERF2
-threaded-reader method (runbook sections 4.2/6.1) from
+"""FPS/streaming harness in-tree: port of the PERF2
+threaded-reader method from
 /tmp/opencode/perf2w2/harness2.py.
 
 Method: spawn the game with CASCADE_FPS_LOG=1 (+ optional STREAM env
 passthrough) in its own session/process group, timestamp every
 stderr/stdout line from a reader thread, activate our window with the
-runbook 4.2 sequence when the atlas line appears, sample loadavg
+standard activation sequence when the atlas line appears, sample loadavg
 before/during/after, bound the run by timeout, then parse the
 cascade-fps windows (count, per-window fps/avg_ms, median excl. w1,
-min/max), the startup timings (t_atlas, t_first_fps, residual per
-runbook 6.1) and any cascade-stream windows.  Outputs: human table on
+min/max), the startup timings (t_atlas, t_first_fps, residual)
+and any cascade-stream windows.  Outputs: human table on
 stdout, transcript + .err/.out/.load logs + JSON summary in --out-dir
 (and an extra summary copy at --json PATH if given).
 
@@ -28,15 +28,15 @@ Cleanup signals ONLY our child's process group (verified
 pgid == child pid before any killpg), TERM then KILL.
 
 Modes: idle (default, 60 s, stationary at spawn, FPS probe only) and
---mode walk (CASCADE_STREAM_WALK=1 + stream budget on, runbook 8.2
+--mode walk (CASCADE_STREAM_WALK=1 + stream budget on,
 scripted teleports).  --bare skips activation entirely and labels the
 run BARE (a stall observation, never "0 FPS").
 
-Relationship to tools/bare_wake_check.py (I6, spec-owned, separate
+Relationship to tools/bare_wake_check.py (separate
 file): the two tools deliberately share the same underlying method
 (pre-launch wmctrl/xwininfo/pgrep snapshots, threaded timestamped
 readers, own-pgid-only cleanup, load labelling) because both encode
-runbook sections 1.2/4.1/6.1.  They differ in intent and must not be
+the same method.  They differ in intent and must not be
 merged: bare_wake_check sends ZERO input under any circumstances and
 judges the wake question on a clean desktop; fps_harness performs the
 normative 4.2 activation and measures FPS/streaming startup numbers.
@@ -342,7 +342,7 @@ def sha256_file(path, cap_bytes=None):
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description=(
-            "FPS harness (Wave 3 I8): PERF2 threaded-reader method in-tree. "
+            "FPS harness: PERF2 threaded-reader method in-tree. "
             "Spawn cascade with CASCADE_FPS_LOG=1, activate our window per "
             "runbook 4.2 on the atlas line (winid by pid-match/elimination; "
             "foreign windows never touched), sample load, parse cascade-fps "
@@ -351,14 +351,14 @@ def main(argv=None):
             "Modes: idle (default 60s, stationary) / walk (STREAM_WALK=1). "
             "Exit codes: 0 OK, 1 SHORT, 2 BLOCKED-INDISTINGUISHABLE/"
             "ACTIVATION-FAILED, 3 ERROR. Related: tools/bare_wake_check.py "
-            "(I6) shares the snapshot/reader/cleanup method but sends zero "
+            "shares the snapshot/reader/cleanup method but sends zero "
             "input; never substitute one for the other."))
     parser.add_argument("--binary", default=None,
                         help="game binary (default: <repo>/target/release/cascade)")
     parser.add_argument("--mode", choices=("idle", "walk"), default="idle",
                         help="idle (default) or walk (CASCADE_STREAM_WALK=1)")
     parser.add_argument("--timeout", type=float, default=60.0,
-                        help="run bound in seconds from spawn (default: 60, spec I8 idle)")
+                        help="run bound in seconds from spawn (default: 60)")
     parser.add_argument("--label", default=None,
                         help="run label for filenames (default: fps-<mode>)")
     parser.add_argument("--out-dir", default="/tmp/opencode/w3fps",
@@ -380,7 +380,7 @@ def main(argv=None):
     parser.add_argument("--winid-poll-timeout", type=float, default=20.0,
                         help="max seconds to resolve our winid after the atlas line (default: 20)")
     parser.add_argument("--min-windows-excl-w1", type=int, default=5,
-                        help="OK threshold: cascade-fps windows excl. w1 (default: 5, runbook 5.2)")
+                        help="OK threshold: cascade-fps windows excl. w1 (default: 5)")
     parser.add_argument("--kill-grace", type=float, default=5.0,
                         help="SIGTERM grace before SIGKILL to our group (default: 5)")
     parser.add_argument("--repo-root", default=None,
@@ -430,8 +430,8 @@ def main(argv=None):
 
     summary = {
         "tool": "tools/fps_harness.py",
-        "spec": "docs/waves/wave-03-spec.md I8",
-        "runbook": "docs/waves/wave-02-fps-runbook.md sections 4.2/5/6.1/8.2",
+        "spec": "in-tree port; see the module docstring",
+        "runbook": "streaming bounds in the module docstring",
         "started_wall": started_wall,
         "label": label,
         "mode": args.mode,
@@ -625,7 +625,7 @@ def main(argv=None):
 
         p = summary["parsed"]
         out = []
-        out.append(f"=== fps_harness transcript (Wave 3 I8, mode={args.mode}) ===")
+        out.append(f"=== fps_harness transcript (mode={args.mode}) ===")
         out.append(f"label: {summary['label']}  bare={summary['bare']}")
         out.append(f"started_wall: {summary['started_wall']}  finished_wall: {summary['finished_wall']}")
         out.append(f"binary: {summary['binary']} exists={summary['binary_exists']} "
@@ -638,7 +638,7 @@ def main(argv=None):
         out.append(f"env_set: {json.dumps(summary['env_set'], sort_keys=True)} "
                    f"stripped_from_parent: {summary['env_stripped_from_parent']}")
         out.append(f"timeout_s: {args.timeout}  min_windows_excl_w1: {args.min_windows_excl_w1}")
-        out.append(f"labels: {summary['labels']}  certifying_eligible(spec-5 load rule)="
+        out.append(f"labels: {summary['labels']} certifying_eligible(load rule)="
                    f"{summary['certifying_eligible']} reasons={summary['certifying_ineligible_reasons']}")
         out.append(f"competitor_present: {summary['competitor_present']} "
                    f"preexisting_pids: {summary['preexisting_pids']}")

@@ -519,7 +519,7 @@ impl Inventory {
                         // Right: take ceil-half / place one / add one.
                         match (self.cursor.clone(), slot_stack) {
                             (None, Some(mut existing)) => {
-                                // KD#7 deliberate behavior change at count == 255 only:
+                                // Deliberate behavior change at count == 255 only:
                                 // the old `(count + 1) / 2` on u8 overflowed there
                                 // (debug panic / release wrap to split(0) no-op).
                                 // `div_ceil` gives the correct take of 128, leaving
@@ -1357,7 +1357,7 @@ mod tests {
 
     #[test]
     fn right_pickup_half_ceil_255() {
-        // KD#7 pin: 255 previously overflowed u8 in `(count + 1) / 2`
+        // Pin: 255 previously overflowed u8 in `(count + 1) / 2`
         // (debug panic / release wrap to a split(0) no-op); now the
         // correct ceil-half split is cursor 128 / slot 127.
         let mut inv = Inventory::new();

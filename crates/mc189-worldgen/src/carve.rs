@@ -1,16 +1,16 @@
-//! Cave and ravine carving over a base [`Chunk`] — candidate (Agent 41, P0).
+//! Cave and ravine carving over a base [`Chunk`] — candidate.
 //!
 //! Frozen API: [`carve_chunk`] mutates only the target chunk. Cave/ravine
 //! "worms" are generated per *origin chunk* in the 3×3 neighborhood of the
 //! target (including the target itself) and clipped to the target, so the
 //! same worm is replayed — and carved into its own chunk — when that chunk
 //! is later the target. This mirrors the MapGenBase shape of 1.8.9, but
-//! every numeric parameter below is a **P0 UNVERIFIED candidate**
-//! (WORLDGEN.md §P0 #9, RESEARCH Agent 41): attempts, skip gate, start-Y
-//! form, drift, radii, branching, room and ravine profile must be fitted
-//! against golden carver-isolated chunks before any exactness claim.
-//! Sequential `JavaRandom` consumption order is fixed in this file; any
-//! extra/missing draw desyncs the stream (see WORLDGEN.md).
+//! every numeric parameter below is an **UNVERIFIED candidate**:
+//! attempts, skip gate, start-Y form, drift, radii, branching, room
+//! and ravine profile must be fitted against golden carver-isolated
+//! chunks before any exactness claim. Sequential `JavaRandom`
+//! consumption order is fixed in this file; any extra/missing draw
+//! desyncs the stream.
 //!
 //! Iteration order (documented, deterministic): origins are visited
 //! **X-major** — `dx` is the outer loop (-1..=1), `dz` the inner loop
@@ -18,7 +18,7 @@
 //! `neighbor_base`. The slice index for offset `(dx, dz)` is
 //! `(dz + 1) * 3 + (dx + 1)`; the center slot (4) is ignored and the
 //! target chunk itself is always its own origin. A neighbor origin whose
-//! slot is `None` is skipped (candidate batch-supply semantics, P0: the
+//! slot is `None` is skipped (candidate batch-supply semantics: the
 //! alternative vanilla-shaped reading generates for all nine coords
 //! regardless of loaded state — goldens must decide). Re-running
 //! [`carve_chunk`] with the same seed is monotonic/idempotent for cells
@@ -32,7 +32,7 @@ use mc189_java_math::JavaRandom;
 use mc189_world::Chunk;
 
 // ---------------------------------------------------------------------------
-// Block ids (1.8.9 numeric ids; high confidence, not P0 parameters).
+// Block ids (1.8.9 numeric ids; high confidence, not parameters).
 // ---------------------------------------------------------------------------
 
 pub const BLOCK_AIR: u8 = 0;
@@ -51,100 +51,100 @@ pub const BLOCK_RED_SANDSTONE: u8 = 179;
 
 // Biome ids (raw signed bytes as stored). Protection uses exact matches —
 // mutated (+128) and hills/plateau variants are excluded, candidate shape
-// matching vanilla biome-object identity (P0, golden-fit decides).
+// matching vanilla biome-object identity (golden-fit decides).
 pub const BIOME_DESERT: BiomeId = BiomeId(2);
 pub const BIOME_MUSHROOM_ISLAND: BiomeId = BiomeId(14);
 pub const BIOME_MEGA_TAIGA: BiomeId = BiomeId(32);
 pub const BIOME_MESA: BiomeId = BiomeId(37);
 
 // ---------------------------------------------------------------------------
-// P0 UNVERIFIED parameters (WORLDGEN.md §4 / Agent 41). Named consts so
+// UNVERIFIED parameters. Named consts so
 // golden fitting can tune them in one place.
 // ---------------------------------------------------------------------------
 
-/// Salt XORed into the per-origin seed. P0 candidate: none (0).
+/// Salt XORed into the per-origin seed. Candidate: none (0).
 pub const ORIGIN_SEED_SALT: i64 = 0;
 
-/// Cave attempts per origin chunk. P0 candidate (Agent 41: 15).
+/// Cave attempts per origin chunk. Candidate (15).
 pub const CAVE_ATTEMPTS_PER_ORIGIN: i32 = 15;
 /// Skip gate: an attempt runs only when `nextInt(bound) == 0`
-/// (~15/7 ≈ 2.1 worms per origin). P0 candidate (Agent 41: nextInt(7)).
+/// (~15/7 ≈ 2.1 worms per origin). Candidate (nextInt(7)).
 pub const CAVE_SKIP_BOUND: i32 = 7;
-/// Start-Y form: `nextInt(nextInt(bound) + offset)`. P0 candidate
-/// (Agent 41: nextInt(nextInt(120) + 8)).
+/// Start-Y form: `nextInt(nextInt(bound) + offset)`. Candidate
+/// (nextInt(nextInt(120) + 8)).
 pub const CAVE_START_Y_INNER_BOUND: i32 = 120;
 pub const CAVE_START_Y_OUTER_OFFSET: i32 = 8;
-/// Start X/Z inside the origin chunk: `nextInt(bound)`. P0 candidate.
+/// Start X/Z inside the origin chunk: `nextInt(bound)`. Candidate.
 pub const CAVE_START_XZ_BOUND: i32 = 16;
-/// Worm length in steps: base + nextInt(span). P0 candidate.
+/// Worm length in steps: base + nextInt(span). Candidate.
 pub const CAVE_WORM_STEPS_BASE: i32 = 20;
 pub const CAVE_WORM_STEPS_SPAN: i32 = 20;
-/// Distance travelled per worm step, in blocks. P0 candidate.
+/// Distance travelled per worm step, in blocks. Candidate.
 pub const CAVE_STEP_LENGTH: f64 = 1.0;
-/// Initial worm scale: base + span * nextFloat(). P0 candidate.
+/// Initial worm scale: base + span * nextFloat(). Candidate.
 pub const CAVE_INITIAL_SCALE_BASE: f64 = 1.0;
 pub const CAVE_INITIAL_SCALE_SPAN: f64 = 2.0;
-/// Per-step yaw/pitch drift: gaussian * drift. P0 candidate.
+/// Per-step yaw/pitch drift: gaussian * drift. Candidate.
 pub const CAVE_YAW_DRIFT: f64 = 0.2;
 pub const CAVE_PITCH_DRIFT: f64 = 0.2;
-/// Pitch clamp (radians). P0 candidate.
+/// Pitch clamp (radians). Candidate.
 pub const CAVE_PITCH_LIMIT: f64 = 0.5;
 /// Sphere radius factor along a worm: min + span * sin(pi * progress),
-/// times scale, times jitter. P0 candidate (radius varies per step).
+/// times scale, times jitter. Candidate (radius varies per step).
 pub const CAVE_RADIUS_FACTOR_MIN: f64 = 0.6;
 pub const CAVE_RADIUS_FACTOR_SPAN: f64 = 0.4;
-/// Radius jitter: base + span * nextFloat(). P0 candidate.
+/// Radius jitter: base + span * nextFloat(). Candidate.
 pub const CAVE_RADIUS_JITTER_BASE: f64 = 0.9;
 pub const CAVE_RADIUS_JITTER_SPAN: f64 = 0.2;
-/// Scale shrink: on `nextInt(bound) == 0`, scale *= factor. P0 candidate.
+/// Scale shrink: on `nextInt(bound) == 0`, scale *= factor. Candidate.
 pub const SCALE_SHRINK_BOUND: i32 = 10;
 pub const SCALE_SHRINK_FACTOR: f64 = 0.75;
-/// Early stop: on `nextInt(bound) == 0` the worm breaks. P0 candidate.
+/// Early stop: on `nextInt(bound) == 0` the worm breaks. Candidate.
 pub const CAVE_STOP_BOUND: i32 = 12;
 /// Branching: on `nextInt(bound) == 0` (and depth below cap) a branch worm
-/// starts at the current position. P0 candidate.
+/// starts at the current position. Candidate.
 pub const BRANCH_BOUND: i32 = 10;
 pub const MAX_BRANCH_DEPTH: i32 = 3;
 pub const BRANCH_STEPS_DIVISOR: i32 = 2;
 pub const BRANCH_MIN_STEPS: i32 = 4;
 /// Branch yaw offset from the parent direction (sign by coin flip).
-/// P0 candidate: ±90°.
+/// Candidate: ±90°.
 pub const BRANCH_YAW_OFFSET: f64 = std::f64::consts::FRAC_PI_2;
 /// Room chance per step: on `nextInt(bound) == 0` a larger sphere is
-/// carved at the worm position. P0 candidate.
+/// carved at the worm position. Candidate.
 pub const ROOM_BOUND: i32 = 12;
 pub const ROOM_RADIUS_FACTOR: f64 = 2.5;
 
 /// Carved cells at or below this Y become flowing lava when the cell
-/// below is a floor candidate (never air/water). P0 candidate: y<=10.
+/// below is a floor candidate (never air/water). Candidate: y<=10.
 pub const LAVA_FILL_MAX_Y: i32 = 10;
 
 /// Ravine gate per origin: generates when `nextInt(bound) == 0`.
-/// P0 candidate (Agent 41: nextInt(50)==0).
+/// Candidate (nextInt(50)==0).
 pub const RAVINE_CHANCE_BOUND: i32 = 50;
 pub const RAVINE_START_XZ_BOUND: i32 = 16;
-/// Ravine centerline Y: base + nextInt(span). P0 candidate.
+/// Ravine centerline Y: base + nextInt(span). Candidate.
 pub const RAVINE_CENTER_Y_BASE: i32 = 8;
 pub const RAVINE_CENTER_Y_SPAN: i32 = 40;
-/// Vertical extent of the ravine band. P0 candidate (Agent 41: depth ~40).
+/// Vertical extent of the ravine band. Candidate (depth ~40).
 pub const RAVINE_DEPTH: i32 = 40;
 pub const RAVINE_LENGTH_STEPS: i32 = 60;
 pub const RAVINE_STEP_LENGTH: f64 = 1.0;
 /// Horizontal radius at the ravine floor and top (width-by-Y profile:
-/// radius grows linearly floor→top, candidate V/U profile). P0 candidates
-/// (Agent 41: width ~5).
+/// radius grows linearly floor→top, candidate V/U profile). Candidates
+/// (width ~5).
 pub const RAVINE_MIN_RADIUS: f64 = 1.0;
 pub const RAVINE_MAX_RADIUS: f64 = 5.0;
 /// End taper: radius scale = min + (1 - min) * sin(pi * progress).
-/// P0 candidate.
+/// Candidate.
 pub const RAVINE_END_TAPER_MIN: f64 = 0.25;
 pub const RAVINE_YAW_DRIFT: f64 = 0.05;
 
 // ---------------------------------------------------------------------------
-// Per-origin seeding (population-seed family, WORLDGEN.md):
+// Per-origin seeding (population-seed family):
 //   a, b = first two nextLong() from Random(worldSeed), forced odd;
 //   originSeed = (originX * a) XOR (originZ * b) XOR worldSeed XOR salt.
-// Salt/multiplier derivation is P0 UNVERIFIED (structure-salt class).
+// Salt/multiplier derivation is UNVERIFIED (structure-salt class).
 // ---------------------------------------------------------------------------
 
 fn origin_seed(world_seed: i64, origin: ChunkPos, mult_a: i64, mult_b: i64) -> i64 {
@@ -180,7 +180,7 @@ fn is_protected_biome(biome: BiomeId) -> bool {
     )
 }
 
-/// Candidate surface protection (P0): in desert / mesa / mega-taiga /
+/// Candidate surface protection: in desert / mesa / mega-taiga /
 /// mushroom-island biomes a cell is protected when the cell itself is a
 /// surface material (sand, red sandstone, mycelium, podzol) or the cell
 /// directly below it is one. Whether vanilla checks the cell, the cell
@@ -242,7 +242,7 @@ fn carve_cell(chunk: &mut Chunk, lx: i32, y: i32, lz: i32) {
 
 /// Carve a sphere of `radius` around a world-space center, clipped to
 /// the target chunk. Cell distance uses cell centers (block + 0.5);
-/// candidate convention (P0). Loop order is x, z, then y ascending
+/// candidate convention. Loop order is x, z, then y ascending
 /// innermost, so within a column the cell below is decided first
 /// (matters for the low-Y lava fill).
 fn carve_sphere(chunk: &mut Chunk, center: (f64, f64, f64), radius: f64) {
@@ -273,7 +273,7 @@ fn carve_sphere(chunk: &mut Chunk, center: (f64, f64, f64), radius: f64) {
 }
 
 // ---------------------------------------------------------------------------
-// Cave worm. Per-step draw order (fixed; P0 candidate sequence):
+// Cave worm. Per-step draw order (fixed; candidate sequence):
 //   1 radius jitter (nextFloat) + sphere carve
 //   2 move; yaw drift (nextGaussian); pitch drift (nextGaussian) + clamp
 //   3 scale-shrink roll (nextInt)
@@ -384,7 +384,7 @@ fn carve_caves_for_origin(chunk: &mut Chunk, rand: &mut JavaRandom, origin: Chun
 // Ravine: one gated attempt per origin. Horizontal centerline walk; each
 // step carves a vertical slice whose horizontal radius follows the
 // width-by-Y profile (narrow at the floor, widest at the top) scaled by
-// an end taper. All parameters P0 candidates (see consts above).
+// an end taper. All parameters candidates (see consts above).
 // Draw order: chance roll, start X, start Z, center Y, yaw float, then
 // one yaw gaussian per step (after that step's slice).
 // ---------------------------------------------------------------------------

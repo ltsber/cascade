@@ -1,4 +1,4 @@
-//! Wave-4 Batch-C integration scenarios (spec §6, R2 B13 condition).
+//! Integration scenarios.
 //!
 //! These drive the real [`AnimalWorld`] bridge with the real
 //! [`species_scheduler`] factory on sparse headless fixtures — the
@@ -6,8 +6,8 @@
 //! bridge level) deliberately do not cover: wander displacement through
 //! the collision bridge, graze pitch via render pose, tempt approach per
 //! species, panic flee distance, swim surface band, baby AABB halved
-//! with the live-parent `FollowParent` wiring (Wave-6 successor to the
-//! Wave-4 inert wiring), and two-seed determinism.
+//! with the live-parent `FollowParent` wiring (successor to the
+//! inert wiring), and two-seed determinism.
 //!
 //! Fixtures mirror `animals.rs`'s own test worlds: `FlatWorld` has its
 //! top solid block at y=63 (surface/feet y=64), unbounded in x/z;
@@ -103,13 +103,13 @@ fn approx(a: f64, b: f64, eps: f64) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Wander (spec §6: displacement >2 blocks / 600 ticks, stays grounded)
+// Wander (displacement >2 blocks / 600 ticks, stays grounded)
 // ---------------------------------------------------------------------------
 
 #[test]
 fn wander_pig_displaces_over_two_blocks_in_600_ticks() {
     let world = FlatWorld::GRASS;
-    // Two seeds (exit-gate §15.2): the net displacement is the sum of
+    // Two seeds: the net displacement is the sum of
     // several 40-120 tick straight bouts at walk speed, so >2 blocks
     // is a strong bound for any seed whose bouts do not nearly cancel.
     for seed in [42_i64, 1234] {
@@ -146,7 +146,7 @@ fn wander_pig_displaces_over_two_blocks_in_600_ticks() {
 }
 
 // ---------------------------------------------------------------------------
-// Graze (spec §6.8: pitch on grass within the run, never on stone)
+// Graze (pitch on grass within the run, never on stone)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -187,7 +187,7 @@ fn sheep_grazes_on_grass_never_on_stone() {
 }
 
 // ---------------------------------------------------------------------------
-// Tempt (spec §6.3: approaches holder, stops at stop_dist, wrong item inert)
+// Tempt (approaches holder, stops at stop_dist, wrong item inert)
 // ---------------------------------------------------------------------------
 
 /// Run a tempt approach eastward until the animal reaches the stop
@@ -249,7 +249,7 @@ fn cow_tempt_follows_wheat_wrong_item_control() {
 
 #[test]
 fn tempt_foods_approach_per_species() {
-    // One right food per species (spec §6 matrix): pig carrot,
+    // One right food per species (matrix): pig carrot,
     // sheep/cow wheat, chicken wheat seeds.
     for (kind, food) in [
         (AnimalKind::Pig, 391_u16),
@@ -282,7 +282,7 @@ fn tempt_foods_approach_per_species() {
 }
 
 // ---------------------------------------------------------------------------
-// Panic (spec §6: flees attacker; bridge window 30 ticks then expiry)
+// Panic (flees attacker; bridge window 30 ticks then expiry)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -329,7 +329,7 @@ fn hurt_pig_panics_flees_attacker_and_expires() {
 }
 
 // ---------------------------------------------------------------------------
-// Swim (spec §6/R-6: afloat in the surface band, never sunk to the bed)
+// Swim (afloat in the surface band, never sunk to the bed)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -338,7 +338,7 @@ fn swim_pig_floats_in_surface_band_not_bed() {
     let mut w = AnimalWorld::new(42);
     // Spawn on the bed inside the water, scheduler installed: Swim
     // (vel_y=0.12 pre-move) + bridge liquid drag must buoy the pig to
-    // the surface and hold it there (spec R-6 oscillation, bounded).
+    // the surface and hold it there (oscillation is bounded).
     let pig = spawn_animal(&mut w, AnimalKind::Pig, [0.5, POOL_BED_TOP, 0.5], false);
     let mut min_y = f64::INFINITY;
     let mut max_y = f64::NEG_INFINITY;
@@ -367,12 +367,12 @@ fn swim_pig_floats_in_surface_band_not_bed() {
 }
 
 // ---------------------------------------------------------------------------
-// Baby (spec §5: AABB halved; Wave-6 successor — FollowParent follows
-// the live parent, superseding the Wave-4 inert-parent wiring)
+// Baby (AABB halved; successor — FollowParent follows
+// the live parent, superseding the earlier inert-parent wiring)
 // ---------------------------------------------------------------------------
 
 #[test]
-fn baby_pig_halved_aabb_follows_live_parent_wave6() {
+fn baby_pig_halved_aabb_follows_live_parent() {
     let world = FlatWorld::GRASS;
     let mut w = AnimalWorld::new(7);
     let mother = w.spawn(AnimalKind::Pig.params(), [10.5, SURFACE_Y, 0.5], false);
@@ -392,11 +392,11 @@ fn baby_pig_halved_aabb_follows_live_parent_wave6() {
     );
     // Settle both on the ground with empty schedulers, then install
     // the baby's species scheduler and wire the live parent (the
-    // Wave-5 breeding/`parent_id` path — mirrors the live-parent
-    // scenario in tests/animals_wave5.rs). On the first active tick
+    // Breeding/`parent_id` path — mirrors the live-parent
+    // scenario in tests/animals_species.rs). On the first active tick
     // the baby must follow the mother 10 blocks east at
     // FollowParent's 1.25: velocity toward her must exceed walk
-    // speed (0.22), superseding the Wave-4 inert-parent assertion
+    // speed (0.22), superseding the earlier inert-parent assertion
     // (parent_pos=None) this test used to pin.
     for _ in 0..5 {
         w.tick(&world, SPAWN, None);
@@ -448,7 +448,7 @@ fn baby_pig_halved_aabb_follows_live_parent_wave6() {
 }
 
 // ---------------------------------------------------------------------------
-// Determinism (F5: same seed + world + inputs => identical trajectories)
+// Determinism (same seed + world + inputs => identical trajectories)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -471,7 +471,7 @@ fn determinism_same_seed_same_positions_after_600_ticks() {
             })
             .collect()
     };
-    // Two seeds (exit-gate §15.2), each run twice: bit-identical pos,
+    // Two seeds, each run twice: bit-identical pos,
     // yaw and walk_phase. The chicken's spawn egg-timer draw makes
     // the shared-stream order part of what is being pinned.
     for seed in [42_i64, 777] {

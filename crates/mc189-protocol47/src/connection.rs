@@ -1,4 +1,4 @@
-//! Connection state machine over a Read+Write stream (Agent B owns).
+//! Connection state machine over a Read+Write stream.
 
 use super::framing::FrameCodec;
 use super::ProtoError;

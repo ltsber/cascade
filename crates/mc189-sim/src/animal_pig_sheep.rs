@@ -1,27 +1,27 @@
-//! Wave-4 I5 — pig + sheep species params, scheduler convenience and the
-//! sheep shear stub hook (spec §7).
+//! Pig + sheep species params, scheduler convenience and the
+//! sheep shear stub hook.
 //!
-//! Canonical-home note: I3's [`crate::animals`] already defines
-//! `PIG_PARAMS`/`SHEEP_PARAMS` (spec §5 frozen types, returned by
-//! `AnimalKind::params()`), and §7 asks I5 to expose pig/sheep params from
+//! Canonical-home note: [`crate::animals`] already defines
+//! `PIG_PARAMS`/`SHEEP_PARAMS` (frozen types, returned by
+//! `AnimalKind::params()`), and this file exposes pig/sheep params from
 //! this file. Both are satisfied without drift: the consts below are
-//! defined here per §7 and a test pins them value-equal to the canonical
+//! defined here, and a test pins them value-equal to the canonical
 //! `animals::` consts (same numbers, same tempt-food slices). Spawn with
 //! either copy; behaviour is identical (values, not identity, matter to
 //! `AnimalWorld::spawn`).
 //!
-//! Graze: the `Graze` goal (I4, `crate::animal_goals`, sheep only via
+//! Graze: the `Graze` goal (`crate::animal_goals`, sheep only via
 //! `species_scheduler`) writes `head_pitch = GRAZE_HEAD_PITCH (0.85)`;
-//! the I3 bridge copies it into `AnimalRenderState.head_pitch` and the
+//! the bridge copies it into `AnimalRenderState.head_pitch` and the
 //! render-side pose helper (`mc189_render::model_pig_sheep`) pitches the
 //! head-group boxes down. [`SHEEP_GRAZE_PITCH`] re-exports that value for
 //! sim-side callers.
 //!
-//! Shear stub (Wave 4, spec §7): [`shear`] flips `sheared` and arms
-//! `pending_shear`; `AnimalWorld::tick` (I3) consumes that flag — or the
+//! Shear stub: [`shear`] flips `sheared` and arms
+//! `pending_shear`; `AnimalWorld::tick` consumes that flag — or the
 //! `sheared` edge via `shear_seen` — and emits `AnimalEvent::Shear`
 //! exactly once. No wool item, no regrow timer, no inventory interaction
-//! in Wave 4 (shears interaction is Wave 5, spec §12). Regrowth is the
+//! in this stub (the shears interaction lives elsewhere). Regrowth is the
 //! caller's hook: setting `state.sheared = false` re-arms the edge
 //! detector so a later [`shear`] emits again.
 
@@ -29,8 +29,8 @@ use crate::animal_goals::{species_scheduler, GRAZE_HEAD_PITCH};
 use crate::animals::{AnimalKind, AnimalState};
 use crate::entities::AiScheduler;
 
-/// Pig tempt food: carrot (391). Re-exported raw 1.8.9 id (spec §1.4;
-/// registry items table is Wave 39+ scope).
+/// Pig tempt food: carrot (391). Re-exported raw 1.8.9 id
+/// (registry items table is later work).
 pub const ITEM_CARROT: u16 = 391;
 /// Pig tempt food: potato (392).
 pub const ITEM_POTATO: u16 = 392;
@@ -38,15 +38,15 @@ pub const ITEM_POTATO: u16 = 392;
 pub const ITEM_WHEAT: u16 = 296;
 
 /// Pig/sheep params: single-home re-exports of the canonical consts in
-/// `crate::animals` (Wave-5 §3.1 fields live there; local duplicate
+/// `crate::animals` (fields live there; local duplicate
 /// literals drifted when fields were added — integrator dedupe).
 pub use crate::animals::{PIG_PARAMS, SHEEP_PARAMS};
 
-/// Sheep graze head pitch (radians, head down) — the I4 Graze goal
+/// Sheep graze head pitch (radians, head down) — the Graze goal
 /// value, re-exported so sim-side pig/sheep callers share one constant.
 pub const SHEEP_GRAZE_PITCH: f32 = GRAZE_HEAD_PITCH;
 
-/// Pig AI scheduler via the shared I4 factory
+/// Pig AI scheduler via the shared factory
 /// ([`species_scheduler`]): Swim, Panic, one Tempt per food (carrot,
 /// potato), FollowParent, WanderLand, IdleLook, WatchClosest. Install
 /// into a spawned pig via `state.scheduler = pig_scheduler()` (spawn
@@ -55,13 +55,13 @@ pub fn pig_scheduler() -> AiScheduler {
     species_scheduler(&PIG_PARAMS)
 }
 
-/// Sheep AI scheduler via the shared I4 factory: as pig but with the
+/// Sheep AI scheduler via the shared factory: as pig but with the
 /// single wheat Tempt and the sheep-only Graze goal appended last.
 pub fn sheep_scheduler() -> AiScheduler {
     species_scheduler(&SHEEP_PARAMS)
 }
 
-/// Shear stub hook (spec §7, Wave-4 scope: visual `sheared` flag +
+/// Shear stub hook (visual `sheared` flag +
 /// `AnimalEvent::Shear` event only, no wool item).
 ///
 /// Sheep only: returns `false` (and changes nothing) for any other
@@ -82,15 +82,15 @@ pub fn shear(state: &mut AnimalState) -> bool {
     true
 }
 
-/// Shears item id (1.8.9). Raw id (registry items table is Wave 39+).
+/// Shears item id (1.8.9). Raw id (registry table is later work).
 pub const ITEM_SHEARS: u16 = 359;
 
 /// Wool regrowth timer armed at shear (ticks), canonical in
-/// `crate::animals` (I3 bridge counts `AnimalState.wool_regrow_ticks`
-/// down and un-shears at 0, spec §6.1.6); re-exported here per §8.4.
+/// `crate::animals` (bridge counts `AnimalState.wool_regrow_ticks`
+/// down and un-shears at 0); re-exported here.
 pub use crate::animals::WOOL_REGROW_TICKS;
 
-/// Shears-gated shear (Wave-5 spec §8.4): `Some(359)` over an
+/// Shears-gated shear: `Some(359)` over an
 /// unsheared sheep delegates to [`shear`]; anything else (other item,
 /// empty hand, non-sheep, already sheared) changes nothing and
 /// returns `false`. The bridge arms the regrow timer
@@ -129,13 +129,13 @@ mod tests {
 
     #[test]
     fn pig_sheep_params_match_canonical_and_mob_table() {
-        // Value-equal to I3's canonical consts (no drift between the
-        // §5 and §7 homes).
+        // Value-equal to the canonical consts in `crate::animals` (no drift between the
+        // two homes).
         assert_eq!(PIG_PARAMS, CANON_PIG);
         assert_eq!(SHEEP_PARAMS, CANON_SHEEP);
         assert_eq!(PIG_PARAMS.kind.params(), &CANON_PIG);
         assert_eq!(SHEEP_PARAMS.kind.params(), &CANON_SHEEP);
-        // MOB_TABLE sizes + spec §7 numbers.
+        // MOB_TABLE sizes + numbers.
         for p in [&PIG_PARAMS, &SHEEP_PARAMS] {
             assert_eq!(
                 crate::entities::mob_size(p.spawn_type),
@@ -147,12 +147,12 @@ mod tests {
             assert_eq!(p.fall_clamp, 0.0);
             assert!(
                 (0.20..=0.24).contains(&p.walk_speed),
-                "walk speed in F7 range: {}",
+                "walk speed in range: {}",
                 p.walk_speed
             );
             assert!(
                 (0.33..=0.38).contains(&p.panic_speed),
-                "panic speed in F7 range: {}",
+                "panic speed in range: {}",
                 p.panic_speed
             );
         }
@@ -162,7 +162,7 @@ mod tests {
         assert_eq!(SHEEP_PARAMS.spawn_type, 91);
         assert_eq!(PIG_PARAMS.tempt_foods, &[391, 392]);
         assert_eq!(SHEEP_PARAMS.tempt_foods, &[296]);
-        // Graze pitch constant shared with the I4 goal.
+        // Graze pitch constant shared with the goal.
         assert_eq!(SHEEP_GRAZE_PITCH, 0.85);
         assert_eq!(SHEEP_GRAZE_PITCH, GRAZE_HEAD_PITCH);
     }
@@ -171,9 +171,9 @@ mod tests {
     fn schedulers_reuse_species_factory_counts() {
         // Factory order Swim/Panic/Tempt*n/FollowParent/WanderLand/
         // IdleLook/WatchClosest (+Graze for sheep): pig = 9 (2 foods),
-        // sheep = 9 (1 food + Graze) since Wave-5 MateNear insertion.
+        // sheep = 9 (1 food + Graze) since MateNear insertion.
         // Counts pin the reuse of species_scheduler; goal-level
-        // behaviour is I4's test suite.
+        // behaviour is the test suite in `animals.rs`.
         assert_eq!(pig_scheduler().goals.len(), 9);
         assert_eq!(sheep_scheduler().goals.len(), 9);
         // Building from the canonical params gives the same shape.
@@ -232,7 +232,7 @@ mod tests {
                 .any(|e| matches!(e, crate::animals::AnimalEvent::Shear { .. })),
             "no repeat shear: {ev:?}"
         );
-        w.get_mut(sheep).unwrap().sheared = false; // regrowth hook (Wave>=5 timer replaces this)
+        w.get_mut(sheep).unwrap().sheared = false; // regrowth hook (a timer replaces this)
         w.tick(&world, PLAYER_NEAR, None);
         assert!(shear(w.get_mut(sheep).unwrap()), "re-shear after regrow");
         let ev = w.tick(&world, PLAYER_NEAR, None);
@@ -241,7 +241,7 @@ mod tests {
 
     #[test]
     fn try_shear_item_gates_on_shears() {
-        // Wave-5 §8.4: shears 359 gate over the existing shear().
+        // Shears 359 gate over the existing shear().
         let mut w = AnimalWorld::new(21);
         let sheep = w.spawn(&SHEEP_PARAMS, [0.5, 64.0, 0.5], false);
         let pig = w.spawn(&PIG_PARAMS, [2.5, 64.0, 0.5], false);

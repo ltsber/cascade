@@ -1,22 +1,21 @@
-//! Wave-5 I5 — rabbit + squid + bat model tables and pose helpers
-//! (spec `docs/waves/wave-05-spec.md` §8.1–§8.3).
+//! Rabbit + squid + bat model tables and pose helpers.
 //!
-//! Spec ownership note: §8 places these tables in this file
+//! Ownership note: places these tables in this file
 //! (`rabbit_model(variant)`, `squid_model()`, `bat_model()` + pose
 //! helpers). The builder itself ([`crate::model::build_part_mesh`],
 //! [`PartBox`]/[`PartPose`], face table, painted-front `Ry(pi)` rule) is
 //! reused, not forked — see `model.rs` module docs for those conventions.
 //!
-//! # Cross-wave integration (spec §3/§4/§5, landed by I1/I2)
+//! # Cross-module integration
 //!
-//! - Part ids `PART_TAIL`/`PART_EAR_*`/`PART_TENTACLE_*` are I2's
+//! - Part ids `PART_TAIL`/`PART_EAR_*`/`PART_TENTACLE_*` are the
 //!   consts in `model.rs`, re-exported below; ears are head-group and
 //!   tentacles map to leg-swing slots `(id−20)%4` in the builder, so
 //!   ear sweep (rabbit) and tentacle pulse (squid) rotate vertices.
-//! - Pose constructors set I2's `body_pitch` via the pure spec-formula
+//! - Pose constructors set their `body_pitch` via the pure formula
 //!   helpers ([`rabbit_body_pitch`], [`squid_body_pitch`],
 //!   [`bat_body_pitch`]); `tail_wag` stays 0 for these species.
-//! - Every texture name below is in I1's `ENTITY_ATLAS_ALLOWLIST`
+//! - Every texture name below is in the `ENTITY_ATLAS_ALLOWLIST`
 //!   (pinned by test).
 //!
 //! # Derivation evidence (own python/PIL decode, 2026-12-15)
@@ -25,20 +24,20 @@
 //! claimed part (integral-image brute force over box/unfold candidates
 //! in ambiguous regions, maximal-tiling resolution where sub-boxes fit
 //! inside solid blocks), plus exact colour markers. Face rects use the
-//! spec §4 unfold (stored size `(dx,dy,dz)`, origin `(u,v)`); "faces
+//! Unfold (stored size `(dx,dy,dz)`, origin `(u,v)`); "faces
 //! 100%" means every face rect is fully opaque. All three textures are
-//! runtime-only (F1); nothing here embeds pixels.
+//! runtime-only; nothing here embeds pixels.
 //!
 //! Rabbit — `entity/rabbit/brown.png` 64×32 (898 opaque px). All eight
 //! skins verified **alpha-identical** (898 px, byte-equal alpha), so
 //! geometry is derived once and `variant` selects only the texture.
 //! The tiling below covers 854/898 px with every face 100% except the
-//! ear end faces (80%; face-rect-union recount, R3 §A1 — the earlier
+//! ear end faces (80%; face-rect-union recount — the earlier
 //! 864 figure summed bounding-rect areas):
 //!
 //! | Part | Size (dx,dy,dz) | Tex off | Conf | Pixel evidence (measured) |
 //! |---|---|---|---|---|
-//! | Body | 6,5,10 | (0,0) | **HIGH** | unfold 32×15 cols0-31 rows0-14 all faces 100%: top strip rows0-9 cols10-21 (top+bottom 6×10), side strip rows10-14 cols0-31 (dy=5). Spec candidate order (head first at (0,0)) **rejected**: this box carries no eye marker (its north rect cols10-15 rows10-14 has no dark eye px) — it is the body, length along dz |
+//! | Body | 6,5,10 | (0,0) | **HIGH** | unfold 32×15 cols0-31 rows0-14 all faces 100%: top strip rows0-9 cols10-21 (top+bottom 6×10), side strip rows10-14 cols0-31 (dy=5). Candidate order (head first at (0,0)) **rejected**: this box carries no eye marker (its north rect cols10-15 rows10-14 has no dark eye px) — it is the body, length along dz |
 //! | Head | 5,4,5 | (32,0) | **HIGH** | unfold 20×9 cols32-51 rows0-8 all faces 100%. Eyes: brown-skin dark px (99,84,67)@(38,5), (97,83,67)@(40,5), (89,76,59)@(38,6), (86,72,56)@(40,6) on north rect (37,5,5,4); the *same* px in `white.png` are saturated red (255,95,86)/(224,83,76) — white-rabbit red eyes, conclusive. Recalled (8,8,8)@(0,0) head rejected (faces 64–88%) |
 //! | Ears ×2 | 5,5,1 | (52,0) shared | **HIGH dims, MED identity** | faces top/bot 80% (row0 gap cols57-58), west/north/east/south 100%, unfold 12×6 cols52-63 rows0-5. White-skin pale-pink inner-ear px (245,209,213)@(54,2),(54,4),(54,5) on north face (53,1,5,5) and (248,212,216)@(59,2),(59,3),(59,4) on south face (59,1,5,5). Recalled (3,10,1)@(36,0) rejected ([100,100,40,80,80,80]) and (3,8,1)@(37,0) — that rect is the head's top faces |
 //! | Tail | 3,3,2 | (52,6) | **HIGH** | unfold 10×5 cols52-61 rows6-10 all faces 100% (top strip rows6-7 cols54-59) |
@@ -46,9 +45,9 @@
 //! | Hind shins ×2 | 1,4,1 | (21,15), (35,15) | dims **HIGH**, identity MED | unfolds 4×5 all faces 100% (strips cols21-24 / cols35-38 rows15-19) |
 //! | Haunches ×2 | 13,3,1 | (16,20) shared | dims **HIGH**, identity MED-LOW | unfold 28×4 cols16-43 rows20-23 all faces 100% (maximal tiling of the remaining solid block; identity is the recalled thigh-slab reading) |
 //! | Hind feet ×2 | 1,7,1 | (15,24), (33,24) | dims **HIGH**, identity MED | unfolds 4×8 cols15-18 / cols33-36 rows24-31 all faces 100% |
-//! | Remnants omitted | — | — | **LOW** | 44 opaque px in no unfold (854/898 covered, R3 §A1 recount): 6px at rows9-10 cols32-35 (below head west face), 28px single row31 strip cols8-43 minus foot ends, plus 10 bounding-corner px at rows15/20/24 on the shin/haunch/foot unfolds (row15 cols{21,24,35,38}, row20 cols{16,43}, row24 cols{15,18,33,36}). Recorded, not modelled (W6 screenshot arbiter, W4 sheep-strip precedent) |
+//! | Remnants omitted | — | — | **LOW** | 44 opaque px in no unfold (854/898 covered, recount): 6px at rows9-10 cols32-35 (below head west face), 28px single row31 strip cols8-43 minus foot ends, plus 10 bounding-corner px at rows15/20/24 on the shin/haunch/foot unfolds (row15 cols{21,24,35,38}, row20 cols{16,43}, row24 cols{15,18,33,36}). Recorded, not modelled (screenshot arbiter, sheep-strip precedent) |
 //!
-//! Deviation from the spec §8.1 candidate ("head, 2 ears, body,
+//! Deviation from the candidate ("head, 2 ears, body,
 //! 4 legs, tail puff"): pixels resolve **13 boxes** — the hind leg is
 //! three boxes (haunch slab + shin + foot) sharing the `PART_LEG_BL/BR`
 //! ids and one hip pivot, so pose swing rotates the assembly rigidly.
@@ -72,7 +71,7 @@
 //! | Body | 6,12,6 | (0,16) | **HIGH** | unfold 24×18 all faces 100% (top strip rows16-21 cols6-17, sides rows22-33 cols0-23) |
 //! | Ears ×2 | 3,4,1 | (24,0) shared | **HIGH** | unfold 8×5 all faces 100%; dark inner shading (38,26,14) on north rect (25,1,3,4) |
 //! | Wings ×2 | 4,11,1 | (43,1) shared | **MED-HIGH** | faces top/west/north/east 100%, south 95%, **bottom 0%** (unpainted membrane underside — alpha test discards it, vanilla-like for a flat wing). Unfold 10×12 cols43-52 rows1-12. Sub-box (4,9,1)@(43,3) also fits inside the solid block; (4,11,1) is the maximal tiling (top face row1 cols44-47 pins dx=4,dz=1) |
-//! | Remnants omitted | — | — | **LOW** | 107px in no claimed unfold: wing taper triangle rows13-16 cols43-52 (13px), wedge cols25-32 rows17-27 (66px; best sub-box (2,7,1)@(27,19), all faces fit but 18px of diagonal edge unexplained — no recalled part; possibly dead membrane painting), feet-like comp cols3-8 rows35-40 (28px; best sub-box (1,3,1)@(4,35)). Spec §8.3 candidate "no legs" honoured: no leg/foot boxes emitted. W6 arbiter |
+//! | Remnants omitted | — | — | **LOW** | 107px in no claimed unfold: wing taper triangle rows13-16 cols43-52 (13px), wedge cols25-32 rows17-27 (66px; best sub-box (2,7,1)@(27,19), all faces fit but 18px of diagonal edge unexplained — no recalled part; possibly dead membrane painting), feet-like comp cols3-8 rows35-40 (28px; best sub-box (1,3,1)@(4,35)). Candidate "no legs" honoured: no leg/foot boxes emitted. Arbiter |
 //!
 //! Placement pivots/offsets (px, ground-up) are recalled vanilla-style
 //! values constrained by the measured dims and the MOB_TABLE AABBs
@@ -80,16 +79,16 @@
 //! y16px (1.0 block) over a 0.7 AABB, squid total model height is
 //! 34px (mantle 16 + tentacles 18, splayed) over a 0.95 AABB, bat
 //! wingspan ~28px over a 0.5 width — vanilla-like model overhang,
-//! KD-noted per spec §8. Every placement is **LOW** confidence;
-//! dims/texture offsets above are the measured part. Wave 6
-//! screenshot-compare is the arbiter for placements and LOW rows.
+//! Noted. Every placement is **LOW** confidence;
+//! dims/texture offsets above are the measured part.
+//! Screenshot-compare is the arbiter for placements and LOW rows.
 
 use crate::model::{
     PartBox, PartPose, PART_BODY, PART_HEAD, PART_LEG_BL, PART_LEG_BR, PART_LEG_FL, PART_LEG_FR,
     PART_WING_LEFT, PART_WING_RIGHT,
 };
 
-/// Wave-5 part ids (I2, `model.rs`): tail puff, ears, squid tentacles.
+/// Part ids (`model.rs`): tail puff, ears, squid tentacles.
 pub use crate::model::{
     PART_EAR_LEFT, PART_EAR_RIGHT, PART_TAIL, PART_TENTACLE_0, PART_TENTACLE_1, PART_TENTACLE_2,
     PART_TENTACLE_3, PART_TENTACLE_4, PART_TENTACLE_5, PART_TENTACLE_6, PART_TENTACLE_7,
@@ -112,11 +111,11 @@ pub const TEX_SQUID: &str = "entity/squid";
 /// Entity atlas sprite name for the bat texture (64x64 — not 64x32).
 pub const TEX_BAT: &str = "entity/bat";
 /// Entity atlas sprite name for the killer-bunny (caerbannog) skin:
-/// rabbit variant 7 (spec §8.1; hostile behaviour is sim-side, §6.1.2).
+/// rabbit variant 7 (hostile behaviour is sim-side).
 pub const TEX_RABBIT_CAERBANNOG: &str = "entity/rabbit/caerbannog";
 
-/// Rabbit skin variant ids (spec §3.2: `variant` 0..7). This ordering
-/// is the Wave-5 table shared with `mc189_sim::animal_rabbit_squid_bat`
+/// Rabbit skin variant ids (`variant` 0..7). This ordering
+/// is the table shared with `mc189_sim::animal_rabbit_squid_bat`
 /// (each crate pins it independently — render cannot depend on sim);
 /// variant 7 is the caerbannog/killer skin.
 pub const RABBIT_BROWN: u8 = 0;
@@ -132,7 +131,7 @@ pub const RABBIT_SALT: u8 = 4;
 pub const RABBIT_GOLD: u8 = 5;
 /// Rabbit variant: toast skin.
 pub const RABBIT_TOAST: u8 = 6;
-/// Rabbit variant: caerbannog (killer bunny when named, spec §6.1.2).
+/// Rabbit variant: caerbannog (killer bunny when named).
 pub const RABBIT_CAERBANNOG: u8 = 7;
 
 /// Rabbit skin texture names by variant id (index = variant). All eight
@@ -195,7 +194,7 @@ const BODY_ROT: [f32; 3] = [-core::f32::consts::FRAC_PI_2, 0.0, 0.0];
 /// pivot `[±3.5, 5, 0.5]`, so leg swing rotates the assembly rigidly;
 /// the feet carry base `Rx(+90deg)` to lie flat pointing forward (+z).
 /// Killer bunny = variant 7 ([`RABBIT_CAERBANNOG`]) skin; the named
-/// hostile behaviour is sim-side (spec §6.1.2).
+/// hostile behaviour is sim-side.
 pub fn rabbit_model(variant: u8) -> Vec<PartBox> {
     let tex = rabbit_texture_name(variant);
     let hip_l = [3.5, 5.0, 0.5];
@@ -229,7 +228,7 @@ pub fn rabbit_model(variant: u8) -> Vec<PartBox> {
         ),
         // Ears (5,5,1)@(52,0) shared: Ry(90deg) lays the blade sagittal
         // (thin in x, deep in z), Rz splay tilts the tips outward
-        // (RECALL-LOW). Pivots at the head top; head-group pitch (I2)
+        // (LOW). Pivots at the head top; head-group pitch
         // sweeps them with the head.
         pb(
             PART_EAR_LEFT,
@@ -409,8 +408,8 @@ pub fn squid_model() -> Vec<PartBox> {
 /// (6,12,6)@(0,16) laid along z by `Rx(-90deg)`, head (6,6,6)@(0,0)
 /// at the front-top with painted black eyes, short ears (3,4,1)@(24,0)
 /// shared, and flat wings (4,11,1)@(43,1) shared (bottom face
-/// unpainted — module docs). Placements LOW; no leg boxes (spec §8.3,
-/// alpha-derived absence). Wingspan ~28px total (vanilla-like
+/// unpainted — module docs). Placements LOW; no leg boxes
+/// (alpha-derived absence). Wingspan ~28px total (vanilla-like
 /// overhang over the 0.5-wide AABB).
 pub fn bat_model() -> Vec<PartBox> {
     vec![
@@ -500,9 +499,9 @@ pub fn bat_model() -> Vec<PartBox> {
     ]
 }
 
-/// Rabbit hop body-lean for `PartPose.body_pitch` (spec §5/§8.1):
+/// Rabbit hop body-lean for `PartPose.body_pitch`:
 /// `-0.3·sin(hop phase)` while rising (`vel_y > 0`), else 0. Hop phase
-/// is tick-derived (`tick·0.35` rad, RECALL-LOW candidate). Pure
+/// is tick-derived (`tick·0.35` rad, LOW candidate). Pure
 /// helper used by [`rabbit_pose`]. Non-finite `vel_y` reads as 0.
 pub fn rabbit_body_pitch(tick: u64, vel_y: f32) -> f32 {
     if vel_y.is_finite() && vel_y > 0.0 {
@@ -512,12 +511,12 @@ pub fn rabbit_body_pitch(tick: u64, vel_y: f32) -> f32 {
     }
 }
 
-/// Rabbit pose from primitive render-state fields (spec §8.1):
+/// Rabbit pose from primitive render-state fields:
 /// front legs swing together and hind legs counter-phase by
-/// `sin(walk_phase)·0.5` (hop gait candidate, RECALL-LOW); while
+/// `sin(walk_phase)·0.5` (hop gait candidate, LOW); while
 /// rising (`vel_y > 0.02`) the head pitches up by −0.35rad so the
 /// head-group ears sweep back (the whole head pitches with them —
-/// ear-only pitch needs a pose field, KD); `body_pitch` is the hop
+/// ear-only pitch needs a pose field); `body_pitch` is the hop
 /// lean from [`rabbit_body_pitch`].
 pub fn rabbit_pose(
     walk_phase: f64,
@@ -549,7 +548,7 @@ pub fn rabbit_pose(
     }
 }
 
-/// Squid swim-tilt for `PartPose.body_pitch` (spec §5/§8.2 exact
+/// Squid swim-tilt for `PartPose.body_pitch` (exact
 /// formula): `clamp(−vel_y·2.0, −0.4, 0.4)`. Pure helper used by
 /// [`squid_pose`]. Non-finite reads as 0.
 pub fn squid_body_pitch(vel_y: f32) -> f32 {
@@ -560,7 +559,7 @@ pub fn squid_body_pitch(vel_y: f32) -> f32 {
     }
 }
 
-/// Squid pose (spec §8.2): tentacle swing slots
+/// Squid pose: tentacle swing slots
 /// `sin(tick·0.25 + slot·π/2)·0.35` for slots 0..4 (tentacles share
 /// slots `(id−20)%4` in the builder's leg mapping, staggered pairs);
 /// `body_pitch` is the swim tilt from [`squid_body_pitch`].
@@ -578,7 +577,7 @@ pub fn squid_pose(tick: u64, vel_y: f32, scale: f32) -> PartPose {
     }
 }
 
-/// Bat hang inversion for `PartPose.body_pitch` (spec §5/§8.3 exact
+/// Bat hang inversion for `PartPose.body_pitch` (exact
 /// formula): `π` while hanging upside-down, else 0. Pure helper used
 /// by [`bat_pose`] (the builder rotates all parts Rx(π) about the
 /// `PART_BODY` pivot).
@@ -590,7 +589,7 @@ pub fn bat_body_pitch(hanging: bool) -> f32 {
     }
 }
 
-/// Bat pose (spec §8.3 exact formulas): `wing_roll =
+/// Bat pose (exact formulas): `wing_roll =
 /// sin(tick·0.9)·0.8` in flight, 0 while hanging (wings folded);
 /// `body_pitch` is the hang inversion from [`bat_body_pitch`]
 /// (Rx(π) about the body pivot flips the whole model upside-down).
@@ -627,7 +626,7 @@ mod tests {
         parts.iter().copied().filter(|p| p.id == id).collect()
     }
 
-    /// Spec §4 face rects for a part: [top, bottom, west, north, east, south].
+    /// Face rects for a part: [top, bottom, west, north, east, south].
     fn face_rects(p: &PartBox) -> [[u32; 4]; 6] {
         let d: Vec<u32> = p.size.iter().map(|s| s.round().max(0.0) as u32).collect();
         let (dx, dy, dz) = (d[0], d[1], d[2]);
@@ -725,7 +724,7 @@ mod tests {
                 assert_eq!(a.texture, rabbit_texture_name(v), "variant {v} texture");
             }
         }
-        // Exact skin names pinned (spec §1.3; allowlist membership is
+        // Exact skin names pinned (allowlist membership is
         // asserted in species_texture_names_in_entity_atlas_allowlist).
         assert_eq!(
             RABBIT_TEXTURES,
@@ -792,7 +791,7 @@ mod tests {
 
     #[test]
     fn squid_pose_tentacle_slots_and_body_pitch() {
-        // Spec §8.2: sin(tick*0.25 + slot*pi/2)*0.35. At tick 0:
+        // sin(tick*0.25 + slot*pi/2)*0.35. At tick 0:
         // [0, 0.35, ~0, -0.35].
         let p = squid_pose(0, 0.0, 1.0);
         assert!((p.leg_swing[0]).abs() < 1e-6, "slot0 {:?}", p.leg_swing);
@@ -814,7 +813,7 @@ mod tests {
             "rot {:?}",
             p2.leg_swing
         );
-        // Body pitch formula clamp(-vel_y*2, -0.4, 0.4) exact (spec §8.2).
+        // Body pitch formula clamp(-vel_y*2, -0.4, 0.4) exact.
         assert_eq!(squid_body_pitch(0.0), 0.0);
         assert!((squid_body_pitch(0.1) + 0.2).abs() < 1e-7);
         assert_eq!(squid_body_pitch(10.0), -0.4);
@@ -913,7 +912,7 @@ mod tests {
 
     #[test]
     fn bat_hang_pose_inversion() {
-        // Spec §8.3 formulas: hanging => wing_roll 0, body_pitch pi.
+        // Formulas: hanging => wing_roll 0, body_pitch pi.
         assert_eq!(bat_body_pitch(true), core::f32::consts::PI);
         assert_eq!(bat_body_pitch(false), 0.0);
         assert_eq!(
@@ -1024,7 +1023,7 @@ mod tests {
 
     #[test]
     fn species_texture_names_in_entity_atlas_allowlist() {
-        // Exact sprite names (spec §1.3/§4) resolve in I1's allowlist.
+        // Exact sprite names resolve in the allowlist.
         assert_eq!(TEX_SQUID, "entity/squid");
         assert_eq!(TEX_BAT, "entity/bat");
         assert_eq!(TEX_RABBIT_CAERBANNOG, "entity/rabbit/caerbannog");

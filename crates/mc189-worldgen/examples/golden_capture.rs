@@ -1,6 +1,6 @@
 //! Golden-capture tool: candidate baselines in `mc189-testutil`
-//! ChunkGolden v1 format (Wave-02 §I6; complements, never supersedes,
-//! the frozen FNV-1a spec-v1 pin in `golden_hash.rs` /
+//! ChunkGolden v1 format (complements, never supersedes,
+//! the frozen FNV-1a format-v1 pin in `golden_hash.rs` /
 //! `tests/golden_baselines.rs`).
 //!
 //! ## Candidate baselines, NOT vanilla goldens
@@ -10,18 +10,18 @@
 //! (`TerrainGenerator::new(seed, false)`, unverified against vanilla
 //! Minecraft 1.8.9 — see `crates/mc189-worldgen/src/lib.rs` and
 //! `terrain.rs` module docs) at capture time. The golden files are
-//! labelled `generator default-candidate-wave02` for exactly this
+//! labelled `generator default-candidate` for exactly this
 //! reason. They are regression evidence only and must never be cited
 //! as 1.8.9 behaviour.
 //!
-//! The frozen FNV dual pin (`examples/golden_hash.rs` spec v1 +
+//! The frozen FNV dual pin (`examples/golden_hash.rs` format v1 +
 //! `tests/golden_baselines.rs`) is untouched by this tool. On any
 //! conflict between the FNV pin and these SHA-256 files, the FNV pin
 //! wins and the mismatch is reported, never silently re-pinned.
 //! SHA-256 here is the `mc189-testutil` file-hashing layer
 //! (`sha256_domain`); it does not replace or alter the FNV stream.
 //!
-//! ## Frozen SHA-256 definition (Wave-1 §I6 + Wave-2 single-part freeze)
+//! ## Frozen SHA-256 definition (single-part freeze)
 //!
 //! `sha256_domain(domain, parts)` is `mc189-testutil`'s
 //! domain-separated digest:
@@ -58,7 +58,7 @@
 //!   (same stream `T` as `terrain_hash`, fenced by domain)
 //! - `storage_hash`    = `sha256_domain("mc189/chunk/storage", &[T])`
 //!   (same stream `T` again, fenced by domain; Anvil storage hashing
-//!   is a later wave)
+//!   is later work)
 //! - `biome_hash`      = `sha256_domain("mc189/chunk/biome", &[B])`
 //! - `heightmap_hash`  = `sha256_domain("mc189/chunk/heightmap", &[H])`
 //! - `section_hash` (per allocated section `y`) =
@@ -87,12 +87,12 @@
 //! ## Output files (ChunkGolden v1, via the canonical testutil writer)
 //!
 //! One file per selected seed: `<slug>_dim0.golden.txt` in the output
-//! directory, `dim 0`, `generator default-candidate-wave02`. Chunk
+//! directory, `dim 0`, `generator default-candidate`. Chunk
 //! order inside a file is deterministic `z,x` ascending. The default
 //! capture set is the radius-1 cross at the origin — 5 chunks per
 //! file, in `z,x` order: `(0,-1)`, `(-1,0)`, `(0,0)`, `(1,0)`,
 //! `(0,1)`. `--radius 0` captures only the centre chunk `(0,0)`;
-//! `--radius 1` is the cross (the Wave-02 capture scope). Each file
+//! `--radius 1` is the cross (the capture scope). Each file
 //! is re-parsed with `ChunkGolden::from_file` after writing and
 //! compared against the in-memory value; a mismatch is an error.
 //!
@@ -152,8 +152,8 @@ use mc189_testutil::{sha256_domain, ChunkGolden, ChunkGoldenEntry, SectionGolden
 use mc189_worldgen::terrain::TerrainGenerator;
 
 /// Golden `generator` header label (candidate, not vanilla).
-pub const GENERATOR_LABEL: &str = "default-candidate-wave02";
-/// Dimension captured by this tool (overworld only, Wave-02 scope).
+pub const GENERATOR_LABEL: &str = "default-candidate";
+/// Dimension captured by this tool (overworld only).
 pub const DIMENSION: i32 = 0;
 /// Default output directory (relative to the current working directory).
 pub const DEFAULT_OUT_DIR: &str = "tests/golden";
@@ -327,12 +327,12 @@ pub fn select_seeds(
 // ---------------------------------------------------------------------------
 
 pub const USAGE: &str = "\
-golden_capture — candidate-baseline golden capture for mc189-worldgen (Wave-02 §I6)
+golden_capture — candidate-baseline golden capture for mc189-worldgen
 
 NOTE: baselines are CANDIDATE output of the current (unverified vs
 vanilla) generator, NOT vanilla goldens; generator label is
-`default-candidate-wave02`. This tool COMPLEMENTS the frozen FNV
-spec-v1 pin (examples/golden_hash.rs); on conflict the FNV pin wins.
+`default-candidate`. This tool COMPLEMENTS the frozen FNV
+format-v1 pin (examples/golden_hash.rs); on conflict the FNV pin wins.
 See the module docs in examples/golden_capture.rs for the frozen
 SHA-256 stream/domain definition.
 
@@ -727,11 +727,11 @@ mod tests {
         assert!(!entry.section_present(4));
     }
 
-    // -- One generated chunk recomputed from the header spec. --------
+    // -- One generated chunk recomputed from the header format. --------
     // This helper is written directly from the module-doc definition
     // with literal domain strings (it does not call entry_for_chunk,
     // terrain_stream, or section_stream), so agreement is a genuine
-    // recomputation cross-check for a reviewer (R3) to repeat.
+    // recomputation cross-check for a reviewer to repeat.
 
     fn recompute_entry_from_header_spec(chunk: &mc189_world::Chunk) -> ChunkGoldenEntry {
         // Stream T: y 0..256, z 0..16, x 0..16 of (id, meta).
@@ -805,7 +805,7 @@ mod tests {
             assert_eq!(
                 entry_for_chunk(&chunk),
                 recompute_entry_from_header_spec(&chunk),
-                "chunk at {pos:?} must match the header-spec recomputation"
+                "chunk at {pos:?} must match the header-format recomputation"
             );
         }
     }

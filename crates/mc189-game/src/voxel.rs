@@ -4,7 +4,7 @@
 //! [`mc189_world::ChunkStore`](mc189_world::ChunkStore). On
 //! [`VoxelWorld::load_chunk`] the generated chunk gets a heightmap sky-light
 //! fill (full brightness above the surface, attenuated by 2 per water
-//! cell, matching the recompute flood's cost — Wave-3 underwater fix)
+//! cell, matching the recompute flood's cost)
 //! so the world is visible before real lighting lands. That fill is
 //! generation-time only: after a block
 //! edit, [`VoxelWorld::recompute_sky_light`] rebuilds the edited chunk's
@@ -17,10 +17,10 @@ use mc189_world::{ChunkStorage, WorldAccess, WorldAccessMut};
 /// Gameplay voxel world backed by a [`mc189_world::ChunkStore`].
 pub struct VoxelWorld {
     pub store: mc189_world::ChunkStore,
-    /// Wave 7 I7 fluid-cell cache (spec §10): every loaded fluid cell
+    /// Fluid-cell cache: every loaded fluid cell
     /// (ids 8..=11) as world `(x, y, z)`, rebuilt lazily by
     /// [`VoxelWorld::fluid_cells`] when `fluid_dirty`. The play fluid
-    /// hook (I8) clones this snapshot each tick as `tick_fluids`'
+    /// hook clones this snapshot each tick as `tick_fluids`'
     /// `cells` argument.
     fluid_cache: Vec<(i32, i32, i32)>,
     /// Set on chunk load/unload and on every successful block edit
@@ -58,12 +58,11 @@ impl VoxelWorld {
         true
     }
 
-    /// Evict one loaded chunk from the store (Wave 7 I7, spec §10):
+    /// Evict one loaded chunk from the store:
     /// the voxel half of stream eviction (play also drops the
     /// renderer mesh + prepared/queue entries). Returns `false`
     /// (no-op) when the chunk was not loaded. Re-loading the chunk
-    /// regenerates pristine terrain — EDITS ARE LOST (frozen
-    /// decision D-e; persistence is Waves 52–61).
+    /// regenerates pristine terrain — EDITS ARE LOST (persistence is future work).
     pub fn unload_chunk(&mut self, pos: ChunkPos) -> bool {
         let removed = self.store.remove_chunk(pos).is_some();
         if removed {
@@ -73,13 +72,12 @@ impl VoxelWorld {
     }
 
     /// Every fluid cell (block ids 8..=11: flowing/still water and
-    /// lava) in every loaded chunk, as world `(x, y, z)` (Wave 7
-    /// I7, spec §10). Rebuilds from a full scan only when dirty
-    /// (load/unload/edit — see `fluid_dirty`); cached otherwise, so
+    /// lava) in every loaded chunk, as world `(x, y, z)`. Rebuilds from a full scan only
+    /// when dirty (load/unload/edit — see `fluid_dirty`); cached otherwise, so
     /// a clean call is a slice return. Scan order is deterministic:
     /// chunks in `loaded_positions` order (x,z asc), then y, z, x
     /// asc within the chunk. Cost when dirty: one pass over every
-    /// loaded chunk (bounded by the eviction cap, spec §15).
+    /// loaded chunk (bounded by the eviction cap).
     pub fn fluid_cells(&mut self) -> &[(i32, i32, i32)] {
         if self.fluid_dirty {
             self.fluid_cache.clear();
@@ -114,7 +112,7 @@ impl VoxelWorld {
 
     /// Set a block in a loaded chunk; see
     /// [`WorldAccessMut::set_block`] for the failure modes.
-    /// Marks the fluid cache dirty on success (Wave 7 I7).
+    /// Marks the fluid cache dirty on success.
     pub fn set_block(
         &mut self,
         pos: BlockPos,
@@ -138,7 +136,7 @@ impl VoxelWorld {
         s: BlockState,
     ) -> Result<(), mc189_world::WorldError> {
         self.store.set_block(pos, s)?;
-        // Wave 7 I7: same fluid-dirty marking as `set_block`.
+        // Same fluid-dirty marking as `set_block`.
         self.fluid_dirty = true;
         self.recompute_sky_light(pos.chunk_pos());
         Ok(())
@@ -175,9 +173,8 @@ impl VoxelWorld {
     /// Stored-solid semantics (matching `mc189_world::lighting` and the
     /// mesher's zero-sample substitution): opaque cells store 0 —
     /// light never propagates through them, and a solid cell's own
-    /// stored value is never sampled for a visible face. One exception
-    /// (Wave-3 underwater fix): the opaque cell directly below a water
-    /// cell mirrors that water cell's light in a post-fixpoint pass
+    /// stored value is never sampled for a visible face. One exception: the opaque cell directly below a
+    /// water cell mirrors that water cell's light in a post-fixpoint pass
     /// (mirroring the load-time fill, so freshly loaded and relit
     /// chunks agree underwater, and the water column's bottom face —
     /// which the mesher lights from the cell below — is not black).
@@ -324,7 +321,7 @@ impl VoxelWorld {
             }
         }
 
-        // Wave-3 underwater floor mirror (see the stored-solid note in
+        // Underwater floor mirror (see the stored-solid note in
         // the method doc): an opaque cell directly below a water cell
         // copies the water cell's flooded light. Post-fixpoint only —
         // the copied value never spreads into neighbours this pass.
@@ -380,7 +377,7 @@ impl mc189_sim::player::BlockWorld for VoxelWorld {
 /// Set sky light 15 for every cell at or above the column heightmap value
 /// (`heightmap[z*16+x]`, top-solid + 1).
 ///
-/// Play-parity semantics (Wave 2 dedupe, parity trap a): `start` is
+/// Play-parity semantics (dedupe, parity trap a): `start` is
 /// `raw.min(256)` with NO special 63-case, so a stored raw heightmap 0
 /// lights `0..256` — exactly the former `play.rs::light_chunk`
 /// (`h.clamp(0, 256)..256`). This agrees with the former voxel fill on
@@ -395,7 +392,7 @@ impl mc189_sim::player::BlockWorld for VoxelWorld {
 /// fill is visible through `WorldAccess::sky_light`, which returns 0 for
 /// absent sections in v1.
 ///
-/// Wave-3 underwater fix: the column is walked top-down carrying the
+/// Underwater fix: the column is walked top-down carrying the
 /// density level, and entering a water cell (8/9) costs
 /// `1 + SKY_FILTER_PENALTY` = 2 — the same total cost
 /// [`VoxelWorld::recompute_sky_light`]'s column seeds and flood charge
@@ -464,7 +461,7 @@ pub struct RayHit {
 /// Amanatides & Woo voxel traversal (DDA).
 ///
 /// `dir` need not be normalized. A voxel counts as a hit iff its block
-/// is neither air nor a liquid (water 8/9, lava 10/11 — Wave-3
+/// is neither air nor a liquid (water 8/9, lava 10/11 —
 /// fluid-targeting fix: vanilla block targeting ignores liquids, so
 /// the crosshair selects the block behind the fluid and break/place
 /// act through it; this was previously predicate `!is_air`, which let
@@ -600,14 +597,14 @@ mod tests {
     }
 
     /// Test-only differential oracle: the former `play.rs` raycast
-    /// (pre-Wave-2-dedupe), transcribed verbatim except that blocks
+    /// (pre-dedupe), transcribed verbatim except that blocks
     /// are read via `VoxelWorld::block` (the deleted code read its
     /// `ChunkStore` directly; `VoxelWorld::block` forwards to that
     /// same store). Returns `(pos, normal)` like the old hit type.
     /// Kept ONLY as a test oracle so the dedupe parity claims below
     /// are proven against the actual former algorithm, not memory.
     ///
-    /// Wave-3 fluid-targeting fix: this oracle INTENTIONALLY retains
+    /// Fluid-targeting fix: this oracle INTENTIONALLY retains
     /// the former predicate (`!is_air`, fluids hittable). The new
     /// deliberate fluid diffs are pinned against it in
     /// `raycast_passes_through_fluids_deliberate_diff_from_former_play`
@@ -795,16 +792,16 @@ mod tests {
         assert!(!world.load_chunk(&gen, ChunkPos::new(0, 0)));
 
         // Sky-light fill: full brightness at the top, block light
-        // still zero. Wave-3 underwater fix: the heightmap cell is
+        // still zero. The heightmap cell is
         // the BOTTOM water cell of its column, at saturating
         // 15 - 2*depth (was flat 15 before the fix); the floor cell
         // below mirrors that level. The depth is derived from the
         // generated column itself (not a pinned constant): seed-42
-        // terrain premises moved with the R1/R2 worldgen fitting
+        // terrain premises moved with the worldgen fitting
         // (18-deep column originally, shallow after biome/noise
-        // fixes), and R3 density fitting will move it again.
-        // Hand-derived underwater tables are pinned in the Wave-3
-        // light tests.
+        // fixes), and density fitting will move it again.
+        // Hand-derived underwater tables are pinned in the light
+        // tests.
         let height = world.store.height_at(0, 0);
         assert!((1..256).contains(&height), "height {height}");
         assert_eq!(
@@ -847,10 +844,10 @@ mod tests {
 
     #[test]
     fn raycast_matches_former_play_on_normal_air_rays() {
-        // Wave 2 dedupe parity trap b, normal cases: eye-in-air rays
+        // Dedupe parity trap b, normal cases: eye-in-air rays
         // with finite origin/dir/max_dist must agree EXACTLY with the
         // former play raycast (pos + face normal). Any diff here is a
-        // parity break (spec §I2: STOP + report).
+        // parity break (STOP + report).
         let world = stone_floor_world();
         let cases = [
             // Downward onto the floor top.
@@ -948,8 +945,8 @@ mod tests {
 
     #[test]
     fn raycast_start_inside_normal_is_deliberate_diff_from_former_play() {
-        // Parity trap b, the ONE allowed normal-case diff (spec §I2
-        // adopts voxel::raycast wholesale): starting-voxel normal.
+        // Parity trap b, the ONE allowed normal-case diff — adopting `voxel::raycast`
+        // wholesale: starting-voxel normal.
         // Former play always reported [0,1,0]; voxel reports the
         // dominant-axis component of dir, negated. Pinned here as a
         // DELIBERATE difference; only gameplay-adjacent case is a
@@ -992,7 +989,7 @@ mod tests {
     #[test]
     fn raycast_degenerate_guards_are_deliberate_diffs_from_former_play() {
         // Parity trap b, finiteness/normalization guards (the other
-        // allowed diff class, spec §I2): voxel rejects or rescales
+        // allowed diff class): voxel rejects or rescales
         // inputs the former play code mishandled. Each diff below is
         // pinned DELIBERATE against the oracle; gameplay rays (eye in
         // air, finite unit-ish look dir, REACH=6) never reach these.
@@ -1056,7 +1053,7 @@ mod tests {
     }
 
     /// Stone y<60 (top y=59), `fluid` y60..=62 (3 cells) in every
-    /// column, heightmap 60. Wave-3 fluid-targeting test world.
+    /// column, heightmap 60. Fluid-targeting test world.
     fn fluid_over_stone_world(fluid: BlockState) -> VoxelWorld {
         let mut chunk = Chunk::new(ChunkPos::new(0, 0));
         for z in 0..16u8 {
@@ -1077,7 +1074,7 @@ mod tests {
 
     #[test]
     fn raycast_passes_through_fluids_deliberate_diff_from_former_play() {
-        // Wave-3 fluid-targeting fix ("able to break the water by
+        // Fluid-targeting fix ("able to break the water by
         // hand"): liquids are pass-through, so a downward ray crosses
         // all 3 fluid cells and hits the stone top (y=59, its top face
         // at y=60, dist 70-60=10). The former-play oracle (old
@@ -1200,7 +1197,7 @@ mod tests {
 
     #[test]
     fn sky_fill_matches_former_play_light_chunk_semantics() {
-        // Wave 2 dedupe parity trap a (spec §I2): voxel fill aligned
+        // Dedupe parity trap a: voxel fill aligned
         // to former play semantics `start = raw.min(256)`, lying
         // exactly where the dedupe decision says. Raw 0 now lights
         // 0..256 (the former voxel 63-fallback expectation is GONE:
@@ -1239,7 +1236,7 @@ mod tests {
         }
     }
 
-    // --- Sky-light recompute on edit (Wave-3 lighting fix) ---------------
+    // --- Sky-light recompute on edit ---------------
     //
     // Hand-computed expectations for the model documented on
     // `recompute_sky_light`: direct-sun columns keep 15 down through
@@ -1409,7 +1406,7 @@ mod tests {
 
     /// Hand-made underwater chunk: stone y<59, gravel top at y=59,
     /// `water_depth` water cells at y=60..60+depth in every column,
-    /// heightmap 60 (top-solid + 1). Wave-3 underwater-light tests.
+    /// heightmap 60 (top-solid + 1). Underwater-light tests.
     fn underwater_chunk(water_depth: u16) -> Chunk {
         let mut chunk = Chunk::new(ChunkPos::new(0, 0));
         for z in 0..16u8 {
@@ -1583,7 +1580,7 @@ mod tests {
         assert_eq!(sky(&world, 8, 64, 8), 15);
     }
 
-    // --- Wave-7 I7 fluid cache + unload (spec §10) -------------------
+    // --- fluid cache + unload -------------------
 
     const FLOWING_WATER: BlockState = BlockState::new(BlockId(8), 8);
     const FLOWING_LAVA: BlockState = BlockState::new(BlockId(11), 3);

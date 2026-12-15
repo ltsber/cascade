@@ -1,74 +1,73 @@
-//! Wave 4 (I4) — passive-animal AI goals + species scheduler factory.
+//! Passive-animal AI goals + species scheduler factory.
 //!
-//! Spec: `docs/waves/wave-04-spec.md` §6 (factory/priorities), §5 (frozen
-//! additive `AiContext` probe/pose fields: `ahead_blocked`,
-//! `ahead_out_of_bounds` (Wave 6 §3.3, I3 bridge),
-//! `standing_on_grass`, `head_yaw_add`, `head_pitch`), §2/F7 (goal-native
-//! speeds are the species values the factory passes through; existing
-//! goal structs are unchanged).
+//! Factory priorities and the frozen additive `AiContext`
+//! probe/pose fields: `ahead_blocked`, `ahead_out_of_bounds`
+//! (bridge-computed), `standing_on_grass`, `head_yaw_add`,
+//! `head_pitch`. Goal-native speeds are the species values the
+//! factory passes through; existing goal structs are unchanged.
 //!
-//! Landing note (verified against the landed tree): I3's bridge stores
-//! the probes/pose on `AnimalState`; the integrator has since added the
-//! four defaulted fields to `AiContext` and the probe→ctx / pose→state
-//! copies around `scheduler.tick` in `AnimalWorld::tick`. One caller
-//! step remains: install `species_scheduler(params)` into each spawned
-//! animal (spawn starts with an empty scheduler for the caller to fill
-//! via `get_mut` — the play.rs/integrator spawn site owns this).
+//! Integration note: the bridge stores the probes/pose on
+//! `AnimalState`, and `AiContext` carries the four defaulted
+//! fields with the probe→ctx / pose→state copies around
+//! `scheduler.tick` in `AnimalWorld::tick`. One caller step
+//! remains: install `species_scheduler(params)` into each spawned
+//! animal (spawn starts with an empty scheduler for the caller to
+//! fill via `get_mut` — the `play.rs` spawn site owns this).
 //!
 //! # Existing-goal reuse inventory (verified in `entities.rs`)
 //!
 //! | Goal | Reused? | Notes |
 //! |---|---|---
-//! | `Swim` | yes, index 0 | Sets `vel_y = 0.12` pre-move. The FIXA2 constants (`WATER_DRAG 0.8`, `LIQUID_GRAVITY_PER_TICK 0.02`, `SWIM_UP_VELOCITY 0.04`, player.rs) are **not** applied inside the goal: per spec §1.2/§5.3 the I3 bridge's post-move liquid drag (`vy = vy*0.8 - 0.02`) supersedes the raw 0.12 stub. Spec assigns no Swim fix to I4, so 0.12 is pinned by test, not edited. Oscillation risk at pool edges is spec R-6 (T2 owns it). |
-//! | `Panic` | yes, index 1 | `Panic::new(params.panic_speed)`. Its legacy default speed 1.25 is never used by the factory. `can_use` is `hurt_recently`; expiry is the bridge counting `panic_ticks` down to `hurt_recently = false` (spec §5.6). |
-//! | `Tempt` | yes, one per food | Existing `Tempt` holds a *single* `food_item`, so the factory adds one `Tempt` per entry of `params.tempt_foods` (pig 2, chicken 3). `stop_dist = 2.0` (spec §6); the factory overrides the legacy default speed 1.25 with `walk_speed * 1.25` (≈0.25 at walk 0.20, the F7 candidate) through the pub `speed` field — the struct itself is unchanged. No max range exists in `Tempt`: the bridge decides when to set `target`/`held_item` (spec §5.1). |
-//! | `FollowParent` | yes | Wired for babies; `parent_pos = None` in Wave 4 (spec §5.1), so it is inert until Wave 5 breeding. Its hard-coded 1.25 speed is legacy goal-native units (F7: structs unchanged). |
-//! | `Wander` (existing) | **no** | Stays for hostiles/Wave 39, per spec §6.5 — do not edit it. `WanderLand` below supersedes it for animals. |
+//! | `Swim` | yes, index 0 | Sets `vel_y = 0.12` pre-move. The liquid constants (`WATER_DRAG 0.8`, `LIQUID_GRAVITY_PER_TICK 0.02`, `SWIM_UP_VELOCITY 0.04`, player.rs) are **not** applied inside the goal: the bridge's post-move liquid drag (`vy = vy*0.8 - 0.02`) supersedes the raw 0.12 stub. No Swim fix is applied here, so 0.12 is pinned by test, not edited. Oscillation risk at pool edges is noted but not addressed here. |
+//! | `Panic` | yes, index 1 | `Panic::new(params.panic_speed)`. Its legacy default speed 1.25 is never used by the factory. `can_use` is `hurt_recently`; expiry is the bridge counting `panic_ticks` down to `hurt_recently = false`. |
+//! | `Tempt` | yes, one per food | Existing `Tempt` holds a *single* `food_item`, so the factory adds one `Tempt` per entry of `params.tempt_foods` (pig 2, chicken 3). `stop_dist = 2.0`; the factory overrides the legacy default speed 1.25 with `walk_speed * 1.25` (≈0.25 at walk 0.20, the candidate) through the pub `speed` field — the struct itself is unchanged. No max range exists in `Tempt`: the bridge decides when to set `target`/`held_item`. |
+//! | `FollowParent` | yes | Wired for babies; `parent_pos = None` when no live parent is wired, so it is inert until breeding. Its hard-coded 1.25 speed is legacy goal-native units (structs unchanged). |
+//! | `Wander` (existing) | **no** | Stays for hostiles — do not edit it. `WanderLand` below supersedes it for animals. |
 //! | `WatchClosest{6.0}` | yes | Lowest LOOK fallback before `Graze`. |
-//! | `Mate` / `AvoidEntity` | no | Superseded for animals by Wave-5 `MateNear`/`AvoidPlayer` (below), keyed on the bridge-computed `mate_pos`/`player_pos` ctx fields. `entities::Mate`/`AvoidEntity` themselves untouched. |
-//! | `AttackOnCollide` | yes (Wave 5; wrapped Wave 6) | Wolf/ocelot prey rows held it unchanged in Wave 5 (`can_use` on `ctx.target.is_some()`, ≤2.0 melee, 20t cooldown, damage into `ctx.damage_dealt`; bridge §6.1.2/6.1.5 sets `target` and applies damage); Wave 6 replaces those four row slots with [`PreyAttack`] delegating to it at the same indices. R2 C2's gated wrapper [`KillerBunnyAttack`] still delegates to it directly (killer-bunny flag + target gate, pure delegation). `LeapAtTarget` was read and deliberately **not** inserted: it appears in no §7.2 scheduler row. |
+//! | `Mate` / `AvoidEntity` | no | Superseded for animals by `MateNear`/`AvoidPlayer` (below), keyed on the bridge-computed `mate_pos`/`player_pos` ctx fields. `entities::Mate`/`AvoidEntity` themselves untouched. |
+//! | `AttackOnCollide` | yes (wrapped) | Wolf/ocelot prey rows held it unchanged (`can_use` on `ctx.target.is_some()`, ≤2.0 melee, 20t cooldown, damage into `ctx.damage_dealt`; the bridge sets `target` and applies damage); replaces those four row slots with [`PreyAttack`] delegating to it at the same indices. The gated wrapper [`KillerBunnyAttack`] still delegates to it directly (killer-bunny flag + target gate, pure delegation). `LeapAtTarget` was read and deliberately **not** inserted: it appears in no scheduler row. |
 //!
-//! # Wave 5 status (I4)
+//! # Status
 //!
-//! I3's frozen inputs landed during this wave (`AiContext` §3.3
-//! fields in `entities.rs`; 14 `AnimalKind`s + §3.1 `SpeciesParams`
-//! fields + ten canonical consts in `animals.rs`), so all of §7.1's
-//! new goals and §7.2's scheduler rows are implemented here:
+//! The frozen inputs are in place (`AiContext` additive
+//! fields in `entities.rs`; 14 `AnimalKind`s + `SpeciesParams`
+//! fields + ten canonical consts in `animals.rs`), so all of the
+//! new goals and scheduler rows are implemented here:
 //! [`HopMove`], [`SquidSwim`], [`AvoidPlayer`], [`FollowOwner`],
 //! [`MateNear`], [`BatFlutter`], the match-extended
 //! [`species_scheduler`], and [`tamed_scheduler`] (wolf/ocelot
 //! wild-vs-tamed swap: this file returns both tables, the bridge
-//! installs the tamed one on tame per §6.3).
+//! installs the tamed one on tame).
 //!
-//! One documented deviation: `BatFlutter`'s spec floor clamp
-//! (`floor+0.5 ≤ y`, §7.1) has no ctx probe — §3.3 defines only
-//! `ceiling_dist`, and goals see no world. The goal therefore
+//! One documented deviation: `BatFlutter`'s floor clamp
+//! (`floor+0.5 ≤ y`) has no ctx probe — only
+//! `ceiling_dist` is defined, and goals see no world. The goal therefore
 //! clamps only the ceiling side (`vel_y ≤ ceiling_dist − 0.5`);
 //! descent is bounded by ordinary bridge floor collision. If the
 //! integrator adds a `floor_dist` probe later, the fly tick gains
 //! the symmetric clamp in one place.
-//! Prey wiring (§7.2/§6.1.2): wolf/ocelot rows key on
+//! Prey wiring: wolf/ocelot rows key on
 //! `ctx.target` (bridge-set from `prey_pos`/attacker); damage
-//! application is bridge-side (§6.1.5). Wave 5 inserted the
-//! existing `AttackOnCollide` unchanged; Wave 6 (§7.2) inserts
-//! [`PreyAttack`] — the same delegation plus the KD#28 stall
-//! tracker — at those slots. `LeapAtTarget` appears in no §7.2
-//! row and is not inserted. Attack speed/damage are factory
+//! application is bridge-side. The existing
+//! `AttackOnCollide` is inserted unchanged; [`PreyAttack`] —
+//! the same delegation plus the stall tracker — goes in at
+//! those slots. `LeapAtTarget` appears in no scheduler row
+//! and is not inserted. Attack speed/damage are factory
 //! candidates pinned as consts in this file (no damage field
 //! exists on `SpeciesParams`).
-//! R2 condition C2 (integrator decision, Wave 5): the §7.2 rabbit
+//! Condition (integrator decision): the rabbit
 //! row originally contained no attack goal, so the bridge's
-//! killer-bunny target assignment (§6.1.2) had nothing acting on it.
+//! killer-bunny target assignment had nothing acting on it.
 //! [`KillerBunnyAttack`] (below) closes that: inserted at rabbit
 //! index 2 (after `Panic`), gated on the bridge-computed
 //! `ctx.killer_bunny` flag (rabbit variant 7 + named) plus a
 //! bridge-set `ctx.target`, delegating melee to the unchanged
 //! [`AttackOnCollide`]. Rabbit goal count 11 -> 12.
 //!
-//! # Wave 6 status (I4, spec §7)
+//! # Status
 //!
-//! Edge-aware wander (KD#27 goal half): [`WanderLand`] and
-//! [`HopMove`] treat the I3 bridge probe `ctx.ahead_out_of_bounds`
+//! Edge-aware wander (goal half): [`WanderLand`] and
+//! [`HopMove`] treat the bridge probe `ctx.ahead_out_of_bounds`
 //! exactly like `ahead_blocked` — shared heading re-pick, horizontal
 //! velocity zeroed that tick, bout clock frozen. The re-pick draws
 //! are the goals' existing `ctx.rng` heading draws (no new draw
@@ -76,11 +75,11 @@
 //! draw discipline is unchanged. Bounds cover the loaded area only;
 //! loaded-terrain cliff falls stay vanilla.
 //!
-//! Ridge stall (KD#28): the new [`PreyAttack`] goal wraps
+//! Ridge stall: the new [`PreyAttack`] goal wraps
 //! [`AttackOnCollide`] for the wolf (wild + tamed) and ocelot
 //! (wild + tamed) prey rows only, at the same scheduler indices
 //! (counts unchanged). `entities::AttackOnCollide` itself is
-//! untouched (hostiles/Wave 39, killer bunny) — `PreyAttack`
+//! untouched (hostiles and the killer bunny) — `PreyAttack`
 //! delegates chase/melee to its inner instance and adds a
 //! deterministic stall tracker (zero RNG draws, ever): per tick,
 //! `dist < last_dist − 0.05` resets the no-progress counter, else
@@ -95,21 +94,22 @@
 //!   false. The rest window is a necessary adaptation, not decoration:
 //!   `AiScheduler::tick` (entities.rs) runs **exactly one** goal per tick
 //!   (first usable), so with an always-usable wander the LOOK companions
-//!   (`IdleLook`, `WatchClosest`, `Graze`) placed after it in the spec §6
+//!   (`IdleLook`, `WatchClosest`, `Graze`) placed after it in the scheduler
 //!   order could never run and their pose outputs would be dead. Rest
 //!   windows let the scheduler fall through to them while the body is
 //!   still (rest entry zeroes horizontal velocity). Heading picks reject
 //!   water/solid edges: the bridge probe `ctx.ahead_blocked` is computed
 //!   for the *current* yaw before the tick, so on a blocked probe the goal
 //!   turns away and does not walk that tick; the next tick's probe covers
-//!   the new heading. Wave 6: `ctx.ahead_out_of_bounds` (walk-bounds
-//!   edge, I3 bridge) takes the identical turn-away branch. A stuck check (commanded to move, on ground, next
+//!   the new heading: `ctx.ahead_out_of_bounds` (walk-bounds
+//!   edge, bridge) takes the identical turn-away branch. A stuck check (commanded to move, on ground, next
 //!   tick at the same XZ) re-picks the heading — this is the
-//!   `collided_horizontally` re-pick of spec §6.5 expressed through state
+//!   `collided_horizontally` re-pick expressed through state
 //!   the frozen `AiContext` actually carries (the flag itself lives on
-//!   I3's `AnimalState`, and a wall it collided with is by construction
+//!   the `AnimalState` in `animals.rs`, and a wall it
+//!   collided with is by construction
 //!   also the solid ahead-probe on the following tick). One-block ledges
-//!   are crossed by the bridge jump assist (§5.4) before the stuck check
+//!   are crossed by the bridge jump assist before the stuck check
 //!   can matter: a jumping animal changes XZ.
 //! - [`IdleLook`] — LOOK. Writes random `head_yaw_add`/`head_pitch` for a
 //!   40–100 tick bout, then an idle pause (40–100 ticks, neutral head)
@@ -117,15 +117,15 @@
 //!   Never touches body yaw/velocity/position ("body still").
 //! - [`Graze`] — LOOK, sheep only (factory flag). On grass, writes
 //!   `head_pitch = 0.85` for a 40–100 tick eating bout; entry is gated by
-//!   a ≥600 tick cooldown (candidate, spec §6.8). Completion is the
+//!   a ≥600 tick cooldown (candidate). Completion is the
 //!   grass→dirt hook *event definition* for the world layer:
 //!   `completed_bouts` increments and `just_completed` latches (read via
 //!   [`Graze::take_just_completed`] when the goal is held concretely).
 //!   The goal itself cannot convert grass to dirt — `AiContext` carries
-//!   no `BlockWorld` (spec §1.1) and `AnimalEvent` (§5) has no graze
+//!   no `BlockWorld` and `AnimalEvent` has no graze
 //!   variant — so block mutation stays with the bridge/world layer
-//!   (deferred, KD-noted), exactly like drops/particles in Wave 4.
-//! - [`HopMove`] — MOVE, rabbit (Wave 5 §7.1): 20–60t crouch rest
+//!   (deferred), exactly like drops/particles in the base goals.
+//! - [`HopMove`] — MOVE, rabbit: 20–60t crouch rest
 //!   (vel 0; `can_use` false so LOOK goals run, `WanderLand` rest
 //!   parity), then a hop bout: grounded ticks set `vel_y = 0.42` +
 //!   horizontal `heading_velocity(speed)`; airborne ticks keep
@@ -133,34 +133,34 @@
 //!   bridge gravity (no mover change). Heading re-picked per bout
 //!   like `WanderLand`, with `ahead_blocked` turn-away on grounded
 //!   hop ticks (bout clock does not advance while blocked) and the
-//!   same stuck re-pick. Wave 6: `ahead_out_of_bounds` shares that
+//!   same stuck re-pick: `ahead_out_of_bounds` shares that
 //!   grounded turn-away branch (airborne arcs stay committed).
-//! - [`SquidSwim`] — MOVE, squid (Wave 5 §7.1): rng phases — rise
+//! - [`SquidSwim`] — MOVE, squid: rng phases — rise
 //!   10–30t (`vel_y=+0.08`, heading speed 0.06), sink 20–60t
 //!   (`vel_y=−0.06`, speed 0.03); dry ⇒ unusable. No surface-seeking
 //!   term (the ctx carries no depth and none is invented). Internal
 //!   countdown only: in water the goal is always usable so no tick
 //!   is ever skipped while phasing (unlike rest-window goals).
-//! - [`AvoidPlayer`] — MOVE, wild ocelot (Wave 5 §7.1): player
+//! - [`AvoidPlayer`] — MOVE, wild ocelot: player
 //!   within 6.0 ⇒ flee, unless sneaking + holding a fish (approach
 //!   exception).
-//! - [`FollowOwner`] — MOVE, tamed wolf/ocelot (Wave 5 §7.1):
+//! - [`FollowOwner`] — MOVE, tamed wolf/ocelot:
 //!   follow the player past 2.5 blocks; blocked while sitting.
 //!   (Horse-family tamed rows keep Tempt-driven following — no
-//!   `FollowOwner` in their §7.2 row.)
-//! - [`MateNear`] — MOVE|LOOK (Wave 5 §7.1): love>0 + bridge
+//!   `FollowOwner` in their row.)
+//! - [`MateNear`] — MOVE|LOOK: love>0 + bridge
 //!   `mate_pos` ⇒ approach the partner.
-//! - [`BatFlutter`] — MOVE|LOOK (Wave 5 §7.1): Hang/Fly state
+//! - [`BatFlutter`] — MOVE|LOOK: Hang/Fly state
 //!   machine over `ceiling_dist`/`hanging`/`player_pos` (see the
-//!   Wave-5 status note for the floor-clamp deviation).
-//! - [`KillerBunnyAttack`] — MOVE|LOOK (Wave 5 R2 C2): killer-bunny
+//!   status note above for the floor-clamp deviation).
+//! - [`KillerBunnyAttack`] — MOVE|LOOK: killer-bunny
 //!   melee at rabbit index 2; `can_use` iff `ctx.killer_bunny` and a
 //!   bridge-set `ctx.target` is present, tick delegates unchanged to
 //!   an inner [`AttackOnCollide`] (no RNG draws either way).
-//! - [`PreyAttack`] — MOVE (Wave 6 §7.2, KD#28): wolf/ocelot prey
+//! - [`PreyAttack`] — MOVE: wolf/ocelot prey
 //!   melee wrapping an inner [`AttackOnCollide`] (same chase speed,
 //!   ≤2.0 melee, 20t cooldown, `damage_dealt`) plus the stall
-//!   tracker described in the Wave-6 status note. Zero RNG draws
+//!   tracker described in the status note. Zero RNG draws
 //!   in `can_use` and `tick` on every path.
 //!
 //! # Clock contract
@@ -181,8 +181,8 @@ use crate::entities::{
 };
 
 // ---------------------------------------------------------------------------
-// Tempt food item ids (raw 1.8.9 ids; spec §1.4 — the registry items table
-// is an empty stub, real table is Wave 39+ scope). Confidence HIGH per spec.
+// Tempt food item ids (raw 1.8.9 ids; the registry items table
+// is an empty stub, real table is later work). Confidence HIGH.
 // ---------------------------------------------------------------------------
 
 pub const ITEM_WHEAT: u16 = 296;
@@ -199,9 +199,9 @@ pub const SHEEP_TEMPT_FOODS: &[u16] = &[ITEM_WHEAT];
 pub const COW_TEMPT_FOODS: &[u16] = &[ITEM_WHEAT];
 pub const CHICKEN_TEMPT_FOODS: &[u16] = &[ITEM_WHEAT_SEEDS, ITEM_PUMPKIN_SEEDS, ITEM_MELON_SEEDS];
 
-/// Species tempt-food table. The four Wave-4 tables above mirror
-/// their canonical `SpeciesParams` (pinned by test); Wave-5 kinds
-/// read the canonical params directly — F8 single-home, no
+/// Species tempt-food table. The four base tables above mirror
+/// their canonical `SpeciesParams` (pinned by test); the other
+/// kinds read the canonical params directly — single-home, no
 /// duplicate per-kind tables for new species.
 pub fn tempt_foods_for(kind: AnimalKind) -> &'static [u16] {
     match kind {
@@ -213,17 +213,17 @@ pub fn tempt_foods_for(kind: AnimalKind) -> &'static [u16] {
     }
 }
 
-/// Tempt stop distance (spec §6.3). `Tempt::can_use` requires
+/// Tempt stop distance. `Tempt::can_use` requires
 /// `dist > stop_dist`, so a following animal comes to rest in
 /// `(stop_dist - one_step, stop_dist]`.
 pub const TEMPT_STOP_DIST: f32 = 2.0;
-/// Factory tempt speed factor over species walk speed (F7 candidate ≈0.25).
+/// Factory tempt speed factor over species walk speed (candidate ≈0.25).
 pub const TEMPT_SPEED_FACTOR: f32 = 1.25;
-/// `WatchClosest` range (spec §6.7).
+/// `WatchClosest` range.
 pub const WATCH_RANGE: f32 = 6.0;
-/// Sheep graze head pitch in radians, head down (spec §6.8).
+/// Sheep graze head pitch in radians, head down.
 pub const GRAZE_HEAD_PITCH: f32 = 0.85;
-/// Minimum ticks between graze bout entries (spec §6.8 candidate ≥600).
+/// Minimum ticks between graze bout entries (candidate ≥600).
 pub const GRAZE_COOLDOWN_TICKS: u64 = 600;
 
 // ---------------------------------------------------------------------------
@@ -256,7 +256,7 @@ fn pick_heading(rng: Option<&mut JavaRandom>, current_deg: f32) -> f32 {
 
 /// Re-pick a heading that differs from `current_deg` (up to 8 draws,
 /// then the deterministic +137° fallback). Shared by `WanderLand`
-/// and `HopMove` ("heading re-pick like WanderLand", Wave-5 §7.1) so
+/// and `HopMove` ("heading re-pick like WanderLand") so
 /// the two goals cannot drift apart.
 fn repick_heading_value(rng: Option<&mut JavaRandom>, current_deg: f32) -> f32 {
     let mut rng = rng;
@@ -283,7 +283,7 @@ fn dist_xz(a: [f64; 3], b: [f64; 3]) -> f64 {
 }
 
 // ---------------------------------------------------------------------------
-// WanderLand (new, spec §6.5)
+// WanderLand (new)
 // ---------------------------------------------------------------------------
 
 /// Land wander for passive animals: heading bouts on the ground, with
@@ -406,7 +406,7 @@ impl Goal for WanderLand {
             self.begin_bout(ctx);
         }
         // Water/solid edge ahead for the *current* yaw, or the
-        // walk-bounds edge (`ahead_out_of_bounds`, Wave 6 §7.1 —
+        // walk-bounds edge (`ahead_out_of_bounds`,
         // treated exactly like `ahead_blocked`, shared re-pick):
         // turn away and do not walk this tick. The bout clock does
         // not advance while blocked, so the (new) heading walk
@@ -436,12 +436,12 @@ impl Goal for WanderLand {
 }
 
 // ---------------------------------------------------------------------------
-// IdleLook (new, spec §6.6)
+// IdleLook (new)
 // ---------------------------------------------------------------------------
 
 /// Head-wander while idle: random pose bouts with neutral idle pauses.
 /// Writes only `ctx.head_yaw_add` / `ctx.head_pitch` (pose outputs read by
-/// the I3 wrapper into `AnimalRenderState`); body yaw, velocity and
+/// the wrapper into `AnimalRenderState`); body yaw, velocity and
 /// position are never touched.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct IdleLook {
@@ -541,7 +541,7 @@ impl Goal for IdleLook {
 }
 
 // ---------------------------------------------------------------------------
-// Graze (new, spec §6.8 — sheep only, via the factory flag)
+// Graze (new — sheep only, via the factory flag)
 // ---------------------------------------------------------------------------
 
 /// Sheep grazing: head down (`head_pitch = 0.85`) on grass for a
@@ -635,23 +635,23 @@ impl Goal for Graze {
 }
 
 // ---------------------------------------------------------------------------
-// HopMove (Wave 5 §7.1 — rabbit hop locomotion)
+// HopMove (rabbit hop locomotion)
 // ---------------------------------------------------------------------------
 
-/// Vertical velocity set on a grounded hop tick (spec §7.1 literal;
+/// Vertical velocity set on a grounded hop tick (literal;
 /// coincides with `player::JUMP_VELOCITY` today, but pinned here as
 /// the goal-native value so a player-physics change cannot silently
 /// retune rabbit hops).
 pub const HOP_VEL_Y: f64 = 0.42;
-/// Crouch-rest duration bounds between hop bouts (spec §7.1).
+/// Crouch-rest duration bounds between hop bouts.
 pub const HOP_CROUCH_MIN_TICKS: u32 = 20;
 pub const HOP_CROUCH_MAX_TICKS: u32 = 60;
-/// Hop-bout duration bounds (candidate — §7.1 pins only the crouch
-/// window; a bout spans roughly one grounded hop plus its airborne
+/// Hop-bout duration bounds (candidate — only the crouch
+/// window is pinned; a bout spans roughly one grounded hop plus its airborne
 /// arc at these speeds).
 pub const HOP_BOUT_MIN_TICKS: u32 = 10;
 pub const HOP_BOUT_MAX_TICKS: u32 = 30;
-/// Horizontal speed factor while airborne (spec §7.1 air drift).
+/// Horizontal speed factor while airborne (air drift).
 pub const HOP_AIR_DRIFT_FACTOR: f64 = 0.35;
 
 /// Rabbit hop locomotion: crouch rest windows alternate with hop
@@ -783,7 +783,7 @@ impl Goal for HopMove {
             self.begin_hop_bout(ctx);
         }
         if !self.started {
-            // First ever tick: the cycle starts crouched (§7.1 order).
+            // First ever tick: the cycle starts crouched (order).
             self.begin_crouch(ctx);
             return;
         }
@@ -793,7 +793,7 @@ impl Goal for HopMove {
         }
         if ctx.entity.on_ground {
             // Water/solid edge ahead for the *current* yaw, or the
-            // walk-bounds edge (`ahead_out_of_bounds`, Wave 6 §7.1 —
+            // walk-bounds edge (`ahead_out_of_bounds`,
             // exactly like `ahead_blocked`, WanderLand parity): turn
             // away and do not hop this tick. The bout clock does not
             // advance while blocked; airborne ticks never consult
@@ -831,23 +831,23 @@ impl Goal for HopMove {
 }
 
 // ---------------------------------------------------------------------------
-// SquidSwim (Wave 5 §7.1 — squid drift/swim cycles)
+// SquidSwim (squid drift/swim cycles)
 // ---------------------------------------------------------------------------
 
-/// Rise-phase vertical velocity (spec §7.1). The bridge's post-move
+/// Rise-phase vertical velocity. The bridge's post-move
 /// liquid drag (`vy·0.8 − 0.02`) still applies on top, exactly like
 /// the reused `Swim` stub's 0.12 (see module docs).
 pub const SQUID_RISE_VEL_Y: f64 = 0.08;
-/// Sink-phase vertical velocity (spec §7.1).
+/// Sink-phase vertical velocity.
 pub const SQUID_SINK_VEL_Y: f64 = -0.06;
-/// Horizontal heading speed while rising (spec §7.1).
+/// Horizontal heading speed while rising.
 pub const SQUID_RISE_SPEED: f32 = 0.06;
-/// Horizontal heading speed while sinking (spec §7.1).
+/// Horizontal heading speed while sinking.
 pub const SQUID_SINK_SPEED: f32 = 0.03;
-/// Rise-phase duration bounds (spec §7.1).
+/// Rise-phase duration bounds.
 pub const SQUID_RISE_MIN_TICKS: u32 = 10;
 pub const SQUID_RISE_MAX_TICKS: u32 = 30;
-/// Sink-phase duration bounds (spec §7.1).
+/// Sink-phase duration bounds.
 pub const SQUID_SINK_MIN_TICKS: u32 = 20;
 pub const SQUID_SINK_MAX_TICKS: u32 = 60;
 
@@ -911,7 +911,7 @@ impl Goal for SquidSwim {
 
     fn tick(&mut self, ctx: &mut AiContext) {
         if !self.started {
-            // First phase is always rise (§7.1 order).
+            // First phase is always rise (order).
             self.rising = true;
             self.begin_phase(ctx);
         } else if self.ticks_left == 0 {
@@ -933,10 +933,10 @@ impl Goal for SquidSwim {
 }
 
 // ---------------------------------------------------------------------------
-// AvoidPlayer (Wave 5 §7.1 — wild ocelot flee)
+// AvoidPlayer (wild ocelot flee)
 // ---------------------------------------------------------------------------
 
-/// Player-flee trigger range in blocks (spec §7.1: usable iff the
+/// Player-flee trigger range in blocks (usable iff the
 /// player is strictly inside 6.0).
 pub const AVOID_PLAYER_RANGE: f32 = 6.0;
 
@@ -987,18 +987,18 @@ impl Goal for AvoidPlayer {
 }
 
 // ---------------------------------------------------------------------------
-// FollowOwner (Wave 5 §7.1 — tamed wolf/ocelot follow)
+// FollowOwner (tamed wolf/ocelot follow)
 // ---------------------------------------------------------------------------
 
-/// Follow stops once the owner is within this distance (spec §7.1:
-/// usable iff player distance > 2.5).
+/// Follow stops once the owner is within this distance
+/// (usable iff player distance > 2.5).
 pub const FOLLOW_OWNER_STOP_DIST: f32 = 2.5;
 
 /// Tamed-animal owner following. Sitting blocks the goal outright
 /// (the bridge additionally skips the whole scheduler for sitting
-/// animals, §6.1.3 — the goal-level gate keeps the behaviour pinned
-/// for direct goal users). Long-range teleport is bridge-side
-/// (§6.1.6), never this goal's job.
+/// animals — the goal-level gate keeps the behaviour pinned
+/// for direct goal users). Long-range teleport is bridge-side,
+/// never this goal's job.
 #[derive(Debug, Clone, Copy)]
 pub struct FollowOwner {
     pub speed: f32,
@@ -1040,13 +1040,13 @@ impl Goal for FollowOwner {
 }
 
 // ---------------------------------------------------------------------------
-// MateNear (Wave 5 §7.1 — love-mode partner approach)
+// MateNear (love-mode partner approach)
 // ---------------------------------------------------------------------------
 
 /// Love-mode partner approach against the bridge-computed
 /// `ctx.mate_pos` (nearest adult same-kind animal in love within
-/// 8 blocks, §6.1.1). Replaces the any-species `entities::Mate` for
-/// animals; that struct itself is untouched (hostiles/Wave 39).
+/// 8 blocks). Replaces the any-species `entities::Mate` for
+/// animals; that struct itself is untouched (for hostiles).
 #[derive(Debug, Clone, Copy)]
 pub struct MateNear {
     pub speed: f32,
@@ -1083,29 +1083,29 @@ impl Goal for MateNear {
 }
 
 // ---------------------------------------------------------------------------
-// BatFlutter (Wave 5 §7.1 — roost/flight state machine)
+// BatFlutter (roost/flight state machine)
 // ---------------------------------------------------------------------------
 
 /// Hang entry/stable ceiling distance: hang while a solid is
-/// closer than this above the head (spec §7.1).
+/// closer than this above the head.
 pub const BAT_HANG_CEILING_DIST: f32 = 2.0;
-/// Closer ceiling required for a mid-flight re-hang (spec §7.1).
+/// Closer ceiling required for a mid-flight re-hang.
 pub const BAT_HANG_CLOSE_CEILING_DIST: f32 = 1.2;
-/// Player distance that provokes flight (spec §7.1: < 4.0).
+/// Player distance that provokes flight (< 4.0).
 pub const BAT_PROVOKE_DIST: f64 = 4.0;
-/// Minimum ticks aloft before a re-hang is allowed (spec §7.1).
+/// Minimum ticks aloft before a re-hang is allowed.
 pub const BAT_MIN_FLIGHT_TICKS: u32 = 100;
 /// Re-hang bout-timer bounds, re-rolled per eligibility window
-/// (spec §7.1: 40–120t).
+/// (40–120t).
 pub const BAT_BOUT_MIN_TICKS: u32 = 40;
 pub const BAT_BOUT_MAX_TICKS: u32 = 120;
-/// Horizontal flight speed (spec §7.1).
+/// Horizontal flight speed.
 pub const BAT_FLY_SPEED: f32 = 0.18;
-/// Heading turn per flight tick, degrees (0.06 rad, spec §7.1).
+/// Heading turn per flight tick, degrees (0.06 rad).
 pub const BAT_TURN_DEG_PER_TICK: f32 = 3.4377468;
-/// Vertical bob amplitude: `vel_y = sin(tick·0.3)·0.06` (spec §7.1).
+/// Vertical bob amplitude: `vel_y = sin(tick·0.3)·0.06`.
 pub const BAT_VEL_Y_AMPLITUDE: f64 = 0.06;
-/// Required clearance below the ceiling while flying (spec §7.1:
+/// Required clearance below the ceiling while flying (
 /// `y ≤ ceiling − eff_h − 0.5`; with `ceiling_dist` measured from
 /// the head top this caps `vel_y` at `ceiling_dist − 0.5`).
 pub const BAT_CEILING_MARGIN: f32 = 0.5;
@@ -1113,9 +1113,9 @@ pub const BAT_CEILING_MARGIN: f32 = 0.5;
 pub const BAT_CEILING_NONE: f32 = 16.0;
 
 /// Bat roost/flight cycle. The bridge owns the physical hang snap
-/// (`pos_y := ceiling_bottom − eff_height`, §6.1) and copies
+/// (`pos_y := ceiling_bottom − eff_height`) and copies
 /// `hanging` state ↔ ctx; this goal only flags `ctx.hanging` and
-/// owns flight velocity. Floor side of the spec clamp has no ctx
+/// owns flight velocity. Floor side of the clamp has no ctx
 /// probe (`ceiling_dist` only) — descent is bounded by bridge
 /// floor collision; see module docs (integrator may add a
 /// `floor_dist` probe later).
@@ -1235,22 +1235,21 @@ impl Goal for BatFlutter {
 }
 
 // ---------------------------------------------------------------------------
-// KillerBunnyAttack (Wave 5 R2 condition C2 — killer bunny melee)
+// KillerBunnyAttack (killer-bunny melee)
 // ---------------------------------------------------------------------------
 
-/// Killer-bunny melee damage candidate (RECALL-LOW; `SpeciesParams`
+/// Killer-bunny melee damage candidate (LOW; `SpeciesParams`
 /// carries no damage field — pinned here like
-/// [`WOLF_ATTACK_DAMAGE`]/[`OCELOT_ATTACK_DAMAGE`], KD).
+/// [`WOLF_ATTACK_DAMAGE`]/[`OCELOT_ATTACK_DAMAGE`]).
 pub const KILLER_BUNNY_ATTACK_DAMAGE: f32 = 1.0;
 
-/// Killer-bunny attack (R2 C2): the bridge sets `ctx.target` to the
-/// player for a variant-7 + named rabbit (§6.1.2) and flags
+/// Killer-bunny attack: the bridge sets `ctx.target` to the
+/// player for a variant-7 + named rabbit and flags
 /// `ctx.killer_bunny`; this goal is what acts on that target in the
 /// rabbit scheduler. `can_use` gates on the flag first, then the
 /// inner [`AttackOnCollide`]'s own target check; `tick` is pure
 /// delegation to the inner goal (same ≤2.0 melee range, 20-tick
-/// cooldown and `ctx.damage_dealt` accounting, bridge-applied per
-/// §6.1.5). Neither `can_use` nor `tick` draws RNG — probing this
+/// cooldown and `ctx.damage_dealt` accounting, bridge-applied). Neither `can_use` nor `tick` draws RNG — probing this
 /// goal every tick for a normal (non-killer) rabbit is therefore
 /// determinism-neutral. The approach speed is the shared
 /// `attack_speed` factory candidate (walk × 1.25), same as the
@@ -1291,25 +1290,25 @@ impl Goal for KillerBunnyAttack {
 }
 
 // ---------------------------------------------------------------------------
-// PreyAttack (Wave 6 §7.2 — KD#28 ridge-stall timeout, wolf/ocelot prey)
+// PreyAttack (ridge-stall timeout, wolf/ocelot prey)
 // ---------------------------------------------------------------------------
 
-/// Stall progress epsilon (blocks, spec §7.2): a tick counts as
+/// Stall progress epsilon (blocks): a tick counts as
 /// progress iff the target distance fell by strictly more than
 /// this versus the previous tick's distance.
 pub const PREY_STALL_PROGRESS_EPSILON: f64 = 0.05;
 /// Consecutive no-progress ticks tolerated before the stall
 /// cooldown arms: the trigger is `since_progress > 200`, i.e. the
-/// 201st consecutive non-progress tick (spec §7.2).
+/// 201st consecutive non-progress tick.
 pub const PREY_STALL_LIMIT_TICKS: u32 = 200;
-/// Stall cooldown length in ticks (spec §7.2: `cooldown_until =
+/// Stall cooldown length in ticks (`cooldown_until =
 /// tick + 100`); `can_use` is false throughout it.
 pub const PREY_STALL_COOLDOWN_TICKS: u32 = 100;
 
-/// Prey melee with a ridge-stall timeout (KD#28): wraps an inner
+/// Prey melee with a ridge-stall timeout: wraps an inner
 /// [`AttackOnCollide`] unchanged — chase at the factory attack
 /// speed, melee at ≤2.0, 20-tick inner cooldown, damage into
-/// `ctx.damage_dealt` (bridge-applied) — and adds the spec §7.2
+/// `ctx.damage_dealt` (bridge-applied) — and adds the
 /// stall tracker on top.
 ///
 /// Tracker semantics (per ticked tick carrying a target, distance
@@ -1336,7 +1335,7 @@ pub const PREY_STALL_COOLDOWN_TICKS: u32 = 100;
 /// target gate, so in production the tracker simply goes stale
 /// while no target is carried and the next targeted tick is
 /// judged against the last targeted distance. Progress is defined
-/// solely by distance decrease, per spec: dealing damage does not
+/// solely by distance decrease: dealing damage does not
 /// by itself reset the stall clock.
 ///
 /// Draw discipline: **zero RNG draws** on every path — neither
@@ -1450,12 +1449,12 @@ impl Goal for PreyAttack {
 }
 
 // ---------------------------------------------------------------------------
-// Species scheduler factory (spec §6)
+// Species scheduler factory
 // ---------------------------------------------------------------------------
 
 /// One `Tempt` per food at the factory approach speed
 /// (`walk_speed * TEMPT_SPEED_FACTOR`, stop distance
-/// [`TEMPT_STOP_DIST`]) — the shared §7.2 "Tempt×n" row segment.
+/// [`TEMPT_STOP_DIST`]) — the shared "Tempt×n" row segment.
 fn add_tempt_goals(sched: &mut AiScheduler, walk_speed: f32, tempt_foods: &[u16]) {
     for &food in tempt_foods {
         let mut tempt = Tempt::new(food, TEMPT_STOP_DIST);
@@ -1466,7 +1465,7 @@ fn add_tempt_goals(sched: &mut AiScheduler, walk_speed: f32, tempt_foods: &[u16]
 
 /// Approach/follow speed candidate shared by `MateNear` and
 /// `FollowOwner` rows: `walk_speed * TEMPT_SPEED_FACTOR` (the
-/// existing Tempt approach factor, F7 candidate).
+/// existing Tempt approach factor, candidate).
 fn approach_speed(walk_speed: f32) -> f32 {
     walk_speed * TEMPT_SPEED_FACTOR
 }
@@ -1475,7 +1474,7 @@ fn approach_speed(walk_speed: f32) -> f32 {
 /// species values (see [`species_scheduler`] for the per-kind
 /// entry point).
 ///
-/// Priority order (index 0 first, Wave-5 §7.2 Pig/Sheep/Cow/Chicken
+/// Priority order (index 0 first, Pig/Sheep/Cow/Chicken
 /// row): `Swim`, `Panic`, `MateNear`, one `Tempt` per food,
 /// `FollowParent`, `WanderLand`, `IdleLook`, `WatchClosest{6.0}`,
 /// then `Graze` iff `graze_enabled`.
@@ -1500,23 +1499,23 @@ pub fn build_scheduler(
     sched
 }
 
-/// Wolf melee damage candidate (RECALL-LOW; `SpeciesParams` carries
-/// no damage field — pinned here as our deterministic rule, KD).
+/// Wolf melee damage candidate (LOW; `SpeciesParams` carries
+/// no damage field — pinned here as our deterministic rule).
 pub const WOLF_ATTACK_DAMAGE: f32 = 4.0;
-/// Ocelot melee damage candidate (RECALL-LOW, same note as wolf).
+/// Ocelot melee damage candidate (LOW, same note as wolf).
 pub const OCELOT_ATTACK_DAMAGE: f32 = 3.0;
 
 /// Attack approach speed candidate for prey rows:
-/// `walk_speed * TEMPT_SPEED_FACTOR` (same F7 factor as Tempt).
+/// `walk_speed * TEMPT_SPEED_FACTOR` (same factor as Tempt).
 fn attack_speed(p: &SpeciesParams) -> f32 {
     approach_speed(p.walk_speed)
 }
 
-/// Rabbit row (§7.2 as amended by R2 C2): `Swim, Panic,
+/// Rabbit row: `Swim, Panic,
 /// KillerBunnyAttack, MateNear, Tempt×n, FollowParent, HopMove,
 /// IdleLook, WatchClosest, Graze` (12 goals for the 3-food rabbit).
 /// The attack goal is inert unless the bridge flags a variant-7 +
-/// named killer bunny with a player target (§6.1.2).
+/// named killer bunny with a player target.
 fn rabbit_scheduler(p: &SpeciesParams) -> AiScheduler {
     let mut sched = AiScheduler::new();
     sched.add_goal(Box::new(Swim));
@@ -1535,7 +1534,7 @@ fn rabbit_scheduler(p: &SpeciesParams) -> AiScheduler {
     sched
 }
 
-/// §7.2 Horse-family row: `Swim, Panic, MateNear (horse/donkey
+/// Horse-family row: `Swim, Panic, MateNear (horse/donkey
 /// only), Tempt×n, FollowParent, WanderLand, IdleLook,
 /// WatchClosest, Graze`. Mule is sterile and the undeads never
 /// breed, so only Horse/Donkey get `MateNear`; skeleton/zombie
@@ -1556,11 +1555,11 @@ fn horse_family_scheduler(p: &SpeciesParams) -> AiScheduler {
     sched
 }
 
-/// §7.2 wild-ocelot row (Wave 6 §7.2): `Swim, AvoidPlayer, Panic,
+/// Wild-ocelot row: `Swim, AvoidPlayer, Panic,
 /// Tempt×2, PreyAttack, WanderLand, IdleLook, WatchClosest`. The
 /// `AvoidPlayer` fish list is the species tempt table (raw fish /
 /// raw salmon); its flee speed is the species panic speed
-/// candidate. `PreyAttack` (KD#28) sits at the plain
+/// candidate. `PreyAttack` sits at the plain
 /// `AttackOnCollide` index 5 — same slot, same count.
 fn ocelot_wild_scheduler(p: &SpeciesParams) -> AiScheduler {
     let mut sched = AiScheduler::new();
@@ -1582,9 +1581,9 @@ fn ocelot_wild_scheduler(p: &SpeciesParams) -> AiScheduler {
     sched
 }
 
-/// §7.2 tamed-wolf row (Wave 6 §7.2): `Swim, PreyAttack,
+/// Tamed-wolf row: `Swim, PreyAttack,
 /// FollowOwner, WanderLand, IdleLook, WatchClosest` — the
-/// KD#28 stall-timeout goal at the plain `AttackOnCollide`
+/// Stall-timeout goal at the plain `AttackOnCollide`
 /// index 1.
 fn wolf_tamed_scheduler(p: &SpeciesParams) -> AiScheduler {
     let mut sched = AiScheduler::new();
@@ -1600,7 +1599,7 @@ fn wolf_tamed_scheduler(p: &SpeciesParams) -> AiScheduler {
     sched
 }
 
-/// §7.2 tamed-ocelot (cat) row (Wave 6 §7.2): `Swim, PreyAttack,
+/// Tamed-ocelot (cat) row: `Swim, PreyAttack,
 /// FollowOwner, MateNear, Tempt×2, WanderLand, IdleLook,
 /// WatchClosest` — `PreyAttack` at the plain `AttackOnCollide`
 /// index 1.
@@ -1620,13 +1619,13 @@ fn ocelot_tamed_scheduler(p: &SpeciesParams) -> AiScheduler {
     sched
 }
 
-/// Wave-5 §7.2 wild factory: priority order and speeds straight
+/// Wild factory: priority order and speeds straight
 /// from the species params, one row per kind (index 0 first):
 ///
 /// | Kind(s) | Scheduler |
 /// |---|---|
-/// | Pig/Sheep/Cow/Chicken/Mooshroom | Swim, Panic, MateNear, Tempt×n, FollowParent, WanderLand, IdleLook, WatchClosest{6}, Graze (sheep only; Mooshroom = cow row exactly, Wave 6 §7.2) |
-/// | Rabbit | Swim, Panic, KillerBunnyAttack (R2 C2, index 2), MateNear, Tempt×3, FollowParent, HopMove, IdleLook, WatchClosest, Graze |
+/// | Pig/Sheep/Cow/Chicken/Mooshroom | Swim, Panic, MateNear, Tempt×n, FollowParent, WanderLand, IdleLook, WatchClosest{6}, Graze (sheep only; Mooshroom = cow row exactly) |
+/// | Rabbit | Swim, Panic, KillerBunnyAttack (index 2), MateNear, Tempt×3, FollowParent, HopMove, IdleLook, WatchClosest, Graze |
 /// | Horse/Donkey/Mule/Skeleton/Zombie | Swim, Panic, MateNear (horse/donkey), Tempt×n, FollowParent, WanderLand, IdleLook, WatchClosest, Graze |
 /// | Wolf (wild) | Swim, PreyAttack, WanderLand, IdleLook, WatchClosest |
 /// | Ocelot (wild) | Swim, AvoidPlayer, Panic, Tempt×2, PreyAttack, WanderLand, IdleLook, WatchClosest |
@@ -1634,7 +1633,7 @@ fn ocelot_tamed_scheduler(p: &SpeciesParams) -> AiScheduler {
 /// | Bat | BatFlutter, WatchClosest{6} |
 ///
 /// Tamed wolf/ocelot rows live in [`tamed_scheduler`]; the bridge
-/// installs that table on tame (§6.3), this factory always returns
+/// installs that table on tame, this factory always returns
 /// the wild row.
 pub fn species_scheduler(p: &SpeciesParams) -> AiScheduler {
     match p.kind {
@@ -1663,7 +1662,7 @@ pub fn species_scheduler(p: &SpeciesParams) -> AiScheduler {
 
 /// Convenience for callers holding only the kind, on the default
 /// land-herbivore row ([`build_scheduler`], sheep graze flag).
-/// Wave-5 kinds with their own rows (rabbit, horse family, wolf,
+/// Kinds with their own rows (rabbit, horse family, wolf,
 /// ocelot, squid, bat) must use [`species_scheduler`] instead;
 /// speeds must still be supplied.
 pub fn scheduler_for_kind(kind: AnimalKind, walk_speed: f32, panic_speed: f32) -> AiScheduler {
@@ -1675,10 +1674,10 @@ pub fn scheduler_for_kind(kind: AnimalKind, walk_speed: f32, panic_speed: f32) -
     )
 }
 
-/// Wave-5 §7.2 squid row: `SquidSwim`, `WatchClosest{6}`.
+/// Squid row: `SquidSwim`, `WatchClosest{6}`.
 ///
 /// No per-species speeds are needed — the squid's phase velocities
-/// are spec constants on [`SquidSwim`] — so [`species_scheduler`]
+/// are constants on [`SquidSwim`] — so [`species_scheduler`]
 /// delegates here for `AnimalKind::Squid`.
 pub fn squid_scheduler() -> AiScheduler {
     let mut sched = AiScheduler::new();
@@ -1687,18 +1686,18 @@ pub fn squid_scheduler() -> AiScheduler {
     sched
 }
 
-/// Wave-5 §7.2 wild-wolf row (Wave 6 §7.2): `Swim`, `PreyAttack`
+/// Wild-wolf row: `Swim`, `PreyAttack`
 /// (prey / attacker), `WanderLand`, `IdleLook`, `WatchClosest{6}`.
 ///
-/// Prey wiring keys off `ctx.target`, which the Wave-5 bridge
+/// Prey wiring keys off `ctx.target`, which the bridge
 /// sets to the nearest prey (≤ aggro range) or the attacker of a
-/// hurt tamed wolf (§6.1.2); damage application is bridge-side
-/// (§6.1.5). Wave 6 swaps the row's plain `AttackOnCollide` for
+/// hurt tamed wolf; damage application is bridge-side.
+/// It swaps the row's plain `AttackOnCollide` for
 /// [`PreyAttack`] at the same index 1 (same count, zero extra
 /// RNG draws): the inner `AttackOnCollide` in `entities.rs` stays
 /// verbatim for hostiles/killer-bunny, and `PreyAttack` adds only
-/// the deterministic KD#28 stall tracker around it.
-/// `LeapAtTarget` is deliberately absent — no §7.2 row contains
+/// the deterministic stall tracker around it.
+/// `LeapAtTarget` is deliberately absent — no row contains
 /// it. Speeds/damage are caller-supplied (future `WOLF_PARAMS`)
 /// so this factory invents no numbers; note there is no
 /// `Panic`/`Tempt`/`FollowParent` in the wild row.
@@ -1712,7 +1711,7 @@ pub fn wolf_wild_scheduler(walk_speed: f32, attack_speed: f32, attack_damage: f3
     sched
 }
 
-/// Wave-5 §7.2 bat row: `BatFlutter`, `WatchClosest{6}`.
+/// Bat row: `BatFlutter`, `WatchClosest{6}`.
 /// [`species_scheduler`] delegates here for `AnimalKind::Bat`.
 pub fn bat_scheduler() -> AiScheduler {
     let mut sched = AiScheduler::new();
@@ -1721,8 +1720,8 @@ pub fn bat_scheduler() -> AiScheduler {
     sched
 }
 
-/// Wave-5 §7.2 tamed factory (wolf/ocelot rows), installed by the
-/// bridge on tame (§6.3) in place of the wild [`species_scheduler`]
+/// Tamed factory (wolf/ocelot rows), installed by the
+/// bridge on tame in place of the wild [`species_scheduler`]
 /// row — the wild-vs-tamed swap mechanism: this file returns both
 /// tables, the bridge picks.
 ///
@@ -1732,7 +1731,7 @@ pub fn bat_scheduler() -> AiScheduler {
 ///   Tempt×2, WanderLand, IdleLook, WatchClosest`.
 ///
 /// Any other kind falls back to its wild row (no tame swap applies;
-/// horse-family taming per §9.3 keeps the wild row).
+/// horse-family taming keeps the wild row).
 pub fn tamed_scheduler(p: &SpeciesParams) -> AiScheduler {
     match p.kind {
         AnimalKind::Wolf => wolf_tamed_scheduler(p),
@@ -1755,7 +1754,7 @@ mod tests {
     const PANIC_SPEED: f32 = 0.35;
 
     fn params(kind: AnimalKind) -> SpeciesParams {
-        // Canonical I3 consts (PIG_PARAMS etc. via AnimalKind::params).
+        // Canonical consts (PIG_PARAMS etc. via AnimalKind::params).
         *kind.params()
     }
 
@@ -1800,7 +1799,7 @@ mod tests {
 
     #[test]
     fn scheduler_goal_counts_per_species() {
-        // Wave-5 §7.2 W4 row: Swim, Panic, MateNear, Tempt*n,
+        // Row: Swim, Panic, MateNear, Tempt*n,
         // FollowParent, WanderLand, IdleLook, WatchClosest = 7 + n;
         // sheep adds Graze.
         assert_eq!(species_scheduler(&params(AnimalKind::Cow)).goals.len(), 8);
@@ -2327,8 +2326,8 @@ mod tests {
 
     #[test]
     fn swim_reuse_stub_velocity_pinned() {
-        // Existing Swim sets vel_y=0.12; the FIXA2 liquid drag is the I3
-        // bridge's post-move rule (spec §5.3), not this goal's job.
+        // Existing Swim sets vel_y=0.12; the liquid drag is the bridge's
+        // post-move rule, not this goal's job.
         let mut swim = Swim;
         let mut e = grounded_entity();
         let mut ctx = AiContext::new(&mut e);
@@ -2345,7 +2344,7 @@ mod tests {
         let mut e = grounded_entity();
         let mut ctx = AiContext::new(&mut e);
         ctx.is_baby = true;
-        assert!(!follow.can_use(&ctx), "parent_pos=None (Wave 4): inert");
+        assert!(!follow.can_use(&ctx), "parent_pos=None: inert");
         ctx.parent_pos = Some([0.0, 64.0, -20.0]);
         assert!(follow.can_use(&ctx));
         follow.tick(&mut ctx);
@@ -2388,7 +2387,7 @@ mod tests {
         assert_ne!(seeded_sequence(42), seeded_sequence(43));
     }
 
-    // -- Wave 5: HopMove ---------------------------------------------------
+    // -- HopMove ---------------------------------------------------
 
     fn hop_phase_goal(speed: f32, heading_deg: f32) -> HopMove {
         let mut g = HopMove::new(speed);
@@ -2610,7 +2609,7 @@ mod tests {
         assert!(!goal.can_use(&ctx));
     }
 
-    // -- Wave 5: SquidSwim --------------------------------------------------
+    // -- SquidSwim --------------------------------------------------
 
     #[test]
     fn squidswim_dry_unusable_then_rise_velocities() {
@@ -2711,7 +2710,7 @@ mod tests {
         }
     }
 
-    // -- Wave 5: scheduler rows (squid, wild wolf) --------------------------
+    // -- scheduler rows (squid, wild wolf) --------------------------
 
     #[test]
     fn squid_scheduler_squidswim_first_watchclosest_second() {
@@ -2741,8 +2740,8 @@ mod tests {
 
     #[test]
     fn wolf_wild_scheduler_priority_attack_wander_no_panic() {
-        // §7.2 wild row: Swim0 PreyAttack1 WanderLand2 IdleLook3
-        // WatchClosest4 (Wave 6: PreyAttack at the old
+        // Wild row: Swim0 PreyAttack1 WanderLand2 IdleLook3
+        // WatchClosest4 (PreyAttack at the old
         // AttackOnCollide slot). No Panic/Tempt/FollowParent.
         let mut sched = wolf_wild_scheduler(WALK, 0.3, 4.0);
         assert_eq!(sched.goals.len(), 5);
@@ -2756,7 +2755,7 @@ mod tests {
         });
         assert_eq!(idx, Some(0), "Swim");
         assert!(approx(vel[1], 0.12, 1e-12));
-        // Prey (ctx.target, bridge-set per §6.1.2) at 10 blocks:
+        // Prey (ctx.target, bridge-set) at 10 blocks:
         // PreyAttack chases at attack speed, no damage yet.
         let (idx, vel) = sched_tick(&mut sched, &mut e, &mut rng, |ctx| {
             ctx.target = Some([10.0, 64.0, 0.0]);
@@ -2831,7 +2830,7 @@ mod tests {
         assert_ne!(sequence(42), sequence(43), "different seed: diverges");
     }
 
-    // -- Wave 5: AvoidPlayer ------------------------------------------------
+    // -- AvoidPlayer ------------------------------------------------
 
     #[test]
     fn avoidplayer_triggers_under_6_with_sneak_fish_exception() {
@@ -2850,7 +2849,7 @@ mod tests {
             ctx.entity.vel
         );
         assert!(approx(vel_xz_mag(ctx.entity), f64::from(0.38_f32), 1e-9));
-        // Boundary: dist exactly 6.0 does not engage (spec < 6.0).
+        // Boundary: dist exactly 6.0 does not engage (< 6.0).
         ctx.player_pos = Some([6.0, 64.0, 0.0]);
         assert!(!goal.can_use(&ctx), "dist == 6.0: outside trigger");
         ctx.player_pos = Some([5.9, 64.0, 0.0]);
@@ -2873,7 +2872,7 @@ mod tests {
         assert!(goal.can_use(&ctx), "fish alone does not suppress flee");
     }
 
-    // -- Wave 5: FollowOwner ------------------------------------------------
+    // -- FollowOwner ------------------------------------------------
 
     #[test]
     fn followowner_stops_at_25_and_sitting_blocks() {
@@ -2908,7 +2907,7 @@ mod tests {
         assert!(goal.can_use(&ctx));
     }
 
-    // -- Wave 5: MateNear ---------------------------------------------------
+    // -- MateNear ---------------------------------------------------
 
     #[test]
     fn matenear_engages_only_in_love_with_mate_pos() {
@@ -2965,7 +2964,7 @@ mod tests {
         assert!(vel[0] > 0.0, "heads to holder at +x: {vel:?}");
     }
 
-    // -- Wave 5: BatFlutter -------------------------------------------------
+    // -- BatFlutter -------------------------------------------------
 
     #[test]
     fn batflutter_hang_entry_hold_and_provoked_flight() {
@@ -3095,11 +3094,11 @@ mod tests {
         assert_ne!(headings(7), headings(8));
     }
 
-    // -- Wave 5: §7.2 scheduler tables --------------------------------------
+    // -- scheduler tables --------------------------------------
 
     #[test]
     fn scheduler_counts_all_14_kinds_wild_rows() {
-        // Index-pinned §7.2 goal counts (wild rows via
+        // Index-pinned goal counts (wild rows via
         // species_scheduler): derivation per kind in the factory
         // docs table.
         let expected: [(AnimalKind, usize); 14] = [
@@ -3145,7 +3144,7 @@ mod tests {
 
     #[test]
     fn scheduler_rabbit_hopmove_at_index_8() {
-        // Rabbit (12 goals, R2 C2 KillerBunnyAttack at 2): Swim0
+        // Rabbit (12 goals, KillerBunnyAttack at 2): Swim0
         // Panic1 KillerBunnyAttack2 MateNear3 Tempt4 Tempt5 Tempt6
         // FollowParent7 HopMove8 IdleLook9 WatchClosest10 Graze11.
         let mut sched = species_scheduler(&params(AnimalKind::Rabbit));
@@ -3180,7 +3179,7 @@ mod tests {
         assert_eq!(idx, Some(1), "Panic");
     }
 
-    // -- Wave 5 R2 C2: KillerBunnyAttack ------------------------------------
+    // -- KillerBunnyAttack ------------------------------------
 
     #[test]
     fn killer_bunny_attack_engages_only_with_flag_and_target_no_rng() {
@@ -3435,7 +3434,7 @@ mod tests {
         assert!(approx(vel[1], SQUID_RISE_VEL_Y, 1e-12));
     }
 
-    // -- Wave 6: edge-aware wander ------------------------------------------
+    // -- edge-aware wander ------------------------------------------
 
     #[test]
     fn wanderland_out_of_bounds_repick_zero_vel_existing_draws_only() {
@@ -3579,7 +3578,7 @@ mod tests {
         assert_eq!(goal3.ticks_left, 29, "airborne bout clock advances");
     }
 
-    // -- Wave 6: PreyAttack ---------------------------------------------------
+    // -- PreyAttack ---------------------------------------------------
 
     #[test]
     fn preyattack_delegates_chase_melee_cooldown_zero_rng() {
@@ -3812,7 +3811,7 @@ mod tests {
             9
         );
         assert_eq!(tamed_scheduler(&params(AnimalKind::Ocelot)).goals.len(), 9);
-        // Wave 6 §7.2: Mooshroom row = cow row exactly (same count,
+        // Mooshroom row = cow row exactly (same count,
         // no Graze) — first idle tick reaches WanderLand at index 5.
         assert_eq!(
             species_scheduler(&params(AnimalKind::Mooshroom))

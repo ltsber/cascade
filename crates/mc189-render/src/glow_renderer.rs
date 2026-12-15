@@ -178,7 +178,7 @@ const CHUNK_LAYERS: [RenderLayer; 4] = [
     RenderLayer::Translucent,
 ];
 
-/// Opaque pass subset of [`CHUNK_LAYERS`] (spec §3): drawn by
+/// Opaque pass subset of [`CHUNK_LAYERS`]: drawn by
 /// [`GlowRenderer::draw_chunk_opaque`]. `Entity`/`Gui` are absent on
 /// purpose — both alias the `Solid` slot (see [`chunk_layer_index`]
 /// and `MeshedChunk::layer`), so listing `Entity` here would draw
@@ -190,7 +190,7 @@ const OPAQUE_CHUNK_LAYERS: [RenderLayer; 3] = [
     RenderLayer::Cutout,
 ];
 
-/// Translucent pass subset of [`CHUNK_LAYERS`] (spec §3): drawn by
+/// Translucent pass subset of [`CHUNK_LAYERS`]: drawn by
 /// [`GlowRenderer::draw_chunk_translucent`].
 const TRANSLUCENT_CHUNK_LAYERS: [RenderLayer; 1] = [RenderLayer::Translucent];
 
@@ -228,8 +228,8 @@ fn texture0_source(layer: RenderLayer, has_entity_texture: bool) -> Texture0Sour
     }
 }
 
-/// Upload-time `TEXTURE_MIN_FILTER` for a TEXTURE0 source (spec §3,
-/// §5.1): filtering is a property of the *texture*, set once at
+/// Upload-time `TEXTURE_MIN_FILTER` for a TEXTURE0 source:
+/// filtering is a property of the *texture*, set once at
 /// upload — never switched per layer/draw. The block atlas is
 /// generated with mipmaps and sampled mipped
 /// (`LINEAR_MIPMAP_LINEAR`) on every block layer; the entity atlas
@@ -273,7 +273,7 @@ pub struct GlowRenderer {
     /// TEXTURE0 for `RenderLayer::Entity` draws only, per
     /// [`texture0_source`]. `None` until a valid image is set (and
     /// after `destroy`), in which case Entity draws use the block
-    /// atlas exactly as before entity support landed.
+    /// atlas exactly as before entity support was added.
     entity_texture: Option<glow::Texture>,
     lightmap_texture: Option<glow::Texture>,
     // Cached uniform locations (None = pruned by the compiler).
@@ -303,7 +303,7 @@ pub struct GlowRenderer {
     /// [`Self::set_atlas_index`] alongside `set_atlas`; defaults to an
     /// empty index, for which mesher UVs degenerate to [0,0,0,0].
     atlas_index: AtlasIndex,
-    /// Real block models for the mesher (B3): `Some` switches
+    /// Real block models for the mesher: `Some` switches
     /// `prepare_chunk` to `mesher::mesh_chunk_with_models(..,
     /// Some(set))`; `None` (the default) keeps the placeholder
     /// path byte-identical (`mesh_chunk` delegates with `None`).
@@ -486,7 +486,7 @@ impl GlowRenderer {
 
     /// Set the real block-model set used by `prepare_chunk`
     /// meshing (mirrors [`Self::set_atlas_index`]). `None` restores
-    /// the placeholder cube path, byte-identical to pre-B3.
+    /// the placeholder cube path, byte-identical to the default path.
     pub fn set_block_models(&mut self, set: Option<BlockModelSet>) {
         self.block_models = set;
     }
@@ -546,7 +546,7 @@ impl GlowRenderer {
     }
 
     /// Draw only the opaque chunk layers for `pos`
-    /// (`Solid`, `CutoutMipped`, `Cutout`, in that order; spec §3).
+    /// (`Solid`, `CutoutMipped`, `Cutout`, in that order).
     /// Inherent (not a [`Renderer`] trait method, which is frozen):
     /// callers that sort translucent chunks separately (back-to-front)
     /// draw every chunk's opaque pass first, then its translucent
@@ -558,7 +558,7 @@ impl GlowRenderer {
     }
 
     /// Draw only the translucent chunk layer for `pos` (`Translucent`
-    /// only; spec §3). See [`Self::draw_chunk_opaque`] for the
+    /// only). See [`Self::draw_chunk_opaque`] for the
     /// two-pass calling pattern.
     pub fn draw_chunk_translucent(&mut self, pos: ChunkPos) {
         self.draw_chunk_layers(pos, &TRANSLUCENT_CHUNK_LAYERS);
@@ -1247,7 +1247,7 @@ mod tests {
             Texture0Source::EntityAtlas
         );
         // Entity with no entity texture set -> block-atlas fallback
-        // (pre-`set_entity_atlas` behaviour, spec §4 "else block
+        // (pre-`set_entity_atlas` behaviour: "else block
         // atlas").
         assert_eq!(
             texture0_source(RenderLayer::Entity, false),
@@ -1361,7 +1361,7 @@ mod tests {
 
     #[test]
     fn chunk_pass_layers_partition_chunk_layers() {
-        // Spec §3 pass definitions, exactly.
+        // Pass definitions, exactly.
         assert_eq!(
             OPAQUE_CHUNK_LAYERS,
             [
@@ -1388,7 +1388,7 @@ mod tests {
         }
         // `Entity`/`Gui` are in neither pass: they alias the `Solid`
         // slot, so `Solid` already covers them and listing `Entity`
-        // would double-draw that slot (spec pass definition governs).
+        // would double-draw that slot (pass definition governs).
         assert!(!concat.contains(&RenderLayer::Entity));
         assert!(!concat.contains(&RenderLayer::Gui));
         assert_eq!(

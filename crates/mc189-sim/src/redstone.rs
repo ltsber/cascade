@@ -1,5 +1,5 @@
-//! Abstract redstone power model (1.8.9 behavioural spec, Agent 19 in
-//! `RESEARCH.md`), over a sparse grid of cells — *not* real block shapes.
+//! Abstract redstone power model (1.8.9 behaviour), over a sparse
+//! grid of cells — *not* real block shapes.
 //!
 //! Documented simplifications (deliberate; the differential QC matrix is a
 //! later TESTING-backlog item):
@@ -16,7 +16,7 @@
 //!   for mechanism activation. Weak power activates mechanisms but never
 //!   relays through an opaque block to dust beyond it.
 //! * Scheduled-tick order is `(time, prio, seq)` ascending — the tie-break
-//!   is UNVERIFIED (RESEARCH unknown P0); lower `prio` wins.
+//!   is UNVERIFIED (unknown); lower `prio` wins.
 //! * Repeater lock is only sampled at evaluation time; an output already
 //!   scheduled still applies at its due time (stale-output simplification).
 //! * Piston quasi-connectivity is simplified to "own cell or cell above";
@@ -745,7 +745,7 @@ pub enum ScheduledAction {
 
 /// A queued tick. Ordering (for the max-heap) is ascending
 /// `(time, prio, seq)`: earliest first, lower `prio` first, then
-/// insertion sequence. The tie-break is unverified (P0).
+/// insertion sequence. The tie-break is unverified.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scheduled {
     pub time: u64,

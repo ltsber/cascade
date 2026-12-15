@@ -1,4 +1,4 @@
-//! Launcher settings persistence (Agent 9 owns full implementation).
+//! Launcher settings persistence.
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
