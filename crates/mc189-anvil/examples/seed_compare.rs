@@ -107,7 +107,13 @@ fn stats(chunk: &Chunk) -> Stats {
             floor_sum += t as i64;
         }
     }
-    let unique: Vec<i8> = chunk.biomes.iter().copied().collect::<BTreeSet<_>>().into_iter().collect();
+    let unique: Vec<i8> = chunk
+        .biomes
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
     let water_cells = block_counts(chunk)
         .iter()
         .filter(|(id, _)| is_water(**id))
@@ -224,7 +230,10 @@ fn main() {
             zs.iter().max().unwrap()
         );
     } else {
-        println!("original total: 0 chunks (region dir: {})", region_dir.display());
+        println!(
+            "original total: 0 chunks (region dir: {})",
+            region_dir.display()
+        );
     }
 
     let generator = TerrainGenerator::new(SEED, false);
@@ -261,17 +270,22 @@ fn main() {
         let Some(orig) = originals.get(&pos) else {
             println!(
                 "ORIG MISSING (no chunk in save; would live in r.{rx}.{rz}.mca, present={})",
-                region_files.iter().any(|f| f.file_name().is_some_and(|n| {
-                    n.to_str() == Some(&format!("r.{rx}.{rz}.mca"))
-                }))
+                region_files.iter().any(|f| f
+                    .file_name()
+                    .is_some_and(|n| { n.to_str() == Some(&format!("r.{rx}.{rz}.mca")) }))
             );
             if (cx, cz) == (shot_cx, shot_cz) {
                 println!(
                     "GEN  screenshot column local ({},{}): hm={} topY={}",
                     SCREENSHOT_WORLD.0 & 15,
                     SCREENSHOT_WORLD.1 & 15,
-                    gen.heightmap[(((SCREENSHOT_WORLD.1 & 15) * 16) + (SCREENSHOT_WORLD.0 & 15)) as usize],
-                    scan_top(&gen, (SCREENSHOT_WORLD.0 & 15) as u8, (SCREENSHOT_WORLD.1 & 15) as u8)
+                    gen.heightmap
+                        [(((SCREENSHOT_WORLD.1 & 15) * 16) + (SCREENSHOT_WORLD.0 & 15)) as usize],
+                    scan_top(
+                        &gen,
+                        (SCREENSHOT_WORLD.0 & 15) as u8,
+                        (SCREENSHOT_WORLD.1 & 15) as u8
+                    )
                 );
             }
             continue;
@@ -294,8 +308,13 @@ fn main() {
                 "ORIG screenshot column local ({},{}): hm={} topY={}",
                 SCREENSHOT_WORLD.0 & 15,
                 SCREENSHOT_WORLD.1 & 15,
-                orig.heightmap[(((SCREENSHOT_WORLD.1 & 15) * 16) + (SCREENSHOT_WORLD.0 & 15)) as usize],
-                scan_top(orig, (SCREENSHOT_WORLD.0 & 15) as u8, (SCREENSHOT_WORLD.1 & 15) as u8)
+                orig.heightmap
+                    [(((SCREENSHOT_WORLD.1 & 15) * 16) + (SCREENSHOT_WORLD.0 & 15)) as usize],
+                scan_top(
+                    orig,
+                    (SCREENSHOT_WORLD.0 & 15) as u8,
+                    (SCREENSHOT_WORLD.1 & 15) as u8
+                )
             );
         }
 
@@ -440,7 +459,7 @@ fn main() {
                     std::cmp::Ordering::Less => hm_below += 1,
                     std::cmp::Ordering::Greater => hm_above += 1,
                 }
-                if peak.is_none_or(|(pv, _, _, _)| v > pv) {
+                if peak.map_or(true, |(pv, _, _, _)| v > pv) {
                     peak = Some((v, *pos, i % 16, i / 16));
                 }
             }
@@ -508,8 +527,10 @@ fn main() {
                 }
             }
         }
-        peaks.sort_by(|a, b| b.0.cmp(&a.0));
-        println!("\n-- generated neighbourhood scan (chunks x 0..=13, z -9..=2; {scanned} chunks) --");
+        peaks.sort_by_key(|p| std::cmp::Reverse(p.0));
+        println!(
+            "\n-- generated neighbourhood scan (chunks x 0..=13, z -9..=2; {scanned} chunks) --"
+        );
         println!("GEN-SCAN columns hm>=90: {col_ge_90}, hm>=100: {col_ge_100}");
         let top: Vec<String> = peaks
             .iter()

@@ -11,9 +11,9 @@
 
 pub mod animal_cow_chicken;
 pub mod animal_goals;
+pub mod animal_pig_sheep;
 pub mod animal_sounds;
 pub mod animals;
-pub mod animal_pig_sheep;
 pub mod collision;
 pub mod entities;
 pub mod gamemode;

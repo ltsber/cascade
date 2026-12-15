@@ -12,28 +12,62 @@ Cap: **max 10 subagents concurrent**. Server restarts repeatedly killed agents
 after code landed but before reports/wiring finished. Complete these FIRST,
 in order, before new wave work beyond Wave 4 Batch A:
 
-- [ ] **HUD wiring**: `crates/mc189-game/src/hud.rs` exists (D2, pixel-verified
-  sprites) but is undeclared/unwired. Wire per D2 report: `mod hud;` in
-  main.rs, `hud_icons` field + assets_root in PlayApp, `hud::draw(...)` call
-  after crosshair block in update() (before cursor-hide block). Verify live:
-  hotbar + hearts + hunger visible bottom of window.
-- [ ] **Eat hook**: sim eating landed (`survival.rs` EatingState/tick_eating,
-  FOOD_TABLE). Wire in play.rs: add food items (bread/apple/steak) to hotbar
-  cycle, RMB-hold drives EatingState over 32 ticks, applies outcome
-  (hunger/sat, stack decrement), feeds hand eating pose + HUD hunger.
-- [ ] **Hand live verify**: `hand.rs` landed (C2); verify captures (held item
-  bottom-right, swing on break) on current build; fix if invisible/misplaced.
-- [ ] **Swim live verify**: FIXA2 swim code + tests landed (completer live
-  check pending at write time). Confirm in-window: enter water, hold Space
-  rises/bobs at surface, release sinks slowly. User bug: "walks in water".
+- [x] **HUD wiring** — DONE (D2-verified in tree 2026-12-15): `mod hud;` in
+  `main.rs:31`, `hud_icons` field + init in PlayApp (`play.rs:1406`, `:1602`),
+  `crate::hud::draw(...)` after the crosshair block (`play.rs:2647`, vitals
+  gated on gamemode via `show_vitals`). Live bottom-of-window visibility not
+  re-run by D2 (no live run in this pass); certifying live reruns remain open
+  below. — `Implemented` (wiring verified in tree)
+- [x] **Eat hook** — DONE (D2-verified in tree 2026-12-15): bread 297 /
+  apple 260 / steak 364 in `HOTBAR` with counts 3/1/2 (`play.rs:68-90`);
+  `drive_eating_tick` (`play.rs:649-687`) starts on RMB-held via
+  `survival::start_eating`, ticks `tick_eating` to the 32nd-tick completion
+  (hunger/sat applied, stack decremented), called from the 20 Hz accumulator
+  (`play.rs:2308-2329`, gamemode-gated) feeding `hand.eating` (`:2329`); unit
+  pins at `play.rs:3248+`. Live play not re-run by D2. — `Implemented`
+  (wiring verified in tree)
+- [x] **Hand live verify** — wiring DONE in tree (D2-verified 2026-12-15):
+  `mod hand;` (`main.rs:30`), `HandState` in PlayApp (`play.rs:1403`),
+  `observe_tick` per tick (`:2285`), `trigger_swing` on break/place (`:2385`,
+  `:2403`), held-item + arm mesh built and drawn per frame
+  (`build_hand_mesh` / `draw_mesh` Cutout, `:2542-2550`). Live captures (held
+  item bottom-right, swing on break) ✓ per integrator brief; D2 did not
+  re-run a live capture (no cargo/live run) — certifying live reruns remain
+  open below. — `Implemented` (wiring verified in tree; live per brief)
+- [x] **Swim live verify** — code + tests DONE in tree (D2-verified
+  2026-12-15): FIXA2 liquid constants/drag and swim-up in `player.rs`
+  (liquid latch `:413-418`, jump/swim-up step `:445`), pins
+  `water_jump_hold_rises_no_ground_jump` (`:827`),
+  `water_surface_bob_is_bounded` (`:943`), `lava_slower_sink_and_swim`
+  (`:904`) — was user bug "walks in water". Completer live check ✓ per
+  integrator brief (`docs/PROGRESS.md:4`: completer verifying live at its
+  write time); D2 did not re-run the in-window check. — `Implemented`
+  (code/tests verified in tree; live per completer brief)
 - [ ] **Rotten-flesh test**: `rotten_flesh_hunger_roll_seeded_and_rng_discipline`
   fails sweep-coverage assertion (completer: 114/115 sim). Fix test design
-  (vary RNG stream position per completer interim note).
-- [ ] **W4-I1 entity atlas** (killed twice): `atlas.rs` currently compiles;
-  verify/complete entity collection per wave-04-spec §I1 (second atlas,
-  pitch 64, allowlist pig/sheep/sheep_fur/cow/chicken).
-- [ ] **W4-I2 model.rs** (killed before creating): PartBox + box→mesh builder
-  + pig/sheep/cow/chicken part tables per wave-04-spec §I2.
+  (vary RNG stream position per completer interim note). Update (D2,
+  2026-12-15): test redesigned in tree — `survival.rs:1802-1848` now varies
+  RNG stream position per seed (`skip = seed % 23`) and asserts hit+miss
+  coverage; pass still pending a sim rerun (D2 ran no cargo), so this stays
+  open until T1.
+- [x] **Relight on block edit** — DONE (D2-verified in tree 2026-12-15):
+  `VoxelWorld::set_block_and_relight` / `recompute_sky_light`
+  (`voxel.rs:65`, `:119`) with edit-relight tests
+  (`digging_hole_relight_lights_shaft_and_attenuates_tunnel`, `voxel.rs:1190`;
+  `digging_underwater_floor_relights_through_water`, `:1430`); `play.rs`
+  recomputes sky light before reprepare on edit (`play.rs:1773-1796`). Tests
+  present in tree, not re-run by D2 (no cargo). — `Implemented` (in-tree
+  tests; rerun owed to T1)
+- [x] **W4-I1 entity atlas** — DONE: `build_entity_atlas` at pitch 64 with
+  the exact 5-sprite allowlist (pig/sheep/sheep_fur/cow/chicken), soft-skip
+  on missing dir/files and oversize Skip-never-Error, block path
+  bit-identical — R1 PASS (`docs/waves/wave-04-r1.md` §A). — `Implemented`
+- [x] **W4-I2 model.rs** — DONE (core): PartBox + box-to-mesh builder +
+  pig/sheep/cow/chicken part tables in tree, R1 PASS on the model core
+  (§B1-B8) and R3 PASS species tables. The renderer `set_entity_atlas`
+  binding + `play.rs` wiring landed in the working tree during this D2
+  pass (KD#21 Fixed-in-working-tree; R1/R4 re-review owed). —
+  `Implemented` (model core; binding see KD#21)
 - [ ] **Pause menu + Options/Video/Controls/Language/Music&Sounds/Chat
   screens, fully wired, pixel-faithful looks** (user directive 2026-12-14):
   REBUILD (not copy) vanilla 1.8.9 screens in Rust — pause (Esc), options
@@ -53,7 +87,12 @@ in order, before new wave work beyond Wave 4 Batch A:
 - [ ] **Fluid flow simulation** (user report: "water not spreading"): 1.8.9
   flowing liquids in voxel tick — downward priority, spread 7, level meta,
   falling state, lava slow + obsidian interaction note. Raycast-through-
-  fluids + underwater light owned by WATERFIX agent (running).
+  fluids + underwater light owned by WATERFIX agent (running). Update (D2,
+  2026-12-15): the WATERFIX sub-item is DONE in tree — raycast passes through
+  fluids (`voxel.rs:985` `raycast_passes_through_fluids_deliberate_diff_from_former_play`)
+  and underwater floor relight is test-pinned (`voxel.rs:1430`); fluid-flow
+  spreading itself has no tick in tree (grep found no fluid-flow/spread
+  implementation), so this bullet stays open for the flow simulation.
 - [ ] **Exact seed world generation** (user directive 2026-12-14, after current
   agents finish): make chunk generation EXACTLY like the original for the
   same seed — fit in SEEDCHECK order: GenLayer biome sequence first (0%
@@ -79,6 +118,11 @@ in order, before new wave work beyond Wave 4 Batch A:
 - [ ] **Wave 4 Batch B/C**: I3 (entity texture binding+pose), I4 (sim
   framework), I5 (goals), I6 (headless scenarios), I7 (play integration,
   gated on hand wiring), I8 doc done. Then R/T/PERF/D/Safety/Verifier.
+  Status (D2, 2026-12-15): I3/I4 code done R2 (I4 CONDITIONAL on Batch-C
+  tests), I5/I6 done R3 PASS, I7 wiring landed during D2 pass pending
+  re-review (KD#21), I8 sounds stub in tree (KD#22); R4 landed (I7 FAIL blocker /
+  I8 PASS, `wave-04-r4.md`); T1/T2/PERF/Safety/Verifier pending — see the
+  Wave 4 section below.
 
 ## Standing rules (apply to every task below)
 
@@ -377,6 +421,84 @@ gate-certified.
   clean FAIL + integrator-signed exception, or labelled
   BLOCKED-WINDOW-STATE rollover to Wave 4 (gate item 7). The existing
   labelled competitor-present PASS certifies nothing.
+
+## Wave 4 (Animals I) — 2026-12-15
+
+Evidence: `docs/waves/wave-04-spec.md` (S1), `docs/waves/wave-04-log.md`
+(D1; banner IN PROGRESS at log time), `docs/waves/wave-04-r1.md` (R1:
+I1 PASS, I2 core PASS, renderer binding FAIL), `docs/waves/wave-04-r2.md`
+(R2: I3 PASS, I4 CONDITIONAL PASS on Batch-C tests),
+`docs/waves/wave-04-r3.md` (R3: I5/I6 PASS), `docs/waves/wave-04-r4.md`
+(R4 landed during this D2 pass: I7 FAIL blocker / I8 PASS),
+`KNOWN_DIFFERENCES.md` #20–#23 (D2). **Exit gate PENDING (NOT met):** no
+T1/T2/PERF/Safety/Verifier verdict files in-tree at D2 read time, R4 I7
+FAIL is open, and R1 re-review of the binding is owed; per log §1 the
+banner stays IN PROGRESS until the Verifier runs the full gate on the
+settled tree. D2 read note: the
+FIXBIND renderer half (`set_entity_atlas` + `GlowRenderer` entity
+texture, KD#21) is present in the working tree at D2 read time (modified
+`glow_renderer.rs`/`lib.rs`, uncommitted) although the D1 log predates
+it; the `play.rs` wiring half landed during this pass (see KD#21).
+
+- [x] Entity atlas (I1) — DONE: second atlas at pitch 64, exact 5-sprite
+  allowlist, soft-skip/oversize-Skip, block path bit-identical (R1 PASS,
+  log §3.1). — `Implemented`
+- [x] Model system (I2 core) — DONE: `model.rs` `PartBox`/`PartPose`/
+  `build_part_mesh` (24 verts / 36 indices per box) + 4 species tables,
+  derivation gate satisfied with LOW parts KD#20 (R1 §B1-B8 PASS,
+  log §3.2). — `Implemented`
+- [x] Sim framework + goals (I3/I4) — DONE at reviewer level:
+  `AnimalWorld` bridge over the frozen `collision::move_entity`,
+  `species_scheduler` + WanderLand/IdleLook/Graze, `can_despawn` RNG
+  contract intact (R2: I3 PASS, I4 CONDITIONAL PASS code-only;
+  WanderLand rest-window KD#23). — `Implemented`
+- [x] Species models (I5 pig/sheep, I6 cow/chicken) — DONE: wool growth,
+  shear-once + regrow re-arm, wing flap falling-only, peck cycle, egg
+  hook (R3 PASS, log §3.5). — `Implemented`
+- [x] Sounds map (I8) — DONE as stub: `animal_sounds::sound_name` pure
+  event-to-name map with per-row confidence, no playback (Wave 72),
+  ambient never emitted by the bridge (KD#22; R4 PASS §B incl. the minor
+  doc inaccuracy at `animal_sounds.rs:5-6`). — `Implemented` (stub)
+- [ ] FIXBIND re-review — PENDING: renderer binding + `play.rs` wiring
+  landed in the working tree during this D2 pass (KD#21 Fixed in working
+  tree: trait default, NEAREST/no-mip entity texture, per-draw TEXTURE0
+  rebind, `destroy()`; `set_entity_atlas` at load + `draw_mesh(Entity)`
+  submission — final-grep `play.rs:1543`, `:1973`, BLOCKED-ON-I2 gone).
+  R4 §A4 FAIL stands until re-review (blocker was the missing submission;
+  mesh/pose logic PASS); R1 re-reviews B-binding + call sites and R4
+  re-reviews the submission before any gate credit (log §5 item 1).
+- [ ] I7 live capture — R4's own live run is DONE (log + screenshot,
+  `wave-04-r4.md` §A5) but visuals FAIL by code (animals invisible);
+  the exit-gate §15.3 capture is still owed by T2 after play wiring:
+  release run with `CASCADE_SPAWN_ANIMALS=1` (+ tempt/log env) showing
+  pig/sheep/cow/chicken (+baby pig) wandering with correct
+  textures/models, graze and tempt-follow evidence, env-off control
+  unchanged; Xvfb captures only if labelled (log §5 item 2).
+- [ ] Batch-C animal integration tests (`tests/animals.rs`) — OWED to
+  T2 (R2 §B13 condition; process item, TODO-only, no KD): land the §6
+  integration file or formally transfer its scenarios to T2 evidence —
+  pool-wander, swim-afloat, panic-distance, graze-through-`AnimalWorld`,
+  per-species tempt matrix + wrong-item control, baby wander,
+  species-scheduler determinism (log §3.8/§5 item 3).
+- [x] R4 review — DONE (`docs/waves/wave-04-r4.md`, landed during this
+  D2 pass): I7 **FAIL** (blocker §A4: `play.rs` submission missing;
+  scheduler/env/accumulator/mesh logic PASS, own live run done with FAIL
+  visuals), I8 **PASS** (§B, 1 minor doc inaccuracy). Re-review owed
+  after the FIXBIND play wiring above. — `Implemented` (review landed;
+  I7 FAIL open)
+- [ ] T1/T2/PERF1/PERF2/Safety/Verifier — PENDING (no verdict files
+  in-tree at D2 read): T1 full recount zero-lost vs the pre-Wave-4
+  settled count (the ≥491 spec floor predates Wave-3-fix count raises;
+  R4 scoped runs already show game 127 pass + clippy game/render clean —
+  not the T1 workspace recount), T2 live/adversarial incl. the I7
+  capture above, PERF settled FPS 0 vs 5 animals + mesh-build µs,
+  Safety `check_public_tree.py --history` + no-assets/F2 audit,
+  Verifier `gate.sh` default + `--release` stage table → go/no-go.
+- [ ] Wave-4 exit gate — PENDING / NOT met: `scripts/gate.sh` exit 0 on
+  the settled tree with zero-lost reconciliation, §6 scenarios green,
+  §15.3 live capture in-tree, R1-R4 PASS (or fix + re-review), PERF
+  recorded, D1/D2/Safety artifacts in-tree — none certified yet; this
+  section certifies nothing (integrator/Verifier sign, log §1).
 
 ## Phase 1 — Inspect the actual 1.8.9 installation (complete inventory)
 

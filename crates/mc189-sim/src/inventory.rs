@@ -1666,7 +1666,7 @@ mod tests {
         assert_eq!(leftover, None);
         assert_eq!(count_of(&inv.slots[5]), 64); // topped up first
         assert_eq!(count_of(&inv.slots[0]), 6); // remainder in first empty
-        // max_stack respected via the lookup
+                                                // max_stack respected via the lookup
         let mut inv2 = Inventory::new();
         let leftover2 = inv2.insert_stack_into_inventory(ItemStack::new(281, 20, 0), |_| 16);
         assert_eq!(leftover2, None);

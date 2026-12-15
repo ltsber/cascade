@@ -621,7 +621,12 @@ impl FoodDef {
     }
 }
 
-const fn fx(kind: FoodEffectKind, chance: f32, duration_ticks: u32, amplifier: u8) -> FoodEffectDef {
+const fn fx(
+    kind: FoodEffectKind,
+    chance: f32,
+    duration_ticks: u32,
+    amplifier: u8,
+) -> FoodEffectDef {
     FoodEffectDef {
         kind,
         chance,
@@ -633,8 +638,7 @@ const fn fx(kind: FoodEffectKind, chance: f32, duration_ticks: u32, amplifier: u
 // Raw-meat hunger rolls: 80% / 30 s (600 ticks). Confidence: MEDIUM
 // (values from 1.8.9-era wiki/registrations; table is the single
 // place to correct if a byte-level read disagrees).
-const FX_RAW_MEAT_HUNGER: &[FoodEffectDef] =
-    &[fx(FoodEffectKind::Hunger, 0.8, 600, 0)];
+const FX_RAW_MEAT_HUNGER: &[FoodEffectDef] = &[fx(FoodEffectKind::Hunger, 0.8, 600, 0)];
 const FX_ROTTEN_FLESH: &[FoodEffectDef] = &[fx(FoodEffectKind::Hunger, 0.8, 600, 0)];
 const FX_RAW_CHICKEN: &[FoodEffectDef] = &[fx(FoodEffectKind::Hunger, 0.3, 600, 0)];
 const FX_POISON_60: &[FoodEffectDef] = &[fx(FoodEffectKind::Poison, 0.6, 100, 0)];
@@ -678,38 +682,358 @@ const FX_NONE: &[FoodEffectDef] = &[];
 /// raw mutton (2,1.2), cooked mutton (6,9.6). Cake 354 is excluded
 /// (see module docs); there is no beetroot/dried-kelp row in 1.8.9.
 pub const FOOD_TABLE: &[FoodDef] = &[
-    FoodDef { id: 260, damage: None, name: "apple", heal: 4, saturation_modifier: 0.3, wolf_food: false, always_eat: false, container: None, effects: FX_NONE },
-    FoodDef { id: 282, damage: None, name: "mushroom_stew", heal: 6, saturation_modifier: 0.6, wolf_food: false, always_eat: false, container: Some(281), effects: FX_NONE },
-    FoodDef { id: 297, damage: None, name: "bread", heal: 5, saturation_modifier: 0.6, wolf_food: false, always_eat: false, container: None, effects: FX_NONE },
-    FoodDef { id: 319, damage: None, name: "porkchop", heal: 3, saturation_modifier: 0.3, wolf_food: true, always_eat: false, container: None, effects: FX_RAW_MEAT_HUNGER },
-    FoodDef { id: 320, damage: None, name: "cooked_porkchop", heal: 8, saturation_modifier: 0.8, wolf_food: false, always_eat: false, container: None, effects: FX_NONE },
-    FoodDef { id: 322, damage: Some(0), name: "golden_apple", heal: 4, saturation_modifier: 1.2, wolf_food: false, always_eat: true, container: None, effects: FX_GOLDEN_APPLE },
-    FoodDef { id: 322, damage: Some(1), name: "golden_apple_enchanted", heal: 4, saturation_modifier: 1.2, wolf_food: false, always_eat: true, container: None, effects: FX_ENCHANTED_GOLDEN_APPLE },
-    FoodDef { id: 349, damage: Some(0), name: "fish_cod_raw", heal: 2, saturation_modifier: 0.3, wolf_food: true, always_eat: false, container: None, effects: FX_NONE },
-    FoodDef { id: 349, damage: Some(1), name: "fish_salmon_raw", heal: 2, saturation_modifier: 0.3, wolf_food: true, always_eat: false, container: None, effects: FX_NONE },
-    FoodDef { id: 349, damage: Some(2), name: "fish_clownfish_raw", heal: 2, saturation_modifier: 0.3, wolf_food: true, always_eat: false, container: None, effects: FX_NONE },
-    FoodDef { id: 349, damage: Some(3), name: "fish_pufferfish_raw", heal: 1, saturation_modifier: 0.1, wolf_food: true, always_eat: false, container: None, effects: FX_PUFFERFISH },
-    FoodDef { id: 350, damage: Some(0), name: "fish_cod_cooked", heal: 5, saturation_modifier: 0.6, wolf_food: false, always_eat: false, container: None, effects: FX_NONE },
-    FoodDef { id: 350, damage: Some(1), name: "fish_salmon_cooked", heal: 5, saturation_modifier: 0.6, wolf_food: false, always_eat: false, container: None, effects: FX_NONE },
-    FoodDef { id: 357, damage: None, name: "cookie", heal: 2, saturation_modifier: 0.1, wolf_food: false, always_eat: false, container: None, effects: FX_NONE },
-    FoodDef { id: 360, damage: None, name: "melon_slice", heal: 2, saturation_modifier: 0.3, wolf_food: false, always_eat: false, container: None, effects: FX_NONE },
-    FoodDef { id: 363, damage: None, name: "beef_raw", heal: 3, saturation_modifier: 0.3, wolf_food: true, always_eat: false, container: None, effects: FX_RAW_MEAT_HUNGER },
-    FoodDef { id: 364, damage: None, name: "steak_cooked_beef", heal: 8, saturation_modifier: 0.8, wolf_food: false, always_eat: false, container: None, effects: FX_NONE },
-    FoodDef { id: 365, damage: None, name: "chicken_raw", heal: 2, saturation_modifier: 0.3, wolf_food: true, always_eat: false, container: None, effects: FX_RAW_CHICKEN },
-    FoodDef { id: 366, damage: None, name: "chicken_cooked", heal: 6, saturation_modifier: 0.6, wolf_food: false, always_eat: false, container: None, effects: FX_NONE },
-    FoodDef { id: 367, damage: None, name: "rotten_flesh", heal: 4, saturation_modifier: 0.8, wolf_food: true, always_eat: false, container: None, effects: FX_ROTTEN_FLESH },
-    FoodDef { id: 375, damage: None, name: "spider_eye", heal: 2, saturation_modifier: 0.8, wolf_food: false, always_eat: false, container: None, effects: FX_SPIDER_EYE },
-    FoodDef { id: 391, damage: None, name: "carrot", heal: 3, saturation_modifier: 0.6, wolf_food: false, always_eat: false, container: None, effects: FX_NONE },
-    FoodDef { id: 392, damage: None, name: "potato", heal: 1, saturation_modifier: 0.6, wolf_food: false, always_eat: false, container: None, effects: FX_POISON_60 },
-    FoodDef { id: 393, damage: None, name: "baked_potato", heal: 5, saturation_modifier: 0.6, wolf_food: false, always_eat: false, container: None, effects: FX_NONE },
-    FoodDef { id: 394, damage: None, name: "poisonous_potato", heal: 2, saturation_modifier: 0.3, wolf_food: false, always_eat: false, container: None, effects: FX_POISON_60 },
-    FoodDef { id: 396, damage: None, name: "golden_carrot", heal: 6, saturation_modifier: 1.2, wolf_food: false, always_eat: false, container: None, effects: FX_NONE },
-    FoodDef { id: 400, damage: None, name: "pumpkin_pie", heal: 8, saturation_modifier: 0.3, wolf_food: false, always_eat: false, container: None, effects: FX_NONE },
-    FoodDef { id: 413, damage: None, name: "rabbit_raw", heal: 3, saturation_modifier: 0.3, wolf_food: true, always_eat: false, container: None, effects: FX_RAW_MEAT_HUNGER },
-    FoodDef { id: 414, damage: None, name: "rabbit_cooked", heal: 5, saturation_modifier: 0.6, wolf_food: false, always_eat: false, container: None, effects: FX_NONE },
-    FoodDef { id: 423, damage: None, name: "mutton_raw", heal: 2, saturation_modifier: 0.3, wolf_food: true, always_eat: false, container: None, effects: FX_RAW_MEAT_HUNGER },
-    FoodDef { id: 424, damage: None, name: "mutton_cooked", heal: 6, saturation_modifier: 0.8, wolf_food: false, always_eat: false, container: None, effects: FX_NONE },
-    FoodDef { id: 713, damage: None, name: "rabbit_stew", heal: 10, saturation_modifier: 0.6, wolf_food: false, always_eat: false, container: Some(281), effects: FX_NONE },
+    FoodDef {
+        id: 260,
+        damage: None,
+        name: "apple",
+        heal: 4,
+        saturation_modifier: 0.3,
+        wolf_food: false,
+        always_eat: false,
+        container: None,
+        effects: FX_NONE,
+    },
+    FoodDef {
+        id: 282,
+        damage: None,
+        name: "mushroom_stew",
+        heal: 6,
+        saturation_modifier: 0.6,
+        wolf_food: false,
+        always_eat: false,
+        container: Some(281),
+        effects: FX_NONE,
+    },
+    FoodDef {
+        id: 297,
+        damage: None,
+        name: "bread",
+        heal: 5,
+        saturation_modifier: 0.6,
+        wolf_food: false,
+        always_eat: false,
+        container: None,
+        effects: FX_NONE,
+    },
+    FoodDef {
+        id: 319,
+        damage: None,
+        name: "porkchop",
+        heal: 3,
+        saturation_modifier: 0.3,
+        wolf_food: true,
+        always_eat: false,
+        container: None,
+        effects: FX_RAW_MEAT_HUNGER,
+    },
+    FoodDef {
+        id: 320,
+        damage: None,
+        name: "cooked_porkchop",
+        heal: 8,
+        saturation_modifier: 0.8,
+        wolf_food: false,
+        always_eat: false,
+        container: None,
+        effects: FX_NONE,
+    },
+    FoodDef {
+        id: 322,
+        damage: Some(0),
+        name: "golden_apple",
+        heal: 4,
+        saturation_modifier: 1.2,
+        wolf_food: false,
+        always_eat: true,
+        container: None,
+        effects: FX_GOLDEN_APPLE,
+    },
+    FoodDef {
+        id: 322,
+        damage: Some(1),
+        name: "golden_apple_enchanted",
+        heal: 4,
+        saturation_modifier: 1.2,
+        wolf_food: false,
+        always_eat: true,
+        container: None,
+        effects: FX_ENCHANTED_GOLDEN_APPLE,
+    },
+    FoodDef {
+        id: 349,
+        damage: Some(0),
+        name: "fish_cod_raw",
+        heal: 2,
+        saturation_modifier: 0.3,
+        wolf_food: true,
+        always_eat: false,
+        container: None,
+        effects: FX_NONE,
+    },
+    FoodDef {
+        id: 349,
+        damage: Some(1),
+        name: "fish_salmon_raw",
+        heal: 2,
+        saturation_modifier: 0.3,
+        wolf_food: true,
+        always_eat: false,
+        container: None,
+        effects: FX_NONE,
+    },
+    FoodDef {
+        id: 349,
+        damage: Some(2),
+        name: "fish_clownfish_raw",
+        heal: 2,
+        saturation_modifier: 0.3,
+        wolf_food: true,
+        always_eat: false,
+        container: None,
+        effects: FX_NONE,
+    },
+    FoodDef {
+        id: 349,
+        damage: Some(3),
+        name: "fish_pufferfish_raw",
+        heal: 1,
+        saturation_modifier: 0.1,
+        wolf_food: true,
+        always_eat: false,
+        container: None,
+        effects: FX_PUFFERFISH,
+    },
+    FoodDef {
+        id: 350,
+        damage: Some(0),
+        name: "fish_cod_cooked",
+        heal: 5,
+        saturation_modifier: 0.6,
+        wolf_food: false,
+        always_eat: false,
+        container: None,
+        effects: FX_NONE,
+    },
+    FoodDef {
+        id: 350,
+        damage: Some(1),
+        name: "fish_salmon_cooked",
+        heal: 5,
+        saturation_modifier: 0.6,
+        wolf_food: false,
+        always_eat: false,
+        container: None,
+        effects: FX_NONE,
+    },
+    FoodDef {
+        id: 357,
+        damage: None,
+        name: "cookie",
+        heal: 2,
+        saturation_modifier: 0.1,
+        wolf_food: false,
+        always_eat: false,
+        container: None,
+        effects: FX_NONE,
+    },
+    FoodDef {
+        id: 360,
+        damage: None,
+        name: "melon_slice",
+        heal: 2,
+        saturation_modifier: 0.3,
+        wolf_food: false,
+        always_eat: false,
+        container: None,
+        effects: FX_NONE,
+    },
+    FoodDef {
+        id: 363,
+        damage: None,
+        name: "beef_raw",
+        heal: 3,
+        saturation_modifier: 0.3,
+        wolf_food: true,
+        always_eat: false,
+        container: None,
+        effects: FX_RAW_MEAT_HUNGER,
+    },
+    FoodDef {
+        id: 364,
+        damage: None,
+        name: "steak_cooked_beef",
+        heal: 8,
+        saturation_modifier: 0.8,
+        wolf_food: false,
+        always_eat: false,
+        container: None,
+        effects: FX_NONE,
+    },
+    FoodDef {
+        id: 365,
+        damage: None,
+        name: "chicken_raw",
+        heal: 2,
+        saturation_modifier: 0.3,
+        wolf_food: true,
+        always_eat: false,
+        container: None,
+        effects: FX_RAW_CHICKEN,
+    },
+    FoodDef {
+        id: 366,
+        damage: None,
+        name: "chicken_cooked",
+        heal: 6,
+        saturation_modifier: 0.6,
+        wolf_food: false,
+        always_eat: false,
+        container: None,
+        effects: FX_NONE,
+    },
+    FoodDef {
+        id: 367,
+        damage: None,
+        name: "rotten_flesh",
+        heal: 4,
+        saturation_modifier: 0.8,
+        wolf_food: true,
+        always_eat: false,
+        container: None,
+        effects: FX_ROTTEN_FLESH,
+    },
+    FoodDef {
+        id: 375,
+        damage: None,
+        name: "spider_eye",
+        heal: 2,
+        saturation_modifier: 0.8,
+        wolf_food: false,
+        always_eat: false,
+        container: None,
+        effects: FX_SPIDER_EYE,
+    },
+    FoodDef {
+        id: 391,
+        damage: None,
+        name: "carrot",
+        heal: 3,
+        saturation_modifier: 0.6,
+        wolf_food: false,
+        always_eat: false,
+        container: None,
+        effects: FX_NONE,
+    },
+    FoodDef {
+        id: 392,
+        damage: None,
+        name: "potato",
+        heal: 1,
+        saturation_modifier: 0.6,
+        wolf_food: false,
+        always_eat: false,
+        container: None,
+        effects: FX_POISON_60,
+    },
+    FoodDef {
+        id: 393,
+        damage: None,
+        name: "baked_potato",
+        heal: 5,
+        saturation_modifier: 0.6,
+        wolf_food: false,
+        always_eat: false,
+        container: None,
+        effects: FX_NONE,
+    },
+    FoodDef {
+        id: 394,
+        damage: None,
+        name: "poisonous_potato",
+        heal: 2,
+        saturation_modifier: 0.3,
+        wolf_food: false,
+        always_eat: false,
+        container: None,
+        effects: FX_POISON_60,
+    },
+    FoodDef {
+        id: 396,
+        damage: None,
+        name: "golden_carrot",
+        heal: 6,
+        saturation_modifier: 1.2,
+        wolf_food: false,
+        always_eat: false,
+        container: None,
+        effects: FX_NONE,
+    },
+    FoodDef {
+        id: 400,
+        damage: None,
+        name: "pumpkin_pie",
+        heal: 8,
+        saturation_modifier: 0.3,
+        wolf_food: false,
+        always_eat: false,
+        container: None,
+        effects: FX_NONE,
+    },
+    FoodDef {
+        id: 413,
+        damage: None,
+        name: "rabbit_raw",
+        heal: 3,
+        saturation_modifier: 0.3,
+        wolf_food: true,
+        always_eat: false,
+        container: None,
+        effects: FX_RAW_MEAT_HUNGER,
+    },
+    FoodDef {
+        id: 414,
+        damage: None,
+        name: "rabbit_cooked",
+        heal: 5,
+        saturation_modifier: 0.6,
+        wolf_food: false,
+        always_eat: false,
+        container: None,
+        effects: FX_NONE,
+    },
+    FoodDef {
+        id: 423,
+        damage: None,
+        name: "mutton_raw",
+        heal: 2,
+        saturation_modifier: 0.3,
+        wolf_food: true,
+        always_eat: false,
+        container: None,
+        effects: FX_RAW_MEAT_HUNGER,
+    },
+    FoodDef {
+        id: 424,
+        damage: None,
+        name: "mutton_cooked",
+        heal: 6,
+        saturation_modifier: 0.8,
+        wolf_food: false,
+        always_eat: false,
+        container: None,
+        effects: FX_NONE,
+    },
+    FoodDef {
+        id: 713,
+        damage: None,
+        name: "rabbit_stew",
+        heal: 10,
+        saturation_modifier: 0.6,
+        wolf_food: false,
+        always_eat: false,
+        container: Some(281),
+        effects: FX_NONE,
+    },
 ];
 
 /// Food row for `(id, damage)`: an exact-damage row wins over a
@@ -814,10 +1138,7 @@ pub fn start_eat_with_damage(food: &FoodState, item_id: u16, damage: u16) -> Opt
 /// Begin eating the held stack (damage-aware, with a typed error).
 /// Pure validation — no state changes; the integrator stores the
 /// returned [`EatingState`].
-pub fn start_eating(
-    held: &Option<ItemStack>,
-    food: &FoodState,
-) -> Result<EatingState, EatError> {
+pub fn start_eating(held: &Option<ItemStack>, food: &FoodState) -> Result<EatingState, EatError> {
     let Some(stack) = held.as_ref().filter(|s| !s.is_empty()) else {
         return Err(EatError::EmptyHeldStack);
     };
@@ -967,7 +1288,12 @@ pub fn tick_survival(
     difficulty: Difficulty,
     natural_regen: bool,
 ) -> Option<FoodTickEvent> {
-    food.on_update_tick(difficulty, &mut health.health, health.max_health, natural_regen)
+    food.on_update_tick(
+        difficulty,
+        &mut health.health,
+        health.max_health,
+        natural_regen,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1703,7 +2029,7 @@ mod tests {
         assert!(!d(320, 0).wolf_food && !d(364, 0).wolf_food);
         assert_eq!(d(391, 0).name, "carrot");
         assert_eq!(d(396, 0).heal, 6); // golden carrot
-        // Exact-damage rows beat wildcards; unknown damage/id -> None.
+                                       // Exact-damage rows beat wildcards; unknown damage/id -> None.
         assert_eq!(d(349, 3).name, "fish_pufferfish_raw");
         assert_eq!(d(349, 3).heal, 1);
         assert!(food_def_for(322, 2).is_none());
@@ -1914,10 +2240,7 @@ mod tests {
         assert_eq!(stack.as_ref().map(|s| s.count), Some(1));
         assert_eq!(food.food, 10);
 
-        assert_eq!(
-            start_eating(&None, &food),
-            Err(EatError::EmptyHeldStack)
-        );
+        assert_eq!(start_eating(&None, &food), Err(EatError::EmptyHeldStack));
         assert_eq!(
             start_eating(&held(1, 1, 0), &food),
             Err(EatError::NotFood(1))
@@ -1936,27 +2259,27 @@ mod tests {
         // (id, damage, heal, saturation_abs) — saturation_abs =
         // heal * saturation_modifier * 2.
         let cases: [(u16, u16, i32, f32); 21] = [
-            (260, 0, 4, 2.4),   // apple
-            (282, 0, 6, 7.2),   // mushroom stew
-            (297, 0, 5, 6.0),   // bread
-            (319, 0, 3, 1.8),   // raw porkchop
-            (320, 0, 8, 12.8),  // cooked porkchop
-            (363, 0, 3, 1.8),   // raw beef
-            (364, 0, 8, 12.8),  // steak
-            (365, 0, 2, 1.2),   // raw chicken
-            (366, 0, 6, 7.2),   // cooked chicken
-            (367, 0, 4, 6.4),   // rotten flesh (mod 0.8)
-            (360, 0, 2, 1.2),   // melon slice
-            (391, 0, 3, 3.6),   // carrot
-            (392, 0, 1, 1.2),   // potato (mod 0.6)
-            (393, 0, 5, 6.0),   // baked potato
-            (357, 0, 2, 0.4),   // cookie
-            (322, 0, 4, 9.6),   // golden apple
-            (400, 0, 8, 4.8),   // pumpkin pie
-            (413, 0, 3, 1.8),   // raw rabbit (vanilla id; not 411)
-            (414, 0, 5, 6.0),   // cooked rabbit (not 412)
-            (423, 0, 2, 1.2),   // raw mutton (vanilla id; not 424)
-            (424, 0, 6, 9.6),   // cooked mutton (not 425)
+            (260, 0, 4, 2.4),  // apple
+            (282, 0, 6, 7.2),  // mushroom stew
+            (297, 0, 5, 6.0),  // bread
+            (319, 0, 3, 1.8),  // raw porkchop
+            (320, 0, 8, 12.8), // cooked porkchop
+            (363, 0, 3, 1.8),  // raw beef
+            (364, 0, 8, 12.8), // steak
+            (365, 0, 2, 1.2),  // raw chicken
+            (366, 0, 6, 7.2),  // cooked chicken
+            (367, 0, 4, 6.4),  // rotten flesh (mod 0.8)
+            (360, 0, 2, 1.2),  // melon slice
+            (391, 0, 3, 3.6),  // carrot
+            (392, 0, 1, 1.2),  // potato (mod 0.6)
+            (393, 0, 5, 6.0),  // baked potato
+            (357, 0, 2, 0.4),  // cookie
+            (322, 0, 4, 9.6),  // golden apple
+            (400, 0, 8, 4.8),  // pumpkin pie
+            (413, 0, 3, 1.8),  // raw rabbit (vanilla id; not 411)
+            (414, 0, 5, 6.0),  // cooked rabbit (not 412)
+            (423, 0, 2, 1.2),  // raw mutton (vanilla id; not 424)
+            (424, 0, 6, 9.6),  // cooked mutton (not 425)
         ];
         for (id, dmg, heal, sat) in cases {
             let def = food_def_for(id, dmg).unwrap_or_else(|| panic!("id {id} must be food"));
@@ -2001,7 +2324,9 @@ mod tests {
         // Damage-aware start for the enchanted variant.
         assert!(can_start_eat_with_damage(&full, 322, 1));
         assert_eq!(
-            start_eat_with_damage(&full, 322, 1).expect("enchanted ga").damage,
+            start_eat_with_damage(&full, 322, 1)
+                .expect("enchanted ga")
+                .damage,
             1
         );
         // Ordinary start at hunger 10 records ticks=0/item_id.

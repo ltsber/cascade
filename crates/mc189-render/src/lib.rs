@@ -268,7 +268,10 @@ impl Default for RenderOpts {
 /// - `Translucent`: depth on, blend SRC_ALPHA/ONE_MINUS_SRC_ALPHA,
 ///   alpha_test 0.01, depth writes off
 /// - `Entity`: depth on, no blend, alpha_test 0.5 (entities use cutout
-///   sprites in vanilla; treated like Cutout until entity meshes exist)
+///   sprites in vanilla); backends that support
+///   [`Renderer::set_entity_atlas`] bind the entity atlas on TEXTURE0
+///   for this layer (NEAREST, no mipmaps), falling back to the block
+///   atlas when no entity atlas has been set
 /// - `Gui`: depth test off, blend on, alpha_test 0.0, drawn with the
 ///   current camera (callers wanting screen-space GUI must pass an
 ///   orthographic-equivalent camera — v1 stub limitation)
@@ -580,6 +583,21 @@ pub trait Renderer {
     /// contract: first row is the top of the image).
     fn set_atlas(&mut self, atlas: &AtlasImage);
 
+    /// Upload a new entity atlas texture, replacing any previous one.
+    /// `draw_mesh` calls with [`RenderLayer::Entity`] sample this
+    /// texture instead of the block atlas while one is set; every
+    /// other layer (and Entity draws when none is set) samples the
+    /// block atlas. The glow backend uploads it `NEAREST` min/mag
+    /// with no mipmaps (entity textures are small and sampled
+    /// nearest in vanilla), flips rows on upload like `set_atlas`,
+    /// and ignores invalid images (see [`AtlasImage::validate`]),
+    /// keeping the previous entity texture.
+    ///
+    /// Default impl is a no-op so existing backends compile and
+    /// behave exactly as before (Entity draws fall back to the
+    /// block atlas there).
+    fn set_entity_atlas(&mut self, _atlas: &AtlasImage) {}
+
     /// Upload a new 16x16 lightmap, replacing any previous one.
     fn set_lightmap(&mut self, lightmap: &Lightmap16);
 
@@ -800,5 +818,45 @@ mod tests {
         }
         .validate()
         .is_err());
+    }
+
+    /// Minimal backend implementing only the required trait methods:
+    /// `set_entity_atlas` must come from the default no-op, so this
+    /// impl compiles (and the call is harmless) without opting in.
+    struct MinimalRenderer;
+
+    impl Renderer for MinimalRenderer {
+        fn resize(&mut self, _w: u32, _h: u32) {}
+        fn set_atlas(&mut self, _atlas: &AtlasImage) {}
+        fn set_lightmap(&mut self, _lightmap: &Lightmap16) {}
+        fn prepare_chunk(
+            &mut self,
+            _chunk: &Chunk,
+            _nbrs: &dyn WorldAccess,
+            _opts: RenderOpts,
+        ) -> Result<ChunkMeshHandle, RenderError> {
+            Ok(ChunkMeshHandle::INVALID)
+        }
+        fn remove_chunk(&mut self, _pos: ChunkPos) {}
+        fn draw_mesh(&mut self, _mesh: &Mesh, _layer: RenderLayer) {}
+        fn begin_frame(&mut self, _cam: &Camera, _env: &Environment) {}
+        fn present(&mut self) {}
+    }
+
+    #[test]
+    fn renderer_set_entity_atlas_default_is_noop() {
+        let mut renderer = MinimalRenderer;
+        // Valid and invalid images alike: the default impl ignores
+        // both without panicking (no GL, no state to corrupt).
+        renderer.set_entity_atlas(&AtlasImage {
+            width: 1,
+            height: 1,
+            pixels: vec![0u8; 4],
+        });
+        renderer.set_entity_atlas(&AtlasImage {
+            width: 2,
+            height: 1,
+            pixels: Vec::new(),
+        });
     }
 }

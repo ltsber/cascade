@@ -1531,6 +1531,17 @@ impl PlayApp {
                 None
             }
         };
+        // Upload the entity atlas once at startup (Wave-4 I7/I2
+        // binding): `RenderLayer::Entity` draws sample this texture
+        // on TEXTURE0, every other layer the block atlas (glow
+        // rebinds TEXTURE0 on every draw). `build_entity_atlas`
+        // soft-skips missing files, so a `Some` here may legitimately
+        // be a missingno-only atlas and is still set; only an `Err`
+        // (already logged in `load_entity_atlas`) leaves `None`, in
+        // which case no upload happens and animal meshes are skipped.
+        if let Some((image, _index)) = &entity_atlas {
+            renderer.set_entity_atlas(image);
+        }
         let mut animals = AnimalWorld::new(seed);
         let mut animal_first_pig: Option<u32> = None;
         if spawn_animals {
@@ -1541,25 +1552,6 @@ impl PlayApp {
                 animals.len(),
                 entity_atlas.is_some()
             );
-            if entity_atlas.is_some() {
-                // BLOCKED-ON-I2 (STOP-report per I7 brief): the
-                // renderer entity-atlas binding has NOT landed —
-                // there is no `Renderer::set_entity_atlas` default
-                // method in mc189-render lib.rs and no
-                // `GlowRenderer` entity texture / TEXTURE0 rebind
-                // for `RenderLayer::Entity` in glow_renderer.rs.
-                // Animal meshes are built per frame (see
-                // `build_animal_meshes`) but deliberately NOT
-                // submitted: `draw_mesh` would bind the block atlas
-                // on TEXTURE0 and sample it with entity-atlas UVs.
-                // One-line follow-up once I2 lands: call
-                // `renderer.set_entity_atlas(&img)` here once at
-                // load and `draw_mesh(&mesh, RenderLayer::Entity)`
-                // in `build_animal_meshes`.
-                eprintln!(
-                    "cascade play: BLOCKED-ON-I2 renderer set_entity_atlas binding not landed; animal meshes built but not drawn"
-                );
-            }
         }
         Ok(Self {
             renderer,
@@ -1954,13 +1946,16 @@ impl PlayApp {
         }
     }
 
-    /// Build (but see the BLOCKED note in `new`) one mesh per
-    /// animal render state within the 64-block render-distance
-    /// cull, returning `(states, vertices)`. The cull is inside
-    /// `render_states`, so animals beyond 64 blocks cost no mesh
-    /// build. Skips all work when the entity atlas is absent or
-    /// no animals exist (spec §9).
-    fn build_animal_meshes(&self, cam: [f64; 3]) -> (usize, usize) {
+    /// Build and draw one mesh per animal render state within the
+    /// 64-block render-distance cull, returning `(states, vertices)`.
+    /// The cull is inside `render_states`, so animals beyond 64
+    /// blocks cost no mesh build. Each mesh is submitted immediately
+    /// on the `Entity` layer (entity atlas uploaded once in `new`);
+    /// the glow backend rebinds TEXTURE0 on every draw, so the block
+    /// atlas is restored for any later block draw in the same frame.
+    /// Skips all work when the entity atlas is absent or no animals
+    /// exist (spec §9).
+    fn build_animal_meshes(&mut self, cam: [f64; 3]) -> (usize, usize) {
         if !self.spawn_animals {
             return (0, 0);
         }
@@ -1975,13 +1970,7 @@ impl PlayApp {
         for state in &states {
             let mesh = build_animal_mesh(state, atlas, index);
             verts += mesh.vertices.len();
-            // BLOCKED-ON-I2: submit point once the renderer entity
-            // binding lands, i.e.
-            // `self.renderer.draw_mesh(&mesh, RenderLayer::Entity);`
-            // (needs `&mut self`; callers currently only build).
-            // Until then the mesh is intentionally dropped unused
-            // beyond the vertex accounting above.
-            drop(mesh);
+            self.renderer.draw_mesh(&mesh, RenderLayer::Entity);
         }
         (states.len(), verts)
     }
@@ -2499,10 +2488,11 @@ impl eframe::App for PlayApp {
             let pos = self.prepared[i];
             self.renderer.draw_chunk(pos);
         }
-        // Wave-4 animals (spec §9 probe): meshes are built here
-        // (64-block cull inside `render_states`); submission is
-        // BLOCKED-ON-I2 — see the note in `new`. The probe line is
-        // the T2 evidence of live wandering while blocked.
+        // Wave-4 animals (spec §9): meshes are built and drawn here
+        // (64-block cull inside `render_states`), after the chunk
+        // draws and before the hand draw/`present`. `draw_mesh`
+        // rebinds TEXTURE0 per draw, so the following Cutout hand
+        // draw samples the block atlas again.
         {
             let _animal_mesh_stats = self.build_animal_meshes(cam.pos);
         }

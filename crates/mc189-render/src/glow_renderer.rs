@@ -17,6 +17,11 @@
 //!   `MeshedChunk` per layer; [`GlowRenderer::draw_chunk`] then only
 //!   binds + draws. Re-`prepare_chunk` / `remove_chunk` /
 //!   [`GlowRenderer::destroy`] delete the old GPU buffers.
+//! - `RenderLayer::Entity` draws sample the entity atlas (uploaded
+//!   via `set_entity_atlas`: `NEAREST`, no mipmaps) on TEXTURE0 when
+//!   one is set, else the block atlas; no shader change. Every draw
+//!   rebinds TEXTURE0 and TEXTURE1 for its own layer, so an entity
+//!   draw never leaks into subsequent block draws.
 //! - No face culling, no MSAA control, no texture-array/atlas-shelf
 //!   handling (the atlas arrives as one `AtlasImage`).
 //! - [`Renderer::present`] is `gl.flush()` only: eframe owns the
@@ -184,6 +189,28 @@ fn chunk_layer_index(layer: RenderLayer) -> usize {
     }
 }
 
+/// Which texture a draw binds on TEXTURE0 (TEXTURE1 always carries
+/// the lightmap). Pure selection logic for the entity binding
+/// contract: the entity atlas is bound iff the draw layer is
+/// [`RenderLayer::Entity`] *and* an entity texture is set; every
+/// other case — all block layers, and Entity draws before any
+/// `set_entity_atlas` — falls back to the block atlas. Stateless,
+/// so a block draw after entity draws always re-selects the block
+/// atlas (both draw paths rebind on every draw; nothing needs
+/// restoring after an entity draw).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Texture0Source {
+    BlockAtlas,
+    EntityAtlas,
+}
+
+fn texture0_source(layer: RenderLayer, has_entity_texture: bool) -> Texture0Source {
+    match (layer, has_entity_texture) {
+        (RenderLayer::Entity, true) => Texture0Source::EntityAtlas,
+        _ => Texture0Source::BlockAtlas,
+    }
+}
+
 /// One persistent GPU layer buffer set. The VAO captures the VBO/EBO
 /// bindings and attribute pointers, so drawing needs no `buffer_data`
 /// and no per-draw attrib setup.
@@ -212,6 +239,12 @@ pub struct GlowRenderer {
     vbo: Option<glow::Buffer>,
     ebo: Option<glow::Buffer>,
     atlas_texture: Option<glow::Texture>,
+    /// Entity atlas (see `Renderer::set_entity_atlas`): bound on
+    /// TEXTURE0 for `RenderLayer::Entity` draws only, per
+    /// [`texture0_source`]. `None` until a valid image is set (and
+    /// after `destroy`), in which case Entity draws use the block
+    /// atlas exactly as before entity support landed.
+    entity_texture: Option<glow::Texture>,
     lightmap_texture: Option<glow::Texture>,
     // Cached uniform locations (None = pruned by the compiler).
     u_view_proj: Option<glow::UniformLocation>,
@@ -344,6 +377,7 @@ impl GlowRenderer {
             vbo: Some(vbo),
             ebo: Some(ebo),
             atlas_texture: None,
+            entity_texture: None,
             lightmap_texture: None,
             u_view_proj,
             u_cam_pos,
@@ -421,6 +455,22 @@ impl GlowRenderer {
     /// `Solid` via `MeshedChunk::layer`, matching the mesher).
     pub fn chunk_mesh(&self, pos: ChunkPos, layer: RenderLayer) -> Option<&Mesh> {
         self.prepared.get(&pos).map(|p| p.meshed.layer(layer))
+    }
+
+    /// Texture to bind on TEXTURE0 for a draw of `layer`, per
+    /// [`texture0_source`]: the entity texture iff `layer` is
+    /// `Entity` and one is set, otherwise the block atlas. Shared
+    /// by the immediate (`draw_mesh`) and persistent-GPU
+    /// (`draw_gpu_layer`) paths so their TEXTURE0 binding can never
+    /// diverge. Note `draw_chunk` only ever passes `CHUNK_LAYERS`
+    /// (never `Entity` — `MeshedChunk::layer(Entity)` aliases the
+    /// solid bucket, slot 0), so chunk draws always resolve to the
+    /// block atlas here regardless of entity-texture state.
+    fn texture0_for_layer(&self, layer: RenderLayer) -> Option<glow::Texture> {
+        match texture0_source(layer, self.entity_texture.is_some()) {
+            Texture0Source::EntityAtlas => self.entity_texture,
+            Texture0Source::BlockAtlas => self.atlas_texture,
+        }
     }
 
     /// Draw the stored prepared mesh for `pos` in painter order
@@ -523,7 +573,11 @@ impl GlowRenderer {
 
     /// Draw one persistent layer: bind its VAO and draw, with no
     /// buffer uploads. State/texture/uniform setup mirrors
-    /// `draw_mesh` so layer behaviour is identical either path.
+    /// `draw_mesh` so layer behaviour is identical either path:
+    /// TEXTURE0 is resolved via `texture0_for_layer` (block atlas
+    /// for every chunk layer this path is called with — see
+    /// `texture0_for_layer` — and, should `Entity` ever be passed,
+    /// the entity atlas when set, exactly as `draw_mesh`).
     fn draw_gpu_layer(&self, gpu: &GpuLayer, layer: RenderLayer) {
         let Some(_program) = self.program else {
             return; // destroyed
@@ -534,7 +588,7 @@ impl GlowRenderer {
             gl.use_program(self.program);
             gl.bind_vertex_array(Some(gpu.vao));
             gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, self.atlas_texture);
+            gl.bind_texture(glow::TEXTURE_2D, self.texture0_for_layer(layer));
             gl.active_texture(glow::TEXTURE0 + 1);
             gl.bind_texture(glow::TEXTURE_2D, self.lightmap_texture);
             gl.uniform_1_i32(self.u_atlas.as_ref(), 0);
@@ -602,6 +656,9 @@ impl GlowRenderer {
             if let Some(tex) = self.atlas_texture.take() {
                 self.gl.delete_texture(tex);
             }
+            if let Some(tex) = self.entity_texture.take() {
+                self.gl.delete_texture(tex);
+            }
             if let Some(tex) = self.lightmap_texture.take() {
                 self.gl.delete_texture(tex);
             }
@@ -632,15 +689,24 @@ impl GlowRenderer {
     /// draw so state never leaks between layers/frames.
     ///
     /// Safety: live-context argument as in `new`. Both callers
-    /// (`draw_mesh`, `draw_gpu_layer`) bind the atlas on TEXTURE0 and
-    /// the lightmap on TEXTURE1, leaving TEXTURE1 active.
-    /// `tex_parameter_i32` targets the active unit, so the atlas
+    /// (`draw_mesh`, `draw_gpu_layer`) bind the TEXTURE0 texture for
+    /// `layer` (see `texture0_for_layer`) and the lightmap on
+    /// TEXTURE1, leaving TEXTURE1 active.
+    /// `tex_parameter_i32` targets the active unit, so the TEXTURE0
     /// MIN_FILTER adjustment below must activate TEXTURE0 first and
     /// restore TEXTURE1 afterwards; without the switch the filter
     /// landed on the lightmap (clobbering its upload-time `LINEAR`)
     /// and never reached the atlas. Intentional rendering change:
     /// `CutoutMipped` atlas now really gets `LINEAR_MIPMAP_LINEAR`
     /// and every other layer `NEAREST`; the lightmap keeps `LINEAR`.
+    /// The guard keys off the texture actually bound for `layer`
+    /// (entity texture for Entity draws with one set, block atlas
+    /// otherwise), not just the block atlas: `Entity` is the only
+    /// layer that binds the entity texture and it maps to
+    /// `mipped == false` below, so the no-mipmap entity texture
+    /// only ever receives `NEAREST` here, and the block atlas has
+    /// its filter re-applied on every draw regardless of what it
+    /// was bound to previously.
     unsafe fn apply_layer_state(&self, layer: RenderLayer) {
         let gl = &*self.gl;
         let (alpha_test, mipped) = match layer {
@@ -651,7 +717,7 @@ impl GlowRenderer {
             RenderLayer::Gui => (0.0, false),
         };
         gl.uniform_1_f32(self.u_alpha_test.as_ref(), alpha_test);
-        if self.atlas_texture.is_some() {
+        if self.texture0_for_layer(layer).is_some() {
             gl.active_texture(glow::TEXTURE0);
             gl.tex_parameter_i32(
                 glow::TEXTURE_2D,
@@ -742,6 +808,69 @@ impl Renderer for GlowRenderer {
             gl.generate_mipmap(glow::TEXTURE_2D);
             gl.bind_texture(glow::TEXTURE_2D, None);
             if let Some(old) = self.atlas_texture.replace(texture) {
+                gl.delete_texture(old);
+            }
+        }
+    }
+
+    fn set_entity_atlas(&mut self, atlas: &AtlasImage) {
+        // Same keep-previous rule as `set_atlas`: an invalid image
+        // (or a texture-creation failure) leaves any previously
+        // uploaded entity texture untouched.
+        if atlas.validate().is_err() {
+            return;
+        }
+        let flipped = flip_vertical(atlas.width, atlas.height, &atlas.pixels);
+        // Safety: live context; on texture-creation failure the old
+        // texture is kept untouched. Upload mirrors `set_atlas`
+        // except sampling: `NEAREST` min *and* mag and NO
+        // `generate_mipmap` (entity atlas is sampled nearest with
+        // no mip chain — a mipmapped min filter on this texture
+        // would be incomplete and sample black).
+        unsafe {
+            let gl = &*self.gl;
+            let texture = match gl.create_texture() {
+                Ok(t) => t,
+                Err(_) => return,
+            };
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA as i32,
+                atlas.width as i32,
+                atlas.height as i32,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                Some(&flipped),
+            );
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                glow::NEAREST as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::NEAREST as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_S,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_T,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            // Deliberately no `generate_mipmap` (see above).
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            if let Some(old) = self.entity_texture.replace(texture) {
                 gl.delete_texture(old);
             }
         }
@@ -865,8 +994,13 @@ impl Renderer for GlowRenderer {
             gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &vertex_bytes, glow::STREAM_DRAW);
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
             gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, &index_bytes, glow::STREAM_DRAW);
+            // TEXTURE0 is rebound on every draw (entity atlas iff
+            // `layer == Entity` and one is set, else block atlas —
+            // see `texture0_source`), so entity draws cannot leak
+            // into later block draws on either path. TEXTURE1
+            // (lightmap) is likewise rebound below, untouched.
             gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, self.atlas_texture);
+            gl.bind_texture(glow::TEXTURE_2D, self.texture0_for_layer(layer));
             gl.active_texture(glow::TEXTURE0 + 1);
             gl.bind_texture(glow::TEXTURE_2D, self.lightmap_texture);
             gl.uniform_1_i32(self.u_atlas.as_ref(), 0);
@@ -1029,5 +1163,94 @@ mod tests {
         assert_eq!(&flipped[8..16], &pixels[0..8]);
         // 1-row image is unchanged.
         assert_eq!(flip_vertical(2, 1, &pixels[0..8]), pixels[0..8]);
+    }
+
+    #[test]
+    fn texture0_source_entity_only_when_set() {
+        // Entity + entity texture set -> entity atlas (the only
+        // case that binds it).
+        assert_eq!(
+            texture0_source(RenderLayer::Entity, true),
+            Texture0Source::EntityAtlas
+        );
+        // Entity with no entity texture set -> block-atlas fallback
+        // (pre-`set_entity_atlas` behaviour, spec §4 "else block
+        // atlas").
+        assert_eq!(
+            texture0_source(RenderLayer::Entity, false),
+            Texture0Source::BlockAtlas
+        );
+        // Every other layer binds the block atlas whether or not an
+        // entity texture exists — in particular `CutoutMipped`,
+        // whose mipmapped min filter must never reach the
+        // no-mipmap entity texture.
+        for layer in [
+            RenderLayer::Solid,
+            RenderLayer::CutoutMipped,
+            RenderLayer::Cutout,
+            RenderLayer::Translucent,
+            RenderLayer::Gui,
+        ] {
+            assert_eq!(
+                texture0_source(layer, true),
+                Texture0Source::BlockAtlas,
+                "{layer:?} with entity texture set"
+            );
+            assert_eq!(
+                texture0_source(layer, false),
+                Texture0Source::BlockAtlas,
+                "{layer:?} without entity texture"
+            );
+        }
+    }
+
+    #[test]
+    fn texture0_source_chunk_layers_always_block() {
+        // `draw_chunk`/`draw_gpu_layer` only ever draw CHUNK_LAYERS
+        // (Entity is excluded there; MeshedChunk::layer(Entity)
+        // merely aliases the solid bucket), so the persistent-GPU
+        // chunk path can never bind the entity texture — binding
+        // is re-decided per draw from (layer, has_entity) alone.
+        for layer in CHUNK_LAYERS {
+            assert_ne!(layer, RenderLayer::Entity);
+            assert_eq!(
+                texture0_source(layer, true),
+                Texture0Source::BlockAtlas,
+                "chunk layer {layer:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn texture0_source_block_after_entity_sequence() {
+        // State-restoration audit, selection level: interleaving
+        // entity draws between block draws (the play.rs order:
+        // chunk draws, then animal meshes, then next frame's chunk
+        // draws / hand mesh) re-selects the block atlas for every
+        // block draw — selection carries no state between draws.
+        let frame = [
+            (RenderLayer::Solid, Texture0Source::BlockAtlas),
+            (RenderLayer::CutoutMipped, Texture0Source::BlockAtlas),
+            (RenderLayer::Entity, Texture0Source::EntityAtlas),
+            (RenderLayer::Entity, Texture0Source::EntityAtlas),
+            (RenderLayer::Cutout, Texture0Source::BlockAtlas),
+            (RenderLayer::Translucent, Texture0Source::BlockAtlas),
+            // Next frame starts again on the block atlas.
+            (RenderLayer::Solid, Texture0Source::BlockAtlas),
+            (RenderLayer::Entity, Texture0Source::EntityAtlas),
+            (RenderLayer::Gui, Texture0Source::BlockAtlas),
+        ];
+        for (layer, expected) in frame {
+            assert_eq!(texture0_source(layer, true), expected, "{layer:?}");
+        }
+        // Without an entity texture the same sequence is block
+        // throughout (Entity draws degrade to the fallback).
+        for (layer, _) in frame {
+            assert_eq!(
+                texture0_source(layer, false),
+                Texture0Source::BlockAtlas,
+                "{layer:?} (no entity texture)"
+            );
+        }
     }
 }
