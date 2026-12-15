@@ -98,10 +98,7 @@ compatible without differential evidence against the original game.
 
 ## Performance goals
 
-Measured on the development machine (Intel i3-5005U, Intel HD 5500,
-60 Hz panel): release build holds the 60 FPS vsync cap at spawn
-(radius-3 chunks, ~369k vertices). Uncapped-FPS targets are staged
-honestly: **500 FPS at spawn (radius 3, uncapped) is the parity goal**
+**500 FPS at spawn (radius 3, uncapped) is the parity goal**
 (the original Java client reaches ~500 FPS there on this machine);
 **2,000–4,000 FPS is a stretch goal** pursued only at minimal settings
 (tiny render distance, fancy graphics off) — it is not claimed for
