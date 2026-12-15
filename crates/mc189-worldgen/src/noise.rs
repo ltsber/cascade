@@ -4,19 +4,45 @@
 //! t³(t(6t−15)+10), 16-case gradient selection, trilinear interpolation)
 //! is the canonical public Perlin improved-noise definition. What is
 //! **UNVERIFIED** (Agent 10 P0 #1/#2) is Mojang's exact permutation-shuffle
-//! loop and octave seeding form. The shuffle is therefore parameterized by
-//! [`ShuffleVariant`]; the default candidate must be confirmed or replaced
-//! by golden heightmap fitting before any worldgen claim. See WORLDGEN.md.
+//! loop. The shuffle is therefore parameterized by [`ShuffleVariant`]; the
+//! default candidate must be confirmed or replaced by golden heightmap
+//! fitting before any worldgen claim. See WORLDGEN.md.
+//!
+//! ## Construction form (R2, docs/waves/worldgen-deep-research.md §2.3/§3/§8)
+//!
+//! Construction now follows the report's vanilla form (PUBLIC-KNOWLEDGE
+//! MED-HIGH for shuffle/offsets/shared-stream; counts MED):
+//!
+//! - one shared `java.util.Random` stream is passed through every octave
+//!   constructor in sequence — there is **no** per-octave `nextLong()`
+//!   reseeding (the previous candidate form, deleted in R2);
+//! - the forward Fisher-Yates shuffle draws for `i = 0..=255`, including
+//!   the bound-1 draw at `i = 255`: Java `nextInt(1)` always returns 0
+//!   but still consumes one `next(31)` step, so skipping it shifts all
+//!   three offset draws by one stream position;
+//! - offsets are drawn after the shuffle, in x/y/z order, as
+//!   `nextDouble() * 256` each (the report's order — not `nextInt(256)`);
+//! - [`ChunkProviderNoises`] builds the terrain noise objects in vanilla
+//!   order/counts (16/16/8/4/10/16) from one continuing stream.
+//!
+//! Remaining PUBLIC-KNOWLEDGE gaps (fit from goldens, R2/R3): whether the
+//! shuffle loop is inclusive `0..=255` as assumed here (if vanilla loops
+//! `i < 255` the bound-1 draw flips), the ForwardRemaining vs AnySwap
+//! variant, and the mob-spawner noise's position/count in the stream.
 
 use mc189_java_math::JavaRandom;
 
 /// How the 256-entry permutation is shuffled from a seeded Random.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShuffleVariant {
-    /// Forward remaining-range swap: for i in 0..256, swap p[i] with
-    /// p[i + rand.nextInt(256 - i)] — wait, at i=255 bound is 1.
+    /// Forward remaining-range swap: for i in 0..=255, swap p[i] with
+    /// p[i + rand.nextInt(256 - i)]. At i=255 the bound is 1: the draw
+    /// is **consumed** (Java `nextInt(1)` returns 0 but advances the
+    /// 48-bit LCG state by one `next(31)` step) — see
+    /// [`ImprovedNoise::from_random`].
     /// (Candidate A; standard Fisher-Yates forward form used by public
-    /// improved-noise ports. UNVERIFIED against 1.8.9 goldens.)
+    /// improved-noise ports. UNVERIFIED against 1.8.9 goldens: if vanilla
+    /// loops only `i < 255`, the bound-1 consumption flips.)
     ForwardRemaining,
     /// Swap with any index: for i in 0..256, swap p[i] with p[rand.nextInt(256)].
     /// (Candidate B, kept so golden fitting can discriminate.)
@@ -77,12 +103,13 @@ impl ImprovedNoise {
         }
         for i in 0..256usize {
             let j = match variant {
+                // Always draw, including bound == 1 at i == 255. Java
+                // `nextInt(1)` returns 0 via the power-of-two path but
+                // still consumes one `next(31)` LCG step; skipping that
+                // draw (the pre-R2 candidate) shifts the three offset
+                // draws below by one stream position.
                 ShuffleVariant::ForwardRemaining => {
-                    if 256 - i <= 1 {
-                        i
-                    } else {
-                        i + rand.next_int_bound((256 - i) as i32) as usize
-                    }
+                    i + rand.next_int_bound((256 - i) as i32) as usize
                 }
                 ShuffleVariant::AnySwap => rand.next_int_bound(256) as usize,
             };
@@ -91,7 +118,9 @@ impl ImprovedNoise {
         let mut permutation = [0u8; 512];
         permutation[..256].copy_from_slice(&p);
         permutation[256..].copy_from_slice(&p);
-        // Offsets drawn after the shuffle (order UNVERIFIED, P0).
+        // Offsets drawn after the shuffle, in x/y/z order, each
+        // `nextDouble() * 256` (report §2.3, MED-HIGH). This order keeps
+        // the draw stream shared with the next octave's shuffle.
         let x_offset = rand.next_double() * 256.0;
         let y_offset = rand.next_double() * 256.0;
         let z_offset = rand.next_double() * 256.0;
@@ -176,8 +205,14 @@ impl ImprovedNoise {
 }
 
 /// Octave wrapper: sum of ImprovedNoise octaves, frequency ×2 and
-/// amplitude ×½ per octave (candidate seeding: `nextLong()` per octave
-/// from the supplied Random — UNVERIFIED, Agent 10 P0 #2).
+/// amplitude ×½ per octave.
+///
+/// Seeding (R2 fix, report §2.3/cause #2a): every octave is constructed
+/// directly from the one shared Random passed to [`NoiseOctaves::new`],
+/// in octave order, so octave *i+1*'s shuffle/offsets continue the
+/// stream exactly where octave *i* stopped. The previous candidate form
+/// seeded each octave with a fresh `Random(rand.nextLong())`; that form
+/// is deleted.
 pub struct NoiseOctaves {
     pub octaves: Vec<ImprovedNoise>,
     /// Per-octave `(freq_factor, amp_factor)` = `(2^i, (1/2)^i)`, built
@@ -194,8 +229,8 @@ impl NoiseOctaves {
         let mut freq_factor = 1.0f64;
         let mut amp_factor = 1.0f64;
         for _ in 0..count {
-            let seed = rand.next_long();
-            octaves.push(ImprovedNoise::with_seed(seed, variant));
+            // Shared stream: no nextLong(), no fresh Random per octave.
+            octaves.push(ImprovedNoise::from_random(rand, variant));
             scales.push((freq_factor, amp_factor));
             freq_factor *= 2.0;
             amp_factor *= 0.5;
@@ -235,6 +270,79 @@ impl NoiseOctaves {
     /// 2D sampling candidate: y fixed at 0 (UNVERIFIED overload semantics).
     pub fn sample2d(&self, x: f64, z: f64) -> f64 {
         self.sample(x, 0.0, z)
+    }
+}
+
+/// Octave counts of the vanilla chunk-provider terrain noises, in
+/// construction order (PUBLIC-KNOWLEDGE MED, report §2.3/§3 row 5):
+/// low 16, high 16, selector 8, surface 4, main 10, depth 16.
+pub const VANILLA_LOW_OCTAVES: usize = 16;
+/// See [`VANILLA_LOW_OCTAVES`].
+pub const VANILLA_HIGH_OCTAVES: usize = 16;
+/// See [`VANILLA_LOW_OCTAVES`].
+pub const VANILLA_SELECTOR_OCTAVES: usize = 8;
+/// See [`VANILLA_LOW_OCTAVES`].
+pub const VANILLA_SURFACE_OCTAVES: usize = 4;
+/// See [`VANILLA_LOW_OCTAVES`]. The 10-octave main noise did not exist in
+/// the pre-R2 candidate at all.
+pub const VANILLA_MAIN_OCTAVES: usize = 10;
+/// See [`VANILLA_LOW_OCTAVES`].
+pub const VANILLA_DEPTH_OCTAVES: usize = 16;
+
+/// The six terrain noise objects built by the vanilla chunk provider
+/// from its constructor Random, in vanilla construction order.
+///
+/// Construction order matters because every octave draws from the one
+/// shared stream: building depth 4th instead of 6th (the pre-R2
+/// candidate's order in `terrain.rs`), or omitting `main`, permutes
+/// every subsequently constructed octave. Field declaration order below
+/// is *not* the construction order — [`ChunkProviderNoises::from_random`]
+/// constructs sequentially low → high → selector → surface → main →
+/// depth.
+///
+/// Deliberately excluded: the reported 8-octave mob-spawner noise. Its
+/// position in the stream (interleaved with the terrain objects, or
+/// built elsewhere) is unverified (report §2.3) and it does not affect
+/// terrain; including it at a guessed position would desync every
+/// terrain octave after it. Pin its position by golden fit before adding.
+///
+/// `terrain.rs` does not consume this set yet (R2 lane boundary: the
+/// integrator swaps its five individually-built objects for this set,
+/// adding the `main` field to `TerrainGenerator`). Confidence: counts
+/// and order MED; any deviation is a stage-2 golden-fit knob (report §7).
+pub struct ChunkProviderNoises {
+    pub low: NoiseOctaves,
+    pub high: NoiseOctaves,
+    pub selector: NoiseOctaves,
+    pub surface: NoiseOctaves,
+    pub main: NoiseOctaves,
+    pub depth: NoiseOctaves,
+}
+
+impl ChunkProviderNoises {
+    /// Build all six objects from one continuing stream, in vanilla
+    /// order (low, high, selector, surface, main, depth).
+    pub fn from_random(rand: &mut JavaRandom, variant: ShuffleVariant) -> Self {
+        let low = NoiseOctaves::new(rand, VANILLA_LOW_OCTAVES, variant);
+        let high = NoiseOctaves::new(rand, VANILLA_HIGH_OCTAVES, variant);
+        let selector = NoiseOctaves::new(rand, VANILLA_SELECTOR_OCTAVES, variant);
+        let surface = NoiseOctaves::new(rand, VANILLA_SURFACE_OCTAVES, variant);
+        let main = NoiseOctaves::new(rand, VANILLA_MAIN_OCTAVES, variant);
+        let depth = NoiseOctaves::new(rand, VANILLA_DEPTH_OCTAVES, variant);
+        Self {
+            low,
+            high,
+            selector,
+            surface,
+            main,
+            depth,
+        }
+    }
+
+    /// [`ChunkProviderNoises::from_random`] on a fresh `Random(seed)` —
+    /// the chunk-provider constructor stream for one world seed.
+    pub fn with_seed(seed: i64, variant: ShuffleVariant) -> Self {
+        Self::from_random(&mut JavaRandom::new(seed), variant)
     }
 }
 
@@ -288,17 +396,30 @@ mod tests {
 
     #[test]
     fn sample_matches_independent_python_reference_candidate() {
-        // Expected values computed 2026-12-13 by an independent Python
+        // Expected values computed 2026-12-15 by an independent Python
         // implementation of the SAME candidate algorithm (JavaRandom +
-        // ForwardRemaining shuffle + trilinear tree). This pins the Rust
-        // port to the candidate; it does NOT prove the candidate is
-        // Mojang's variant (Agent 10 P0 — golden heightmap fitting decides).
+        // ForwardRemaining shuffle WITH the bound-1 draw at i=255
+        // consumed + trilinear tree), written from the Java LCG spec
+        // and the report §2.3 form. Cross-check of the method: the same
+        // Python port with the bound-1 draw skipped reproduces the
+        // pre-R2 pins exactly (0.4683434024889664, 0.04899957538799957,
+        // -0.05450185358695751, 0.07889564884745641) and offsets
+        // (22.257..., 205.157..., 206.391...), so the delta below is
+        // exactly the one-step stream shift, nothing else. The
+        // permutation is unchanged (the i=255 swap is a self-swap);
+        // only the offsets — and hence every sample — moved.
+        // This pins the Rust port to the candidate form; it does NOT
+        // prove Mojang's variant (Agent 10 P0 — golden heightmap
+        // fitting decides).
         let n = ImprovedNoise::with_seed(7, ShuffleVariant::ForwardRemaining);
+        assert_eq!(n.x_offset, 132.65691681440234);
+        assert_eq!(n.y_offset, 16.956641411651333);
+        assert_eq!(n.z_offset, 162.59270469356224);
         let cases = [
-            ((0.0, 0.0, 0.0), 0.4683434024889664),
-            ((1.5, -2.25, 3.75), 0.04899957538799957),
-            ((100.3, 64.0, -50.7), -0.05450185358695751),
-            ((-999.9, 0.1, 888.8), 0.07889564884745641),
+            ((0.0, 0.0, 0.0), -0.2550342107761528),
+            ((1.5, -2.25, 3.75), -0.5984564624993327),
+            ((100.3, 64.0, -50.7), -0.06225044069660868),
+            ((-999.9, 0.1, 888.8), -0.014035043759015639),
         ];
         for ((x, y, z), expected) in cases {
             let v = n.sample(x, y, z);
@@ -314,15 +435,22 @@ mod tests {
 
     #[test]
     fn octaves_single_equals_base_and_sums() {
+        // Shared-stream form (R2): a 1-octave wrapper on Random(99) is
+        // exactly ImprovedNoise on Random(99) — no nextLong() reseed.
         let one = NoiseOctaves::with_seed(99, 1, ShuffleVariant::ForwardRemaining);
-        let base = ImprovedNoise::with_seed(
+        let base = ImprovedNoise::with_seed(99, ShuffleVariant::ForwardRemaining);
+        assert!((one.sample(3.3, 1.1, -2.2) - base.sample(3.3, 1.1, -2.2)).abs() < 1e-12);
+
+        // The deleted pre-R2 form (fresh Random(nextLong()) per octave)
+        // must NOT match: it is a different stream position.
+        let old_form = ImprovedNoise::with_seed(
             {
                 let mut r = JavaRandom::new(99);
                 r.next_long()
             },
             ShuffleVariant::ForwardRemaining,
         );
-        assert!((one.sample(3.3, 1.1, -2.2) - base.sample(3.3, 1.1, -2.2)).abs() < 1e-12);
+        assert_ne!(one.octaves[0].permutation(), old_form.permutation());
 
         let many = NoiseOctaves::with_seed(99, 4, ShuffleVariant::ForwardRemaining);
         assert!(many.sample(3.3, 1.1, -2.2).is_finite());
@@ -334,5 +462,179 @@ mod tests {
         let a = ImprovedNoise::with_seed(42, ShuffleVariant::ForwardRemaining);
         let b = ImprovedNoise::with_seed(42, ShuffleVariant::AnySwap);
         assert_ne!(a.permutation(), b.permutation());
+    }
+
+    // -- R2: dependency Random provenance ----------------------------------
+    // noise.rs does NOT implement Java Random locally: `mc189-java-math`
+    // is already a dependency of this crate (Cargo.toml) and is used as
+    // the shared stream everywhere above. The pins below pin that
+    // dependency's documented 48-bit LCG behaviour (multiplier
+    // 0x5DEECE66D, addend 0xB, mask (1<<48)-1) against values derived
+    // 2026-12-15 from the LCG spec in an independent Python port, which
+    // agree with the classic published Java examples
+    // (Random(42).nextInt() / nextDouble()).
+
+    #[test]
+    fn java_random_dependency_known_vectors() {
+        let mut r = JavaRandom::new(42);
+        assert_eq!(r.next_int(), -1_170_105_035);
+        let mut r = JavaRandom::new(42);
+        assert_eq!(r.next_double(), 0.7275636800328681);
+        let mut r = JavaRandom::new(0);
+        assert_eq!(r.next_int(), -1_155_484_576);
+        let mut r = JavaRandom::new(42);
+        assert_eq!(r.next_long(), -5_025_562_857_975_149_833);
+    }
+
+    #[test]
+    fn bound_one_draw_consumes_stream_state() {
+        // Java nextInt(1) always returns 0 (power-of-two path:
+        // (1 * next(31)) >> 31 == 0) but still consumes one next(31).
+        let mut with = JavaRandom::new(42);
+        let raw_before = with.raw_seed();
+        assert_eq!(with.next_int_bound(1), 0);
+        assert_ne!(
+            with.raw_seed(),
+            raw_before,
+            "bound-1 draw must advance state"
+        );
+
+        // Explicit sequence test: the value AFTER a bound-1 draw differs
+        // from the value at the same stream position without it.
+        let after_with = with.next_int();
+        let mut without = JavaRandom::new(42);
+        let after_without = without.next_int();
+        assert_eq!(after_without, -1_170_105_035);
+        assert_eq!(after_with, 234_785_527);
+        assert_ne!(after_with, after_without);
+    }
+
+    #[test]
+    fn bound_one_skip_would_shift_offsets() {
+        // Construction-level pin of bug #2: manually replicating the
+        // pre-R2 skip of the i=255 draw yields the same permutation
+        // (self-swap) but different offsets. The consumed form's
+        // offsets are the Python-derived pins in
+        // sample_matches_independent_python_reference_candidate.
+        let mut rand = JavaRandom::new(7);
+        let mut p = [0u8; 256];
+        for (i, v) in p.iter_mut().enumerate() {
+            *v = i as u8;
+        }
+        for i in 0..256usize {
+            let j = if 256 - i <= 1 {
+                i
+            } else {
+                i + rand.next_int_bound((256 - i) as i32) as usize
+            };
+            p.swap(i, j);
+        }
+        let skipped_x = rand.next_double() * 256.0;
+        assert_eq!(skipped_x, 22.257360527767474);
+
+        let n = ImprovedNoise::with_seed(7, ShuffleVariant::ForwardRemaining);
+        assert_eq!(&n.permutation()[..256], &p[..]);
+        assert_ne!(n.x_offset, skipped_x);
+        assert_eq!(n.x_offset, 132.65691681440234);
+    }
+
+    fn assert_same_noise(a: &ImprovedNoise, b: &ImprovedNoise) {
+        assert_eq!(a.permutation(), b.permutation());
+        assert_eq!(a.x_offset, b.x_offset);
+        assert_eq!(a.y_offset, b.y_offset);
+        assert_eq!(a.z_offset, b.z_offset);
+    }
+
+    fn assert_same_octaves(a: &NoiseOctaves, b: &NoiseOctaves) {
+        assert_eq!(a.octaves.len(), b.octaves.len());
+        for (x, y) in a.octaves.iter().zip(b.octaves.iter()) {
+            assert_same_noise(x, y);
+        }
+    }
+
+    #[test]
+    fn octaves_share_one_stream_deterministically() {
+        // Bug #1 fix: octave 0 is ImprovedNoise on the seed stream;
+        // octave 1 continues that same stream (NOT a fresh
+        // Random(nextLong()) — the deleted form, checked in
+        // octaves_single_equals_base_and_sums).
+        let seed = 3364116392406593341;
+        let mut rand = JavaRandom::new(seed);
+        let first = ImprovedNoise::from_random(&mut rand, ShuffleVariant::ForwardRemaining);
+        let second = ImprovedNoise::from_random(&mut rand, ShuffleVariant::ForwardRemaining);
+
+        let octaves = NoiseOctaves::with_seed(seed, 4, ShuffleVariant::ForwardRemaining);
+        assert_same_noise(&octaves.octaves[0], &first);
+        assert_same_noise(&octaves.octaves[1], &second);
+
+        // Determinism: same seed -> identical octave offsets/perms.
+        let again = NoiseOctaves::with_seed(seed, 4, ShuffleVariant::ForwardRemaining);
+        assert_same_octaves(&octaves, &again);
+        // Different seed -> different stream.
+        let other = NoiseOctaves::with_seed(seed + 1, 4, ShuffleVariant::ForwardRemaining);
+        assert_ne!(
+            octaves.octaves[1].permutation(),
+            other.octaves[1].permutation()
+        );
+    }
+
+    #[test]
+    fn ten_octave_main_noise_construction_smoke() {
+        // Bug #3: the 10-octave main noise exists and constructs
+        // (16/16/8/4/10/16 via ChunkProviderNoises).
+        let set = ChunkProviderNoises::with_seed(42, ShuffleVariant::ForwardRemaining);
+        assert_eq!(set.low.octaves.len(), VANILLA_LOW_OCTAVES);
+        assert_eq!(set.high.octaves.len(), VANILLA_HIGH_OCTAVES);
+        assert_eq!(set.selector.octaves.len(), VANILLA_SELECTOR_OCTAVES);
+        assert_eq!(set.surface.octaves.len(), VANILLA_SURFACE_OCTAVES);
+        assert_eq!(set.main.octaves.len(), VANILLA_MAIN_OCTAVES);
+        assert_eq!(set.depth.octaves.len(), VANILLA_DEPTH_OCTAVES);
+
+        let main = NoiseOctaves::with_seed(42, 10, ShuffleVariant::ForwardRemaining);
+        assert_eq!(main.octaves.len(), 10);
+        for (x, z) in [(0.0, 0.0), (10.5, -3.25), (-100.0, 200.0)] {
+            let v = main.sample2d(x, z);
+            assert!(v.is_finite(), "main sample2d({x},{z}) = {v}");
+            assert_eq!(v, main.sample2d(x, z), "main noise must be deterministic");
+        }
+        assert!(main.sample(1.0, 2.0, 3.0).is_finite());
+    }
+
+    #[test]
+    fn chunk_provider_noises_vanilla_order_and_depth_position() {
+        // ChunkProviderNoises must equal building the six objects
+        // manually, in order, from one continuing stream.
+        let seed = 42;
+        let variant = ShuffleVariant::ForwardRemaining;
+        let mut rand = JavaRandom::new(seed);
+        let low = NoiseOctaves::new(&mut rand, VANILLA_LOW_OCTAVES, variant);
+        let high = NoiseOctaves::new(&mut rand, VANILLA_HIGH_OCTAVES, variant);
+        let selector = NoiseOctaves::new(&mut rand, VANILLA_SELECTOR_OCTAVES, variant);
+        let surface = NoiseOctaves::new(&mut rand, VANILLA_SURFACE_OCTAVES, variant);
+        let main = NoiseOctaves::new(&mut rand, VANILLA_MAIN_OCTAVES, variant);
+        let depth = NoiseOctaves::new(&mut rand, VANILLA_DEPTH_OCTAVES, variant);
+
+        let set = ChunkProviderNoises::with_seed(seed, variant);
+        assert_same_octaves(&set.low, &low);
+        assert_same_octaves(&set.high, &high);
+        assert_same_octaves(&set.selector, &selector);
+        assert_same_octaves(&set.surface, &surface);
+        assert_same_octaves(&set.main, &main);
+        assert_same_octaves(&set.depth, &depth);
+
+        // Order sensitivity (the pre-R2 terrain.rs bug): building
+        // depth 4th (low/high/selector/depth) lands depth on a
+        // different stream position than vanilla order (6th), so its
+        // first octave differs. This is why order is a correctness
+        // issue, not a style issue, on a shared stream.
+        let mut old_rand = JavaRandom::new(seed);
+        let _ = NoiseOctaves::new(&mut old_rand, VANILLA_LOW_OCTAVES, variant);
+        let _ = NoiseOctaves::new(&mut old_rand, VANILLA_HIGH_OCTAVES, variant);
+        let _ = NoiseOctaves::new(&mut old_rand, VANILLA_SELECTOR_OCTAVES, variant);
+        let old_depth = NoiseOctaves::new(&mut old_rand, VANILLA_DEPTH_OCTAVES, variant);
+        assert_ne!(
+            old_depth.octaves[0].permutation(),
+            set.depth.octaves[0].permutation()
+        );
     }
 }

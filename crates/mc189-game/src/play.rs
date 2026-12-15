@@ -6,6 +6,13 @@
 //! raycast) lives in the sibling `voxel` module (`VoxelWorld`);
 //! this file owns only the client shell and streaming pump.
 
+// B5 break particles + crack overlay (`particles.rs` in this
+// directory; declared here with an explicit path so the B5 change
+// touches only `particles.rs` + these play hooks — the integrator
+// may move this declaration to `main.rs` as `mod particles;`).
+#[path = "particles.rs"]
+mod particles;
+
 use crate::hand::HandState;
 use crate::screens_ui::{
     CloudsMode, Difficulty as SettingsDifficulty, GameSettings, GraphicsMode as SettingsGraphics,
@@ -19,7 +26,10 @@ use eframe::egui::{
 };
 use mc189_core::{BlockId, BlockPos, BlockState, ChunkPos};
 use mc189_java_math::JavaRandom;
-use mc189_render::atlas::{build_entity_atlas, AtlasBuilder, AtlasIndex, TooLargePolicy};
+use mc189_render::atlas::{
+    build_entity_atlas, AtlasBuilder, AtlasIndex, TooLargePolicy, BLOCK_GUTTER,
+};
+use mc189_render::block_models::BlockModelSet;
 use mc189_render::model::build_part_mesh;
 use mc189_render::model_cow_chicken::{chicken_model, chicken_pose, cow_model, cow_pose};
 use mc189_render::model_horse_wolf_ocelot::{
@@ -42,11 +52,14 @@ use mc189_sim::animals::{
     AnimalEvent, AnimalKind, AnimalRenderState, AnimalTickInput, AnimalWorld, InteractOutcome,
     WalkBounds,
 };
+use mc189_sim::breaking::{BreakEvent, BreakTickInput, BreakingState, HeldTool};
 use mc189_sim::collision::move_entity;
 use mc189_sim::gamemode::GameMode;
 use mc189_sim::inventory::ItemStack;
 use mc189_sim::player::{BlockWorld, Input, PlayerBody};
-use mc189_sim::survival::{Difficulty, EatCompletion, EatingState, FoodState, HealthState};
+use mc189_sim::survival::{
+    DamageContext, DamageSource, Difficulty, EatCompletion, EatingState, FoodState, HealthState,
+};
 use mc189_world::WorldAccess;
 use mc189_worldgen::terrain::TerrainGenerator;
 use std::collections::{BTreeMap, HashSet};
@@ -72,11 +85,36 @@ const STREAM_WALK_TARGETS: [ChunkPos; 4] = [
     ChunkPos::new(3, 3),
     ChunkPos::new(6, 3),
 ];
-/// (display name, item id) for the selection cycle: blocks in
-/// slots 1..=10 (digits 1-9 + scroll), then the three test foods
-/// (scroll only: slots 11..=13). Blocks are ids <= 255; foods use
-/// their numeric item ids (bread 297, apple 260, cooked steak 364).
-const HOTBAR: [(&str, u16); 13] = [
+/// One dynamic hotbar slot (B6 pick-block / debug-give): display
+/// name, numeric id (block id <= 255, or a food item id > 255 for
+/// the appended test foods), and block metadata (0 for foods and
+/// for the default slots; preserved for picked/given blocks so
+/// placement writes the picked meta, e.g. wool 35:14).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HotbarSlot {
+    name: String,
+    id: u16,
+    meta: u8,
+}
+
+impl HotbarSlot {
+    fn new(name: &str, id: u16, meta: u8) -> Self {
+        Self {
+            name: name.to_string(),
+            id,
+            meta,
+        }
+    }
+}
+
+/// (display name, item id) template for the selection cycle:
+/// blocks in slots 1..=10 (digits 1-9 + scroll), then the three
+/// test foods (scroll only: slots 11..=13). Blocks are ids <= 255;
+/// foods use their numeric item ids (bread 297, apple 260, cooked
+/// steak 364). The live hotbar is a `Vec<HotbarSlot>` initialised
+/// from this list ([`default_hotbar`]); pick-block / debug-give
+/// replace the selected slot's entry in that Vec only.
+const HOTBAR_DEFAULTS: [(&str, u16); 13] = [
     ("Stone", 1),
     ("Cobblestone", 4),
     ("Oak Planks", 5),
@@ -92,12 +130,383 @@ const HOTBAR: [(&str, u16); 13] = [
     ("Cooked Steak", 364),
 ];
 
-/// Test-stack counts parallel to [`HOTBAR`]: blocks stay 1
+/// Test-stack counts parallel to [`HOTBAR_DEFAULTS`]: blocks stay 1
 /// (placement never decrements — the pre-existing slice behaviour,
 /// counts are display-only for them); foods are finite test stacks
 /// — bread 3, apple 1, steak 2. Eating decrements; a count of 0
 /// makes the slot empty (eat refused, HUD row blank).
-const HOTBAR_INITIAL_COUNTS: [u32; HOTBAR.len()] = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 3, 1, 2];
+const HOTBAR_INITIAL_COUNTS: [u32; HOTBAR_DEFAULTS.len()] = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 3, 1, 2];
+
+/// Initial dynamic hotbar slots (meta 0) from [`HOTBAR_DEFAULTS`].
+fn default_hotbar() -> Vec<HotbarSlot> {
+    HOTBAR_DEFAULTS
+        .iter()
+        .map(|&(name, id)| HotbarSlot::new(name, id, 0))
+        .collect()
+}
+
+/// Initial dynamic stack counts parallel to [`default_hotbar`].
+fn default_hotbar_counts() -> Vec<u32> {
+    HOTBAR_INITIAL_COUNTS.to_vec()
+}
+
+/// Vanilla 1.8.9 block registry short names, ids 0..=197 in order,
+/// transcribed from B1's `mc189-registry::blocks::BLOCKS`
+/// (`crates/mc189-registry/src/blocks.rs`; verified there, e.g.
+/// 166 = `"barrier"`, 90 = `"portal"`, 51 = `"fire"`, 2 = `"grass"`).
+/// `mc189-game` has no `mc189-registry` dependency yet and this
+/// change is scoped to `play.rs`, so the names are embedded here
+/// for picked/given-slot display only; the integrator can replace
+/// [`block_display_name`] with a `VanillaRegistry::block` lookup
+/// once the game crate depends on the registry crate.
+const BLOCK_REGISTRY_NAMES: [&str; 198] = [
+    "air",
+    "stone",
+    "grass",
+    "dirt",
+    "cobblestone",
+    "planks",
+    "sapling",
+    "bedrock",
+    "flowing_water",
+    "water",
+    "flowing_lava",
+    "lava",
+    "sand",
+    "gravel",
+    "gold_ore",
+    "iron_ore",
+    "coal_ore",
+    "log",
+    "leaves",
+    "sponge",
+    "glass",
+    "lapis_ore",
+    "lapis_block",
+    "dispenser",
+    "sandstone",
+    "noteblock",
+    "bed",
+    "golden_rail",
+    "detector_rail",
+    "sticky_piston",
+    "web",
+    "tallgrass",
+    "deadbush",
+    "piston",
+    "piston_head",
+    "wool",
+    "piston_extension",
+    "yellow_flower",
+    "red_flower",
+    "brown_mushroom",
+    "red_mushroom",
+    "gold_block",
+    "iron_block",
+    "double_stone_slab",
+    "stone_slab",
+    "brick_block",
+    "tnt",
+    "bookshelf",
+    "mossy_cobblestone",
+    "obsidian",
+    "torch",
+    "fire",
+    "mob_spawner",
+    "oak_stairs",
+    "chest",
+    "redstone_wire",
+    "diamond_ore",
+    "diamond_block",
+    "crafting_table",
+    "wheat",
+    "farmland",
+    "furnace",
+    "lit_furnace",
+    "standing_sign",
+    "wooden_door",
+    "ladder",
+    "rail",
+    "stone_stairs",
+    "wall_sign",
+    "lever",
+    "stone_pressure_plate",
+    "iron_door",
+    "wooden_pressure_plate",
+    "redstone_ore",
+    "lit_redstone_ore",
+    "unlit_redstone_torch",
+    "redstone_torch",
+    "stone_button",
+    "snow_layer",
+    "ice",
+    "snow",
+    "cactus",
+    "clay",
+    "reeds",
+    "jukebox",
+    "fence",
+    "pumpkin",
+    "netherrack",
+    "soul_sand",
+    "glowstone",
+    "portal",
+    "lit_pumpkin",
+    "cake",
+    "unpowered_repeater",
+    "powered_repeater",
+    "stained_glass",
+    "trapdoor",
+    "monster_egg",
+    "stonebrick",
+    "brown_mushroom_block",
+    "red_mushroom_block",
+    "iron_bars",
+    "glass_pane",
+    "melon_block",
+    "pumpkin_stem",
+    "melon_stem",
+    "vine",
+    "fence_gate",
+    "brick_stairs",
+    "stone_brick_stairs",
+    "mycelium",
+    "waterlily",
+    "nether_brick",
+    "nether_brick_fence",
+    "nether_brick_stairs",
+    "nether_wart",
+    "enchanting_table",
+    "brewing_stand",
+    "cauldron",
+    "end_portal",
+    "end_portal_frame",
+    "end_stone",
+    "dragon_egg",
+    "redstone_lamp",
+    "lit_redstone_lamp",
+    "double_wooden_slab",
+    "wooden_slab",
+    "cocoa",
+    "sandstone_stairs",
+    "emerald_ore",
+    "ender_chest",
+    "tripwire_hook",
+    "tripwire",
+    "emerald_block",
+    "spruce_stairs",
+    "birch_stairs",
+    "jungle_stairs",
+    "command_block",
+    "beacon",
+    "cobblestone_wall",
+    "flower_pot",
+    "carrots",
+    "potatoes",
+    "wooden_button",
+    "skull",
+    "anvil",
+    "trapped_chest",
+    "light_weighted_pressure_plate",
+    "heavy_weighted_pressure_plate",
+    "unpowered_comparator",
+    "powered_comparator",
+    "daylight_detector",
+    "redstone_block",
+    "quartz_ore",
+    "hopper",
+    "quartz_block",
+    "quartz_stairs",
+    "activator_rail",
+    "dropper",
+    "stained_hardened_clay",
+    "stained_glass_pane",
+    "leaves2",
+    "log2",
+    "acacia_stairs",
+    "dark_oak_stairs",
+    "slime",
+    "barrier",
+    "iron_trapdoor",
+    "prismarine",
+    "sea_lantern",
+    "hay_block",
+    "carpet",
+    "hardened_clay",
+    "coal_block",
+    "packed_ice",
+    "double_plant",
+    "standing_banner",
+    "wall_banner",
+    "daylight_detector_inverted",
+    "red_sandstone",
+    "red_sandstone_stairs",
+    "double_stone_slab2",
+    "stone_slab2",
+    "spruce_fence_gate",
+    "birch_fence_gate",
+    "jungle_fence_gate",
+    "dark_oak_fence_gate",
+    "acacia_fence_gate",
+    "spruce_fence",
+    "birch_fence",
+    "jungle_fence",
+    "dark_oak_fence",
+    "acacia_fence",
+    "spruce_door",
+    "birch_door",
+    "jungle_door",
+    "acacia_door",
+    "dark_oak_door",
+];
+
+/// Display name for a block id+meta: a default-slot display name
+/// when the id+meta match a default exactly (so grass keeps
+/// "Grass Block", oak planks keep "Oak Planks", ...), otherwise
+/// the B1 registry short name title-cased word by word
+/// (`"gold_ore"` -> "Gold Ore", `"barrier"` -> "Barrier"), and
+/// `Block <id>` outside the 0..=197 registry table.
+fn block_display_name(id: u16, meta: u8) -> String {
+    if meta == 0 {
+        if let Some(&(name, _)) = HOTBAR_DEFAULTS.iter().find(|&&(_, d)| d == id) {
+            return name.to_string();
+        }
+    }
+    let Some(&raw) = BLOCK_REGISTRY_NAMES.get(usize::from(id)) else {
+        return format!("Block {id}");
+    };
+    raw.split('_')
+        .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Hotbar slot for a block id+meta (pick-block / debug-give).
+fn hotbar_slot_for_block_id(id: u16, meta: u8) -> HotbarSlot {
+    HotbarSlot {
+        name: block_display_name(id, meta),
+        id,
+        meta: meta & 0xF,
+    }
+}
+
+/// Hotbar slot for a targeted world block state.
+fn hotbar_slot_for_block(state: BlockState) -> HotbarSlot {
+    hotbar_slot_for_block_id(u16::from(state.id().get()), state.meta())
+}
+
+/// Stack count a picked/given block slot carries. Creative stacks
+/// are infinite in vanilla and creative blocks show no count;
+/// this slice represents that as count 1, which is also the
+/// pre-existing default-block count: placement never decrements
+/// block slots (any mode), and the HUD only draws a count for
+/// values above 1 (`hud.rs`), so a picked block displays no
+/// count — exactly like the default block slots, and unlike the
+/// finite foods.
+const PICKED_BLOCK_COUNT: u32 = 1;
+
+/// Store `slot` at `selected` with the picked-block count;
+/// `false` (no change) when `selected` is outside either slice.
+fn set_hotbar_slot_block(
+    hotbar: &mut [HotbarSlot],
+    counts: &mut [u32],
+    selected: usize,
+    slot: HotbarSlot,
+) -> bool {
+    match (hotbar.get_mut(selected), counts.get_mut(selected)) {
+        (Some(s), Some(c)) => {
+            *s = slot;
+            *c = PICKED_BLOCK_COUNT;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Vanilla pick-block is Creative-only: middle-click in
+/// Survival/Adventure/Spectator does nothing (this slice gates on
+/// the live `gamemode` field, including after a `G` toggle).
+fn can_pick_block(mode: GameMode) -> bool {
+    mode == GameMode::Creative
+}
+
+/// Apply a pick-block press: replace the selected slot with the
+/// targeted block (id+meta) when `mode` is Creative and a
+/// non-air block was targeted. Returns whether the slot changed;
+/// on `false` nothing is mutated (survival refusal, no target,
+/// air target, or an out-of-range `selected`).
+fn apply_pick_block(
+    hotbar: &mut [HotbarSlot],
+    counts: &mut [u32],
+    selected: usize,
+    target: Option<BlockState>,
+    mode: GameMode,
+) -> bool {
+    if !can_pick_block(mode) {
+        return false;
+    }
+    let Some(state) = target else { return false };
+    if state.id().get() == 0 {
+        return false;
+    }
+    let slot = hotbar_slot_for_block(state);
+    set_hotbar_slot_block(hotbar, counts, selected, slot)
+}
+
+/// Apply the `CASCADE_GIVE_BLOCK` debug give to `selected` (the
+/// startup-selected slot 1 in [`PlayApp::new`]). Debug affordance:
+/// unlike pick-block it is not gamemode-gated (like
+/// `CASCADE_TEMPT_ITEM`), so unobtainable blocks (barrier 166,
+/// portal 90, fire 51, ...) are testable in any mode. Returns
+/// whether the slot changed; non-block ids (0 = air, > 255) and
+/// out-of-range selections are refused without mutating.
+fn apply_give_block(
+    hotbar: &mut [HotbarSlot],
+    counts: &mut [u32],
+    selected: usize,
+    id: u16,
+    meta: u8,
+) -> bool {
+    if !(1..=255).contains(&id) || meta > 15 {
+        return false;
+    }
+    let slot = hotbar_slot_for_block_id(id, meta);
+    set_hotbar_slot_block(hotbar, counts, selected, slot)
+}
+
+/// `CASCADE_GIVE_BLOCK=<id>[:<meta>]` parse: trimmed decimal block
+/// id 1..=255 with an optional decimal meta 0..=15 (default 0).
+/// Absent, empty, garbage, signed, overflowing, air (0),
+/// non-block (> 255), meta > 15, or extra `:<...>` input yields
+/// `None` (no silent meta masking — `BlockState` would mask, so
+/// the parse refuses instead).
+fn parse_give_block(raw: Option<&str>) -> Option<(u16, u8)> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let (id_part, meta) = match raw.split_once(':') {
+        Some((id_part, meta_part)) => {
+            let meta: u8 = meta_part.trim().parse().ok()?;
+            if meta > 15 {
+                return None;
+            }
+            (id_part, meta)
+        }
+        None => (raw, 0),
+    };
+    let id: u16 = id_part.trim().parse().ok()?;
+    if !(1..=255).contains(&id) {
+        return None;
+    }
+    Some((id, meta))
+}
 
 /// Spawn food state. Vanilla default is full (20 / sat 5.0);
 /// `CASCADE_START_FOOD=<0..=20>` is a test affordance so the eat
@@ -658,22 +1067,24 @@ fn bob_observe_pos(enabled: bool, pos: [f64; 3], anchor: [f64; 3]) -> ([f64; 3],
 /// completion report on the finishing (32nd) tick.
 fn drive_eating_tick(
     eating: &mut Option<EatingState>,
-    hotbar_counts: &mut [u32; HOTBAR.len()],
+    hotbar: &[HotbarSlot],
+    hotbar_counts: &mut [u32],
     selected: usize,
     food: &mut FoodState,
     rng: &mut JavaRandom,
     use_held: bool,
 ) -> Option<EatCompletion> {
+    let selected_id = hotbar.get(selected)?.id;
     if eating.is_none() {
         if !use_held {
             return None;
         }
-        let count = hotbar_counts[selected];
+        let count = hotbar_counts.get(selected).copied().unwrap_or(0);
         if count == 0 {
             return None;
         }
         let held = Some(ItemStack::new(
-            HOTBAR[selected].1,
+            selected_id,
             count.min(u32::from(u8::MAX)) as u8,
             0,
         ));
@@ -685,32 +1096,45 @@ fn drive_eating_tick(
         mc189_sim::survival::cancel_eating(eating);
         return None;
     }
-    let count = hotbar_counts[selected];
-    let mut held = (count > 0)
-        .then(|| ItemStack::new(HOTBAR[selected].1, count.min(u32::from(u8::MAX)) as u8, 0));
+    let count = hotbar_counts.get(selected).copied().unwrap_or(0);
+    let mut held =
+        (count > 0).then(|| ItemStack::new(selected_id, count.min(u32::from(u8::MAX)) as u8, 0));
     let outcome = mc189_sim::survival::tick_eating(eating, &mut held, food, rng);
-    hotbar_counts[selected] = held.map_or(0, |s| u32::from(s.count));
+    if let Some(count) = hotbar_counts.get_mut(selected) {
+        *count = held.map_or(0, |s| u32::from(s.count));
+    }
     match outcome {
         mc189_sim::survival::EatOutcome::Completed(done) => Some(done),
         _ => None,
     }
 }
 
-/// Is the cycle entry at `selected` an edible food (drives the
-/// eat action on RMB instead of block placement)?
-fn selected_is_food(selected: usize) -> bool {
-    mc189_sim::survival::food_def_for_id(HOTBAR[selected].1).is_some()
+/// Is the slot at `selected` an edible food (drives the eat
+/// action on RMB instead of block placement)? Out-of-range ⇒
+/// not food. A picked/given block slot is never food (block ids
+/// have no `food_def`), so picking over a food slot correctly
+/// turns RMB back into placement.
+fn selected_is_food(hotbar: &[HotbarSlot], selected: usize) -> bool {
+    hotbar
+        .get(selected)
+        .is_some_and(|slot| mc189_sim::survival::food_def_for_id(slot.id).is_some())
 }
 
-/// First 9 [`HOTBAR`] entries as HUD stacks (`hud.rs` draws 9
-/// slots); entries beyond slot 9 (bricks + foods) are scroll-only
-/// and not drawn. Count 0 = empty slot.
-fn hud_hotbar_rows(hotbar_counts: &[u32; HOTBAR.len()]) -> [Option<(u16, u32)>; 9] {
+/// First 9 hotbar entries as HUD stacks (`hud.rs` draws 9 slots);
+/// entries beyond slot 9 (bricks + foods) are scroll-only and not
+/// drawn. Count 0 (or a missing count) = empty slot; the id comes
+/// from the dynamic slot, so a picked/given block shows its own
+/// icon in the HUD row. Counts pass through unchanged — the HUD
+/// itself hides counts <= 1, so picked blocks (count 1) show no
+/// number, like vanilla creative blocks.
+fn hud_hotbar_rows(hotbar: &[HotbarSlot], hotbar_counts: &[u32]) -> [Option<(u16, u32)>; 9] {
     let mut rows = [None; 9];
     for (i, row) in rows.iter_mut().enumerate() {
-        let count = hotbar_counts[i];
+        let count = hotbar_counts.get(i).copied().unwrap_or(0);
         if count > 0 {
-            *row = Some((HOTBAR[i].1, count));
+            if let Some(slot) = hotbar.get(i) {
+                *row = Some((slot.id, count));
+            }
         }
     }
     rows
@@ -742,13 +1166,14 @@ fn parse_tempt_item(raw: Option<&str>) -> Option<u16> {
 fn tempt_item_for(
     override_item: Option<u16>,
     selected: usize,
-    counts: &[u32; HOTBAR.len()],
+    hotbar: &[HotbarSlot],
+    counts: &[u32],
 ) -> Option<u16> {
     if let Some(id) = override_item {
         return Some(id);
     }
-    if counts[selected] > 0 && selected_is_food(selected) {
-        Some(HOTBAR[selected].1)
+    if counts.get(selected).copied().unwrap_or(0) > 0 && selected_is_food(hotbar, selected) {
+        hotbar.get(selected).map(|slot| slot.id)
     } else {
         None
     }
@@ -764,13 +1189,14 @@ fn tempt_item_for(
 fn held_item_for_interact(
     override_item: Option<u16>,
     selected: usize,
-    counts: &[u32; HOTBAR.len()],
+    hotbar: &[HotbarSlot],
+    counts: &[u32],
 ) -> Option<u16> {
     if let Some(id) = override_item {
         return Some(id);
     }
-    if counts[selected] > 0 {
-        Some(HOTBAR[selected].1)
+    if counts.get(selected).copied().unwrap_or(0) > 0 {
+        hotbar.get(selected).map(|slot| slot.id)
     } else {
         None
     }
@@ -828,7 +1254,8 @@ fn apply_interact_outcome(
     held_item: Option<u16>,
     override_item: Option<u16>,
     selected: usize,
-    counts: &mut [u32; HOTBAR.len()],
+    hotbar: &[HotbarSlot],
+    counts: &mut [u32],
     wool_dropped: &mut u32,
     milk_given: &mut u32,
     stew_given: &mut u32,
@@ -836,8 +1263,13 @@ fn apply_interact_outcome(
 ) -> String {
     if outcome_consumes(outcome) && override_item.is_none() {
         if let Some(item) = held_item {
-            if HOTBAR[selected].1 == item && counts[selected] > 0 {
-                counts[selected] -= 1;
+            let slot_matches = hotbar.get(selected).is_some_and(|slot| slot.id == item);
+            if slot_matches {
+                if let Some(count) = counts.get_mut(selected) {
+                    if *count > 0 {
+                        *count -= 1;
+                    }
+                }
             }
         }
     }
@@ -859,6 +1291,29 @@ fn apply_interact_outcome(
             format!("gives=40(red_mushroom)x5 dropped red_mushroom_total={red_mushroom_dropped}")
         }
         _ => String::new(),
+    }
+}
+
+/// B7 dropped-item credit (hotbar-only inventory): increment the
+/// first hotbar stack already holding `item` by `count`; `true`
+/// iff credited. Only non-block stacks carry meaningful counts
+/// here (the food slots), and a laid egg (344) can only match a
+/// slot already holding 344 — the default hotbar has none, so
+/// eggs log-ignore in `tick_animals` until a slot holds eggs.
+/// No matching slot (or a zero count) mutates nothing.
+fn credit_dropped_item(hotbar: &[HotbarSlot], counts: &mut [u32], item: u16, count: u32) -> bool {
+    if count == 0 {
+        return false;
+    }
+    let Some(slot) = hotbar.iter().position(|s| s.id == item) else {
+        return false;
+    };
+    match counts.get_mut(slot) {
+        Some(c) => {
+            *c = c.saturating_add(count);
+            true
+        }
+        None => false,
     }
 }
 
@@ -1513,6 +1968,39 @@ fn load_entity_atlas(dir: &std::path::Path) -> Option<(AtlasImage, AtlasIndex)> 
     }
 }
 
+/// Load the real block-model set (B3) from the resolved prepared
+/// root (the [`load_atlas`] result), next to the atlas load in
+/// `PlayApp::new`. Soft-skip exactly like the atlas/entity-atlas
+/// paths: no asset tree or a failed load logs once and yields
+/// `None` (placeholder block meshes, game still runs) — never
+/// panics on a missing/corrupt model tree. Per-file failures
+/// inside a loaded set are counted from its `errors` field.
+fn load_block_models(prepared_root: Option<&Path>) -> Option<BlockModelSet> {
+    let Some(root) = prepared_root else {
+        eprintln!("cascade play: no asset tree for block models; using placeholder block meshes");
+        return None;
+    };
+    match BlockModelSet::load_from_prepared(root) {
+        Ok(set) => {
+            eprintln!(
+                "cascade play: block models from {} (blockstates={} models={} errors={})",
+                root.display(),
+                set.blockstate_count(),
+                set.model_count(),
+                set.errors.len()
+            );
+            Some(set)
+        }
+        Err(e) => {
+            eprintln!(
+                "cascade play: block model load from {} failed ({e}); using placeholder block meshes",
+                root.display()
+            );
+            None
+        }
+    }
+}
+
 /// One animal's render mesh from its snapshot: species part table
 /// (canonical model files) + pose helper (walk-phase leg swing,
 /// head yaw/pitch — graze arrives folded into `head_pitch` from
@@ -1874,7 +2362,13 @@ fn load_atlas() -> (AtlasImage, AtlasIndex, Option<PathBuf>) {
         // 16px tile, and Skip omitted them entirely, so every fluid
         // meshed to the missingno checkerboard. FirstFrame keeps the
         // top-left 16x16 = first animation frame as a usable still.
-        let builder = AtlasBuilder::new(16, 4).with_too_large_policy(TooLargePolicy::FirstFrame);
+        // Wave 7 I7/KD#16a: 4px edge-extruded gutter per tile (D-d:
+        // block atlas gutter 4 + mipped always; the procedural
+        // fallback below stays gutterless — KD residual). Rect
+        // semantics are unchanged (native dims; positions shift).
+        let builder = AtlasBuilder::new(16, 4)
+            .with_too_large_policy(TooLargePolicy::FirstFrame)
+            .with_gutter(BLOCK_GUTTER);
         match builder.build(dir) {
             Ok(pair) => {
                 eprintln!("cascade play: atlas built from {}", dir.display());
@@ -1969,9 +2463,169 @@ fn queues_pending(gen: &[ChunkPos], prep: &[ChunkPos], reprep: &[ChunkPos]) -> b
     !gen.is_empty() || !prep.is_empty() || !reprep.is_empty()
 }
 
+/// Stream-eviction hysteresis margin (chunks, Wave 7 I7 spec §3/§10,
+/// frozen decision D-e): a loaded chunk is evicted only when its
+/// Chebyshev distance from the stream centre exceeds
+/// `radius + EVICT_MARGIN`, so small oscillations across the
+/// desired-square border do not thrash generate/evict cycles.
+const EVICT_MARGIN: i32 = 2;
+
+/// Loaded chunks to evict for `centre` at stream `radius` (Wave 7
+/// I7, spec §10): every loaded chunk whose Chebyshev distance from
+/// `centre` is `> radius + EVICT_MARGIN`, sorted `(x, z)` ascending
+/// and deduped. Pure (i64-widened comparisons; input order does not
+/// matter).
+///
+/// EDIT LOSS (D-e): eviction drops the chunk from the store
+/// entirely — block edits, fluid writes and light repairs inside
+/// evicted chunks are discarded, and a later revisit regenerates
+/// pristine terrain (edit persistence is Waves 52–61). The margin
+/// above mitigates thrash but cannot prevent loss on a genuine
+/// departure; this is the documented KD#18 trade.
+fn eviction_candidates(loaded: &[ChunkPos], centre: ChunkPos, radius: i32) -> Vec<ChunkPos> {
+    let limit = i64::from(radius) + i64::from(EVICT_MARGIN);
+    let mut candidates: Vec<ChunkPos> = loaded
+        .iter()
+        .copied()
+        .filter(|p| {
+            let dx = (i64::from(p.x) - i64::from(centre.x)).abs();
+            let dz = (i64::from(p.z) - i64::from(centre.z)).abs();
+            dx.max(dz) > limit
+        })
+        .collect();
+    candidates.sort_unstable();
+    candidates.dedup();
+    candidates
+}
+
+/// Water translucent draw order (Wave 7 I8, spec §11): `prepared`
+/// sorted back-to-front by XZ distance² from `camera` to each
+/// chunk centre (`cx*16+8`, `cz*16+8`), descending; ties broken by
+/// `(x, z)` ascending. Pure; F3 allows f64 dist² comparisons only
+/// for ordering (no state is derived from them). An empty input
+/// yields an empty order; a camera inside a chunk's centre puts
+/// that chunk last (distance 0).
+fn translucent_order(prepared: &[ChunkPos], camera: [f64; 3]) -> Vec<ChunkPos> {
+    let centre_dist2 = |p: ChunkPos| -> f64 {
+        let cx = f64::from(p.x) * 16.0 + 8.0;
+        let cz = f64::from(p.z) * 16.0 + 8.0;
+        let dx = cx - camera[0];
+        let dz = cz - camera[2];
+        dx * dx + dz * dz
+    };
+    let mut ordered: Vec<ChunkPos> = prepared.to_vec();
+    ordered.sort_by(|a, b| {
+        centre_dist2(*b)
+            .partial_cmp(&centre_dist2(*a))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.x.cmp(&b.x))
+            .then_with(|| a.z.cmp(&b.z))
+    });
+    ordered
+}
+
+/// One fluid-hook step over `world` (Wave 7 I8, spec §11; factored
+/// out of `PlayApp::step_fluids` so the adapter read/write path is
+/// unit-testable without a GL context): snapshot `fluid_cells()`,
+/// run [`mc189_sim::fluids::tick_fluids`] with the store-block
+/// closure as access (unloaded neighbours read air through the
+/// store, per the sim's caller contract), then apply the writes
+/// grouped by chunk via `VoxelWorld::set_block`. Writes targeting
+/// unloaded chunks are dropped. Returns `(applied_writes,
+/// first_pos_per_affected_chunk)` in chunk-sorted order; the
+/// caller runs one `reprepare_block` per returned position.
+fn fluid_step(world: &mut VoxelWorld, tick: u64) -> (usize, Vec<BlockPos>) {
+    let cells = world.fluid_cells().to_vec();
+    if cells.is_empty() {
+        return (0, Vec::new());
+    }
+    let writes = mc189_sim::fluids::tick_fluids(
+        &|x, y, z| world.block(BlockPos::new(x, y, z)),
+        &cells,
+        tick,
+    );
+    let mut by_chunk: BTreeMap<ChunkPos, Vec<(BlockPos, BlockState)>> = BTreeMap::new();
+    for write in writes {
+        let pos = BlockPos::new(write.pos.0, write.pos.1, write.pos.2);
+        let cp = pos.chunk_pos();
+        if world.is_loaded(cp) {
+            by_chunk.entry(cp).or_default().push((pos, write.state));
+        }
+    }
+    let mut applied = 0usize;
+    let mut affected: Vec<BlockPos> = Vec::new();
+    for (_cp, chunk_writes) in by_chunk {
+        let mut first: Option<BlockPos> = None;
+        for (pos, state) in chunk_writes {
+            if world.set_block(pos, state).is_ok() {
+                applied += 1;
+                if first.is_none() {
+                    first = Some(pos);
+                }
+            }
+        }
+        if let Some(pos) = first {
+            affected.push(pos);
+        }
+    }
+    (applied, affected)
+}
+
+/// Place the Wave-7 fluid-demo basin (spec §11, `CASCADE_FLOW_DEMO=1`;
+/// chunk (0,0) only): stone floor at `y = gy-1` over x 11..=14,
+/// z 6..=10; stone pillar at (14, gy..=gy+2, 8); still-water source
+/// (9,0) on the pillar top at (14, gy+3, 8). `gy` is
+/// `surface_y(world, 12.5, 8.5)` truncated to a block row. Returns a
+/// floor position for the caller's single `reprepare_block`.
+fn place_flow_demo(world: &mut VoxelWorld, gy: i32) -> BlockPos {
+    const STONE: BlockState = BlockState::new(BlockId(1), 0);
+    const WATER_SOURCE: BlockState = BlockState::new(BlockId(9), 0);
+    for x in 11..=14 {
+        for z in 6..=10 {
+            let _ = world.set_block(BlockPos::new(x, gy - 1, z), STONE);
+        }
+    }
+    for y in gy..=gy + 2 {
+        let _ = world.set_block(BlockPos::new(14, y, 8), STONE);
+    }
+    let _ = world.set_block(BlockPos::new(14, gy + 3, 8), WATER_SOURCE);
+    BlockPos::new(14, gy - 1, 8)
+}
+
+/// Player fell below the world (Wave 7 I7 void guard, spec §10):
+/// `y < VOID_FALL_Y` respawns; `-32 <= y < 0` takes 4 HP of absolute
+/// void damage per tick (immune modes skip the damage but never
+/// the respawn); `y >= 0` is normal play.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VoidAction {
+    None,
+    Damage,
+    Respawn,
+}
+
+/// Respawn threshold (blocks): below this feet-Y the void guard
+/// respawns instead of damaging (spec §3 `VOID_FALL_Y`).
+const VOID_FALL_Y: f64 = -32.0;
+
+/// Pure void-guard decision (spec §3 `voidfall_action(f64, bool)`;
+/// the bool is `GameMode::damage_immune` — Creative/Spectator):
+/// `y < -32` ⇒ Respawn (always, immune or not); `-32 <= y < 0` ⇒
+/// Damage unless immune; otherwise None. NaN `y` ⇒ None (both
+/// comparisons false). The boundary is strict: `y == -32` still
+/// damages, matching the animal sweep's `y < -32` kill line.
+fn voidfall_action(y: f64, damage_immune: bool) -> VoidAction {
+    if y < VOID_FALL_Y {
+        VoidAction::Respawn
+    } else if y < 0.0 && !damage_immune {
+        VoidAction::Damage
+    } else {
+        VoidAction::None
+    }
+}
+
 /// Retain pending reprepares across a streaming-centre change,
 /// re-sorted nearest-first around the new centre (R1 fix,
-/// superseding Wave-2 C5).
+/// superseding Wave-2 C5; Wave 7 I7 adds the `is_loaded` prune).
 ///
 /// C5 cleared this queue when Chebyshev(old, new) > 1 on the
 /// theory that a later generation scan would re-enqueue anything
@@ -1989,16 +2643,24 @@ fn queues_pending(gen: &[ChunkPos], prep: &[ChunkPos], reprep: &[ChunkPos]) -> b
 /// `prepare_chunk_now` on an edit/prepare of the same chunk). So
 /// `pending_reprepare` is always a subset of the loaded-meshed
 /// set — far-off entries merely sit past nearer work (re-sorted
-/// here) until the priority pump reaches them; their count
-/// cannot exceed the loaded set, which the chunk store grows
-/// monotonically anyway (no eviction in this client). Settle
-/// detection is unaffected in kind: retained entries keep
+/// here) until the priority pump reaches them. Wave 7 I7 bounds
+/// the loaded set itself: [`eviction_candidates`] evicts chunks
+/// beyond `radius + EVICT_MARGIN` on every centre/radius rebuild,
+/// and the `is_loaded` prune here drops any entry whose chunk was
+/// evicted (or otherwise unloaded) since it was queued, keeping
+/// the invariant `pending_reprepare ⊆ loaded` after every prune.
+/// Settle detection is unaffected in kind: retained entries keep
 /// `queues_pending` true until they drain, and the pump drains
 /// reprepares whenever prepare/generate are empty, so the
 /// settled line still emits exactly when all queues empty —
 /// just later, with the formerly-dropped reprepares now actually
 /// executed (hence a higher `jobs_total`).
-fn retain_pending_reprepare(pending_reprepare: &mut [ChunkPos], pc: ChunkPos) {
+fn retain_pending_reprepare(
+    pending_reprepare: &mut Vec<ChunkPos>,
+    pc: ChunkPos,
+    is_loaded: &dyn Fn(ChunkPos) -> bool,
+) {
+    pending_reprepare.retain(|p| is_loaded(*p));
     sort_nearest(pending_reprepare, pc);
 }
 
@@ -2212,6 +2874,27 @@ struct PlayApp {
     /// First-person hand animation (bob/swing/eat; `hand.eating`
     /// mirrors `eating.is_some()` while RMB is held).
     hand: HandState,
+    /// Block-break particle bursts (B5 `particles` module; updated
+    /// per rendered frame, spawned on every completed break —
+    /// creative insta-break and B4-timed survival alike).
+    particles: particles::ParticleSystem,
+    /// B4 breaking state (`mc189-sim::breaking::BreakingState`):
+    /// the block being mined and its accumulated damage. Driven at
+    /// 20 Hz from the break site below; cleared by the B4 tick on
+    /// release/target change/completion/refusal.
+    breaking_state: Option<BreakingState>,
+    /// RNG for B4 completion drop rolls (drop tables are empty in
+    /// this slice — see `particles::breaking_info_for` — so this
+    /// currently consumes no draws; kept as the B4 seam).
+    breaking_rng: JavaRandom,
+    /// Frame-dt accumulator pacing `tick_breaking` to the vanilla
+    /// 20 Hz tick rate (reset on release/completion/refusal).
+    breaking_tick_acc: f32,
+    /// Crack-overlay progress mirrored from B4 `Progress` events:
+    /// the block being cracked and its damage 0..1. `None` when no
+    /// timed break is in progress (or progress is still 0, e.g.
+    /// unbreakable bedrock — no overlay then).
+    breaking_progress: Option<(BlockPos, f32)>,
     /// HUD sprite/icon cache (hud module; lazy NEAREST loads,
     /// failures cached as coloured-rect fallbacks).
     hud_icons: crate::hud::HudIcons,
@@ -2219,15 +2902,21 @@ struct PlayApp {
     /// first candidate tree that built); the default tree path
     /// when the procedural fallback atlas is in use.
     assets_root: PathBuf,
-    /// Stack counts parallel to [`HOTBAR`] (blocks stay 1; the
+    /// Dynamic hotbar slots (B6: initialised from
+    /// [`HOTBAR_DEFAULTS`]; creative pick-block and the
+    /// `CASCADE_GIVE_BLOCK` debug give replace the selected
+    /// slot's entry at runtime).
+    hotbar: Vec<HotbarSlot>,
+    /// Stack counts parallel to `hotbar` (blocks stay 1; the
     /// food test stacks decrement on eat completion).
-    hotbar_counts: [u32; HOTBAR.len()],
+    hotbar_counts: Vec<u32>,
     /// Survival food stats (vanilla spawn 20/5.0, or the
     /// `CASCADE_START_FOOD` test override in [`starting_food`]).
     food: FoodState,
     /// Health pool, 20.0 max; `tick_survival` drives regen/starve.
-    /// No damage sources are wired yet (singleplayer slice), so
-    /// health only moves via food ticks.
+    /// Wave 7 I7 wired the first damage source: the void guard
+    /// (`apply_void_guard`) applies absolute `OutOfWorld` damage
+    /// below y=0 (see `voidfall_action`).
     health: HealthState,
     /// In-progress eat action (RMB hold over 32 ticks), if any.
     eating: Option<EatingState>,
@@ -2279,6 +2968,17 @@ struct PlayApp {
     animal_first_pig: Option<u32>,
     /// Frames since the last `cascade-animals:` probe line.
     animals_probe_frames: u32,
+    /// Wave-7 fluid hook (spec §11): simulation tick counter fed to
+    /// `tick_fluids` (its water/lava period gating keys off this),
+    /// advanced once per 20 Hz tick (frozen under screens with the
+    /// rest of the tick loop; runs in pose mode).
+    fluid_tick: u64,
+    /// `CASCADE_FLOW_LOG=1`: log `cascade-flow: tick=N writes=K
+    /// chunks=M` on ticks that apply fluid writes.
+    flow_log: bool,
+    /// `CASCADE_FLOW_DEMO=1`: place the demo basin in `new()`
+    /// (see `place_flow_demo`).
+    flow_demo: bool,
     accumulator: f64,
     last_instant: Instant,
     fps: f32,
@@ -2313,6 +3013,10 @@ impl PlayApp {
         let (atlas_image, atlas_index, assets_root) = load_atlas();
         renderer.set_atlas(&atlas_image);
         renderer.set_atlas_index(atlas_index);
+        // B3 block models from the same resolved prepared root
+        // (soft-skip to placeholder meshes when absent — see
+        // `load_block_models`).
+        renderer.set_block_models(load_block_models(assets_root.as_deref()));
         renderer.set_lightmap(&Lightmap16::generate(1.0, 1.0));
 
         let generator = TerrainGenerator::new(seed, false);
@@ -2390,7 +3094,30 @@ impl PlayApp {
         let animal_markings =
             parse_animal_markings(std::env::var("CASCADE_ANIMAL_MARKINGS").ok().as_deref());
         let animals_log = env_is_one(std::env::var("CASCADE_ANIMALS_LOG").ok());
+        // Wave-7 fluid hook/demo gates (spec §11): exact "1" only.
+        let flow_log = env_is_one(std::env::var("CASCADE_FLOW_LOG").ok());
+        let flow_demo = env_is_one(std::env::var("CASCADE_FLOW_DEMO").ok());
         let tempt_item = parse_tempt_item(std::env::var("CASCADE_TEMPT_ITEM").ok().as_deref());
+        // B6 debug give (`CASCADE_GIVE_BLOCK=<id>[:<meta>]`): set the
+        // startup-selected slot (slot 1, index 0) to the given block
+        // so unobtainable blocks (barrier 166, portal 90, fire 51,
+        // still liquids, ...) are testable. Invalid values are
+        // logged and ignored; valid gives are not gamemode-gated.
+        let mut hotbar = default_hotbar();
+        let mut hotbar_counts = default_hotbar_counts();
+        let give_raw = std::env::var("CASCADE_GIVE_BLOCK").ok();
+        if let Some((give_id, give_meta)) = parse_give_block(give_raw.as_deref()) {
+            if apply_give_block(&mut hotbar, &mut hotbar_counts, 0, give_id, give_meta) {
+                eprintln!(
+                    "cascade-give: CASCADE_GIVE_BLOCK={give_id}:{give_meta} -> slot 1 name={} count={} (debug-give, not gamemode-gated)",
+                    hotbar[0].name, hotbar_counts[0]
+                );
+            }
+        } else if let Some(raw) = &give_raw {
+            eprintln!(
+                "cascade-give: ignoring invalid CASCADE_GIVE_BLOCK={raw:?} (expected <id>[:<meta>], block id 1..=255, meta 0..=15)"
+            );
+        }
         let entity_atlas = match assets_root.as_deref() {
             Some(dir) => load_entity_atlas(dir),
             None => {
@@ -2505,7 +3232,7 @@ impl PlayApp {
                 exit_sent: false,
             });
         }
-        Ok(Self {
+        let mut app = Self {
             renderer,
             world,
             prepared: Vec::new(),
@@ -2543,9 +3270,15 @@ impl PlayApp {
             hand_bob_anchor: [8.5, spawn_y, 8.5],
             selected: 0,
             hand: HandState::new(),
+            particles: particles::ParticleSystem::new(seed ^ 0x000B_5B5B_5B5B),
+            breaking_state: None,
+            breaking_rng: JavaRandom::new(seed ^ 0x000B_4B4B_4B4B),
+            breaking_tick_acc: 0.0,
+            breaking_progress: None,
             hud_icons: crate::hud::HudIcons::new(),
             assets_root: assets_root.unwrap_or_else(|| PathBuf::from("local-assets/vanilla-1.8.9")),
-            hotbar_counts: HOTBAR_INITIAL_COUNTS,
+            hotbar,
+            hotbar_counts,
             food: starting_food(std::env::var("CASCADE_START_FOOD").ok().as_deref()),
             health: HealthState::new(20.0),
             eating: None,
@@ -2566,13 +3299,30 @@ impl PlayApp {
             tempt_item,
             animal_first_pig,
             animals_probe_frames: 0,
+            fluid_tick: 0,
+            flow_log,
+            flow_demo,
             accumulator: 0.0,
             last_instant: Instant::now(),
             fps: 0.0,
             fps_log: std::env::var("CASCADE_FPS_LOG").is_ok_and(|v| v == "1"),
             probe_frames: 0,
             probe_secs: 0.0,
-        })
+        };
+        // Wave-7 fluid demo (spec §11): after the centre sync-load,
+        // place the basin in chunk (0,0) and reprepare that chunk
+        // once. Done post-construction because `reprepare_block`
+        // needs the renderer's `PreparedMesh` path on `self`; the
+        // centre chunk is still only in `pending_prepare`, so this
+        // first mesh already contains the basin (the reprepare
+        // dequeues it, exactly as a break/place edit would).
+        if app.flow_demo {
+            let gy = surface_y(&app.world, 12.5, 8.5) as i32;
+            let floor_pos = place_flow_demo(&mut app.world, gy);
+            app.reprepare_block(floor_pos);
+            eprintln!("cascade-flow-demo: basin placed");
+        }
+        Ok(app)
     }
 
     fn prepare_chunk(&mut self, pos: ChunkPos) {
@@ -2615,6 +3365,44 @@ impl PlayApp {
         }
         self.stream_radius = radius;
         let desired = desired_chunks(pc, radius);
+        // Wave 7 I7 eviction (KD#18; spec §10 order (2), after
+        // radius/desired, before the queue rebuild): unload every
+        // loaded chunk beyond `radius + EVICT_MARGIN` (Chebyshev),
+        // delete its GPU mesh, and prune it from `prepared` and
+        // every pending queue. `pending_gen`/`pending_prepare`
+        // entries for evicted chunks are not desired at the new
+        // centre so the retains below would drop them anyway; they
+        // are pruned here too so no queue ever references an
+        // unloaded chunk after this call. EDIT LOSS (D-e): edits in
+        // evicted chunks are discarded (see `eviction_candidates`).
+        // Animals in evicted chunks are NOT despawned here (spec
+        // §10 has no such step): they stay in `AnimalWorld`, their
+        // walk bounds recompute next `tick_animals` from the
+        // loaded-desired set, and the void sweep kills any that
+        // fall out of the world (`prune_animal_ids` then cleans
+        // the id). `stream_center` (set below) + this prune keep
+        // the F3 invariant `pending_reprepare ⊆ loaded`.
+        let loaded = self.world.store.loaded_positions();
+        let evict = eviction_candidates(&loaded, pc, radius);
+        if !evict.is_empty() {
+            for &pos in &evict {
+                self.world.unload_chunk(pos);
+                self.renderer.remove_chunk(pos);
+            }
+            self.prepared.retain(|p| !evict.contains(p));
+            self.pending_reprepare.retain(|p| !evict.contains(p));
+            self.pending_gen.retain(|p| !evict.contains(p));
+            self.pending_prepare.retain(|p| !evict.contains(p));
+            eprintln!(
+                "cascade-evict: n={} centre=({},{}) radius={} loaded_now={} prepared_now={}",
+                evict.len(),
+                pc.x,
+                pc.z,
+                radius,
+                self.world.store.len(),
+                self.prepared.len(),
+            );
+        }
         // Generation queue: drop no-longer-desired, add missing, sort.
         self.pending_gen.retain(|p| desired.contains(p));
         for &p in &desired {
@@ -2624,8 +3412,12 @@ impl PlayApp {
         }
         // R1 (supersedes C5): retain pending reprepares across the
         // jump — clearing them strands already-meshed chunks whose
-        // borders changed (see `retain_pending_reprepare`).
-        retain_pending_reprepare(&mut self.pending_reprepare, pc);
+        // borders changed (see `retain_pending_reprepare`). Wave 7
+        // I7: the `is_loaded` predicate prunes entries for chunks
+        // evicted above (defence in depth atop the retain-out).
+        retain_pending_reprepare(&mut self.pending_reprepare, pc, &|p| {
+            self.world.is_loaded(p)
+        });
         self.stream_center = pc;
         // C1 ("symmetric prepare-retain"): also drop unmeshed chunks
         // that fell out of the desired square; they re-queue on
@@ -2870,6 +3662,78 @@ impl PlayApp {
         }
     }
 
+    /// Void respawn (Wave 7 I7, spec §10): back to spawn column
+    /// `[8.5, surface_y, 8.5]` with zero velocity and full health.
+    /// `surface_y` falls back to 72 when the spawn chunk is not
+    /// loaded (e.g. evicted); streaming then loads (0,0) around the
+    /// teleported player on the next pump.
+    fn respawn_at_spawn(&mut self) {
+        let y = surface_y(&self.world, 8.5, 8.5);
+        self.player.pos = [8.5, y, 8.5];
+        self.player.vel = [0.0, 0.0, 0.0];
+        self.health = HealthState::new(20.0);
+        eprintln!("cascade-void: respawn pos=[8.5, {y}, 8.5] health=20");
+    }
+
+    /// Player void guard (Wave 7 I7, spec §10), run in the 20 Hz
+    /// loop right after `step_player`. Decision table is the pure
+    /// [`voidfall_action`]: Respawn below -32 (all modes); Damage
+    /// (-32 <= y < 0, non-immune modes only) applies 4.0 absolute
+    /// `OutOfWorld` damage with a default (unmitigated) context —
+    /// absolute sources skip the EPF roll entirely, so `eat_rng`
+    /// draws nothing (F3 zero-draw pin, unit-tested). Death by
+    /// void damage respawns the same tick. Creative/Spectator are
+    /// `damage_immune`: they never take the Damage branch (no
+    /// health change) but still Respawn at -32, so nobody falls
+    /// forever (documented spec deviation from vanilla creative
+    /// void-immunity).
+    fn apply_void_guard(&mut self) {
+        match voidfall_action(self.player.pos[1], self.gamemode.damage_immune()) {
+            VoidAction::None => {}
+            VoidAction::Damage => {
+                mc189_sim::survival::apply_damage(
+                    &mut self.health,
+                    4.0,
+                    &DamageSource::OutOfWorld,
+                    &DamageContext::default(),
+                    &mut self.eat_rng,
+                );
+                if self.health.health <= 0.0 {
+                    self.respawn_at_spawn();
+                } else {
+                    eprintln!(
+                        "cascade-void: damage y={:.1} health={:.1}",
+                        self.player.pos[1], self.health.health
+                    );
+                }
+            }
+            VoidAction::Respawn => self.respawn_at_spawn(),
+        }
+    }
+
+    /// Wave-7 fluid hook (spec §11): one `fluid_step` per 20 Hz tick
+    /// (called after `tick_animals`; frozen under screens because
+    /// the whole tick loop is gated, runs in pose mode), then one
+    /// `reprepare_block` per affected chunk (batched: all writes in
+    /// a chunk land before its single re-mesh; sky light recomputes
+    /// inside `reprepare_block`). Logs under `CASCADE_FLOW_LOG=1`.
+    fn step_fluids(&mut self) {
+        let tick = self.fluid_tick;
+        self.fluid_tick += 1;
+        let (applied, affected) = fluid_step(&mut self.world, tick);
+        if applied > 0 {
+            if self.flow_log {
+                eprintln!(
+                    "cascade-flow: tick={tick} writes={applied} chunks={}",
+                    affected.len()
+                );
+            }
+            for pos in affected {
+                self.reprepare_block(pos);
+            }
+        }
+    }
+
     /// One animal sim tick (spec §9/§10.2): inside the existing
     /// 20 Hz accumulator, after player/hand ticks. `VoxelWorld`
     /// already impls `BlockWorld`. Pause freeze comes from the
@@ -2926,7 +3790,12 @@ impl PlayApp {
         if let Some(shot) = &mut self.pose_shot {
             shot.ticks += 1;
         }
-        let held = tempt_item_for(self.tempt_item, self.selected, &self.hotbar_counts);
+        let held = tempt_item_for(
+            self.tempt_item,
+            self.selected,
+            &self.hotbar,
+            &self.hotbar_counts,
+        );
         let events = self.animals.tick_with_input(
             &self.world,
             AnimalTickInput {
@@ -2987,6 +3856,50 @@ impl PlayApp {
                 _ => {}
             }
         }
+        // B7 hooks (sim landed; play wiring here, after
+        // `tick_with_input`): (a) drain sheep-graze block changes
+        // and apply each via `set_block_and_relight`, then the
+        // player-edit `reprepare_block` path (border-aware
+        // re-mesh; light recompute is idempotent but rare here);
+        // (b) collect dropped items at the player and credit a
+        // matching hotbar stack (see `credit_dropped_item`).
+        for change in self.animals.take_pending_block_changes() {
+            let pos = BlockPos::new(change.pos.0, change.pos.1, change.pos.2);
+            if self.world.set_block_and_relight(pos, change.state).is_ok() {
+                self.reprepare_block(pos);
+                if self.animals_log {
+                    eprintln!(
+                        "cascade-animals: block change pos={pos:?} state={:?}",
+                        change.state
+                    );
+                }
+            } else if self.animals_log {
+                eprintln!(
+                    "cascade-animals: block change pos={pos:?} rejected (unloaded/out of range)"
+                );
+            }
+        }
+        for dropped in self.animals.collect_dropped_items(self.player.pos) {
+            let credited = credit_dropped_item(
+                &self.hotbar,
+                &mut self.hotbar_counts,
+                dropped.item,
+                u32::from(dropped.count),
+            );
+            if credited {
+                if self.animals_log {
+                    eprintln!(
+                        "cascade-animals: pickup item={} count={} credited to hotbar",
+                        dropped.item, dropped.count
+                    );
+                }
+            } else {
+                eprintln!(
+                    "cascade-animals: pickup item={} count={} ignored (no matching hotbar slot; hotbar-only inventory)",
+                    dropped.item, dropped.count
+                );
+            }
+        }
         // Pose-shot stationary anchor (§10.3 + task): undo the
         // specimen's tick displacement (back to its spawn anchor,
         // env yaw, zero velocity) so the forced camera still sees
@@ -2997,6 +3910,21 @@ impl PlayApp {
                 state.entity.pos = shot.spawn_pos;
                 state.entity.yaw = shot.yaw_deg;
                 state.entity.vel = [0.0, 0.0, 0.0];
+            }
+        }
+        // Wave 7 I7 animal void sweep (spec §10): any animal below
+        // VOID_FALL_Y takes lethal damage here (end of tick, after
+        // the pose anchor reset above so the specimen is never
+        // swept for its tick displacement). `hurt` queues the
+        // events; death lands next tick and the existing
+        // `Died`-prune at the top of this method (plus
+        // `prune_animal_ids`) cleans the id — no removal here.
+        let all_ids = self.animals.ids();
+        for id in all_ids {
+            if let Some(y) = self.animals.get(id).map(|s| s.entity.pos[1]) {
+                if y < VOID_FALL_Y && self.animals.hurt(id, 9999.0, None) {
+                    eprintln!("cascade-void: animal id={id} y={y:.1} hurt=9999");
+                }
             }
         }
     }
@@ -3068,6 +3996,8 @@ impl eframe::App for PlayApp {
         }
         // Hand eat-blend easing runs per rendered frame.
         self.hand.update_frame(dt);
+        // Break particles age per rendered frame (B5).
+        self.particles.update(dt);
         if self.stream_log {
             // Per-frame hitch accounting over raw frame intervals
             // (PERF2 §5.6.1); the interval ending now contains the
@@ -3198,8 +4128,15 @@ impl eframe::App for PlayApp {
         // Mouse0 attack / Mouse1 use); the eat action is the use
         // bind *held* (not edge) over 32 ticks.
         let attack_pressed = bind_pressed(self.settings.keybinds.attack, &snap);
+        let attack_down = bind_down(self.settings.keybinds.attack, &snap);
         let use_pressed = bind_pressed(self.settings.keybinds.use_item, &snap);
         let use_down = bind_down(self.settings.keybinds.use_item, &snap);
+        // B6 pick-block: vanilla middle-click (the default `pick_item`
+        // bind is Mouse(2); honouring the configured bind as well
+        // keeps a rebound pick key working). Edge only; consumed
+        // below while captured, Creative-gated in `apply_pick_block`.
+        let middle_pressed = snap.buttons_pressed[pointer_button_index(PointerButton::Middle)];
+        let pick_pressed = middle_pressed || bind_pressed(self.settings.keybinds.pick_item, &snap);
         let w_down = bind_down(self.settings.keybinds.forward, &snap);
         let s_down = bind_down(self.settings.keybinds.back, &snap);
         let a_down = bind_down(self.settings.keybinds.left, &snap);
@@ -3289,14 +4226,14 @@ impl eframe::App for PlayApp {
         let prev_selected = self.selected;
         if !screens_active {
             if let Some(idx) = digit {
-                if idx < HOTBAR.len() {
+                if idx < self.hotbar.len() {
                     self.selected = idx;
                 }
             }
-            if scroll_y > 0.0 {
-                self.selected = (self.selected + 1) % HOTBAR.len();
-            } else if scroll_y < 0.0 {
-                self.selected = (self.selected + HOTBAR.len() - 1) % HOTBAR.len();
+            if scroll_y > 0.0 && !self.hotbar.is_empty() {
+                self.selected = (self.selected + 1) % self.hotbar.len();
+            } else if scroll_y < 0.0 && !self.hotbar.is_empty() {
+                self.selected = (self.selected + self.hotbar.len() - 1) % self.hotbar.len();
             }
         }
         if self.selected != prev_selected {
@@ -3383,6 +4320,9 @@ impl eframe::App for PlayApp {
                 sneak && !pose_active,
                 sprint && !pose_active,
             );
+            // Wave 7 I7 void guard (spec §10): damage/respawn the
+            // same tick the player crosses below y<0 / y<-32.
+            self.apply_void_guard();
             // Hand walk-bob + swing countdown advance per tick.
             // View bobbing off: feed the frozen anchor (zero delta,
             // swing still advances — see `bob_observe_pos`).
@@ -3404,9 +4344,8 @@ impl eframe::App for PlayApp {
             // payloads (bread/apple/steak), so nothing else applies.
             // Gamemode gate: Creative/Spectator freeze hunger/health
             // entirely (vanilla; `hunger_affects`), so neither the
-            // survival tick nor eating runs there. LIMIT: survival
-            // block breaking is still instant-click (timed cracking
-            // is queued mechanics work) — see the break gate below.
+            // survival tick nor eating runs there. Survival breaking
+            // is timed via the B4 tick below (see the break site).
             if self.gamemode.hunger_affects() {
                 mc189_sim::survival::tick_survival(
                     &mut self.food,
@@ -3423,6 +4362,7 @@ impl eframe::App for PlayApp {
             if was_captured && self.gamemode.hunger_affects() && animal_pick_now.is_none() {
                 if let Some(done) = drive_eating_tick(
                     &mut self.eating,
+                    &self.hotbar,
                     &mut self.hotbar_counts,
                     self.selected,
                     &mut self.food,
@@ -3431,7 +4371,7 @@ impl eframe::App for PlayApp {
                 ) {
                     eprintln!(
                         "cascade play: ate {} (id {}): +{} food, +{:.1} sat -> food {}/20 sat {:.1}, {} left in slot {}",
-                        HOTBAR[self.selected].0,
+                        self.hotbar[self.selected].name,
                         done.eaten_item,
                         done.heal,
                         done.sat,
@@ -3448,6 +4388,10 @@ impl eframe::App for PlayApp {
             // ocelot tempt/tame gates). Frozen while a screen is
             // open because this whole loop is `!screens_active`.
             self.tick_animals(sneak && !pose_active);
+            // Wave 7 I8 fluid hook (spec §11): after animals, same
+            // tick; frozen under screens by this loop's gate, runs
+            // in pose mode. Period gating lives in `tick_fluids`.
+            self.step_fluids();
             self.accumulator -= TICK_SECS;
             ticks += 1;
         }
@@ -3492,15 +4436,26 @@ impl eframe::App for PlayApp {
         // before this frame (the capturing click must not edit) and
         // no screen is open. Clicks ride the attack/use binds;
         // reach and break/place permission come from the gamemode.
-        // LIMIT: survival/adventure breaking is still instant-click
-        // here (no timed cracking progress yet); drops are not
-        // spawned in any mode (no drop entities in this slice).
+        // Creative insta-breaks on the click edge (below, with a B5
+        // particle burst); survival timed breaking runs on the held
+        // attack bind via the B4 `tick_breaking` tick after this
+        // chain (see `particles::breaking_info_for`); drops are not
+        // spawned in any mode (no drop entities yet).
         let can_act = was_captured && !escape && !screens_active;
         // Voxel raycast (voxel module; Wave 2 dedupe). `RayHit`
         // carries `dist`, which the edit path ignores; call-site
         // guards below are unchanged. Degenerate start-inside
-        // normal differs deliberately (see voxel parity tests).
-        let hit = if can_act && (attack_pressed || use_pressed) {
+        // normal differs deliberately (see voxel parity tests). Held
+        // attack also raycasts in timed modes so the crack overlay
+        // tracks the aimed block every frame.
+        let hit = if can_act
+            && (attack_pressed
+                || use_pressed
+                || pick_pressed
+                || (attack_down
+                    && self.gamemode.can_break_blocks()
+                    && !self.gamemode.insta_break()))
+        {
             crate::voxel::raycast(
                 &self.world,
                 self.player.eye_pos(),
@@ -3510,16 +4465,79 @@ impl eframe::App for PlayApp {
         } else {
             None
         };
+        // B6 pick-block (vanilla Creative-only): middle-click while
+        // captured copies the raycast target block (id+meta) into
+        // the selected slot. Independent of the attack/use chain
+        // below (no swing, no edit); in Survival/Adventure/
+        // Spectator it is refused inside `apply_pick_block` and
+        // logged so live verification can see the press was seen
+        // and refused. A successful pick cancels any in-progress
+        // eat, like a slot switch (the slot content changed).
+        if pick_pressed && can_act {
+            let target_state = hit.map(|h| self.world.block(h.pos));
+            let target_desc = match target_state {
+                Some(state) => {
+                    format!("{}:{}", state.id().get(), state.meta())
+                }
+                None => "none".to_string(),
+            };
+            if apply_pick_block(
+                &mut self.hotbar,
+                &mut self.hotbar_counts,
+                self.selected,
+                target_state,
+                self.gamemode,
+            ) {
+                if mc189_sim::survival::cancel_eating(&mut self.eating) {
+                    self.hand.eating = false;
+                }
+                let slot = &self.hotbar[self.selected];
+                eprintln!(
+                    "cascade-pick: slot={} -> name={} id={} meta={} count={} mode={:?} target={}",
+                    self.selected + 1,
+                    slot.name,
+                    slot.id,
+                    slot.meta,
+                    self.hotbar_counts[self.selected],
+                    self.gamemode,
+                    target_desc
+                );
+            } else {
+                eprintln!(
+                    "cascade-pick: refused slot={} mode={:?} target={} (pick-block is Creative-only, needs a non-air target)",
+                    self.selected + 1,
+                    self.gamemode,
+                    target_desc
+                );
+            }
+        }
         if attack_pressed {
             // Hand swing on attack click (vanilla swings even on a
             // miss); gated on the pre-frame capture like the edit.
             if can_act {
                 self.hand.trigger_swing();
             }
-            if self.gamemode.can_break_blocks() {
+            if self.gamemode.can_break_blocks() && self.gamemode.insta_break() {
                 if let Some(hit) = hit {
+                    let broken = self.world.block(hit.pos);
+                    let light = [
+                        self.world.store.block_light(hit.pos),
+                        self.world.store.sky_light(hit.pos),
+                    ];
                     if self.world.set_block(hit.pos, BlockState::AIR).is_ok() {
                         self.reprepare_block(hit.pos);
+                        let n = self.particles.spawn_burst(
+                            hit.pos,
+                            broken,
+                            self.renderer.atlas_index(),
+                            light,
+                        );
+                        eprintln!(
+                            "cascade-particles: burst pos={:?} block={} count={n} live={} mode=insta-break",
+                            hit.pos,
+                            broken.id().get(),
+                            self.particles.len()
+                        );
                     }
                 }
             }
@@ -3535,13 +4553,19 @@ impl eframe::App for PlayApp {
                 self.hand.eating = false;
             }
             let animal_id = animal_pick_press.expect("branch guarded by pick");
-            let held = held_item_for_interact(self.tempt_item, self.selected, &self.hotbar_counts);
+            let held = held_item_for_interact(
+                self.tempt_item,
+                self.selected,
+                &self.hotbar,
+                &self.hotbar_counts,
+            );
             let outcome = self.animals.interact(animal_id, held, sneak);
             let note = apply_interact_outcome(
                 outcome,
                 held,
                 self.tempt_item,
                 self.selected,
+                &self.hotbar,
                 &mut self.hotbar_counts,
                 &mut self.animal_wool_dropped,
                 &mut self.animal_milk_given,
@@ -3555,12 +4579,16 @@ impl eframe::App for PlayApp {
             }
         } else if use_pressed
             && self.gamemode.can_place_blocks()
-            && !selected_is_food(self.selected)
+            && !selected_is_food(&self.hotbar, self.selected)
         {
             // Use bind with a food selected drives eating instead
-            // (tick loop above) — no place, no swing. Blocks place
-            // as before (ids <= 45, always valid BlockIds). Adventure
-            // / Spectator deny placement via `can_place_blocks`.
+            // (tick loop above) — no place, no swing. Block slots
+            // place with their stored meta (B6: a picked/given
+            // block places its picked meta; default slots are
+            // meta 0). Block ids are <= 255 by construction
+            // (defaults / pick from the world / validated give).
+            // Adventure / Spectator deny placement via
+            // `can_place_blocks`.
             if can_act {
                 self.hand.trigger_swing();
             }
@@ -3570,7 +4598,8 @@ impl eframe::App for PlayApp {
                     hit.pos.y + hit.normal[1],
                     hit.pos.z + hit.normal[2],
                 );
-                let id = HOTBAR[self.selected].1;
+                let slot = &self.hotbar[self.selected];
+                let (id, meta) = (slot.id, slot.meta);
                 if let Ok(block_id) = u8::try_from(id) {
                     if (0..256).contains(&target.y)
                         && self.world.is_loaded(target.chunk_pos())
@@ -3578,12 +4607,123 @@ impl eframe::App for PlayApp {
                         && !block_intersects_player(&self.player, target)
                         && self
                             .world
-                            .set_block(target, BlockState::new(BlockId(block_id), 0))
+                            .set_block(target, BlockState::new(BlockId(block_id), meta))
                             .is_ok()
                     {
                         self.reprepare_block(target);
                     }
                 }
+            }
+        }
+
+        // B5/B4 timed breaking (`mc189-sim::breaking::tick_breaking`
+        // — landed concurrently with B5's first draft, see
+        // `particles::breaking_info_for`). Timed modes only, attack
+        // held on a raycast target: pace the B4 tick at the vanilla
+        // 20 Hz rate with a frame-dt accumulator, publish
+        // `breaking_progress` for the crack overlay below, and on
+        // `Completed` break the block + spawn the burst (same site
+        // shape as the creative insta-break above). Creative never
+        // reaches here (the insta-break edge above handles it).
+        if !can_act {
+            // Screens/escape/capture loss cancel any timed break.
+            self.breaking_state = None;
+            self.breaking_progress = None;
+            self.breaking_tick_acc = 0.0;
+        } else {
+            let breaking_target = if attack_down
+                && !use_pressed
+                && self.gamemode.can_break_blocks()
+                && !self.gamemode.insta_break()
+            {
+                hit.map(|h| (h.pos, self.world.block(h.pos)))
+            } else {
+                None
+            };
+            if breaking_target.is_some() || self.breaking_state.is_some() {
+                self.breaking_tick_acc += dt;
+                while self.breaking_tick_acc >= TICK_SECS as f32 {
+                    self.breaking_tick_acc -= TICK_SECS as f32;
+                    let (pos, target_state) = match breaking_target {
+                        Some(pair) => pair,
+                        None => match self.breaking_state {
+                            Some(st) => (st.pos, st.target),
+                            None => break,
+                        },
+                    };
+                    let info = particles::breaking_info_for(target_state);
+                    let input = BreakTickInput {
+                        held_attack: breaking_target.is_some(),
+                        pos,
+                        target: target_state,
+                        info: &info,
+                        // Hotbar stacks are blocks/foods today, so this
+                        // resolves to Hand; the from_item_id seam picks
+                        // up real tools when they land on the hotbar.
+                        tool: HeldTool::from_item_id(self.hotbar[self.selected].id),
+                        gamemode: self.gamemode,
+                        // No CanDestroy NBT source exists yet (adventure
+                        // stays deny-by-default inside the B4 gate).
+                        item_allows_break: false,
+                    };
+                    match mc189_sim::breaking::tick_breaking(
+                        &mut self.breaking_state,
+                        &input,
+                        &mut self.breaking_rng,
+                    ) {
+                        BreakEvent::Progress(p) => {
+                            // p == 0 is B4's unbreakable-forever report
+                            // (bedrock): no crack overlay for it.
+                            self.breaking_progress = if p > 0.0 { Some((pos, p)) } else { None };
+                        }
+                        BreakEvent::Completed(c) => {
+                            self.breaking_progress = None;
+                            self.breaking_tick_acc = 0.0;
+                            if !c.drops.is_empty() {
+                                eprintln!(
+                                    "cascade-particles: completion drops not spawned (no item entities yet): {:?} at {:?}",
+                                    c.drops, c.pos
+                                );
+                            }
+                            // B4 contract: verify the world still holds
+                            // the completed target before setting air.
+                            if self.world.block(c.pos) == c.target {
+                                let light = [
+                                    self.world.store.block_light(c.pos),
+                                    self.world.store.sky_light(c.pos),
+                                ];
+                                if self.world.set_block(c.pos, BlockState::AIR).is_ok() {
+                                    self.reprepare_block(c.pos);
+                                    let n = self.particles.spawn_burst(
+                                        c.pos,
+                                        c.target,
+                                        self.renderer.atlas_index(),
+                                        light,
+                                    );
+                                    eprintln!(
+                                        "cascade-particles: burst pos={:?} block={} count={n} live={} mode=timed-complete",
+                                        c.pos,
+                                        c.target.id().get(),
+                                        self.particles.len()
+                                    );
+                                }
+                            }
+                        }
+                        BreakEvent::Idle | BreakEvent::Refused(_) => {
+                            self.breaking_progress = None;
+                            self.breaking_tick_acc = 0.0;
+                        }
+                    }
+                }
+                if breaking_target.is_none() {
+                    // Release/idle frame: no dt credit carries into
+                    // the next hold.
+                    self.breaking_tick_acc = 0.0;
+                    self.breaking_progress = None;
+                }
+            } else {
+                self.breaking_progress = None;
+                self.breaking_tick_acc = 0.0;
             }
         }
 
@@ -3657,9 +4797,18 @@ impl eframe::App for PlayApp {
             sky_brightness: 1.0,
         };
         self.renderer.begin_frame(&cam, &env);
+        // Wave 7 I8 two-pass translucent (spec §11, KD#17): opaque
+        // layers for every prepared chunk first (`prepared` vec
+        // order, as before), then the Translucent layer
+        // back-to-front by chunk-centre distance to the camera, so
+        // water surfaces blend far-to-near instead of insertion
+        // order. Animals/hand draw after both passes, unchanged.
         for i in 0..self.prepared.len() {
             let pos = self.prepared[i];
-            self.renderer.draw_chunk(pos);
+            self.renderer.draw_chunk_opaque(pos);
+        }
+        for pos in translucent_order(&self.prepared, cam.pos) {
+            self.renderer.draw_chunk_translucent(pos);
         }
         // Wave-4 animals (spec §9): meshes are built and drawn here
         // (64-block cull inside `render_states`), after the chunk
@@ -3692,11 +4841,36 @@ impl eframe::App for PlayApp {
                 );
             }
         }
+        // B5 crack overlay + break particles (Translucent,
+        // depth-tested, after chunks/animals, before the hand).
+        if let Some((pos, progress)) = self.breaking_progress {
+            let mesh =
+                particles::build_crack_overlay_mesh(pos, progress, self.renderer.atlas_index());
+            if !mesh.is_empty() {
+                self.renderer.draw_mesh(&mesh, particles::CRACK_LAYER);
+            }
+        }
+        if !self.particles.is_empty() {
+            let mesh = self
+                .particles
+                .build_mesh_for_camera(&cam, self.renderer.atlas_index());
+            if !mesh.is_empty() {
+                self.renderer.draw_mesh(&mesh, particles::PARTICLE_LAYER);
+            }
+        }
         // First-person hand (held item + Steve arm), rebuilt per
         // frame from the eye pose. Depth-tested against the world
         // in this pass (Cutout layer) — no separate hand depth
         // clear, so a wall closer than the hand occludes it.
-        let held_id = HOTBAR[self.selected].1;
+        // B6: the picked/given block flows through this same path.
+        // `hand::held_item_uvs` resolves faces from the block id at
+        // meta 0 (its API carries no meta), so a meta-picked block
+        // (e.g. wool 35:14) still places its meta but renders the
+        // meta-0 faces in hand — documented hand.rs limitation.
+        // Barrier (166) has no texture/model in vanilla assets and
+        // `texture_name_for(166)` falls back to `missingno`, so the
+        // held barrier renders a missingno cube (acceptable edge).
+        let held_id = self.hotbar[self.selected].id;
         let held_uvs = if let Ok(block_id) = u8::try_from(held_id) {
             crate::hand::held_item_uvs(block_id, self.renderer.atlas_index())
         } else {
@@ -3727,9 +4901,10 @@ impl eframe::App for PlayApp {
         }
 
         let yaw_deg = ((self.player.yaw_degrees() % 360.0) + 360.0) % 360.0;
-        let (sel_name, sel_id) = HOTBAR[self.selected];
+        let sel_slot = &self.hotbar[self.selected];
+        let (sel_name, sel_id, sel_meta) = (&sel_slot.name, sel_slot.id, sel_slot.meta);
         let status = format!(
-            "Cascade (1.8.9 playable slice)\npos: {:.1} {:.1} {:.1}\nyaw {:.1} pitch {:.1} | fly: {} | mode: {:?}\nblock: {} (id {}, slot {}, count {})\nfood: {}/20 sat: {:.1} health: {:.0} eating: {}\nchunks: {} (rd {} r{}) fov {:.0} | fps: {:.0}",
+            "Cascade (1.8.9 playable slice)\npos: {:.1} {:.1} {:.1}\nyaw {:.1} pitch {:.1} | fly: {} | mode: {:?}\nblock: {} (id {}, meta {}, slot {}, count {})\nfood: {}/20 sat: {:.1} health: {:.0} eating: {}\nchunks: {} (rd {} r{}) fov {:.0} | fps: {:.0}",
             self.player.pos[0],
             self.player.pos[1],
             self.player.pos[2],
@@ -3739,6 +4914,7 @@ impl eframe::App for PlayApp {
             self.gamemode,
             sel_name,
             sel_id,
+            sel_meta,
             self.selected + 1,
             self.hotbar_counts[self.selected],
             self.food.food,
@@ -3771,7 +4947,7 @@ impl eframe::App for PlayApp {
             "cascade-hud-help",
             Align2::CENTER_BOTTOM,
             vec2(0.0, -8.0 / ui_scale),
-            "WASD move | Space jump/fly-up | Shift sneak/fly-down | F fly (creative) | G gamemode | LMB break | RMB place/eat-hold | 1-9/scroll select | Esc pause menu",
+            "WASD move | Space jump/fly-up | Shift sneak/fly-down | F fly (creative) | G gamemode | LMB break | RMB place/eat-hold | MMB pick-block (creative) | 1-9/scroll select | Esc pause menu",
             14.0 / ui_scale,
             150,
             6.0 / ui_scale,
@@ -3807,7 +4983,7 @@ impl eframe::App for PlayApp {
             xp_level: 0,
             xp_progress: 0.0,
             selected_slot: self.selected.min(8),
-            hotbar: hud_hotbar_rows(&self.hotbar_counts),
+            hotbar: hud_hotbar_rows(&self.hotbar, &self.hotbar_counts),
             poison: false,
             // Vanilla hides hearts/hunger in Creative/Spectator.
             show_vitals: self.gamemode.hunger_affects(),
@@ -4278,7 +5454,8 @@ mod tests {
         for pos in [cp(0, 0), cp(1, 0), cp(-1, 1)] {
             assert!(push_unique_sorted(&mut reprepare, pos, cp(0, 0)));
         }
-        retain_pending_reprepare(&mut reprepare, cp(6, 3));
+        // Wave 7 I7: all entries still loaded (predicate true).
+        retain_pending_reprepare(&mut reprepare, cp(6, 3), &|_| true);
         // Nothing dropped; re-sorted nearest-first to the new centre.
         assert_eq!(reprepare, vec![cp(1, 0), cp(0, 0), cp(-1, 1)]);
         // Pump-style drain (pop front, as the reprepare branch
@@ -4304,7 +5481,7 @@ mod tests {
         assert!(push_unique_sorted(&mut reprepare, cp(2, 0), cp(0, 0)));
         assert_eq!(reprepare.len(), 3);
         for center in [cp(1, 0), cp(2, 0), cp(3, 3), cp(6, 3), cp(0, 0)] {
-            retain_pending_reprepare(&mut reprepare, center);
+            retain_pending_reprepare(&mut reprepare, center, &|_| true);
             assert_eq!(reprepare.len(), 3, "retain at {center:?} changed size");
             let mut deduped = reprepare.clone();
             deduped.sort();
@@ -4312,8 +5489,253 @@ mod tests {
             assert_eq!(deduped.len(), 3);
         }
         // Back at the origin centre the nearest entry drains first.
-        retain_pending_reprepare(&mut reprepare, cp(0, 0));
+        retain_pending_reprepare(&mut reprepare, cp(0, 0), &|_| true);
         assert_eq!(reprepare.first(), Some(&cp(0, 0)));
+    }
+
+    #[test]
+    fn retain_pending_reprepare_prunes_unloaded_entries() {
+        // Wave 7 I7 (spec §10): the `is_loaded` predicate drops
+        // entries for evicted/unloaded chunks, keeping the F3
+        // invariant `pending_reprepare ⊆ loaded` after the prune;
+        // survivors are re-sorted nearest-first to the new centre.
+        let mut reprepare = vec![cp(0, 0), cp(9, 9), cp(1, 0), cp(5, 5)];
+        retain_pending_reprepare(&mut reprepare, cp(0, 0), &|p| {
+            p == cp(0, 0) || p == cp(1, 0)
+        });
+        assert_eq!(reprepare, vec![cp(0, 0), cp(1, 0)]);
+        assert!(reprepare.iter().all(|&p| p == cp(0, 0) || p == cp(1, 0)));
+        // Everything unloaded ⇒ empty queue (settle can certify).
+        retain_pending_reprepare(&mut reprepare, cp(0, 0), &|_| false);
+        assert!(reprepare.is_empty());
+        assert!(!queues_pending(&[], &[], &reprepare));
+    }
+
+    #[test]
+    fn eviction_candidates_margin_boundary_and_sort() {
+        // Wave 7 I7 (spec §10): Chebyshev > radius(3) + margin(2)
+        // ⇒ strictly beyond 5 evicts; distance exactly 5 keeps.
+        assert_eq!(EVICT_MARGIN, 2, "frozen Wave-7 eviction margin (§3)");
+        let loaded = [
+            cp(6, 0),  // d=6 evict
+            cp(5, 0),  // d=5 keep (boundary)
+            cp(0, -6), // d=6 evict
+            cp(-5, 5), // d=5 keep
+            cp(6, 6),  // d=6 evict
+            cp(-6, 3), // d=6 evict
+            cp(0, 0),  // centre keep
+            cp(3, -3), // in desired square keep
+        ];
+        // Output sorted (x, z) asc regardless of input order.
+        assert_eq!(
+            eviction_candidates(&loaded, cp(0, 0), 3),
+            vec![cp(-6, 3), cp(0, -6), cp(6, 0), cp(6, 6)]
+        );
+        // Duplicates in the input collapse to one candidate each.
+        let dup = [cp(6, 0), cp(6, 0), cp(5, 0)];
+        assert_eq!(eviction_candidates(&dup, cp(0, 0), 3), vec![cp(6, 0)]);
+    }
+
+    #[test]
+    fn eviction_candidates_shrink_and_empty() {
+        // Radius shrink (render-distance slider 6 → 2): the old
+        // ring beyond 2+2 evicts on the next centre/radius rebuild,
+        // while hysteresis keeps the d<=4 ring loaded.
+        let loaded = [cp(5, 0), cp(4, 0), cp(0, -5), cp(-4, -4), cp(2, 2)];
+        assert_eq!(
+            eviction_candidates(&loaded, cp(0, 0), 2),
+            vec![cp(0, -5), cp(5, 0)]
+        );
+        // Nothing loaded / everything near a far centre: no eviction.
+        assert!(eviction_candidates(&[], cp(0, 0), 3).is_empty());
+        assert!(eviction_candidates(&[cp(100, 100)], cp(100, 100), 3).is_empty());
+        // A teleport centre: (0,0) (dx 6) and (-1,1) (dx 7) are
+        // beyond margin from (6,3); (1,0) sits exactly at dx 5
+        // (radius 3 + margin 2) and is kept by the hysteresis.
+        let origin_ring = [cp(0, 0), cp(1, 0), cp(-1, 1)];
+        assert_eq!(
+            eviction_candidates(&origin_ring, cp(6, 3), 3),
+            vec![cp(-1, 1), cp(0, 0)]
+        );
+        // Negative-centre symmetry (Chebyshev is sign-free).
+        assert_eq!(
+            eviction_candidates(&[cp(-9, -9), cp(-4, -3)], cp(-3, -3), 3),
+            vec![cp(-9, -9)]
+        );
+    }
+
+    #[test]
+    fn translucent_order_back_to_front_ties_and_centre() {
+        // Wave 7 I8 (spec §11): descending chunk-centre (XZ)
+        // dist² to the camera; ties by (x, z) ascending.
+        assert!(translucent_order(&[], [8.5, 64.0, 8.5]).is_empty());
+        // Camera inside chunk (0,0)'s centre column: that chunk
+        // (centre (8,8)) is nearest ⇒ drawn last.
+        let prepared = [cp(0, 0), cp(2, 0), cp(-1, 0), cp(0, 3)];
+        assert_eq!(
+            translucent_order(&prepared, [8.5, 64.0, 8.5]),
+            vec![cp(0, 3), cp(2, 0), cp(-1, 0), cp(0, 0)]
+        );
+        // Exact-centre camera (8, 8): the four axis neighbours tie
+        // at dist² 256 and order by (x, z) asc; centre chunk last.
+        let tie = [cp(1, 0), cp(0, 1), cp(0, 0), cp(-1, 0), cp(0, -1)];
+        assert_eq!(
+            translucent_order(&tie, [8.0, 64.0, 8.0]),
+            vec![cp(-1, 0), cp(0, -1), cp(0, 1), cp(1, 0), cp(0, 0)]
+        );
+        // Single chunk: identity.
+        assert_eq!(
+            translucent_order(&[cp(4, -2)], [0.0, 0.0, 0.0]),
+            vec![cp(4, -2)]
+        );
+    }
+
+    #[test]
+    fn voidfall_action_table() {
+        // Wave 7 I7 (spec §10): Damage band [-32, 0), Respawn
+        // below -32; immune modes skip Damage only.
+        assert_eq!(voidfall_action(64.0, false), VoidAction::None);
+        assert_eq!(voidfall_action(0.0, false), VoidAction::None);
+        assert_eq!(voidfall_action(-0.5, false), VoidAction::Damage);
+        assert_eq!(voidfall_action(-31.9, false), VoidAction::Damage);
+        assert_eq!(voidfall_action(-32.0, false), VoidAction::Damage);
+        assert_eq!(voidfall_action(-32.1, false), VoidAction::Respawn);
+        assert_eq!(voidfall_action(-1000.0, false), VoidAction::Respawn);
+        // Creative/Spectator (damage_immune): no Damage ever,
+        // Respawn at/below the fall line still applies.
+        assert_eq!(voidfall_action(-0.5, true), VoidAction::None);
+        assert_eq!(voidfall_action(-31.9, true), VoidAction::None);
+        assert_eq!(voidfall_action(-32.0, true), VoidAction::None);
+        assert_eq!(voidfall_action(-32.1, true), VoidAction::Respawn);
+        // Degenerate height never triggers the guard.
+        assert_eq!(voidfall_action(f64::NAN, false), VoidAction::None);
+        assert_eq!(VOID_FALL_Y, -32.0, "frozen Wave-7 void line (§3)");
+    }
+
+    #[test]
+    fn void_damage_is_absolute_and_draws_no_rng() {
+        // Wave 7 I7/F3 zero-draw pin (spec §2/§10): OutOfWorld is
+        // absolute, so `apply_damage` skips the EPF roll and the
+        // eat_rng stream is untouched — health drops exactly 4.
+        let mut health = HealthState::new(20.0);
+        let mut rng = JavaRandom::new(42);
+        let seed_before = rng.raw_seed();
+        let lost = mc189_sim::survival::apply_damage(
+            &mut health,
+            4.0,
+            &DamageSource::OutOfWorld,
+            &DamageContext::default(),
+            &mut rng,
+        );
+        assert_eq!(lost, Some(4.0));
+        assert_eq!(health.health, 16.0);
+        assert_eq!(rng.raw_seed(), seed_before, "void damage drew RNG");
+        // A lethal hit floors at 0 (the guard then respawns).
+        let mut doomed = HealthState::new(20.0);
+        doomed.health = 3.0;
+        let lost = mc189_sim::survival::apply_damage(
+            &mut doomed,
+            4.0,
+            &DamageSource::OutOfWorld,
+            &DamageContext::default(),
+            &mut rng,
+        );
+        // `health_lost` is the pre-absorption amount (4.0), not
+        // clamped to the remaining 3 HP; health floors at 0.
+        assert_eq!(lost, Some(4.0));
+        assert_eq!(doomed.health, 0.0);
+        assert!(doomed.is_dead());
+        assert_eq!(rng.raw_seed(), seed_before, "lethal void damage drew RNG");
+    }
+
+    #[test]
+    fn fluid_step_applies_writes_and_gates_water_period() {
+        // Wave 7 I8 adapter (spec §11): a still-water source above
+        // air falls one cell on its period tick (tick % 5 == 0) and
+        // is inert off-period; writes land through `set_block`
+        // (fluid-dirty ⇒ the next snapshot sees new cells).
+        let mut world = animal_test_world();
+        const WATER_SOURCE: BlockState = BlockState::new(BlockId(9), 0);
+        const STONE: BlockState = BlockState::new(BlockId(1), 0);
+        // Suspended source at y=67 over the stone floor (top y=63):
+        // below (y=66) is air ⇒ falling write on water ticks.
+        world
+            .set_block(BlockPos::new(8, 67, 8), WATER_SOURCE)
+            .unwrap();
+        // Off-period: water does nothing.
+        let (applied, affected) = fluid_step(&mut world, 1);
+        assert_eq!(applied, 0, "tick 1 must be gated for water");
+        assert!(affected.is_empty());
+        assert_eq!(world.block(BlockPos::new(8, 66, 8)), BlockState::AIR);
+        // On-period (tick 0): exactly the falling cell below lands
+        // (plus any same-tick sideways/settle writes from the new
+        // snapshot rules — assert the down-write at minimum).
+        let (applied, affected) = fluid_step(&mut world, 0);
+        assert!(applied >= 1, "falling write must apply");
+        assert_eq!(
+            world.block(BlockPos::new(8, 66, 8)),
+            BlockState::new(BlockId(8), 8),
+            "below-source cell must become falling water (8, meta 8)"
+        );
+        assert!(affected.iter().any(|p| p.chunk_pos() == cp(0, 0)));
+        // The cache rebuild after the writes sees the new cell.
+        assert!(world.fluid_cells().contains(&(8, 66, 8)));
+        // Stone sanity: the fixture floor is untouched by fluids.
+        assert_eq!(world.block(BlockPos::new(8, 63, 8)), STONE);
+    }
+
+    #[test]
+    fn fluid_step_drops_writes_into_unloaded_chunks() {
+        // Edge contract (fluids.rs caller docs): access reads
+        // unloaded neighbours as air, so a source at the loaded
+        // edge can emit writes outside; the adapter drops those
+        // instead of erroring, and reports no affected chunk.
+        let mut world = animal_test_world();
+        const WATER_SOURCE: BlockState = BlockState::new(BlockId(9), 0);
+        // Source on the east edge column x=15 with stone below
+        // (blocked ⇒ sideways flow): the +x write targets x=16 in
+        // unloaded chunk (1,0) and must be dropped, while the
+        // in-chunk sideways write at x=14 applies.
+        world
+            .set_block(BlockPos::new(15, 66, 8), BlockState::new(BlockId(1), 0))
+            .unwrap();
+        world
+            .set_block(BlockPos::new(15, 67, 8), WATER_SOURCE)
+            .unwrap();
+        let (applied, affected) = fluid_step(&mut world, 0);
+        assert!(applied >= 1, "in-chunk writes must apply");
+        assert_eq!(world.block(BlockPos::new(16, 67, 8)), BlockState::AIR);
+        assert!(!world.is_loaded(cp(1, 0)));
+        assert!(affected.iter().all(|p| p.chunk_pos() == cp(0, 0)));
+    }
+
+    #[test]
+    fn flow_demo_basin_placement() {
+        // Wave 7 I8 demo geometry (spec §11) on the flat fixture
+        // (surface 64.0 ⇒ gy = 64): floor row gy-1, pillar
+        // gy..=gy+2 at (14,*,8), source (9,0) at gy+3; the returned
+        // reprepare anchor is a floor cell in chunk (0,0).
+        let mut world = animal_test_world();
+        let gy = surface_y(&world, 12.5, 8.5) as i32;
+        assert_eq!(gy, 64);
+        let anchor = place_flow_demo(&mut world, gy);
+        assert_eq!(anchor, BlockPos::new(14, 63, 8));
+        assert_eq!(anchor.chunk_pos(), cp(0, 0));
+        const STONE: BlockState = BlockState::new(BlockId(1), 0);
+        for y in 64..=66 {
+            assert_eq!(
+                world.block(BlockPos::new(14, y, 8)),
+                STONE,
+                "pillar cell y={y}"
+            );
+        }
+        assert_eq!(
+            world.block(BlockPos::new(14, 67, 8)),
+            BlockState::new(BlockId(9), 0),
+            "demo source must be still water (9,0)"
+        );
+        // The source is in the fluid cache for the first tick_fluids.
+        assert!(world.fluid_cells().contains(&(14, 67, 8)));
     }
 
     #[test]
@@ -4373,24 +5795,197 @@ mod tests {
 
     #[test]
     fn hotbar_cycle_appends_foods_with_test_counts() {
-        assert_eq!(HOTBAR.len(), 13);
+        let hotbar = default_hotbar();
+        assert_eq!(hotbar.len(), 13);
+        assert_eq!(HOTBAR_DEFAULTS.len(), 13);
         // Blocks first (ids fit BlockId), foods appended in order.
-        assert!(HOTBAR[..10].iter().all(|&(_, id)| id <= u16::from(u8::MAX)));
-        assert_eq!(HOTBAR[10], ("Bread", 297));
-        assert_eq!(HOTBAR[11], ("Apple", 260));
-        assert_eq!(HOTBAR[12], ("Cooked Steak", 364));
-        for (i, entry) in HOTBAR.iter().enumerate().skip(10) {
-            assert!(selected_is_food(i), "slot {i} must be food");
-            assert!(mc189_sim::survival::food_def_for_id(entry.1).is_some());
+        assert!(hotbar[..10].iter().all(|s| s.id <= u16::from(u8::MAX)));
+        assert!(hotbar.iter().all(|s| s.meta == 0));
+        assert_eq!(hotbar[10], HotbarSlot::new("Bread", 297, 0));
+        assert_eq!(hotbar[11], HotbarSlot::new("Apple", 260, 0));
+        assert_eq!(hotbar[12], HotbarSlot::new("Cooked Steak", 364, 0));
+        for (i, entry) in hotbar.iter().enumerate().skip(10) {
+            assert!(selected_is_food(&hotbar, i), "slot {i} must be food");
+            assert!(mc189_sim::survival::food_def_for_id(entry.id).is_some());
         }
         for i in 0..10 {
-            assert!(!selected_is_food(i), "slot {i} must not be food");
+            assert!(!selected_is_food(&hotbar, i), "slot {i} must not be food");
         }
+        assert!(!selected_is_food(&hotbar, 99), "out of range is not food");
         // Documented finite test stacks: bread 3, apple 1, steak 2.
-        assert_eq!(HOTBAR_INITIAL_COUNTS[10], 3);
-        assert_eq!(HOTBAR_INITIAL_COUNTS[11], 1);
-        assert_eq!(HOTBAR_INITIAL_COUNTS[12], 2);
-        assert!(HOTBAR_INITIAL_COUNTS[..10].iter().all(|&c| c == 1));
+        let counts = default_hotbar_counts();
+        assert_eq!(counts, HOTBAR_INITIAL_COUNTS.to_vec());
+        assert_eq!(counts[10], 3);
+        assert_eq!(counts[11], 1);
+        assert_eq!(counts[12], 2);
+        assert!(counts[..10].iter().all(|&c| c == 1));
+    }
+
+    #[test]
+    fn pick_block_creative_replaces_selected_slot_id_meta_and_count() {
+        // Grass block targeted while slot 1 (stone) is selected.
+        let mut hotbar = default_hotbar();
+        let mut counts = default_hotbar_counts();
+        let target = BlockState::new(BlockId(2), 0);
+        assert!(can_pick_block(GameMode::Creative));
+        assert!(apply_pick_block(
+            &mut hotbar,
+            &mut counts,
+            0,
+            Some(target),
+            GameMode::Creative
+        ));
+        assert_eq!(hotbar[0], HotbarSlot::new("Grass Block", 2, 0));
+        // Picked-block count is 1: display-hidden by the HUD
+        // (count <= 1 draws no number), like every default block.
+        assert_eq!(counts[0], PICKED_BLOCK_COUNT);
+        assert_eq!(counts[0], 1);
+        // Neighbouring slots untouched.
+        assert_eq!(hotbar[1], HotbarSlot::new("Cobblestone", 4, 0));
+        assert_eq!(counts[1], 1);
+
+        // Meta is preserved, and picking over a food slot turns it
+        // into a (non-food) block slot with the picked count.
+        let mut hotbar = default_hotbar();
+        let mut counts = default_hotbar_counts();
+        let wool = BlockState::new(BlockId(35), 14);
+        assert!(apply_pick_block(
+            &mut hotbar,
+            &mut counts,
+            12,
+            Some(wool),
+            GameMode::Creative
+        ));
+        assert_eq!(hotbar[12], HotbarSlot::new("Wool", 35, 14));
+        assert_eq!(counts[12], 1);
+        assert!(!selected_is_food(&hotbar, 12));
+        // HUD row reads the dynamic slot id.
+        let rows = hud_hotbar_rows(&hotbar, &counts);
+        assert_eq!(rows[0], Some((1, 1)), "other slots unchanged");
+    }
+
+    #[test]
+    fn pick_block_refused_outside_creative_and_on_no_target() {
+        let target = BlockState::new(BlockId(2), 0);
+        for mode in [GameMode::Survival, GameMode::Adventure, GameMode::Spectator] {
+            assert!(!can_pick_block(mode), "{mode:?}");
+            let mut hotbar = default_hotbar();
+            let mut counts = default_hotbar_counts();
+            let before = (hotbar.clone(), counts.clone());
+            assert!(!apply_pick_block(
+                &mut hotbar,
+                &mut counts,
+                0,
+                Some(target),
+                mode
+            ));
+            assert_eq!((hotbar, counts), before, "{mode:?} must not mutate");
+        }
+        // Creative with no target / air target / bad selection: no-op.
+        let mut hotbar = default_hotbar();
+        let mut counts = default_hotbar_counts();
+        let before = (hotbar.clone(), counts.clone());
+        assert!(!apply_pick_block(
+            &mut hotbar,
+            &mut counts,
+            0,
+            None,
+            GameMode::Creative
+        ));
+        assert!(!apply_pick_block(
+            &mut hotbar,
+            &mut counts,
+            0,
+            Some(BlockState::AIR),
+            GameMode::Creative
+        ));
+        assert!(!apply_pick_block(
+            &mut hotbar,
+            &mut counts,
+            99,
+            Some(target),
+            GameMode::Creative
+        ));
+        assert_eq!((hotbar, counts), before);
+    }
+
+    #[test]
+    fn give_block_parse_table_and_apply() {
+        // Valid: bare id, id:meta, surrounding whitespace.
+        assert_eq!(parse_give_block(None), None);
+        assert_eq!(parse_give_block(Some("")), None);
+        assert_eq!(parse_give_block(Some("   ")), None);
+        assert_eq!(parse_give_block(Some("166")), Some((166, 0)));
+        assert_eq!(parse_give_block(Some(" 166 ")), Some((166, 0)));
+        assert_eq!(parse_give_block(Some("35:14")), Some((35, 14)));
+        assert_eq!(parse_give_block(Some("35:0")), Some((35, 0)));
+        assert_eq!(parse_give_block(Some("1:15")), Some((1, 15)));
+        assert_eq!(parse_give_block(Some("255")), Some((255, 0)));
+        // Invalid: garbage, signed, air, non-block, meta > 15,
+        // empty parts, extra colons, overflow.
+        for bad in [
+            "abc", "-1", "0", "0:0", "256", "99999", "35:16", "35:-1", "35:", ":3", "35:14:2",
+            "3.5", "166x",
+        ] {
+            assert_eq!(parse_give_block(Some(bad)), None, "{bad:?}");
+        }
+        // Apply: barrier (166, B1 registry-verified) into slot 1.
+        let mut hotbar = default_hotbar();
+        let mut counts = default_hotbar_counts();
+        assert!(apply_give_block(&mut hotbar, &mut counts, 0, 166, 0));
+        assert_eq!(hotbar[0], HotbarSlot::new("Barrier", 166, 0));
+        assert_eq!(counts[0], 1);
+        // Refusals mutate nothing.
+        let before = (hotbar.clone(), counts.clone());
+        assert!(!apply_give_block(&mut hotbar, &mut counts, 0, 0, 0));
+        assert!(!apply_give_block(&mut hotbar, &mut counts, 0, 256, 0));
+        assert!(!apply_give_block(&mut hotbar, &mut counts, 0, 35, 16));
+        assert!(!apply_give_block(&mut hotbar, &mut counts, 99, 35, 0));
+        assert_eq!((hotbar, counts), before);
+    }
+
+    #[test]
+    fn credit_dropped_item_egg_slot_and_misses() {
+        // Default hotbar has no egg (344) slot: a laid egg is not
+        // credited and no count changes (hotbar-only inventory).
+        let mut hotbar = default_hotbar();
+        let mut counts = default_hotbar_counts();
+        assert!(!credit_dropped_item(&hotbar, &mut counts, 344, 1));
+        assert_eq!(counts, default_hotbar_counts());
+        // A slot already holding 344 credits (saturating add).
+        hotbar[10] = HotbarSlot::new("Egg", 344, 0);
+        counts[10] = 2;
+        assert!(credit_dropped_item(&hotbar, &mut counts, 344, 1));
+        assert_eq!(counts[10], 3);
+        // Zero-count and non-matching items credit nothing.
+        assert!(!credit_dropped_item(&hotbar, &mut counts, 344, 0));
+        assert!(!credit_dropped_item(&hotbar, &mut counts, 297, 4));
+        assert_eq!(counts[10], 3);
+    }
+
+    #[test]
+    fn block_display_name_registry_anchors() {
+        // B1 BLOCKS anchors (id -> registry name), meta-0 defaults
+        // keep their hotbar display names.
+        assert_eq!(BLOCK_REGISTRY_NAMES.len(), 198);
+        assert_eq!(BLOCK_REGISTRY_NAMES[166], "barrier");
+        assert_eq!(BLOCK_REGISTRY_NAMES[90], "portal");
+        assert_eq!(BLOCK_REGISTRY_NAMES[51], "fire");
+        assert_eq!(block_display_name(2, 0), "Grass Block");
+        assert_eq!(block_display_name(1, 0), "Stone");
+        assert_eq!(block_display_name(166, 0), "Barrier");
+        assert_eq!(block_display_name(90, 0), "Portal");
+        assert_eq!(block_display_name(51, 0), "Fire");
+        assert_eq!(block_display_name(14, 0), "Gold Ore");
+        // Meta variants do not borrow the meta-0 default name.
+        assert_eq!(block_display_name(5, 1), "Planks");
+        assert_eq!(block_display_name(35, 14), "Wool");
+        // Outside the registry table.
+        assert_eq!(block_display_name(9999, 0), "Block 9999");
+        assert_eq!(
+            hotbar_slot_for_block(BlockState::new(BlockId(166), 0)),
+            HotbarSlot::new("Barrier", 166, 0)
+        );
     }
 
     #[test]
@@ -4414,14 +6009,22 @@ mod tests {
     #[test]
     fn eat_completes_after_32_held_ticks_and_decrements() {
         let steak = 12usize;
-        let mut counts = HOTBAR_INITIAL_COUNTS;
+        let hotbar = default_hotbar();
+        let mut counts = default_hotbar_counts();
         let mut food = FoodState::new(12, 0.0);
         let mut eating = None;
         let mut rng = JavaRandom::new(42);
         // 31 held ticks: still eating, nothing consumed/applied.
         for t in 0..31 {
-            let done =
-                drive_eating_tick(&mut eating, &mut counts, steak, &mut food, &mut rng, true);
+            let done = drive_eating_tick(
+                &mut eating,
+                &hotbar,
+                &mut counts,
+                steak,
+                &mut food,
+                &mut rng,
+                true,
+            );
             assert!(done.is_none(), "completed early at tick {}", t + 1);
             assert!(eating.is_some(), "eat dropped at tick {}", t + 1);
             assert_eq!(counts[steak], 2);
@@ -4429,8 +6032,16 @@ mod tests {
         }
         // 32nd tick: completes, stats applied by tick_eating,
         // stack decremented 2 -> 1.
-        let done = drive_eating_tick(&mut eating, &mut counts, steak, &mut food, &mut rng, true)
-            .expect("32nd held tick must complete");
+        let done = drive_eating_tick(
+            &mut eating,
+            &hotbar,
+            &mut counts,
+            steak,
+            &mut food,
+            &mut rng,
+            true,
+        )
+        .expect("32nd held tick must complete");
         assert_eq!(done.eaten_item, 364);
         assert_eq!(done.heal, 8);
         assert!((done.sat - 12.8).abs() < 1e-4);
@@ -4446,15 +6057,23 @@ mod tests {
     #[test]
     fn eat_refusals_and_cancels() {
         let steak = 12usize;
+        let hotbar = default_hotbar();
         let mut rng = JavaRandom::new(7);
 
         // Too full (20): refused, nothing changes.
         let mut counts = HOTBAR_INITIAL_COUNTS;
         let mut food = FoodState::default();
         let mut eating = None;
-        assert!(
-            drive_eating_tick(&mut eating, &mut counts, steak, &mut food, &mut rng, true).is_none()
-        );
+        assert!(drive_eating_tick(
+            &mut eating,
+            &hotbar,
+            &mut counts,
+            steak,
+            &mut food,
+            &mut rng,
+            true
+        )
+        .is_none());
         assert!(eating.is_none());
         assert_eq!(counts[steak], 2);
 
@@ -4463,17 +6082,31 @@ mod tests {
         counts[steak] = 0;
         let mut food = FoodState::new(10, 0.0);
         let mut eating = None;
-        assert!(
-            drive_eating_tick(&mut eating, &mut counts, steak, &mut food, &mut rng, true).is_none()
-        );
+        assert!(drive_eating_tick(
+            &mut eating,
+            &hotbar,
+            &mut counts,
+            steak,
+            &mut food,
+            &mut rng,
+            true
+        )
+        .is_none());
         assert!(eating.is_none());
 
         // Non-food slot (stone): refused.
         let mut counts = HOTBAR_INITIAL_COUNTS;
         let mut eating = None;
-        assert!(
-            drive_eating_tick(&mut eating, &mut counts, 0, &mut food, &mut rng, true).is_none()
-        );
+        assert!(drive_eating_tick(
+            &mut eating,
+            &hotbar,
+            &mut counts,
+            0,
+            &mut food,
+            &mut rng,
+            true
+        )
+        .is_none());
         assert!(eating.is_none());
 
         // Release mid-eat cancels: no consumption, no stats.
@@ -4481,13 +6114,27 @@ mod tests {
         let mut food = FoodState::new(10, 0.0);
         let mut eating = None;
         for _ in 0..10 {
-            drive_eating_tick(&mut eating, &mut counts, steak, &mut food, &mut rng, true);
+            drive_eating_tick(
+                &mut eating,
+                &hotbar,
+                &mut counts,
+                steak,
+                &mut food,
+                &mut rng,
+                true,
+            );
         }
         assert!(eating.is_some());
-        assert!(
-            drive_eating_tick(&mut eating, &mut counts, steak, &mut food, &mut rng, false)
-                .is_none()
-        );
+        assert!(drive_eating_tick(
+            &mut eating,
+            &hotbar,
+            &mut counts,
+            steak,
+            &mut food,
+            &mut rng,
+            false
+        )
+        .is_none());
         assert!(eating.is_none());
         assert_eq!(counts[steak], 2);
         assert_eq!(food.food, 10);
@@ -4498,12 +6145,27 @@ mod tests {
         let mut food = FoodState::new(10, 0.0);
         let mut eating = None;
         for _ in 0..10 {
-            drive_eating_tick(&mut eating, &mut counts, steak, &mut food, &mut rng, true);
+            drive_eating_tick(
+                &mut eating,
+                &hotbar,
+                &mut counts,
+                steak,
+                &mut food,
+                &mut rng,
+                true,
+            );
         }
         assert!(eating.is_some());
-        assert!(
-            drive_eating_tick(&mut eating, &mut counts, 0, &mut food, &mut rng, true).is_none()
-        );
+        assert!(drive_eating_tick(
+            &mut eating,
+            &hotbar,
+            &mut counts,
+            0,
+            &mut food,
+            &mut rng,
+            true
+        )
+        .is_none());
         assert!(eating.is_none());
         assert_eq!(counts[steak], 2);
         assert_eq!(counts[0], 1);
@@ -4517,30 +6179,58 @@ mod tests {
         let mut eating = None;
         let mut done = None;
         for _ in 0..32 {
-            done = drive_eating_tick(&mut eating, &mut counts, apple, &mut food, &mut rng, true);
+            done = drive_eating_tick(
+                &mut eating,
+                &hotbar,
+                &mut counts,
+                apple,
+                &mut food,
+                &mut rng,
+                true,
+            );
         }
         let done = done.expect("apple eat must complete");
         assert_eq!(done.remaining_count, 0);
         assert_eq!(counts[apple], 0);
         assert_eq!(food.food, 14); // apple heal 4
-        assert!(
-            drive_eating_tick(&mut eating, &mut counts, apple, &mut food, &mut rng, true).is_none()
-        );
+        assert!(drive_eating_tick(
+            &mut eating,
+            &hotbar,
+            &mut counts,
+            apple,
+            &mut food,
+            &mut rng,
+            true
+        )
+        .is_none());
         assert!(eating.is_none());
     }
 
     #[test]
     fn hud_rows_map_first_nine_slots_with_counts() {
-        let rows = hud_hotbar_rows(&HOTBAR_INITIAL_COUNTS);
+        let hotbar = default_hotbar();
+        let rows = hud_hotbar_rows(&hotbar, &HOTBAR_INITIAL_COUNTS);
         assert_eq!(rows[0], Some((1, 1))); // stone
         assert_eq!(rows[8], Some((20, 1))); // glass
                                             // Depleted slot renders empty; counts pass through.
         let mut counts = HOTBAR_INITIAL_COUNTS;
         counts[0] = 0;
         counts[4] = 7;
-        let rows = hud_hotbar_rows(&counts);
+        let rows = hud_hotbar_rows(&hotbar, &counts);
         assert_eq!(rows[0], None);
         assert_eq!(rows[4], Some((2, 7)));
+        // A picked block in a HUD slot reads its dynamic id.
+        let mut picked = default_hotbar();
+        let mut picked_counts = default_hotbar_counts();
+        assert!(apply_pick_block(
+            &mut picked,
+            &mut picked_counts,
+            0,
+            Some(BlockState::new(BlockId(2), 0)),
+            GameMode::Creative
+        ));
+        let rows = hud_hotbar_rows(&picked, &picked_counts);
+        assert_eq!(rows[0], Some((2, 1))); // grass, was stone
     }
 
     #[test]
@@ -4564,19 +6254,20 @@ mod tests {
 
     #[test]
     fn tempt_item_for_override_then_selected_food() {
+        let hotbar = default_hotbar();
         let counts = HOTBAR_INITIAL_COUNTS;
         // Override wins regardless of selection.
-        assert_eq!(tempt_item_for(Some(296), 0, &counts), Some(296));
-        assert_eq!(tempt_item_for(Some(295), 12, &counts), Some(295));
+        assert_eq!(tempt_item_for(Some(296), 0, &hotbar, &counts), Some(296));
+        assert_eq!(tempt_item_for(Some(295), 12, &hotbar, &counts), Some(295));
         // No override: selected food slot with a stack ⇒ its id.
-        assert_eq!(tempt_item_for(None, 10, &counts), Some(297)); // bread
-        assert_eq!(tempt_item_for(None, 12, &counts), Some(364)); // steak
-                                                                  // Block slot ⇒ None even with a stack.
-        assert_eq!(tempt_item_for(None, 0, &counts), None);
+        assert_eq!(tempt_item_for(None, 10, &hotbar, &counts), Some(297)); // bread
+        assert_eq!(tempt_item_for(None, 12, &hotbar, &counts), Some(364)); // steak
+                                                                           // Block slot ⇒ None even with a stack.
+        assert_eq!(tempt_item_for(None, 0, &hotbar, &counts), None);
         // Depleted food slot ⇒ None.
         let mut empty = HOTBAR_INITIAL_COUNTS;
         empty[10] = 0;
-        assert_eq!(tempt_item_for(None, 10, &empty), None);
+        assert_eq!(tempt_item_for(None, 10, &hotbar, &empty), None);
     }
 
     /// Hand-built world: chunk (0,0) stone for y < 64, air above
@@ -4667,7 +6358,15 @@ mod tests {
             .map(|&id| animals.get(id).unwrap().entity.pos)
             .collect();
         for _ in 0..200 {
-            let _ = animals.tick(&world, [8.5, 64.0, 8.5], None);
+            let _ = animals.tick_with_input(
+                &world,
+                AnimalTickInput {
+                    player_pos: [8.5, 64.0, 8.5],
+                    held_item: None,
+                    sneaking: false,
+                    walk_bounds: walk_bounds_for_loaded_chunks(&[(0, 0)]),
+                },
+            );
         }
         assert_eq!(animals.tick_count(), 200);
         let moved = ids.iter().zip(&start).any(|(&id, p0)| {
@@ -4960,21 +6659,29 @@ mod tests {
 
     #[test]
     fn held_item_for_interact_table() {
+        let hotbar = default_hotbar();
         let counts = HOTBAR_INITIAL_COUNTS;
         // Override wins even on a depleted slot.
-        assert_eq!(held_item_for_interact(Some(352), 11, &counts), Some(352));
+        assert_eq!(
+            held_item_for_interact(Some(352), 11, &hotbar, &counts),
+            Some(352)
+        );
         // Block slot reports its block id (spec §10.3).
-        assert_eq!(held_item_for_interact(None, 0, &counts), Some(1));
+        assert_eq!(held_item_for_interact(None, 0, &hotbar, &counts), Some(1));
         // Food slot reports its food id.
-        assert_eq!(held_item_for_interact(None, 11, &counts), Some(260));
+        assert_eq!(
+            held_item_for_interact(None, 11, &hotbar, &counts),
+            Some(260)
+        );
         // Depleted slot = empty hand.
         let mut empty = HOTBAR_INITIAL_COUNTS;
         empty[11] = 0;
-        assert_eq!(held_item_for_interact(None, 11, &empty), None);
+        assert_eq!(held_item_for_interact(None, 11, &hotbar, &empty), None);
     }
 
     #[test]
     fn apply_interact_outcome_consume_milk_shear_rules() {
+        let hotbar = default_hotbar();
         let mut counts = HOTBAR_INITIAL_COUNTS;
         let (mut wool, mut milk, mut stew, mut red_mushroom) = (0u32, 0u32, 0u32, 0u32);
         // Consume decrements the matching slot (apple slot 11).
@@ -4983,6 +6690,7 @@ mod tests {
             Some(260),
             None,
             11,
+            &hotbar,
             &mut counts,
             &mut wool,
             &mut milk,
@@ -5001,6 +6709,7 @@ mod tests {
             Some(352),
             Some(352),
             11,
+            &hotbar,
             &mut counts,
             &mut wool,
             &mut milk,
@@ -5014,6 +6723,7 @@ mod tests {
             Some(296),
             None,
             11,
+            &hotbar,
             &mut counts,
             &mut wool,
             &mut milk,
@@ -5028,6 +6738,7 @@ mod tests {
             Some(325),
             None,
             0,
+            &hotbar,
             &mut counts,
             &mut wool,
             &mut milk,
@@ -5043,6 +6754,7 @@ mod tests {
             Some(359),
             None,
             0,
+            &hotbar,
             &mut counts,
             &mut wool,
             &mut milk,
@@ -5062,6 +6774,7 @@ mod tests {
             Some(320),
             Some(320),
             0,
+            &hotbar,
             &mut counts,
             &mut wool,
             &mut milk,
@@ -5082,6 +6795,7 @@ mod tests {
                 Some(359),
                 None,
                 0,
+                &hotbar,
                 &mut counts,
                 &mut wool,
                 &mut milk,
@@ -5097,6 +6811,7 @@ mod tests {
             None,
             None,
             0,
+            &hotbar,
             &mut counts,
             &mut wool,
             &mut milk,

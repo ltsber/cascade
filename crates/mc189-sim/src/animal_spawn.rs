@@ -20,6 +20,12 @@
 //!    the §9.2 KD 2D rule).
 //! 2. `caps = spawn_caps(eligible.len())` ([`crate::entities::spawn_caps`]):
 //!    creature/water/ambient caps scale by eligible chunks over 289.
+//!    Wave-7 B7 deviation (flagged, small radii only): each category
+//!    cap is floored at 1 when at least one chunk is eligible — the
+//!    raw floor yields 0 at tiny eligible counts (measured: RD2,
+//!    21 eligible ⇒ creature cap 0 ⇒ 0 spawns in 6000 ticks), so no
+//!    spawn could ever occur there. Caps already ≥1 are unchanged;
+//!    draw order and the one-attempt-per-category rate are not.
 //!    Live counts come from `AnimalWorld::ids()` + [`spawn_category`];
 //!    a category at/over cap is skipped with **zero draws**. The cap
 //!    is checked once per category attempt, so a group may take its
@@ -472,6 +478,18 @@ fn eligible_chunks(
         .collect()
 }
 
+/// Wave-7 B7 effective cap (see module docs step 2): the frozen
+/// [`spawn_caps`] floor, raised to 1 when any chunk is eligible so
+/// spawns are not impossible at small render distances. Zero stays
+/// zero only when nothing is eligible (no draws then, as before).
+fn effective_cap(floor_cap: usize, eligible_len: usize) -> usize {
+    if eligible_len > 0 {
+        floor_cap.max(1)
+    } else {
+        0
+    }
+}
+
 /// Live count of one category via `ids()` + [`spawn_category`]
 /// (§9.2 step 2).
 fn category_count(a: &AnimalWorld, cat: SpawnCategory) -> usize {
@@ -543,6 +561,9 @@ impl SpawnDirector {
         // spawn_caps: (monster, creature, water_creature, ambient);
         // the monster slot has no W6 attempt (§9.2 step 1).
         let (_monster, creature_cap, water_cap, ambient_cap) = spawn_caps(eligible.len());
+        let creature_cap = effective_cap(creature_cap, eligible.len());
+        let water_cap = effective_cap(water_cap, eligible.len());
+        let ambient_cap = effective_cap(ambient_cap, eligible.len());
         let mut spawned: Vec<u32> = Vec::new();
         for (cat, cap) in [
             (SpawnCategory::Creature, creature_cap),
@@ -1063,7 +1084,10 @@ mod tests {
         // Tick level: only-inside chunks never spawn; only-beyond
         // never spawn (many ticks, generous caps in the beyond case
         // means eligibility — not the cap — is what blocks).
-        for chunks in [vec![(0, 0), (1, 0)], vec![(9, 0), (10, 0), (-9, 0)]] {
+        // Wave-7 B7 note: the inside fixture is just [(0,0)] —
+        // (1,0)'s centre is 24.7 from PLAYER, i.e. eligible, and
+        // only the old raw-zero cap kept it spawn-free.
+        for chunks in [vec![(0, 0)], vec![(9, 0), (10, 0), (-9, 0)]] {
             let w = FakeWorld::new(1, 15, Terrain::Flat(2));
             let mut a = AnimalWorld::new(5);
             let mut d = SpawnDirector::new(5);
@@ -1184,20 +1208,49 @@ mod tests {
 
     #[test]
     fn cap_enforcement_zero_and_filled() {
-        // Zero caps: 19 eligible chunks ⇒ all caps 0
-        // (floor(10·19/289)=0, floor(5·19/289)=0, floor(15·19/289)=0).
-        // Tick must spawn nothing and consume no director draws.
+        // Raw floor caps at 19 eligible chunks are all zero
+        // (floor(10·19/289)=0, floor(5·19/289)=0, floor(15·19/289)=0)
+        // — `spawn_caps` itself is unchanged. Wave-7 B7 deviation:
+        // the director's effective caps floor at 1 when any chunk is
+        // eligible, so this fixture now spawns; the zero case that
+        // still draws nothing is *no eligible chunks* (below).
         let chunks = ring_chunks(19);
         assert_eq!(spawn_caps(chunks.len()), (4, 0, 0, 0));
+        assert_eq!(
+            eligible_chunks(&chunks, &FakeWorld::new(1, 15, Terrain::Flat(2)), PLAYER).len(),
+            19
+        );
         let w = FakeWorld::new(1, 15, Terrain::Flat(2));
+        let mut a = AnimalWorld::new(3);
+        let mut d = SpawnDirector::new(3);
+        let mut spawned_any = false;
+        for _ in 0..10 {
+            if !d.tick(&mut a, &w, PLAYER, &chunks).is_empty() {
+                spawned_any = true;
+                break;
+            }
+        }
+        assert!(spawned_any, "min-cap-1 must spawn at 19 eligible chunks");
+
+        // No eligible chunks ⇒ effective caps 0 ⇒ spawn nothing and
+        // consume no director draws (the pre-B7 zero-draw contract,
+        // now keyed on eligibility rather than the raw floor).
+        // Chunk (0,0) centre (8,8) is ~10.6 from PLAYER (< 24 ⇒
+        // ineligible; note (1,0) at 24.7 WOULD be eligible).
+        let inner = vec![(0, 0)];
+        assert!(eligible_chunks(&inner, &w, PLAYER).is_empty());
         let mut a = AnimalWorld::new(3);
         let mut d = SpawnDirector::new(3);
         let seed_before = d.rng.raw_seed();
         for _ in 0..5 {
-            assert!(d.tick(&mut a, &w, PLAYER, &chunks).is_empty());
+            assert!(d.tick(&mut a, &w, PLAYER, &inner).is_empty());
         }
         assert_eq!(a.len(), 0);
-        assert_eq!(d.rng.raw_seed(), seed_before, "cap-0 ticks draw nothing");
+        assert_eq!(
+            d.rng.raw_seed(),
+            seed_before,
+            "no-eligible ticks draw nothing"
+        );
 
         // Filled creature cap: 29 eligible ⇒ creature cap 1
         // (floor(10·29/289)=1). One pre-existing pig fills it: no
@@ -1386,6 +1439,55 @@ mod tests {
                 d.tick(&mut a, &w, PLAYER, &chunks20).is_empty(),
                 "bat light 4 gate"
             );
+        }
+    }
+
+    #[test]
+    fn small_radius_density_rd2_rd3_rd6() {
+        // Wave-7 B7 density fixture (task spec): square loaded sets
+        // of radius 2/3/6 chunks around the player, plains grass at
+        // light 15, 6000 seeded director ticks, animals not ticked
+        // (caps saturate). Measured pre-fix (2026-12-15): RD2
+        // eligible=21 raw caps (5,0,0,1) ⇒ 0 spawns; RD3 eligible=45
+        // ⇒ 4 spawns from tick 0; RD6 eligible=160 ⇒ 8 from tick 0.
+        // Post-fix the effective caps floor at 1 per category, so
+        // RD2 must spawn like RD3; draw order/attempt rate frozen.
+        assert_eq!(effective_cap(0, 21), 1, "small-eligible floor");
+        assert_eq!(effective_cap(0, 0), 0, "no eligible chunks ⇒ no cap");
+        assert_eq!(effective_cap(5, 160), 5, "caps ≥1 unchanged");
+        // First-spawn ticks seed-pinned (42): RD3/RD6 spawn on tick
+        // 0; at RD2 the tick-0 leader lands inside the <24 position
+        // ring and is rejected, tick 1 spawns.
+        for (radius, want_eligible, want_total, want_first) in
+            [(2i32, 21usize, 4usize, 1u64), (3, 45, 4, 0), (6, 160, 8, 0)]
+        {
+            let mut chunks = Vec::new();
+            for cx in -radius..=radius {
+                for cz in -radius..=radius {
+                    chunks.push((cx, cz));
+                }
+            }
+            let w = FakeWorld::new(1, 15, Terrain::Flat(2));
+            let eligible = eligible_chunks(&chunks, &w, PLAYER);
+            assert_eq!(eligible.len(), want_eligible, "RD{radius} eligible");
+            let mut a = AnimalWorld::new(42);
+            let mut d = SpawnDirector::new(42);
+            let mut total = 0usize;
+            let mut first: Option<u64> = None;
+            for t in 0..6000u64 {
+                let ids = d.tick(&mut a, &w, PLAYER, &chunks);
+                if !ids.is_empty() && first.is_none() {
+                    first = Some(t);
+                }
+                total += ids.len();
+            }
+            assert_eq!(
+                first,
+                Some(want_first),
+                "RD{radius}: first spawn tick (ideal grass fixture, seed 42)"
+            );
+            assert_eq!(total, want_total, "RD{radius} spawns in 6000 ticks");
+            assert_eq!(a.len(), total, "RD{radius}: fixture never ticks animals");
         }
     }
 

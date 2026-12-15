@@ -8,12 +8,18 @@ Method (fps_harness precedent, tools/fps_harness.py): each shot is
 spawned in its own session/process group; stderr is drained by a
 reader thread; the harness waits for the ready line
 `cascade-pose-shot: ready kind=.. pose=.. yaw=..` (spec §10.3),
-resolves the window ONLY by pid match (window pid == our child
-pid; foreign windows are never touched, activated or signalled),
-captures that one window with ImageMagick `import -window`, then
-awaits the game's natural exit (CASCADE_POSE_SHOT_EXIT_TICKS).
-Cleanup signals ONLY our child's process group (pgid == child pid
-verified before any killpg), TERM then KILL.
+then sleeps `--present-delay` (default 1.6 s; Wave-7 spec §8 I5,
+from the Wave-6 T2 measurement: the ready line is printed in
+`PlayApp::new()` before the first present, so a ready-matched
+capture can race the first frame on a contended display — W6-T2
+measured ≥19/55 defective stock captures that a 1.5 s delay
+runner fixed to 55/55), resolves the window ONLY by pid match
+(window pid == our child pid; foreign windows are never touched,
+activated or signalled), captures that one window with ImageMagick
+`import -window`, then awaits the game's natural exit
+(CASCADE_POSE_SHOT_EXIT_TICKS). Cleanup signals ONLY our child's
+process group (pgid == child pid verified before any killpg),
+TERM then KILL.
 
 Frozen shot set (spec §11.2): 15 kinds adult/idle/yaw{0,90} (30);
 babies pig/sheep/cow/mooshroom/chicken/rabbit/horse idle/yaw90 (7);
@@ -23,13 +29,14 @@ yaw90 (1); cow+mooshroom extra adult/idle yaw{45,180,270} (6).
 Total 55 (the spec text says "approx 47"; the enumerated list is
 normative and sums to 55).
 
-Status note: the §3.6 envs are implemented by I7 (play.rs, Batch C,
-spec §10.3/§13). Until that lands, live shots fail with
-NO-READY-LINE (the game ignores the envs and never prints the
-ready line) — that is the expected BLOCKED-ON-I7 outcome, not a
-harness defect. `--self-test` exercises the full pure surface
-(shot set, env construction, filenames, ready-line parsing)
-without a binary or display.
+Status note: the §3.6 envs are LANDED in play.rs (I7, Wave-6
+Batch C, spec §10.3/§13; `CASCADE_POSE_SHOT`/`CASCADE_POSE`/
+`CASCADE_POSE_YAW_DEG`/`CASCADE_POSE_SHOT_EXIT_TICKS` parsed in
+`PlayApp::new()`, ready line printed there). Live shots against a
+stale (pre-I7) binary fail with NO-READY-LINE. `--self-test`
+exercises the full pure surface (shot set, env construction,
+filenames, ready-line parsing, present-delay) without a binary
+or display.
 
 Kind tokens below are the harness-side spelling of the spec §3.6
 "<kind>:<adult|baby>" values (lowercase; multiword kinds in
@@ -79,6 +86,12 @@ SIT_YAW90 = ("wolf", "ocelot")
 EXTRA_YAWS = (45.0, 180.0, 270.0)  # cow + mooshroom, adult/idle
 
 REQUIRED_TOOLS = ("xwininfo", "wmctrl", "import")
+
+# Post-ready present delay (Wave-7 spec §8 I5; W6-T2 measured): the
+# ready line precedes the first present on a contended display, so
+# the harness settles this long after the ready-match before
+# resolving/capturing the window.
+DEFAULT_PRESENT_DELAY = 1.6
 
 
 class Shot:
@@ -289,6 +302,22 @@ def terminate_our_group(proc, grace_s):
     return result
 
 
+def present_delay_sleep(proc, delay_s, deadline):
+    """Settle sleep after the ready-match (Wave-7 §8 I5): sleep
+    `delay_s` in 0.1 s slices, stopping early if the child exits
+    or the overall deadline passes. Returns seconds actually
+    slept (monotonic). A delay <= 0 is a no-op (returns 0.0)."""
+    if delay_s <= 0:
+        return 0.0
+    start = time.monotonic()
+    end = min(start + delay_s, deadline)
+    while time.monotonic() < end:
+        if proc is not None and proc.poll() is not None:
+            break
+        time.sleep(min(0.1, end - time.monotonic()))
+    return time.monotonic() - start
+
+
 def take_shot(binary, repo_root, display, shot, out_path, args):
     """One shot: launch own-process, wait ready line, capture own
     window, await exit. Returns a result dict."""
@@ -343,8 +372,9 @@ def take_shot(binary, repo_root, display, shot, out_path, args):
             result["detail"] = (
                 "no cascade-pose-shot ready line within "
                 f"{args.ready_timeout:g}s (child exit={proc.poll()}); "
-                "BLOCKED-ON-I7 if §3.6 envs are not yet implemented "
-                "in play.rs")
+                "§3.6 envs are landed in play.rs since W6 I7 — check "
+                "the binary is current and the kind token matches "
+                "play.rs POSE_KIND_TOKENS")
             result["tail"] = lines[-5:]
             return result
         parsed, line = ready
@@ -355,9 +385,18 @@ def take_shot(binary, repo_root, display, shot, out_path, args):
                                 f"requested {shot!r}")
             return result
 
+        # Phase 1b: present-delay settle (Wave-7 §8 I5) — the ready
+        # line precedes the first present on a contended display;
+        # sleep before the winid phase so `import -window` sees our
+        # child's own presented frame, not whatever was on screen.
+        slept = present_delay_sleep(proc, args.present_delay, deadline)
+        result["present_delay_requested_s"] = args.present_delay
+        result["present_delay_s"] = round(slept, 3)
+
         # Phase 2: resolve our window by pid only, then capture it.
         winid = None
         method = None
+        detail = "child exited before winid resolution"
         win_deadline = min(deadline, time.monotonic() + args.winid_timeout)
         while time.monotonic() < win_deadline and proc.poll() is None:
             winid, detail = resolve_own_winid(env, proc.pid)
@@ -390,7 +429,9 @@ def take_shot(binary, repo_root, display, shot, out_path, args):
             result["detail"] = f"capture {out_path} is not a PNG (magic={magic!r})"
             return result
         result["status"] = "OK"
-        result["detail"] = f"captured own winid {winid} ({method})"
+        result["detail"] = (f"captured own winid {winid} ({method}); "
+                            f"present-delay slept {result['present_delay_s']:g}s "
+                            f"of {args.present_delay:g}s requested")
 
         # Phase 3: await the game's natural exit (EXIT_TICKS).
         while proc.poll() is None and time.monotonic() < deadline:
@@ -499,12 +540,37 @@ def run_self_test():
                    {"winid": "0x3a00008", "pid": 9999, "title": "Other"}],
           f"got {wins!r}")
 
+    # Present-delay (Wave-7 §8 I5): default 1.6 s, explicit 0 disables.
+    check("present-delay default == 1.6s (W6-T2)",
+          build_parser().parse_args([]).present_delay == 1.6
+          and DEFAULT_PRESENT_DELAY == 1.6)
+    check("present-delay explicit 0 disables (legacy stock)",
+          build_parser().parse_args(
+              ["--present-delay", "0"]).present_delay == 0.0)
+    check("present-delay explicit value parses",
+          build_parser().parse_args(
+              ["--present-delay", "2.5"]).present_delay == 2.5)
+
+    class _StubProc:
+        def poll(self):
+            return None
+
+    _t0 = time.monotonic()
+    _slept = present_delay_sleep(_StubProc(), 0.05, _t0 + 10.0)
+    check("present_delay_sleep sleeps ~requested (live child)",
+          0.03 <= _slept < 1.0, f"slept={_slept}")
+    check("present_delay_sleep(0) is a no-op",
+          present_delay_sleep(_StubProc(), 0.0, time.monotonic() + 10.0) == 0.0)
+    check("present_delay_sleep stops at the deadline",
+          present_delay_sleep(_StubProc(), 30.0,
+                              time.monotonic() - 1.0) < 1.0)
+
     print(f"self-test: {'FAIL' if failures else 'PASS'} "
           f"({len(failures)} failure(s))")
     return 1 if failures else 0
 
 
-def main(argv=None):
+def build_parser():
     parser = argparse.ArgumentParser(
         description=("Pose-shot harness (Wave 6 spec §11.2): launch the "
                      "release binary per shot with §3.6 envs, wait for the "
@@ -525,6 +591,16 @@ def main(argv=None):
                              "(default: 400; spec §10.3 default is 40 — "
                              "the harness raises it so window resolution "
                              "and capture finish before natural exit)")
+    parser.add_argument("--present-delay", type=float,
+                        default=DEFAULT_PRESENT_DELAY,
+                        help="seconds to sleep after the ready line "
+                             "matches and before window resolution/capture "
+                             "(default: 1.6; help cites W6-T2: the ready "
+                             "line precedes the first present on a "
+                             "contended display — stock delay≈0 measured "
+                             "≥19/55 defective captures, a 1.5s delay "
+                             "runner fixed all 55. 0 disables, the legacy "
+                             "stock behaviour)")
     parser.add_argument("--ready-timeout", type=float, default=30.0,
                         help="seconds to wait for the ready line (default: 30)")
     parser.add_argument("--winid-timeout", type=float, default=10.0,
@@ -537,10 +613,18 @@ def main(argv=None):
                         help="repo root / child cwd (default: parent of tools/)")
     parser.add_argument("--self-test", action="store_true",
                         help="run pure-function self-tests (no binary/display) and exit")
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
 
     if args.self_test:
         return run_self_test()
+    if not args.present_delay >= 0:  # also rejects NaN
+        print(f"ERROR: --present-delay must be >= 0 (got "
+              f"{args.present_delay!r})", file=sys.stderr)
+        return 3
 
     only = None
     if args.only:

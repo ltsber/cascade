@@ -548,7 +548,13 @@ impl Goal for IdleLook {
 /// 40–100 tick bout, gated by a ≥600 tick re-entry cooldown. Bout
 /// completion latches the grass→dirt hook (`just_completed` /
 /// `completed_bouts`); block conversion itself belongs to the world
-/// layer (see module docs).
+/// layer (see module docs). The animal bridge additionally reads a
+/// completion signal off `ctx.arrows_fired` (incremented once per
+/// completed bout — the `damage_dealt` side-channel precedent; no
+/// animal scheduler row contains a shooter goal, so the counter is
+/// otherwise untouched there) and queues the grass→dirt block
+/// change for the caller to apply. A dedicated `AiContext` field
+/// would be cleaner but lives in `entities.rs` (integrator follow-up).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Graze {
     pub active: bool,
@@ -617,6 +623,10 @@ impl Goal for Graze {
             self.active = false;
             self.completed_bouts += 1;
             self.just_completed = true;
+            // Bridge side-channel (see struct docs): the
+            // `AnimalWorld` graze→dirt conversion reads this counter
+            // after the scheduler tick. No RNG draw.
+            ctx.arrows_fired += 1;
             self.cooldown_ticks_left = GRAZE_COOLDOWN_TICKS as u32;
             self.next_eligible_tick = ctx.tick_count + GRAZE_COOLDOWN_TICKS;
             ctx.head_pitch = 0.0;
@@ -1306,8 +1316,8 @@ pub const PREY_STALL_COOLDOWN_TICKS: u32 = 100;
 /// measured pre-move against `ctx.target`): `dist < last_dist −
 /// 0.05` ⇒ `since_progress = 0`, else `since_progress += 1`;
 /// `last_dist` then updates to this tick's distance. The first
-/// tick after construction/target-loss starts from
-/// `last_dist = +∞`, so it always counts as progress. When
+/// tick after construction starts from `last_dist = +∞`, so it
+/// always counts as progress. When
 /// `since_progress > 200` the goal arms the stall cooldown
 /// (`cooldown_until_tick = tick_count + 100`, mirrored into
 /// `cooldown_ticks_left` for frozen-clock direct tickers), resets
@@ -1320,9 +1330,14 @@ pub const PREY_STALL_COOLDOWN_TICKS: u32 = 100;
 /// (`tick_count >= cooldown_until_tick`); the internal countdown
 /// alone expires it for direct-tick callers that freeze
 /// `tick_count`. Losing the target resets the tracker (the
-/// cooldown, if any, is unaffected). Progress is defined solely
-/// by distance decrease, per spec: dealing damage does not by
-/// itself reset the stall clock.
+/// cooldown, if any, is unaffected) — but only for direct `tick`
+/// callers: the production scheduler never ticks this goal
+/// targetless, because `can_use` delegates to the inner goal's
+/// target gate, so in production the tracker simply goes stale
+/// while no target is carried and the next targeted tick is
+/// judged against the last targeted distance. Progress is defined
+/// solely by distance decrease, per spec: dealing damage does not
+/// by itself reset the stall clock.
 ///
 /// Draw discipline: **zero RNG draws** on every path — neither
 /// `can_use` nor `tick` (including stall trigger and cooldown)

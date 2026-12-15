@@ -35,6 +35,7 @@
 //! context, which is harmless at process/window shutdown.
 
 use crate::atlas::AtlasIndex;
+use crate::block_models::BlockModelSet;
 use crate::mesher::{self, MeshedChunk};
 use crate::{
     AtlasImage, Camera, Chunk, ChunkMeshHandle, ChunkPos, Environment, Lightmap16, Mesh,
@@ -177,6 +178,22 @@ const CHUNK_LAYERS: [RenderLayer; 4] = [
     RenderLayer::Translucent,
 ];
 
+/// Opaque pass subset of [`CHUNK_LAYERS`] (spec §3): drawn by
+/// [`GlowRenderer::draw_chunk_opaque`]. `Entity`/`Gui` are absent on
+/// purpose — both alias the `Solid` slot (see [`chunk_layer_index`]
+/// and `MeshedChunk::layer`), so listing `Entity` here would draw
+/// the solid bucket a second time; the `Solid` draw already covers
+/// that slot.
+const OPAQUE_CHUNK_LAYERS: [RenderLayer; 3] = [
+    RenderLayer::Solid,
+    RenderLayer::CutoutMipped,
+    RenderLayer::Cutout,
+];
+
+/// Translucent pass subset of [`CHUNK_LAYERS`] (spec §3): drawn by
+/// [`GlowRenderer::draw_chunk_translucent`].
+const TRANSLUCENT_CHUNK_LAYERS: [RenderLayer; 1] = [RenderLayer::Translucent];
+
 /// Slot in [`PreparedGpu::layers`] for `layer`. `Entity`/`Gui` alias
 /// `Solid`, matching `MeshedChunk::layer` (chunk meshing never
 /// produces them; kept so the mapping is total).
@@ -208,6 +225,19 @@ fn texture0_source(layer: RenderLayer, has_entity_texture: bool) -> Texture0Sour
     match (layer, has_entity_texture) {
         (RenderLayer::Entity, true) => Texture0Source::EntityAtlas,
         _ => Texture0Source::BlockAtlas,
+    }
+}
+
+/// Upload-time `TEXTURE_MIN_FILTER` for a TEXTURE0 source (spec §3,
+/// §5.1): filtering is a property of the *texture*, set once at
+/// upload — never switched per layer/draw. The block atlas is
+/// generated with mipmaps and sampled mipped
+/// (`LINEAR_MIPMAP_LINEAR`) on every block layer; the entity atlas
+/// has no mip chain and stays `NEAREST` always.
+fn min_filter_for_source(src: Texture0Source) -> u32 {
+    match src {
+        Texture0Source::BlockAtlas => glow::LINEAR_MIPMAP_LINEAR,
+        Texture0Source::EntityAtlas => glow::NEAREST,
     }
 }
 
@@ -273,6 +303,13 @@ pub struct GlowRenderer {
     /// [`Self::set_atlas_index`] alongside `set_atlas`; defaults to an
     /// empty index, for which mesher UVs degenerate to [0,0,0,0].
     atlas_index: AtlasIndex,
+    /// Real block models for the mesher (B3): `Some` switches
+    /// `prepare_chunk` to `mesher::mesh_chunk_with_models(..,
+    /// Some(set))`; `None` (the default) keeps the placeholder
+    /// path byte-identical (`mesh_chunk` delegates with `None`).
+    /// Set via [`Self::set_block_models`] alongside
+    /// [`Self::set_atlas_index`]; no global singleton by design.
+    block_models: Option<BlockModelSet>,
     prepared: HashMap<ChunkPos, PreparedGpu>,
     handles: HashMap<ChunkPos, ChunkMeshHandle>,
     next_handle: u64,
@@ -396,6 +433,7 @@ impl GlowRenderer {
             height: 0,
             env: Environment::default(),
             atlas_index: AtlasIndex::default(),
+            block_models: None,
             prepared: HashMap::new(),
             handles: HashMap::new(),
             next_handle: 0,
@@ -446,6 +484,18 @@ impl GlowRenderer {
         &self.atlas_index
     }
 
+    /// Set the real block-model set used by `prepare_chunk`
+    /// meshing (mirrors [`Self::set_atlas_index`]). `None` restores
+    /// the placeholder cube path, byte-identical to pre-B3.
+    pub fn set_block_models(&mut self, set: Option<BlockModelSet>) {
+        self.block_models = set;
+    }
+
+    /// The block-model set currently used by `prepare_chunk`, if any.
+    pub fn block_models(&self) -> Option<&BlockModelSet> {
+        self.block_models.as_ref()
+    }
+
     /// CPU-side per-layer meshes stored for `pos`.
     pub fn chunk_meshes(&self, pos: ChunkPos) -> Option<&MeshedChunk> {
         self.prepared.get(&pos).map(|p| &p.meshed)
@@ -462,7 +512,8 @@ impl GlowRenderer {
     /// `Entity` and one is set, otherwise the block atlas. Shared
     /// by the immediate (`draw_mesh`) and persistent-GPU
     /// (`draw_gpu_layer`) paths so their TEXTURE0 binding can never
-    /// diverge. Note `draw_chunk` only ever passes `CHUNK_LAYERS`
+    /// diverge. Note the chunk-draw entry points only ever pass
+    /// subsets of `CHUNK_LAYERS`
     /// (never `Entity` — `MeshedChunk::layer(Entity)` aliases the
     /// solid bucket, slot 0), so chunk draws always resolve to the
     /// block atlas here regardless of entity-texture state.
@@ -491,10 +542,39 @@ impl GlowRenderer {
     /// are gone and `draw_mesh` is a no-op then, and the entry is
     /// still re-inserted.
     pub fn draw_chunk(&mut self, pos: ChunkPos) {
+        self.draw_chunk_layers(pos, &CHUNK_LAYERS);
+    }
+
+    /// Draw only the opaque chunk layers for `pos`
+    /// (`Solid`, `CutoutMipped`, `Cutout`, in that order; spec §3).
+    /// Inherent (not a [`Renderer`] trait method, which is frozen):
+    /// callers that sort translucent chunks separately (back-to-front)
+    /// draw every chunk's opaque pass first, then its translucent
+    /// pass via [`Self::draw_chunk_translucent`]. `Entity`/`Gui` are
+    /// not listed — they alias the `Solid` slot (see
+    /// [`OPAQUE_CHUNK_LAYERS`]), already covered by the `Solid` draw.
+    pub fn draw_chunk_opaque(&mut self, pos: ChunkPos) {
+        self.draw_chunk_layers(pos, &OPAQUE_CHUNK_LAYERS);
+    }
+
+    /// Draw only the translucent chunk layer for `pos` (`Translucent`
+    /// only; spec §3). See [`Self::draw_chunk_opaque`] for the
+    /// two-pass calling pattern.
+    pub fn draw_chunk_translucent(&mut self, pos: ChunkPos) {
+        self.draw_chunk_layers(pos, &TRANSLUCENT_CHUNK_LAYERS);
+    }
+
+    /// Shared remove/reinsert implementation behind [`Self::draw_chunk`],
+    /// [`Self::draw_chunk_opaque`] and [`Self::draw_chunk_translucent`]:
+    /// draws `layers` for `pos` in slice order (persistent-GPU path
+    /// where available, immediate fallback otherwise), exactly as
+    /// `draw_chunk` did for all of [`CHUNK_LAYERS`].
+    fn draw_chunk_layers(&mut self, pos: ChunkPos, layers: &[RenderLayer]) {
         let Some(prepared) = self.prepared.remove(&pos) else {
             return;
         };
-        for layer in CHUNK_LAYERS {
+        for layer in layers {
+            let layer = *layer;
             if let Some(gpu) = prepared.layers[chunk_layer_index(layer)].as_ref() {
                 self.draw_gpu_layer(gpu, layer);
             } else if !prepared.meshed.layer(layer).is_empty() {
@@ -688,49 +768,28 @@ impl GlowRenderer {
     /// Per-layer GL state + alpha uniform. Called at the top of every
     /// draw so state never leaks between layers/frames.
     ///
-    /// Safety: live-context argument as in `new`. Both callers
-    /// (`draw_mesh`, `draw_gpu_layer`) bind the TEXTURE0 texture for
-    /// `layer` (see `texture0_for_layer`) and the lightmap on
-    /// TEXTURE1, leaving TEXTURE1 active.
-    /// `tex_parameter_i32` targets the active unit, so the TEXTURE0
-    /// MIN_FILTER adjustment below must activate TEXTURE0 first and
-    /// restore TEXTURE1 afterwards; without the switch the filter
-    /// landed on the lightmap (clobbering its upload-time `LINEAR`)
-    /// and never reached the atlas. Intentional rendering change:
-    /// `CutoutMipped` atlas now really gets `LINEAR_MIPMAP_LINEAR`
-    /// and every other layer `NEAREST`; the lightmap keeps `LINEAR`.
-    /// The guard keys off the texture actually bound for `layer`
-    /// (entity texture for Entity draws with one set, block atlas
-    /// otherwise), not just the block atlas: `Entity` is the only
-    /// layer that binds the entity texture and it maps to
-    /// `mipped == false` below, so the no-mipmap entity texture
-    /// only ever receives `NEAREST` here, and the block atlas has
-    /// its filter re-applied on every draw regardless of what it
-    /// was bound to previously.
+    /// Deliberately does NOT touch the min filter (or the active
+    /// texture unit): filtering is by *texture*, set once at upload
+    /// via [`min_filter_for_source`] — the block atlas is
+    /// `LINEAR_MIPMAP_LINEAR` with generated mipmaps on every layer
+    /// (including `Solid`/`Translucent`, which the old per-draw
+    /// switch forced to `NEAREST`), and the entity atlas is
+    /// `NEAREST` with no mip chain whenever it is bound. Both callers
+    /// (`draw_mesh`, `draw_gpu_layer`) have already bound the correct
+    /// TEXTURE0 texture for `layer` (see `texture0_for_layer`) and the
+    /// lightmap on TEXTURE1.
+    ///
+    /// Safety: live-context argument as in `new`.
     unsafe fn apply_layer_state(&self, layer: RenderLayer) {
         let gl = &*self.gl;
-        let (alpha_test, mipped) = match layer {
-            RenderLayer::Solid => (0.0, false),
-            RenderLayer::CutoutMipped => (0.5, true),
-            RenderLayer::Cutout | RenderLayer::Entity => (0.5, false),
-            RenderLayer::Translucent => (0.01, false),
-            RenderLayer::Gui => (0.0, false),
+        let alpha_test = match layer {
+            RenderLayer::Solid => 0.0,
+            RenderLayer::CutoutMipped => 0.5,
+            RenderLayer::Cutout | RenderLayer::Entity => 0.5,
+            RenderLayer::Translucent => 0.01,
+            RenderLayer::Gui => 0.0,
         };
         gl.uniform_1_f32(self.u_alpha_test.as_ref(), alpha_test);
-        if self.texture0_for_layer(layer).is_some() {
-            gl.active_texture(glow::TEXTURE0);
-            gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MIN_FILTER,
-                if mipped {
-                    glow::LINEAR_MIPMAP_LINEAR as i32
-                } else {
-                    glow::NEAREST as i32
-                },
-            );
-            // Restore TEXTURE1 active for the draw-path callers.
-            gl.active_texture(glow::TEXTURE0 + 1);
-        }
         match layer {
             RenderLayer::Translucent | RenderLayer::Gui => {
                 gl.enable(glow::BLEND);
@@ -790,10 +849,13 @@ impl Renderer for GlowRenderer {
                 glow::TEXTURE_MAG_FILTER,
                 glow::NEAREST as i32,
             );
+            // Filter-by-texture (see `min_filter_for_source`): the
+            // block atlas is mipped here, once, and sampled mipped
+            // on every layer (no per-draw MIN_FILTER switching).
             gl.tex_parameter_i32(
                 glow::TEXTURE_2D,
                 glow::TEXTURE_MIN_FILTER,
-                glow::LINEAR_MIPMAP_LINEAR as i32,
+                min_filter_for_source(Texture0Source::BlockAtlas) as i32,
             );
             gl.tex_parameter_i32(
                 glow::TEXTURE_2D,
@@ -853,10 +915,13 @@ impl Renderer for GlowRenderer {
                 glow::TEXTURE_MAG_FILTER,
                 glow::NEAREST as i32,
             );
+            // Filter-by-texture (see `min_filter_for_source`): the
+            // entity atlas is NEAREST here, once, and stays NEAREST
+            // whenever bound (no per-draw MIN_FILTER switching).
             gl.tex_parameter_i32(
                 glow::TEXTURE_2D,
                 glow::TEXTURE_MIN_FILTER,
-                glow::NEAREST as i32,
+                min_filter_for_source(Texture0Source::EntityAtlas) as i32,
             );
             gl.tex_parameter_i32(
                 glow::TEXTURE_2D,
@@ -935,8 +1000,16 @@ impl Renderer for GlowRenderer {
         // Mesher buckets per layer (MeshedChunk); stored CPU-side and
         // uploaded once per non-empty layer into persistent GPU
         // buffers. The atlas UV index comes from `set_atlas_index`
-        // (trait has no such param).
-        let meshed = mesher::mesh_chunk(chunk, nbrs, &opts, &self.atlas_index);
+        // and the block models from `set_block_models` (trait has no
+        // such params); `None` models = placeholder path, identical
+        // to the old `mesh_chunk` call (which delegates with `None`).
+        let meshed = mesher::mesh_chunk_with_models(
+            chunk,
+            nbrs,
+            &opts,
+            &self.atlas_index,
+            self.block_models.as_ref(),
+        );
         self.next_handle = self.next_handle.wrapping_add(1);
         if self.next_handle == 0 {
             self.next_handle = 1; // 0 is INVALID; skip on wrap
@@ -1252,5 +1325,76 @@ mod tests {
                 "{layer:?} (no entity texture)"
             );
         }
+    }
+
+    #[test]
+    fn min_filter_for_source_is_by_texture() {
+        // Block atlas (mipped upload) and entity atlas (no-mip
+        // upload) carry distinct upload-time min filters...
+        assert_eq!(
+            min_filter_for_source(Texture0Source::BlockAtlas),
+            glow::LINEAR_MIPMAP_LINEAR
+        );
+        assert_eq!(
+            min_filter_for_source(Texture0Source::EntityAtlas),
+            glow::NEAREST
+        );
+        // ...and the filter follows the *bound texture*, not the
+        // layer: every chunk layer resolves to the mipped block
+        // filter (the old per-draw switch gave `Solid`/`Cutout`/
+        // `Translucent` NEAREST), while an Entity draw with an
+        // entity texture bound stays NEAREST.
+        for layer in CHUNK_LAYERS {
+            let src = texture0_source(layer, true);
+            assert_eq!(src, Texture0Source::BlockAtlas, "{layer:?}");
+            assert_eq!(
+                min_filter_for_source(src),
+                glow::LINEAR_MIPMAP_LINEAR,
+                "{layer:?} must sample the mipped block atlas"
+            );
+        }
+        assert_eq!(
+            min_filter_for_source(texture0_source(RenderLayer::Entity, true)),
+            glow::NEAREST
+        );
+    }
+
+    #[test]
+    fn chunk_pass_layers_partition_chunk_layers() {
+        // Spec §3 pass definitions, exactly.
+        assert_eq!(
+            OPAQUE_CHUNK_LAYERS,
+            [
+                RenderLayer::Solid,
+                RenderLayer::CutoutMipped,
+                RenderLayer::Cutout
+            ]
+        );
+        assert_eq!(TRANSLUCENT_CHUNK_LAYERS, [RenderLayer::Translucent]);
+        // The two passes partition `CHUNK_LAYERS` in painter order:
+        // concatenated they reproduce it (so opaque-then-translucent
+        // over sorted chunks draws everything `draw_chunk` draws,
+        // exactly once), and no layer appears in both passes.
+        let mut concat: Vec<RenderLayer> = Vec::new();
+        concat.extend_from_slice(&OPAQUE_CHUNK_LAYERS);
+        concat.extend_from_slice(&TRANSLUCENT_CHUNK_LAYERS);
+        assert_eq!(concat, CHUNK_LAYERS);
+        for &layer in &concat {
+            assert_eq!(
+                concat.iter().filter(|l| **l == layer).count(),
+                1,
+                "{layer:?} drawn exactly once across passes"
+            );
+        }
+        // `Entity`/`Gui` are in neither pass: they alias the `Solid`
+        // slot, so `Solid` already covers them and listing `Entity`
+        // would double-draw that slot (spec pass definition governs).
+        assert!(!concat.contains(&RenderLayer::Entity));
+        assert!(!concat.contains(&RenderLayer::Gui));
+        assert_eq!(
+            chunk_layer_index(RenderLayer::Entity),
+            chunk_layer_index(RenderLayer::Solid)
+        );
+        assert_eq!(chunk_layer_index(RenderLayer::Solid), 0);
     }
 }

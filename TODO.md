@@ -12,6 +12,16 @@ Cap: **max 10 subagents concurrent**. Server restarts repeatedly killed agents
 after code landed but before reports/wiring finished. Complete these FIRST,
 in order, before new wave work beyond Wave 4 Batch A:
 
+- [ ] **RESUME QUEUE (checkpoint 2026-12-15, user stop; resume on "continue")**:
+  1) B1/B4 iron+gold Fortune flag — B4 correct (no multiplier), fix B1
+  `fortune_multiplier` + header claim. 2) Wire B1 registry drops into play
+  breaking completion (particles seam currently empty drops; item entities
+  owed). 3) Wave-7 Verifier + formal gate sign (988-test tree green at
+  checkpoint; bound cert owed competitor-free). 4) Worldgen R3 density fit
+  → R4 surface/bedrock → R5 carve wiring → R6 populate (trees/grass) →
+  R7 structures exact → R9 100+ seed sweep vs original. 5) Egg credit slot
+  in hotbar. Checkpoint state in `docs/PROGRESS.md` CHECKPOINT section.
+
 - [x] **HUD wiring** — DONE (D2-verified in tree 2026-12-15): `mod hud;` in
   `main.rs:31`, `hud_icons` field + init in PlayApp (`play.rs:1406`, `:1602`),
   `crate::hud::draw(...)` after the crosshair block (`play.rs:2647`, vitals
@@ -68,6 +78,18 @@ in order, before new wave work beyond Wave 4 Batch A:
   binding + `play.rs` wiring landed in the working tree during this D2
   pass (KD#21 Fixed-in-working-tree; R1/R4 re-review owed). —
   `Implemented` (model core; binding see KD#21)
+- [ ] **ALL blocks exact (user directive 2026-12-14, start NOW)**: every 1.8.9
+  block (incl. unobtainable: barrier, portal, fire, still liquids, etc.) with
+  original models (blockstate/model JSON loaded at runtime, mesher builds real
+  shapes: slabs/stairs/fences/torches/plants/rails…), full properties
+  (hardness, blast resistance, harvest tool+level, drop table with rates,
+  Fortune/Silk-Touch rules), survival breaking TIMES per block (hold to break,
+  crack stages 0–9 + break particles), drops as item entities on break.
+  Creative stays insta-break. Pick-block (middle-click) + debug give for
+  unobtainable blocks. Verify per-block vs original values.
+- [ ] **Mob spawning fixes (continuing)**: natural spawn density at small
+  radii, sheep graze converts grass→dirt, chicken egg item entities, animal
+  edge/void safety, despawn hygiene — audit + fix top live issues.
 - [ ] **Pause menu + Options/Video/Controls/Language/Music&Sounds/Chat
   screens, fully wired, pixel-faithful looks** (user directive 2026-12-14):
   REBUILD (not copy) vanilla 1.8.9 screens in Rust — pause (Esc), options
@@ -88,7 +110,7 @@ in order, before new wave work beyond Wave 4 Batch A:
   `gamemode_toggle_cycle_and_rules` (`play.rs:4108`). Live play not re-run
   by D2 (no live run in this pass) — certifying live reruns remain open
   below. — `Implemented` (wiring verified in tree)
-- [ ] **Fluid flow simulation** (user report: "water not spreading"): 1.8.9
+- [x] **Fluid flow simulation** (user report: "water not spreading"): 1.8.9
   flowing liquids in voxel tick — downward priority, spread 7, level meta,
   falling state, lava slow + obsidian interaction note. Raycast-through-
   fluids + underwater light owned by WATERFIX agent (see D2 update below). Update (D2,
@@ -97,6 +119,14 @@ in order, before new wave work beyond Wave 4 Batch A:
   and underwater floor relight is test-pinned (`voxel.rs:1430`); fluid-flow
   spreading itself has no tick in tree (grep found no fluid-flow/spread
   implementation), so this bullet stays open for the flow simulation.
+  Wave-7 update (D2, 2026-12-15): DONE — pure sim `tick_fluids`
+  (`crates/mc189-sim/src/fluids.rs`, 17/17, R2) + play hook
+  `fluid_step`/`step_fluids` with fluid cache, one reprepare per affected
+  chunk, env-gated flow demo (`flow_demo_basin_placement` pin; live spread
+  corroborated in `a2.log` ticks 0–95, writes 4–38, R4 §2 — T2 shot
+  judgement still owed, see Wave 7 section). Simplifications +
+  placement-into-fluid guard tracked as KD#33. — `Implemented` (flow sim +
+  hook + demo landed W7; live shot judgement owed to T2)
 - [ ] **Exact seed world generation** (user directive 2026-12-14, after current
   agents finish): make chunk generation EXACTLY like the original for the
   same seed — fit in SEEDCHECK order: GenLayer biome sequence first (0%
@@ -116,9 +146,16 @@ in order, before new wave work beyond Wave 4 Batch A:
   oracle — original-generated chunks are.)
 - [ ] **Certification reruns** (blocked by open windows): bare-wake certifying
   run + restated-bound walks when no Cascade window is open (close windows,
-  then `tools/bare_wake_check.py` strict + stream_classify walks).
+  then `tools/bare_wake_check.py` strict + stream_classify walks). Update
+  (D2 Wave 7, 2026-12-15): still open — no certifying/PERF run in-tree at
+  D2 check (PERF1/PERF2 pending, see Wave 7 section); this bullet is not
+  ticked by the Wave-7 landing.
 - [ ] **Water distance streaks** (FIXINV2 ticket #1): NEAREST minification +
   double-blended fluid sides — renderer wave (atlas gutter/mip policy).
+  Update (D2 Wave 7, 2026-12-15): gutter pad 4 + filter-by-texture +
+  fluid back-quad removal landed (KD#16 Fixed block path, KD#17/#19);
+  live water/grass close-up judgement still owed to T2, so this bullet
+  stays open.
 - [ ] **Wave 4 Batch B/C**: I3 (entity texture binding+pose), I4 (sim
   framework), I5 (goals), I6 (headless scenarios), I7 (play integration,
   gated on hand wiring), I8 doc done. Then R/T/PERF/D/Safety/Verifier.
@@ -721,6 +758,121 @@ stays IN PROGRESS until the Verifier runs `gate.sh` default +
   captures (KD#24); KD#27 spawn-edge cases stay open (KD#30
   spawn-table confidence rides the live demo). Horse riding
   stays deferred to Wave 39+ (log Decision 7). — `Incomplete`
+
+## Wave 7 (Renderer core, fluids, eviction/void) — 2026-12-15
+
+Evidence: `docs/waves/wave-07-spec.md` (S1), `docs/waves/wave-07-r1.md`
+(R1: I1 PASS, I2 code PASS, §5.4 hand test FAIL-then-closed),
+`docs/waves/wave-07-r2.md` (R2 PASS I3/I4), `docs/waves/wave-07-r3.md`
+(R3 PASS I5/tools, PASS-WITH-NOTE I6/bridge tests),
+`docs/waves/wave-07-r4.md` (R4 PASS-WITH-EXCEPTIONS I7/I8),
+`docs/waves/wave-07-t1.md` (T1 PASS, 897), `KNOWN_DIFFERENCES.md`
+#16/#17/#18/#19/#24/#27/#28 Wave-7 annotations + #33/#34 (D2).
+**Exit gate PENDING (NOT met — do not claim green):** no
+`wave-07-log.md` (D1), `wave-07-t2.md`, `wave-07-perf1.md`/
+`wave-07-perf2.md`, `wave-07-safety.md`, or `wave-07-verifier.md`
+in-tree at D2 check, and R4 live eviction/void unobserved in
+surviving logs; the banner stays IN PROGRESS until the Verifier
+runs `gate.sh` default + `--release` on the settled tree
+(spec §14).
+
+- [x] Atlas gutter (I1) — DONE: `BLOCK_GUTTER=4` edge-extruded pad
+  (canvas pin 512→1024 on atlas-math side), entity atlas gutter 0
+  frozen (D-d), gutter-0 bit-identity retained (R1 PASS §A1–A8;
+  KD#16 Fixed block path, residuals procedural gutterless/deepest-mip).
+  — `Implemented`
+- [x] Renderer core (I2) — DONE: filter-by-texture (Block mipped /
+  Entity NEAREST, no per-draw MIN_FILTER flip), pass split
+  opaque `[Solid,CutoutMipped,Cutout]` + sorted translucent
+  `[Translucent]` with no double-draw, `FAR=400`/`NEAR=0.1` coupled
+  doc, grass overlay 0.002→0.005, fluid back quad deleted (R1 PASS
+  §B1–B4; KD#17 Fixed chunk-level, KD#19 grass/fluid sub-items).
+  — `Implemented`
+- [x] Horse extent (I3) — DONE evidence-gated package: head-group/
+  mane/ears +3px offsets/pivots, tail Rx 0.35→0.55 (sizes/tex/counts
+  unchanged); front .556→.513 FIXED-by-tripwire (<0.5175), side
+  1.50 OPEN-KD unreachable (needs depth 58.5 at h39 vs achieved
+  43.517; R2 PASS §A; KD#24). R2-A2b minor comment-arithmetic slip
+  stands for an opportunistic integrator fix. — `Implemented`
+- [x] Fluids sim (I4) — DONE: pure `tick_fluids` snapshot sim
+  (water %5 / lava %30, spread ≤7, falling meta 8, settle/decay,
+  priority merge, deterministic; 17/17, R2 PASS §B; KD#33
+  simplifications: tick30 mutual conversion, no cobblestone per
+  spec deferral). — `Implemented`
+- [x] Tools (I5) — DONE: `pose_shot` present-delay (default 1.6,
+  slept after ready-match, negative/NaN exit 3, pid-match
+  own-window-only untouched), `compare_animals` F1 `horse_black`
+  chain + `scene_backgrounds` both-bg logic (thresholds frozen),
+  F2 stale-string sweep in doc+tools (R3 PASS §A; self-tests
+  pose 40/40 + compare 18/18). — `Implemented`
+- [x] Bridge tests (I6) — DONE: `tests/animals_wave6.rs` 11 tests
+  through the real `AnimalWorld` bridge (mooshroom
+  settle/tempt/breed/bowl/shear/bucket, WalkBounds confined +
+  None-control, ridge-stall 202/203/302 arithmetic, flat-control
+  kill tick 21, determinism twins 42/777; R3 PASS-WITH-NOTE §B —
+  rabbit hop counts absent from the wave6 file, present/passing
+  in `animals_wave5.rs`; integrator ruling owed if the brief
+  item is binding on this file). R2-1 `PreyAttack` docstring
+  landed (R3 §B12). — `Implemented` (tests; rabbit ruling open)
+- [x] Play integration (I7/I8) — DONE in code: eviction
+  (Chebyshev >radius+2, edit-loss documented), fluid hook + cache
+  + env-gated demo (writes → relight → mesh, one reprepare per
+  affected chunk), player void guard + animal void sweep,
+  two-pass translucent draw, atlas gutter call (R4
+  PASS-WITH-EXCEPTIONS code/tests, game 157; KD#18 Partially
+  Fixed, KD#27 Partially Fixed, KD#33). Live exceptions below.
+  — `Implemented` (code; live items pending)
+- [x] Hand guard test (§5.4) — DONE post-R1:
+  `hand_forward_extent_guard` (idle/eat >0.40, swing-peak/curve
+  min >0.0, values in assert messages; R1 §B5 FAIL closed, T1
+  Discrepancy 2). Swing-peak near-clip ~0.06<NEAR=0.1 recorded
+  as KD#34 Open-documented. — `Implemented` (test; KD#34 open)
+- [x] T1 full matrix — DONE: `wave-07-t1.md` all stage groups PASS;
+  workspace **897 passed, 0 failed** zero-lost vs the 849 Wave-6
+  floor (render 115, sim 303, game 157, world 19); fmt/clippy/
+  build/goldens/smokes/python clean. — `Tested` (T1 level;
+  Verifier re-run still pending below)
+- [x] Docs (D2) — DONE in this pass: KD#16/#17/#18/#19/#24/#27/#28
+  Wave-7 annotations + new KD#33/#34, this Wave-7 section,
+  top-queue fluid bullet ticked (certification/streak bullets
+  refreshed, stay open); docs only, no code/cargo. —
+  `Implemented` (docs)
+- [ ] T2 live/arbiter + cert reruns — PENDING: no
+  `wave-07-t2.md` in-tree at D2 check. Owed: stock 55-shot run +
+  in-tree pose report ×15 (KD#24/KD#20 rows incl. horse table
+  doubt), flow-demo shot judgement, water/grass close-ups,
+  eviction settled-bounded live line + live void line (R4
+  exception 1 — no `cascade-evict:`/`cascade-void:` line in
+  surviving logs), showcase-III stew/shear + natural screenshot
+  + carried frames (tempt/wolf-tame/ocelot/squid/bat-hang/
+  panic/graze/ridge), KD#28 ridge live re-run. Certification
+  reruns (top queue) stay open. — `Incomplete`
+- [ ] PERF1/PERF2 — PENDING: no perf verdict files in-tree.
+  Bound certification attempt-or-labelled (competitor-free +
+  load<2 window, RD3 pin per runbook G4, else
+  INCONCLUSIVE-contended), fluid µs/writes diagnostic,
+  sort/evict timings, bare/debug + legacy G5 attempts, and
+  long-session plateau (settled bounded + own-pid RSS ≥10 min)
+  (spec §12). — `Incomplete`
+- [ ] Safety audit — PENDING: no `wave-07-safety.md` in-tree
+  (`check_public_tree.py --history`, no-assets-in-diff,
+  trait/Cargo/MSRV audit; spec §12 Safety). — `Incomplete`
+- [ ] Verifier + exit gate — PENDING (**do not claim green**):
+  no `wave-07-verifier.md` and no `wave-07-log.md` in-tree at
+  D2 check; `scripts/gate.sh` default **and** `--release` on
+  the settled, committed tree still owed (T1's 897 is a T1
+  figure, not the Verifier sign-off), with R1–R4 PASS-or-fixed
+  (R2-A2b slip, R3 rabbit ruling, R4 minors 2–5), T2/PERF/
+  Safety/D1/D2 artifacts in-tree, and the integrator
+  independent rebuild/tally (spec §14). — `Incomplete`
+- [ ] Wave-8+ follow-ups — KD residuals: #16 procedural
+  gutterless/deepest-mip; #17 XZ/intra-chunk/entity order +
+  `CULL_FACE` back-quad coupling; #18 edit-loss + live eviction
+  capture; #24 horse side 1.50 + remaining LOW parts arbiter;
+  #27 spawn-edge/loaded-edge + live void; #28 jump-assist/
+  tracker interaction + live ridge; #33 fluid simplifications/
+  placement-into-fluid/batching border; #34 hand near-clip
+  retune (spec §15 Wave 8 sketch). — `Incomplete`
 
 ## Phase 1 — Inspect the actual 1.8.9 installation (complete inventory)
 

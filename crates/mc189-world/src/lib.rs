@@ -288,6 +288,14 @@ impl ChunkStore {
     pub fn chunk_mut(&mut self, pos: ChunkPos) -> Option<&mut Chunk> {
         self.chunks.get_mut(&pos)
     }
+    /// All loaded chunk positions, sorted ascending by `(x, z)`
+    /// (Wave 7 I7: the eviction/fluid-scan enumeration API — the
+    /// store previously exposed no way to list loaded chunks).
+    pub fn loaded_positions(&self) -> Vec<ChunkPos> {
+        let mut positions: Vec<ChunkPos> = self.chunks.keys().copied().collect();
+        positions.sort_unstable();
+        positions
+    }
 }
 
 impl WorldAccess for ChunkStore {
@@ -506,5 +514,35 @@ mod tests {
         let removed = store.remove_chunk(ChunkPos::new(-1, -1)).unwrap();
         assert_eq!(removed.pos, ChunkPos::new(-1, -1));
         assert!(store.is_empty());
+    }
+
+    #[test]
+    fn loaded_positions_sorted_by_x_then_z() {
+        // Wave 7 I7: enumeration for eviction candidates + the fluid
+        // cache scan; sorted `(x, z)` asc regardless of insert order.
+        let mut store = ChunkStore::new();
+        assert!(store.loaded_positions().is_empty());
+        for pos in [
+            ChunkPos::new(2, -1),
+            ChunkPos::new(-1, 5),
+            ChunkPos::new(2, -3),
+            ChunkPos::new(-1, -5),
+            ChunkPos::new(0, 0),
+        ] {
+            let _ = store.insert_chunk(Chunk::new(pos));
+        }
+        assert_eq!(
+            store.loaded_positions(),
+            vec![
+                ChunkPos::new(-1, -5),
+                ChunkPos::new(-1, 5),
+                ChunkPos::new(0, 0),
+                ChunkPos::new(2, -3),
+                ChunkPos::new(2, -1),
+            ]
+        );
+        let _ = store.remove_chunk(ChunkPos::new(0, 0));
+        assert_eq!(store.loaded_positions().len(), 4);
+        assert!(!store.loaded_positions().contains(&ChunkPos::new(0, 0)));
     }
 }

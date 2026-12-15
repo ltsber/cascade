@@ -107,11 +107,76 @@
 //!   is opaque throughout — dy=6 is kept so feet reach the ground
 //!   plane and the transparent lower texels discard at render.
 //!
+//! ## W7 I3 horse extent revisit (evidence-gated, wave-07 spec §6)
+//!
+//! Before (W6 pin): zero-pose horse 20 x 36 x 39.84px (W x H x D),
+//! front 20/36 = .556 (+24% vs the RECALL-LOW .45 table row), side
+//! 39.84/36 = 1.107 (−26% vs 1.50). Re-derivation (own PIL pass over
+//! `horse_brown.png`: 4620 opaque px, alpha bbox cols0–115 rows0–67;
+//! per-face rects re-verified — cranium 100/0/100/100/100/54%,
+//! neck 100/0/100/100/100/55%, muzzle top 100%/north 96%/bottom 0%,
+//! mane all 100% except south 0%, ears 100% in-rect, body
+//! 83/76/92/89/95/76%, legs top/bottom/north/east 100%, tail all
+//! 100% on the 36x9 slab) pins sizes/UVs exactly as tabled above and
+//! finds **no axis-assignment or x-offset error**: body `Rx(-90deg)`
+//! maps stored dy28→world z ±14 / dz12→world y 11..23, head-group
+//! `Ry(pi)` maps the painted north face to world +z (muzzle front),
+//! and every head-group box is x-centred (cranium ±5, neck/muzzle
+//! ±4, mane ±2, ears centred ±2.5) — front width 20px is the HIGH
+//! body box (forbidden here), so the +24% front error is a *height*
+//! shortfall: max y is the mane top at 36px. Texture pixels cannot
+//! discriminate absolute pivots (they pin sizes/UVs and, via 0%
+//! attachment faces, which neighbours must overlap), so only the
+//! §6 candidate moves were tried, in order, offsets/pivots only:
+//! - (a) Tail rotation: Rx 0.35→0.55 (+0.2) extends min-z
+//!   −14.84→−15.52 (side 1.107→1.125 standalone, front unchanged) —
+//!   **kept**. Rx −0.2 worsens min-z (−14.09); Rz ±0.2 leaves the
+//!   extent unchanged (in-plane spin) — both rejected. Pixel basis:
+//!   none discriminates Rx (all tail faces 100%); the dock pivot
+//!   (0,16,−13) stays embedded in the body rear, so rotation about
+//!   the dock preserves attachment while the bottom tip swings
+//!   rearward — direction corroborated by the W6-T2 side shot (~1.15).
+//! - (b) Mane +3px y (24→27 offset, 30→33 pivot): height 36→39,
+//!   front .556→.513 standalone but side 1.125→1.022 (−7.7% rel,
+//!   fails the <2% other-aspect rule standalone) — **kept only as
+//!   part of the (a)+(b)+(c) package** below. Ears +y **rejected**:
+//!   ear bases sit exactly on the cranium top (y29 == 29, a clean
+//!   seat at the pinned sizes) and ears drive no extent (mane top
+//!   is higher), so raising them only breaks the seat. Mane-neck
+//!   joint under +3: mane bottom 27 still embeds 2px into the neck
+//!   top (29), satisfying the mane south-face-0% (against-neck)
+//!   attachment evidence; the dark texels at cols62–65 rows0–3
+//!   directly above the mane top face (rows4–7) are the previously
+//!   noted LOW leftover, consistent with — not proof of — a taller
+//!   crest.
+//! - (c) Neck/cranium/muzzle +3px z (offset+pivot, the §6 bound),
+//!   with mane/ears carried +3px z as a seat-preserving
+//!   accompaniment (permitted mane/ear offsets; whole head-group
+//!   translation leaves every internal overlap/seat invariant and
+//!   changes no extent — mane/ears stay inside the depth span):
+//!   muzzle front 25→28, depth +3 standalone. Cost, recorded: the
+//!   neck-body embed (3px in z) becomes a face-touch at z14 (no
+//!   gap; neck back face against the body front face over the
+//!   x±4 × y21..23 strip). Kept for the depth that compensates (b).
+//!
+//! Package result (before → after): 20x36x39.84 → **20x39x43.52**,
+//! front .556→**.513** (+23.5% → +14.0% vs .45: inside the ±15%
+//! tripwire — front FIXED-by-tripwire, h=39 being the spec §6
+//! threshold; the .45 row itself stays RECALL-LOW/suspect), side
+//! 1.107→**1.116** (+0.8% rel, both aspects strictly improve, other
+//! move <2%). Side vs 1.50 remains **OPEN-KD**: reaching 1.50 at
+//! h39 needs depth ≈58.5px, but the HIGH body pins depth to ±14px
+//! and sizes are forbidden — unreachable in-gate (W6-T2 screenshot
+//! side ~1.15 likewise corroborates ~1.11, not 1.50; the table row
+//! is uncorroborated). Feet (y=0), body and leg pins are untouched;
+//! part counts, sizes, tex offsets, ids/layers/textures unchanged.
+//!
 //! Placement pivots/offsets (px) are recalled vanilla-style values
 //! constrained by the measured dims and the AABB heights (horse
 //! 1.4x1.6, wolf/ocelot 0.6x0.8; model-over-AABB overhang is
-//! vanilla-like, KD-noted): horse body top 23px + head/ears to ~34px
-//! (~2.1 blocks vs 1.6 AABB — vanilla horse heads overhang likewise),
+//! vanilla-like, KD-noted): horse body top 23px + head/ears to 34px
+//! and the mane crest to 39px after the W7 +3y above (~2.4 blocks
+//! vs 1.6 AABB — vanilla horse heads overhang likewise),
 //! wolf top 14px (~0.88 vs 0.8), ocelot head top 15px + ears 19px
 //! (~1.19 vs 0.8 with ears — cat ears overhang in vanilla too).
 
@@ -289,60 +354,71 @@ pub fn horse_model(
             0,
             base_texture,
         ),
-        // Cranium head: y 24..29, z 16..23; pivot at the neck joint.
+        // Cranium head: world y 24..29, z 16..23 (local z 19..26
+        // under Ry(pi) about z21); pivot at the neck joint. W7 I3:
+        // head-group +3px z (see module docs).
         pb(
             PART_HEAD,
-            [-5.0, 24.0, 16.0],
+            [-5.0, 24.0, 19.0],
             [10.0, 5.0, 7.0],
             [0, 0],
-            [0.0, 26.0, 18.0],
+            [0.0, 26.0, 21.0],
             FRONT_PI,
             false,
             0,
             base_texture,
         ),
-        // Neck box (second head-group box): y 21..29, z 11..19.
+        // Neck box (second head-group box): world y 21..29, z 14..22
+        // (W7 I3 head-group +3px z; back face now face-touches the
+        // body front at z14 instead of embedding 3px — see docs).
         pb(
             PART_HEAD,
-            [-4.0, 21.0, 11.0],
+            [-4.0, 21.0, 14.0],
             [8.0, 8.0, 8.0],
             [0, 12],
-            [0.0, 25.0, 15.0],
+            [0.0, 25.0, 18.0],
             FRONT_PI,
             false,
             0,
             base_texture,
         ),
-        // Muzzle/snout box: y 18..32, z 19..25 (long front column).
+        // Muzzle/snout box: world y 18..32, z 22..28 (long front
+        // column; W7 I3 head-group +3px z puts the front at z28).
         pb(
             PART_SNOUT,
-            [-4.0, 18.0, 19.0],
+            [-4.0, 18.0, 22.0],
             [8.0, 14.0, 6.0],
             [24, 18],
-            [0.0, 25.0, 22.0],
+            [0.0, 25.0, 25.0],
             FRONT_PI,
             false,
             0,
             base_texture,
         ),
-        // Mane crest slab behind the neck: y 24..36, z 12..16.
+        // Mane crest slab behind the neck: y 27..39, z 15..19 (W7 I3:
+        // +3px y for the front aspect, +3px z carried with the
+        // head-group translation; bottom still embeds 2px into the
+        // neck top at y29 — see module docs).
         pb(
             PART_MANE,
-            [-2.0, 24.0, 12.0],
+            [-2.0, 27.0, 15.0],
             [4.0, 12.0, 4.0],
             [58, 4],
-            [0.0, 30.0, 14.0],
+            [0.0, 33.0, 17.0],
             NO_ROT,
             false,
             0,
             base_texture,
         ),
+        // Ears: y unchanged (bases seat exactly on the cranium top
+        // y29 — W7 I3 rejected the +y candidate for ears); z +3px
+        // carried with the head-group translation (see module docs).
         pb(
             PART_EAR_LEFT,
-            [2.0, 29.0, 15.0],
+            [2.0, 29.0, 18.0],
             [1.0, 5.0, 1.0],
             [70, 1],
-            [2.5, 29.0, 15.5],
+            [2.5, 29.0, 18.5],
             NO_ROT,
             false,
             0,
@@ -350,10 +426,10 @@ pub fn horse_model(
         ),
         pb(
             PART_EAR_RIGHT,
-            [-3.0, 29.0, 15.0],
+            [-3.0, 29.0, 18.0],
             [1.0, 5.0, 1.0],
             [80, 1],
-            [-2.5, 29.0, 15.5],
+            [-2.5, 29.0, 18.5],
             NO_ROT,
             true,
             0,
@@ -405,14 +481,16 @@ pub fn horse_model(
         ),
         // Tail ribbon: stored (17,8,1) slab rotated upright at the
         // rear (Rz tilts the long axis vertical, Rx tilts it back);
-        // pivot at the dock (body rear top).
+        // pivot at the dock (body rear top). W7 I3: Rx 0.35→0.55
+        // (+0.2 candidate bound) swings the bottom tip rearward,
+        // min-z −14.84→−15.52 about the unchanged dock pivot.
         pb(
             PART_TAIL,
             [-8.5, 12.0, -13.5],
             [17.0, 8.0, 1.0],
             [78, 34],
             [0.0, 16.0, -13.0],
-            [0.35, 0.0, 1.35],
+            [0.55, 0.0, 1.35],
             false,
             0,
             base_texture,
@@ -1293,12 +1371,14 @@ mod tests {
     fn w6_arbiter_zero_pose_extents_pinned() {
         // W6 §9.5/§11.3b characterization: zero-pose (default
         // PartPose, scale 1) projected extents in model px for the
-        // bare adult horse/wolf/ocelot. The §9.5 arbiter outcome is
-        // doc-only (no geometry change), so before == after; this
-        // pin gives any future placement fix a before/after extent
-        // row to diff against. Extents are (min, max) per axis from
-        // the built meshes; front aspect = width/height, side
-        // aspect = depth/height. Values execution-pinned below.
+        // bare adult horse/wolf/ocelot. W6 outcome was doc-only
+        // (before == after); W7 I3 then shipped offset/pivot-only
+        // horse moves (tail Rx +0.2, mane +3px y, head-group +3px z
+        // — derivation in the module W7 section), so the horse rows
+        // below are the W7 *after* extents and the wolf/ocelot rows
+        // are unchanged. Extents are (min, max) per axis from the
+        // built meshes; front aspect = width/height, side aspect =
+        // depth/height. Values execution-pinned below.
         let extents = |mesh: &crate::Mesh| -> ([f32; 3], [f32; 3]) { bbox_px(mesh) };
         let horse = build128(&horse_coat_model(1, 0, false, 0), &PartPose::default());
         let wolf = build64(&wolf_model(false, false, false, 1.0), &PartPose::default());
@@ -1322,17 +1402,24 @@ mod tests {
         }
         assert!(h_max[1] > w_max[1] && h_max[1] > o_max[1]);
         // Execution-pinned zero-pose extents (model px, tolerance
-        // 0.01 for rotated-part float dust). Before == after for
-        // the W6 doc-only arbiter; a future placement fix must
-        // update these rows with its before/after numbers.
+        // 0.01 for rotated-part float dust). Horse before/after
+        // (W7 I3, module docs): 20x36x39.84 front .556 / side 1.107
+        // → 20x39x43.52 front .513 (within the ±15% tripwire vs the
+        // RECALL-LOW .45 row) / side 1.116 (still OPEN-KD vs 1.50 —
+        // unreachable at the HIGH-pinned body depth). Wolf/ocelot
+        // rows unchanged since W6.
         let close = |got: f32, want: f32, what: &str| {
             assert!((got - want).abs() <= 0.01, "{what}: got {got}, want {want}");
         };
         close(h_min[0], -10.0, "horse min x");
         close(h_max[0], 10.0, "horse max x");
-        close(h_max[1], 36.0, "horse max y (mane top)");
-        close(h_min[2], -14.841278, "horse min z (tail ribbon)");
-        close(h_max[2], 25.0, "horse max z (muzzle front)");
+        close(h_max[1], 39.0, "horse max y (mane top, W7 +3px y)");
+        close(
+            h_min[2],
+            -15.517011,
+            "horse min z (tail ribbon, W7 Rx 0.55)",
+        );
+        close(h_max[2], 28.0, "horse max z (muzzle front, W7 +3px z)");
         close(w_min[0], -6.5, "wolf min x (tail ribbon width)");
         close(w_max[0], 6.5, "wolf max x");
         close(w_min[1], 0.0, "wolf min y");

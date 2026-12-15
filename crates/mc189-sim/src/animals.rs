@@ -65,6 +65,25 @@
 //! The mooshroom (§3.1/§6.3) is a cow-valued Land kind whose bowl /
 //! shears interactions queue the reused `Milked` / `Shear` events.
 //!
+//! Wave-7 B7 additions (live-spawn fixes, sim side only):
+//! - Sheep graze completion (the I4 `Graze` goal's `arrows_fired`
+//!   side-channel, see `animal_goals::Graze`) queues a
+//!   [`PendingBlockChange`] grass→dirt conversion when the block
+//!   below the sheep is grass id 2 meta 0; the caller drains
+//!   ([`AnimalWorld::take_pending_block_changes`]) and applies it
+//!   (play.rs: `set_block_and_relight` — integrator hook).
+//! - Chicken `LayEgg` also records a [`DroppedItem`] egg (item 344)
+//!   with pickup delay / despawn countdown; the caller collects via
+//!   [`AnimalWorld::collect_dropped_items`] (play.rs inventory hook:
+//!   integrator's). Item records are sim-side only — `EntityKind::Item`
+//!   materialisation is the caller's.
+//! - Void guard: after the bridge move, an animal strictly below
+//!   [`VOID_DESPAWN_Y`] while airborne is removed silently (no
+//!   event, no despawn draw — the dead-animal precedent), so
+//!   headless/director spawns that fall through unloaded edges do
+//!   not fall forever. Play's `y < -32` hurt sweep remains as the
+//!   live backstop. No new RNG draws anywhere in these additions.
+//!
 //! Determinism (F5): one [`JavaRandom`] per [`AnimalWorld`], seeded in
 //! [`AnimalWorld::new`]; goals, egg resets and despawn draws all draw
 //! from that single stream in spawn order, so same seed + same world +
@@ -95,6 +114,7 @@ use crate::player::{
     BlockWorld, PlayerBody, GRAVITY_DRAG, GRAVITY_PER_TICK, JUMP_VELOCITY, LIQUID_GRAVITY_PER_TICK,
     SMALL_VY_SNAP, WATER_DRAG,
 };
+use mc189_core::{BlockId, BlockState};
 use mc189_java_math::JavaRandom;
 
 /// Ticks the panic (flee) window stays armed after a hurt (candidate,
@@ -152,6 +172,26 @@ pub const ITEM_HORSE_ARMOR_DIAMOND: u16 = 419;
 pub const ITEM_BOWL: u16 = 320;
 pub const ITEM_RED_MUSHROOM: u16 = 40;
 pub const ITEM_MUSHROOM_STEW: u16 = 282;
+/// Egg item id (raw 1.8.9 `item.egg`) recorded by [`DroppedItem`] on
+/// a chicken lay.
+pub const ITEM_EGG: u16 = 344;
+/// Ticks a freshly laid egg record waits before it can be picked up
+/// (vanilla item-entity pickup delay candidate).
+pub const EGG_PICKUP_DELAY_TICKS: u32 = 10;
+/// Ticks a dropped-item record lives before it expires (vanilla
+/// item despawn candidate, 5 minutes).
+pub const DROPPED_ITEM_DESPAWN_TICKS: u32 = 6000;
+/// 3D distance (blocks, inclusive) within which
+/// [`AnimalWorld::collect_dropped_items`] picks a record up.
+pub const DROPPED_ITEM_PICKUP_RADIUS: f64 = 1.0;
+/// Void guard line: an airborne animal strictly below this y is
+/// removed silently after the bridge move (no ground exists below
+/// the 1.8.9 build height; see module docs).
+pub const VOID_DESPAWN_Y: f64 = 0.0;
+/// Grass block id / meta a sheep graze converts, and the dirt
+/// replacement (raw 1.8.9 ids).
+pub const BLOCK_GRASS_ID: u16 = 2;
+pub const BLOCK_DIRT_ID: u16 = 3;
 
 /// How the bridge integrates movement for a species (spec §3.1/§6.1.4).
 /// `Land` is the Wave-4 path verbatim; `Squid` is the land path in dry
@@ -947,6 +987,42 @@ pub struct WalkBounds {
     pub max_z: f64,
 }
 
+/// One queued world-block mutation produced by the animal tick
+/// (Wave-7 B7): the caller drains these via
+/// [`AnimalWorld::take_pending_block_changes`] after each tick and
+/// applies them to its world (play.rs: `set_block_and_relight`).
+/// `pos` is a block coordinate `(x, y, z)`; `state` is the full
+/// replacement block state. Currently produced only by sheep graze
+/// completion (grass id 2 meta 0 → dirt id 3 meta 0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingBlockChange {
+    pub pos: (i32, i32, i32),
+    pub state: BlockState,
+}
+
+/// One dropped-item record (Wave-7 B7): the sim-side stand-in for a
+/// vanilla item entity (materialising `EntityKind::Item` wire
+/// entities is the caller's job). Recorded when a chicken lays an
+/// egg; aged every [`AnimalWorld::tick`]; collected (and removed)
+/// by [`AnimalWorld::collect_dropped_items`]; expires when
+/// `despawn_ticks_left` reaches 0. `id` is a record-local counter
+/// (separate namespace from animal ids — no animal id-sequence or
+/// RNG-stream effect).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DroppedItem {
+    pub id: u32,
+    /// Feet-centre position the item was laid at (blocks).
+    pub pos: [f64; 3],
+    /// Raw 1.8.9 item id (egg = [`ITEM_EGG`]).
+    pub item: u16,
+    /// Stack count (always 1 for laid eggs today).
+    pub count: u8,
+    /// Ticks until pickup is allowed (counts down to 0).
+    pub pickup_delay_ticks: u32,
+    /// Ticks until the record expires (counts down to 0 → removed).
+    pub despawn_ticks_left: u32,
+}
+
 /// Per-tick player input for the bridge (spec §3.4). `tick` is the
 /// `sneaking: false` shorthand. Wave-6 appended `walk_bounds`;
 /// `tick` passes `None` (bit-identical Wave-5 behaviour).
@@ -1002,6 +1078,15 @@ pub struct AnimalWorld {
     rng: JavaRandom,
     tick_count: u64,
     pending_events: Vec<AnimalEvent>,
+    /// Queued block mutations for the caller to apply (Wave-7 B7:
+    /// sheep graze grass→dirt). Drained via
+    /// [`AnimalWorld::take_pending_block_changes`]; grows by at
+    /// most one entry per graze completion per tick while undrained.
+    pending_block_changes: Vec<PendingBlockChange>,
+    /// Live dropped-item records (Wave-7 B7: laid eggs). Aged in
+    /// `tick_with_input`; removed on pickup-collection or expiry.
+    dropped_items: Vec<DroppedItem>,
+    next_dropped_item_id: u32,
 }
 
 impl AnimalWorld {
@@ -1013,6 +1098,9 @@ impl AnimalWorld {
             rng: JavaRandom::new(seed),
             tick_count: 0,
             pending_events: Vec::new(),
+            pending_block_changes: Vec::new(),
+            dropped_items: Vec::new(),
+            next_dropped_item_id: 1,
         }
     }
 
@@ -1164,10 +1252,22 @@ impl AnimalWorld {
         let tick_count = self.tick_count;
         let mut events = std::mem::take(&mut self.pending_events);
 
+        // Wave-7 B7 dropped-item aging (records laid on earlier
+        // ticks; this tick's lays start ageing next tick). No RNG.
+        for item in &mut self.dropped_items {
+            item.pickup_delay_ticks = item.pickup_delay_ticks.saturating_sub(1);
+            item.despawn_ticks_left = item.despawn_ticks_left.saturating_sub(1);
+        }
+        self.dropped_items
+            .retain(|item| item.despawn_ticks_left > 0);
+
         // Disjoint-borrow split: scheduler/entity (in `animals`) and the
         // shared RNG stream evolve together per animal.
         let animals = &mut self.animals;
         let rng = &mut self.rng;
+        let pending_block_changes = &mut self.pending_block_changes;
+        let dropped_items = &mut self.dropped_items;
+        let next_dropped_item_id = &mut self.next_dropped_item_id;
         let mut i = 0usize;
         while i < animals.len() {
             // Dead pending removal (killed by `hurt` between ticks):
@@ -1271,12 +1371,12 @@ impl AnimalWorld {
                 target_is_player = true;
             }
 
-            let move_goal_ran = if sitting {
+            let (move_goal_ran, graze_completed) = if sitting {
                 // §6.1.3: sitting animals skip the scheduler; gravity /
                 // collision still apply in step 3 so they settle.
                 animals[i].entity.vel[0] = 0.0;
                 animals[i].entity.vel[2] = 0.0;
-                false
+                (false, false)
             } else {
                 // Probes computed this tick (state fields, set above)
                 // flow into AiContext; pose outputs (head_yaw_add /
@@ -1327,6 +1427,10 @@ impl AnimalWorld {
                 let ran = scheduler.tick(&mut ctx);
                 let pose_out = (ctx.head_yaw_add, ctx.head_pitch, ctx.hanging);
                 let damage = ctx.damage_dealt;
+                // Wave-7 B7 graze side-channel (see `Graze` docs in
+                // animal_goals.rs): a completed sheep graze bout this
+                // tick queues a grass→dirt change in step 5 below.
+                let graze_signal = ctx.arrows_fired > 0;
                 drop(ctx);
                 state.head_yaw_add = pose_out.0;
                 state.head_pitch = pose_out.1;
@@ -1366,7 +1470,7 @@ impl AnimalWorld {
                         }
                     }
                 }
-                move_ran
+                (move_ran, graze_signal)
             };
 
             // -- Step 3: vertical + PlayerBody bridge move -----------------
@@ -1442,6 +1546,18 @@ impl AnimalWorld {
                 state.walk_phase += (dx * dx + dz * dz).sqrt() * WALK_PHASE_PER_BLOCK;
             }
 
+            // -- Void guard (Wave-7 B7): airborne below
+            //    VOID_DESPAWN_Y ⇒ removed silently (no event, and —
+            //    like a dead animal — no despawn draw, no egg reset
+            //    draw). Covers headless/director spawns falling
+            //    through unloaded edges, which would otherwise fall
+            //    forever when no play-side sweep runs. Persistence
+            //    does not exempt: no ground exists below y=0.
+            if animals[i].entity.pos[1] < VOID_DESPAWN_Y && !animals[i].entity.on_ground {
+                animals.remove(i);
+                continue;
+            }
+
             // -- Steps 5–6: timers, egg, shear, death ---------------------
             let mut remove = false;
             {
@@ -1463,6 +1579,27 @@ impl AnimalWorld {
                 }
                 state.shear_seen = state.sheared;
 
+                // Wave-7 B7 graze→dirt: only sheep convert (the
+                // rabbit/horse-family schedulers also carry a Graze
+                // goal, but vanilla grass-eating is sheep-only), and
+                // only when the block below the post-move feet is
+                // grass id 2 meta 0 (the `standing_on_grass` probe is
+                // pre-move; re-probe here so the change targets the
+                // block actually under the sheep). Deduped against
+                // changes already queued this tick.
+                if graze_completed && params.kind == AnimalKind::Sheep {
+                    let (bpos, below) = block_below_state(world, state.entity.pos);
+                    if u16::from(below.id().get()) == BLOCK_GRASS_ID && below.meta() == 0 {
+                        let change = PendingBlockChange {
+                            pos: bpos,
+                            state: BlockState::new(BlockId(BLOCK_DIRT_ID as u8), 0),
+                        };
+                        if !pending_block_changes.contains(&change) {
+                            pending_block_changes.push(change);
+                        }
+                    }
+                }
+
                 if params.kind == AnimalKind::Chicken {
                     if state.egg_timer > 0 {
                         state.egg_timer -= 1;
@@ -1471,6 +1608,19 @@ impl AnimalWorld {
                         events.push(AnimalEvent::LayEgg {
                             id,
                             pos: state.entity.pos,
+                        });
+                        // Wave-7 B7: record the laid egg as a dropped
+                        // item (callers collect it via
+                        // `collect_dropped_items`; no RNG draws).
+                        let item_id = *next_dropped_item_id;
+                        *next_dropped_item_id = next_dropped_item_id.wrapping_add(1);
+                        dropped_items.push(DroppedItem {
+                            id: item_id,
+                            pos: state.entity.pos,
+                            item: ITEM_EGG,
+                            count: 1,
+                            pickup_delay_ticks: EGG_PICKUP_DELAY_TICKS,
+                            despawn_ticks_left: DROPPED_ITEM_DESPAWN_TICKS,
                         });
                         state.egg_timer =
                             EGG_TIMER_BASE + rng.next_int_bound(EGG_TIMER_BOUND) as u32;
@@ -1714,6 +1864,50 @@ impl AnimalWorld {
     /// Number of completed [`AnimalWorld::tick`] calls.
     pub fn tick_count(&self) -> u64 {
         self.tick_count
+    }
+
+    /// Queued block mutations not yet drained by the caller
+    /// (Wave-7 B7). Empty between drains in steady state.
+    pub fn pending_block_changes(&self) -> &[PendingBlockChange] {
+        &self.pending_block_changes
+    }
+
+    /// Drain queued block mutations (Wave-7 B7: sheep graze
+    /// grass→dirt). The caller applies each change to its world
+    /// (play.rs: `set_block_and_relight(pos, state)`); the sim
+    /// world is read-only during the tick, so conversions only take
+    /// effect on the caller's next tick.
+    pub fn take_pending_block_changes(&mut self) -> Vec<PendingBlockChange> {
+        std::mem::take(&mut self.pending_block_changes)
+    }
+
+    /// Live dropped-item records (Wave-7 B7: laid eggs), in lay
+    /// order. Aged by every tick; see [`DroppedItem`].
+    pub fn dropped_items(&self) -> &[DroppedItem] {
+        &self.dropped_items
+    }
+
+    /// Collect every pickup-ready dropped item within
+    /// [`DROPPED_ITEM_PICKUP_RADIUS`] of `player_pos` (3D, inclusive),
+    /// removing them from the world and returning the collected
+    /// records (Wave-7 B7). Items still in their pickup delay, or
+    /// out of radius, stay. The caller credits the inventory
+    /// (play.rs pickup hook — integrator's); no RNG draws.
+    pub fn collect_dropped_items(&mut self, player_pos: [f64; 3]) -> Vec<DroppedItem> {
+        let mut picked = Vec::new();
+        let mut i = 0usize;
+        while i < self.dropped_items.len() {
+            let item = self.dropped_items[i];
+            if item.pickup_delay_ticks == 0
+                && dist(item.pos, player_pos) <= DROPPED_ITEM_PICKUP_RADIUS
+            {
+                picked.push(item);
+                self.dropped_items.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        picked
     }
 
     /// Right-click interaction (spec §6.3 precedence, first match
@@ -2141,14 +2335,19 @@ fn overlapped_liquid(world: &dyn BlockWorld, pos: [f64; 3], width: f32, height: 
     false
 }
 
-/// Block directly below the feet centre is grass (id 2). The `-0.01`
-/// follows `player::support_slipperiness`: feet exactly on a boundary
-/// resolve to the supporting block below.
-fn block_below_is_grass(world: &dyn BlockWorld, pos: [f64; 3]) -> bool {
+/// Block coordinate and state directly below the feet centre. The
+/// `-0.01` follows `player::support_slipperiness`: feet exactly on a
+/// boundary resolve to the supporting block below.
+fn block_below_state(world: &dyn BlockWorld, pos: [f64; 3]) -> ((i32, i32, i32), BlockState) {
     let bx = pos[0].floor() as i32;
     let by = (pos[1] - 0.01).floor() as i32;
     let bz = pos[2].floor() as i32;
-    world.block_at(bx, by, bz).id().get() == 2
+    ((bx, by, bz), world.block_at(bx, by, bz))
+}
+
+/// Block directly below the feet centre is grass (id 2).
+fn block_below_is_grass(world: &dyn BlockWorld, pos: [f64; 3]) -> bool {
+    block_below_state(world, pos).1.id().get() == 2
 }
 
 /// Wave-6 bounds probe (§3.3): true when the point 2.0 blocks ahead
@@ -2534,6 +2733,185 @@ mod tests {
             (EGG_TIMER_BASE..EGG_TIMER_BASE + 6000).contains(&reset),
             "reset egg timer {reset}"
         );
+    }
+
+    /// Flat world with a per-cell id override map (Wave-7 B7 graze
+    /// tests apply drained [`PendingBlockChange`]s here, mimicking
+    /// play.rs `set_block_and_relight`).
+    type BlockOverrideMap = Rc<RefCell<HashMap<(i32, i32, i32), u8>>>;
+
+    struct GrazeWorld {
+        top_id: u8,
+        overrides: BlockOverrideMap,
+    }
+
+    impl BlockWorld for GrazeWorld {
+        fn block_at(&self, x: i32, y: i32, z: i32) -> BlockState {
+            if let Some(id) = self.overrides.borrow().get(&(x, y, z)) {
+                return BlockState::new(BlockId(*id), 0);
+            }
+            if y < 63 {
+                BlockState::new(BlockId(1), 0)
+            } else if y == 63 {
+                BlockState::new(BlockId(self.top_id), 0)
+            } else {
+                BlockState::AIR
+            }
+        }
+    }
+
+    #[test]
+    fn sheep_graze_converts_grass_to_dirt_via_pending_changes() {
+        let overrides = Rc::new(RefCell::new(HashMap::new()));
+        let world = GrazeWorld {
+            top_id: 2, // grass
+            overrides: overrides.clone(),
+        };
+        let mut w = AnimalWorld::new(17);
+        let id = w.spawn(&SHEEP_PARAMS, [0.5, 64.0, 0.5], false);
+        {
+            let s = w.get_mut(id).unwrap();
+            s.scheduler = crate::animal_goals::species_scheduler(&SHEEP_PARAMS);
+            s.entity.persistence_required = true; // fixture: no despawn interference
+        }
+        // Player 20 blocks east: outside WatchClosest range (6) so
+        // the scheduler can reach Graze during WanderLand rests.
+        let player = [20.5, 64.0, 0.5];
+        let mut converted: Vec<PendingBlockChange> = Vec::new();
+        for _ in 0..3000 {
+            w.tick(&world, player, None);
+            for ch in w.take_pending_block_changes() {
+                assert_eq!(u16::from(ch.state.id().get()), BLOCK_DIRT_ID);
+                assert_eq!(ch.state.meta(), 0);
+                overrides.borrow_mut().insert(ch.pos, ch.state.id().get());
+                converted.push(ch);
+            }
+            if !converted.is_empty() {
+                break;
+            }
+        }
+        assert!(
+            !converted.is_empty(),
+            "sheep must graze-convert grass within 3000 ticks"
+        );
+        let (x, y, z) = converted[0].pos;
+        assert_eq!(y, 63, "converted block is the grass top cell");
+        assert_eq!(
+            world.block_at(x, y, z).id().get(),
+            BLOCK_DIRT_ID as u8,
+            "applied drained change shows dirt in the world"
+        );
+        assert!(
+            w.pending_block_changes().is_empty(),
+            "take drains the queue"
+        );
+        assert!(w.get(id).is_some(), "sheep still alive");
+    }
+
+    #[test]
+    fn sheep_graze_no_change_on_stone() {
+        let world = GrazeWorld {
+            top_id: 1, // stone: standing_on_grass never true
+            overrides: Rc::new(RefCell::new(HashMap::new())),
+        };
+        let mut w = AnimalWorld::new(17);
+        let id = w.spawn(&SHEEP_PARAMS, [0.5, 64.0, 0.5], false);
+        {
+            let s = w.get_mut(id).unwrap();
+            s.scheduler = crate::animal_goals::species_scheduler(&SHEEP_PARAMS);
+            s.entity.persistence_required = true;
+        }
+        for _ in 0..300 {
+            w.tick(&world, PLAYER_NEAR, None);
+            assert!(
+                w.take_pending_block_changes().is_empty(),
+                "no graze conversion on stone"
+            );
+        }
+        assert!(w.get(id).is_some());
+    }
+
+    #[test]
+    fn chicken_egg_dropped_item_lifecycle() {
+        let world = FlatWorld;
+        let mut w = AnimalWorld::new(9);
+        let id = w.spawn(&CHICKEN_PARAMS, [0.5, 64.0, 0.5], false);
+        debug_set_egg_timer(w.get_mut(id).unwrap(), 1);
+        let ev = w.tick(&world, PLAYER_NEAR, None);
+        assert!(
+            ev.iter()
+                .any(|e| matches!(e, AnimalEvent::LayEgg { id: i, .. } if *i == id)),
+            "lay event: {ev:?}"
+        );
+        assert_eq!(w.dropped_items().len(), 1, "egg record appears");
+        let egg = w.dropped_items()[0];
+        assert_eq!(egg.item, ITEM_EGG);
+        assert_eq!(egg.count, 1);
+        assert_eq!(egg.pickup_delay_ticks, EGG_PICKUP_DELAY_TICKS);
+        assert_eq!(egg.despawn_ticks_left, DROPPED_ITEM_DESPAWN_TICKS);
+        assert_eq!(egg.pos, w.get(id).unwrap().entity.pos);
+
+        // Too far away (and delay not elapsed): nothing collected.
+        assert!(w.collect_dropped_items([500.0, 64.0, 500.0]).is_empty());
+        assert_eq!(w.dropped_items().len(), 1);
+
+        // Age past the pickup delay; far collect still misses.
+        tick_n(&mut w, &world, EGG_PICKUP_DELAY_TICKS as usize);
+        assert_eq!(w.dropped_items()[0].pickup_delay_ticks, 0);
+        assert!(
+            w.collect_dropped_items([500.0, 64.0, 500.0]).is_empty(),
+            "out-of-radius collect misses"
+        );
+        assert_eq!(w.dropped_items().len(), 1);
+
+        // Proximity collect at the egg position returns the record.
+        let picked = w.collect_dropped_items(egg.pos);
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].item, ITEM_EGG);
+        assert_eq!(picked[0].id, egg.id);
+        assert!(w.dropped_items().is_empty(), "collected record removed");
+
+        // Expiry: a fresh record with the despawn fuse forced short
+        // disappears when the countdown reaches zero.
+        debug_set_egg_timer(w.get_mut(id).unwrap(), 1);
+        w.tick(&world, PLAYER_NEAR, None);
+        assert_eq!(w.dropped_items().len(), 1);
+        w.dropped_items[0].despawn_ticks_left = 2;
+        tick_n(&mut w, &world, 2);
+        assert!(w.dropped_items().is_empty(), "expired record removed");
+    }
+
+    #[test]
+    fn animal_over_void_despawns_within_n_ticks() {
+        // All-air world: the pig falls through y<0 and must be
+        // removed by the sim void guard (no play sweep headless),
+        // even though persistent (no ground exists below y=0).
+        let world = MapWorld::new();
+        let mut w = AnimalWorld::new(23);
+        let id = w.spawn(&PIG_PARAMS, [0.5, 10.0, 0.5], false);
+        w.get_mut(id).unwrap().entity.persistence_required = true;
+        tick_n(&mut w, &world, 3);
+        let a = w.get(id).expect("still falling after 3 ticks");
+        assert!(a.entity.pos[1] < 10.0, "falling: {:?}", a.entity.pos);
+        assert!(a.entity.pos[1] >= 0.0, "not yet below void line");
+        let mut ticks = 3usize;
+        while w.get(id).is_some() && ticks < 100 {
+            w.tick(&world, [0.5, 10.0, 0.5], None);
+            ticks += 1;
+        }
+        assert!(
+            w.get(id).is_none(),
+            "void pig must despawn within 100 ticks (took >{ticks})"
+        );
+        assert_eq!(w.len(), 0, "no residue in the world");
+
+        // Control: a pig on real ground at y=64 is unaffected.
+        let mut w2 = AnimalWorld::new(23);
+        let id2 = w2.spawn(&PIG_PARAMS, [0.5, 64.0, 0.5], false);
+        tick_n(&mut w2, &FlatWorld, 50);
+        let a2 = w2.get(id2).expect("grounded pig lives");
+        assert_eq!(a2.entity.pos[1], 64.0);
+        assert!(a2.entity.on_ground);
     }
 
     /// First seed whose first `next_int_bound(800)` draw is/isn't 0

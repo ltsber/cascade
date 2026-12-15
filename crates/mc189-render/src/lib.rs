@@ -35,6 +35,7 @@
 //!   `sky*16 + block`; texel row 0 (sky=0) is uploaded first (GL v=0).
 
 pub mod atlas;
+pub mod block_models;
 pub mod glow_renderer;
 pub mod mesher;
 pub mod model;
@@ -265,9 +266,15 @@ impl Default for RenderOpts {
 ///
 /// Backend state mapping (glow v1; `alpha_test` is the fragment
 /// discard threshold compared against `tex.a * vcolor.a`):
-/// - `Solid`: depth test on, no blend, alpha_test 0.0, nearest min filter
-/// - `CutoutMipped`: depth on, no blend, alpha_test 0.5, mipmap min filter
-/// - `Cutout`: depth on, no blend, alpha_test 0.5, nearest min filter
+/// min filtering is by *texture*, not layer (Wave 7): the block
+/// atlas is uploaded `LINEAR_MIPMAP_LINEAR` with generated mipmaps
+/// and sampled mipped on every block layer; the entity atlas is
+/// `NEAREST` with no mipmaps whenever bound (see `Entity` below).
+/// Layers differ only in the state listed here:
+/// - `Solid`: depth test on, no blend, alpha_test 0.0
+/// - `CutoutMipped`: depth on, no blend, alpha_test 0.5 (historical
+///   name; the block atlas is mipped-filtered for all block layers)
+/// - `Cutout`: depth on, no blend, alpha_test 0.5
 /// - `Translucent`: depth on, blend SRC_ALPHA/ONE_MINUS_SRC_ALPHA,
 ///   alpha_test 0.01, depth writes off
 /// - `Entity`: depth on, no blend, alpha_test 0.5 (entities use cutout
@@ -380,9 +387,16 @@ pub struct Camera {
 
 impl Camera {
     /// Near plane for [`Camera::projection_matrix`] (v1 constant).
+    /// Stays 0.1 (Wave 7, spec §1#12): replication of `hand_pose`
+    /// shows the swing-peak held item reaches ≈0.06 min-forward
+    /// (≈0.26 for the arm), so raising NEAR to 0.2–0.3 would clip
+    /// the hand; the depth-precision win comes from `FAR` instead.
     pub const NEAR: f32 = 0.1;
     /// Far plane for [`Camera::projection_matrix`] (v1 constant).
-    pub const FAR: f32 = 1000.0;
+    /// 400.0 since Wave 7 (was 1000.0) for depth precision.
+    /// Coupling: raising `MAX_STREAM_RADIUS` (play.rs, currently 6)
+    /// must revisit this value — 400 > worst r6 in-frustum ≈245.
+    pub const FAR: f32 = 400.0;
 
     /// Unit forward vector in Minecraft convention:
     /// `(-sin(yaw)cos(pitch), -sin(pitch), cos(yaw)cos(pitch))`

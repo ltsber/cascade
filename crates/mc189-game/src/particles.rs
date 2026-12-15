@@ -1,0 +1,1015 @@
+//! Block break particles + crack (destroy-stage) overlay — Agent B5.
+//!
+//! Two vanilla 1.8.9 render features, built as ordinary world-space
+//! [`Mesh`]es for the existing `Renderer::draw_mesh` path (the same
+//! approach as `hand.rs`):
+//!
+//! 1. **Crack overlay** ([`build_crack_overlay_mesh`]): while a block is
+//!    being damaged in survival, vanilla draws a cube textured with
+//!    `blocks/destroy_stage_N` (N = 0..9) slightly larger than the block
+//!    (expansion 0.001 per side, extent 1.002 — MEDIUM-HIGH confidence
+//!    from the 1.8.9 `RenderGlobal.drawBlockDamageTexture` /
+//!    `EntityRenderer.renderBlockDamage` shape) with depth testing on.
+//!    Stage mapping is the brief's formula
+//!    `floor(progress * 10).clamp(0, 9)` ([`crack_stage`], HIGH),
+//!    delegated to B4's `mc189_sim::breaking::crack_stage` (the sim
+//!    owns breaking progress; this module only renders it).
+//!    The `destroy_stage_0..9` sprites are regular `blocks/` category
+//!    files, so the production atlas collector (`collect_category` in
+//!    `mc189-render::atlas`) already packs them; the overlay builder
+//!    returns an empty mesh when the sprite is absent (e.g. the
+//!    procedural fallback atlas, which has no destroy-stage tiles)
+//!    instead of drawing the `missingno` checker as a fake crack cube.
+//!    Drawn on [`CRACK_LAYER`] (`Translucent`: blend on, depth test on,
+//!    depth writes off in the glow backend) after the opaque chunks.
+//!
+//! 2. **Break particles** ([`ParticleSystem`]): on break completion
+//!    vanilla spawns a burst of small textured quads
+//!    (`EffectRenderer.addBlockDestroyEffects` / `EntityBlockDustFX` in
+//!    1.8.9). The exact per-tick constants of that path are MEDIUM
+//!    confidence from memory (no decompile in this session); the
+//!    observable contract replicated here is: ~24 quads (brief range
+//!    20..30), each sampling a small random texel sub-rect of the
+//!    broken block's texture, random small velocity with an upward
+//!    bias, gravity + drag, life 0.5..1.0 s, shrinking and fading over
+//!    the life, rendered as camera-facing billboard quads
+//!    (`build_mesh` takes the camera right/up basis; vanilla particles
+//!    are billboarded the same way). Deliberate deviations from the
+//!    recalled vanilla path, documented: no ground collision/bounce
+//!    (particles fall through the floor of the hole), velocity/gravity
+//!    are per-second constants tuned to the same observable burst
+//!    spread (~0.5 block) rather than transcribed per-tick values, and
+//!    the hit-puff particles vanilla emits while damaging a block are
+//!    not spawned (only the completion burst, per the B5 brief).
+
+use mc189_core::{BlockPos, BlockState};
+use mc189_java_math::JavaRandom;
+use mc189_render::atlas::AtlasIndex;
+use mc189_render::mesher::{texture_name_for, FaceDir, CUBE_FACES};
+use mc189_render::{Camera, Mesh, RenderLayer, Vertex};
+use mc189_sim::breaking::{BlockSurface, BreakingBlockInfo, DropSpec, ToolKind};
+
+// ---------------------------------------------------------------------------
+// Crack overlay
+// ---------------------------------------------------------------------------
+
+/// Cube extent multiplier for the crack overlay relative to the block
+/// (vanilla expands the box by ~0.001 per side; see module docs).
+pub const CRACK_EXPAND: f32 = 1.002;
+
+/// Draw layer for the crack overlay: translucent blending with depth
+/// testing (the glow backend also disables depth writes for this
+/// layer, matching vanilla's overlay pass).
+pub const CRACK_LAYER: RenderLayer = RenderLayer::Translucent;
+
+/// Draw layer for break particles (same translucent state).
+pub const PARTICLE_LAYER: RenderLayer = RenderLayer::Translucent;
+
+const CRACK_TEXTURE_NAMES: [&str; 10] = [
+    "blocks/destroy_stage_0",
+    "blocks/destroy_stage_1",
+    "blocks/destroy_stage_2",
+    "blocks/destroy_stage_3",
+    "blocks/destroy_stage_4",
+    "blocks/destroy_stage_5",
+    "blocks/destroy_stage_6",
+    "blocks/destroy_stage_7",
+    "blocks/destroy_stage_8",
+    "blocks/destroy_stage_9",
+];
+
+/// Destroy-stage index for damage progress `progress` (0 = untouched,
+/// 1 = complete): `floor(progress * 10)` clamped to 0..=9. Delegates
+/// to B4's `mc189_sim::breaking::crack_stage` so the sim and this
+/// overlay can never disagree on the mapping (NaN/negative -> 0,
+/// >= 1 including +infinity -> 9 there).
+pub fn crack_stage(progress: f32) -> u8 {
+    mc189_sim::breaking::crack_stage(progress)
+}
+
+/// Atlas sprite name for a destroy stage (stage clamped to 0..=9).
+pub fn crack_texture_name(stage: u8) -> &'static str {
+    CRACK_TEXTURE_NAMES[usize::from(stage.min(9))]
+}
+
+fn norm_u16(x: f32) -> u16 {
+    (x.clamp(0.0, 1.0) * 65535.0).round() as u16
+}
+
+/// Vertex UV for unit-quad coords (`cu`, `cv`, cv=0 at sprite bottom)
+/// inside pixel rect `[x, y, w, h]`. Mirrors `mesher::sprite_uv` /
+/// `hand.rs::uv_in_rect`: half-texel inset, v flipped for the glow
+/// backend's vertical upload flip.
+fn uv_in_rect(rect: [u16; 4], aw: u32, ah: u32, cu: f32, cv: f32) -> [u16; 2] {
+    let aw = aw.max(1) as f32;
+    let ah = ah.max(1) as f32;
+    let (x, y, w, h) = (
+        f32::from(rect[0]),
+        f32::from(rect[1]),
+        f32::from(rect[2]).max(1.0),
+        f32::from(rect[3]).max(1.0),
+    );
+    let u0 = (x + 0.5) / aw;
+    let u1 = (x + w - 0.5) / aw;
+    let v0 = (y + 0.5) / ah;
+    let v1 = (y + h - 0.5) / ah;
+    let u = u0 + cu * (u1 - u0);
+    let v_pixel = v1 - cv * (v1 - v0);
+    [norm_u16(u), norm_u16(1.0 - v_pixel)]
+}
+
+/// Build the crack-overlay cube for the block at `pos` at damage
+/// `progress`: the placeholder cube faces expanded by
+/// ([`CRACK_EXPAND`] - 1) / 2 per side (extent 1.002), every face
+/// textured with the full `destroy_stage_N` sprite for
+/// `N = crack_stage(progress)`, full-bright light `[15, 15]` (the
+/// crack texture is black-on-transparent, so lighting would only
+/// darken the cracks). Returns an empty mesh when the atlas carries
+/// no sprite for the stage (procedural fallback atlas) or has zero
+/// dimensions — never the `missingno` checker.
+pub fn build_crack_overlay_mesh(pos: BlockPos, progress: f32, atlas: &AtlasIndex) -> Mesh {
+    if atlas.width == 0 || atlas.height == 0 {
+        return Mesh::empty();
+    }
+    let Some(rect) = atlas.get(crack_texture_name(crack_stage(progress))) else {
+        return Mesh::empty();
+    };
+    let pad = (CRACK_EXPAND - 1.0) * 0.5;
+    let lo = [pos.x as f32 - pad, pos.y as f32 - pad, pos.z as f32 - pad];
+    let hi = [
+        pos.x as f32 + 1.0 + pad,
+        pos.y as f32 + 1.0 + pad,
+        pos.z as f32 + 1.0 + pad,
+    ];
+    let mut mesh = Mesh::empty();
+    for face in &CUBE_FACES {
+        let base = mesh.vertices.len() as u32;
+        for (corner, uv) in face.corners.iter().zip(face.uvs.iter()) {
+            mesh.vertices.push(Vertex::new(
+                [
+                    lo[0] + corner[0] * (hi[0] - lo[0]),
+                    lo[1] + corner[1] * (hi[1] - lo[1]),
+                    lo[2] + corner[2] * (hi[2] - lo[2]),
+                ],
+                [255, 255, 255, 255],
+                uv_in_rect(rect, atlas.width, atlas.height, uv[0], uv[1]),
+                [15, 15],
+                face.dir.normal_i8(),
+            ));
+        }
+        mesh.indices
+            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    mesh
+}
+
+// ---------------------------------------------------------------------------
+// Breaking info mapping (B4 contract seam)
+// ---------------------------------------------------------------------------
+//
+// B4 owns the breaking simulation (`BreakingState` / `tick_breaking`
+// / `BreakEvent` in `mc189-sim::breaking`). That module landed
+// concurrently with this file's first draft, which used a local
+// placeholder step; the placeholder has been replaced by the real
+// B4 tick (play.rs drives it at 20 Hz and feeds its `Progress`
+// events into `breaking_progress` + `build_crack_overlay_mesh`).
+// B4 deliberately defines its own input contract —
+// `BreakingBlockInfo {hardness, tool, min_level, speed_tool,
+// surface, drops, silk_drop}` — because the registry exposes no
+// hardness/harvest fields yet (see the B4 module docs for the
+// integrator mapping note). `breaking_info_for` below is that
+// mapping for the common blocks: vanilla 1.8.9 hardness +
+// required/effective tool (HIGH confidence for the listed ids).
+// `drops`/`silk_drop` are intentionally empty until the registry
+// drop tables + a drop/inventory landing exist (this slice spawns
+// no item entities in any mode — play.rs logs non-empty completion
+// drops when they appear); fill the tables here once and B4's
+// completion payload carries them with no other change.
+
+const NO_DROPS: &[DropSpec] = &[];
+
+/// B4 input row for `state`: vanilla hardness + required harvest
+/// tool / effective speed tool. Air and fluids map to the trivial
+/// hardness-0 hand row (`tick_breaking` refuses them defensively
+/// before progress, and the play raycast excludes them anyway);
+/// bedrock is hardness -1 (unbreakable in survival, instant in
+/// creative per B4). Unknown ids fall back to hardness 1.0,
+/// hand-harvested (documented default).
+pub fn breaking_info_for(state: BlockState) -> BreakingBlockInfo<'static> {
+    use ToolKind as T;
+    match state.id().get() {
+        1 => BreakingBlockInfo::new(1.5, T::Pickaxe, 0, NO_DROPS), // stone
+        2 => BreakingBlockInfo::new(0.6, T::Hand, 0, NO_DROPS).with_speed_tool(T::Shovel), // grass
+        3 => BreakingBlockInfo::new(0.5, T::Hand, 0, NO_DROPS).with_speed_tool(T::Shovel), // dirt
+        4 => BreakingBlockInfo::new(2.0, T::Pickaxe, 0, NO_DROPS), // cobblestone
+        5 => BreakingBlockInfo::new(2.0, T::Hand, 0, NO_DROPS).with_speed_tool(T::Axe), // planks
+        12 => BreakingBlockInfo::new(0.5, T::Hand, 0, NO_DROPS).with_speed_tool(T::Shovel), // sand
+        13 => BreakingBlockInfo::new(0.6, T::Hand, 0, NO_DROPS).with_speed_tool(T::Shovel), // gravel
+        17 => BreakingBlockInfo::new(2.0, T::Hand, 0, NO_DROPS).with_speed_tool(T::Axe),    // log
+        18 => BreakingBlockInfo::new(0.2, T::Hand, 0, NO_DROPS)
+            .with_speed_tool(T::Shears)
+            .with_surface(BlockSurface::Leaves), // leaves
+        20 => BreakingBlockInfo::new(0.3, T::Hand, 0, NO_DROPS),                            // glass
+        24 => BreakingBlockInfo::new(0.8, T::Pickaxe, 0, NO_DROPS), // sandstone
+        30 => BreakingBlockInfo::new(4.0, T::Sword, 0, NO_DROPS).with_surface(BlockSurface::Web), // cobweb
+        35 => BreakingBlockInfo::new(0.8, T::Hand, 0, NO_DROPS).with_surface(BlockSurface::Cloth), // wool
+        41 => BreakingBlockInfo::new(3.0, T::Pickaxe, 2, NO_DROPS), // gold block
+        42 => BreakingBlockInfo::new(5.0, T::Pickaxe, 2, NO_DROPS), // iron block
+        45 => BreakingBlockInfo::new(2.0, T::Pickaxe, 0, NO_DROPS), // bricks
+        48 => BreakingBlockInfo::new(2.0, T::Pickaxe, 0, NO_DROPS), // mossy cobblestone
+        49 => BreakingBlockInfo::new(50.0, T::Pickaxe, 3, NO_DROPS), // obsidian
+        56 => BreakingBlockInfo::new(3.0, T::Pickaxe, 2, NO_DROPS), // diamond ore
+        79 => BreakingBlockInfo::new(0.5, T::Pickaxe, 0, NO_DROPS), // ice
+        80 => BreakingBlockInfo::new(0.2, T::Hand, 0, NO_DROPS).with_speed_tool(T::Shovel), // snow
+        82 => BreakingBlockInfo::new(0.6, T::Hand, 0, NO_DROPS).with_speed_tool(T::Shovel), // clay
+        87 => BreakingBlockInfo::new(0.4, T::Pickaxe, 0, NO_DROPS), // netherrack
+        98 => BreakingBlockInfo::new(1.5, T::Pickaxe, 0, NO_DROPS), // stone bricks
+        112 => BreakingBlockInfo::new(2.0, T::Pickaxe, 0, NO_DROPS), // nether bricks
+        121 => BreakingBlockInfo::new(3.0, T::Pickaxe, 0, NO_DROPS), // end stone
+        7 => BreakingBlockInfo::new(-1.0, T::Pickaxe, 3, NO_DROPS), // bedrock
+        _ => BreakingBlockInfo::new(1.0, T::Hand, 0, NO_DROPS),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Break particles
+// ---------------------------------------------------------------------------
+
+/// Particles spawned per completed break (brief range 20..30;
+/// vanilla's exact count is MEDIUM confidence, see module docs).
+pub const BURST_COUNT: usize = 24;
+
+/// Hard cap on live particles; oldest are dropped past this when a
+/// burst would exceed it (creative spam-clicking bound).
+pub const MAX_PARTICLES: usize = 1024;
+
+/// Gravity for burst particles, blocks/s^2 (per-second tuning of the
+/// vanilla per-tick particle gravity; see module docs).
+pub const PARTICLE_GRAVITY: f32 = -3.0;
+
+/// Exponential velocity drag rate, 1/s (`vel *= exp(-DRAG * dt)`).
+pub const PARTICLE_DRAG: f32 = 2.0;
+
+/// One burst particle. `size` is the full quad width in blocks at
+/// spawn; the rendered size shrinks with age (see
+/// [`Particle::scale_factor`]). `subrect` is an absolute atlas texel
+/// rect `[x, y, w, h]` sampling a small patch of the broken block's
+/// texture.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Particle {
+    pub pos: [f32; 3],
+    pub vel: [f32; 3],
+    pub age: f32,
+    pub life: f32,
+    pub size: f32,
+    pub angle: f32,
+    pub angle_vel: f32,
+    pub subrect: [u16; 4],
+    pub light: [u8; 2],
+}
+
+impl Particle {
+    /// Remaining life fraction: 1 at spawn, 0 at expiry (0 when the
+    /// stored life is degenerate).
+    pub fn remaining_frac(&self) -> f32 {
+        if self.life.is_finite() && self.life > 0.0 {
+            (1.0 - self.age / self.life).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Rendered size multiplier: 1.0 at spawn decaying to 0.35 at
+    /// expiry (vanilla BlockDust shrinks its scale every tick; this
+    /// is the per-second rendering of that decay).
+    pub fn scale_factor(&self) -> f32 {
+        0.35 + 0.65 * self.remaining_frac()
+    }
+
+    /// Vertex alpha: opaque until the last 35% of life, then fading
+    /// linearly to 0 at expiry.
+    pub fn alpha(&self) -> u8 {
+        let remaining = self.remaining_frac();
+        let fade = (remaining / 0.35).clamp(0.0, 1.0);
+        (fade * 255.0).round() as u8
+    }
+}
+
+/// Camera-facing break-particle system. Owns its deterministic RNG
+/// (seeded by the caller, e.g. from the world seed) so bursts are
+/// reproducible in tests; no world access — the caller samples the
+/// broken cell's light and passes it to [`spawn_burst`].
+///
+/// [`spawn_burst`]: ParticleSystem::spawn_burst
+pub struct ParticleSystem {
+    particles: Vec<Particle>,
+    rng: JavaRandom,
+}
+
+impl ParticleSystem {
+    pub fn new(seed: i64) -> Self {
+        Self {
+            particles: Vec::new(),
+            rng: JavaRandom::new(seed),
+        }
+    }
+
+    /// Live particle count.
+    pub fn len(&self) -> usize {
+        self.particles.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.particles.is_empty()
+    }
+
+    /// Spawn a [`BURST_COUNT`] burst for the block `state` just broken
+    /// at `pos`, sampling texel sub-rects of its side-face texture
+    /// (`texture_name_for(state, FaceDir::South)`, `missingno`
+    /// fallback) and stamping every particle with `light` (the broken
+    /// cell's `[block_light, sky_light]`). Velocities: horizontal
+    /// uniform in ±0.5 blocks/s, vertical up-bias uniform in
+    /// 0.25..1.0 blocks/s; positions uniform inside the block inset
+    /// by 0.1; life uniform in 0.5..1.0 s; quad size uniform in
+    /// 0.02..0.05 blocks. Returns the number spawned (0 for air, and
+    /// the count actually retained after the [`MAX_PARTICLES`] cap).
+    pub fn spawn_burst(
+        &mut self,
+        pos: BlockPos,
+        state: BlockState,
+        atlas: &AtlasIndex,
+        light: [u8; 2],
+    ) -> usize {
+        if state.is_air() {
+            return 0;
+        }
+        let rect = atlas
+            .get(texture_name_for(state, FaceDir::South))
+            .or_else(|| atlas.get("missingno"))
+            .unwrap_or([0, 0, 16, 16]);
+        let before = self.particles.len();
+        for _ in 0..BURST_COUNT {
+            let subrect = self.sample_subrect(rect);
+            let particle = Particle {
+                pos: [
+                    pos.x as f32 + 0.1 + 0.8 * self.rng.next_float(),
+                    pos.y as f32 + 0.1 + 0.8 * self.rng.next_float(),
+                    pos.z as f32 + 0.1 + 0.8 * self.rng.next_float(),
+                ],
+                vel: [
+                    (self.rng.next_float() - 0.5) * 1.0,
+                    0.25 + 0.75 * self.rng.next_float(),
+                    (self.rng.next_float() - 0.5) * 1.0,
+                ],
+                age: 0.0,
+                life: 0.5 + 0.5 * self.rng.next_float(),
+                size: 0.02 + 0.03 * self.rng.next_float(),
+                angle: self.rng.next_float() * core::f32::consts::TAU,
+                angle_vel: (self.rng.next_float() - 0.5) * 4.0,
+                subrect,
+                light,
+            };
+            self.particles.push(particle);
+        }
+        let mut spawned = BURST_COUNT;
+        if self.particles.len() > MAX_PARTICLES {
+            let excess = self.particles.len() - MAX_PARTICLES;
+            self.particles.drain(..excess);
+            // Oldest particles drop first; only an overflow larger
+            // than the pre-burst population eats into this burst.
+            spawned = BURST_COUNT - excess.saturating_sub(before).min(BURST_COUNT);
+        }
+        spawned
+    }
+
+    /// Random 3x3-texel (clamped to the sprite) sub-rect of `rect`.
+    fn sample_subrect(&mut self, rect: [u16; 4]) -> [u16; 4] {
+        let w = rect[2].max(1);
+        let h = rect[3].max(1);
+        let sw = w.min(3);
+        let sh = h.min(3);
+        let off = |rng: &mut JavaRandom, max: u16| -> u16 {
+            if max == 0 {
+                0
+            } else {
+                rng.next_int_bound(i32::from(max) + 1) as u16
+            }
+        };
+        let ox = off(&mut self.rng, w - sw);
+        let oy = off(&mut self.rng, h - sh);
+        [rect[0] + ox, rect[1] + oy, sw, sh]
+    }
+
+    /// Advance all particles by `dt` seconds: gravity, exponential
+    /// drag, position/angle integration, then expiry (`age >= life`
+    /// removes). Non-finite or non-positive `dt` is a no-op.
+    pub fn update(&mut self, dt: f32) {
+        if !dt.is_finite() || dt <= 0.0 || self.particles.is_empty() {
+            return;
+        }
+        let drag = (-PARTICLE_DRAG * dt).exp();
+        for p in &mut self.particles {
+            p.vel[1] += PARTICLE_GRAVITY * dt;
+            p.vel = [p.vel[0] * drag, p.vel[1] * drag, p.vel[2] * drag];
+            p.pos = [
+                p.pos[0] + p.vel[0] * dt,
+                p.pos[1] + p.vel[1] * dt,
+                p.pos[2] + p.vel[2] * dt,
+            ];
+            p.age += dt;
+            p.angle += p.angle_vel * dt;
+        }
+        self.particles.retain(|p| p.age < p.life);
+    }
+
+    /// Build camera-facing billboard quads for the live particles.
+    /// `cam_right`/`cam_up` are the camera basis in world space (any
+    /// non-degenerate pair; they are normalised and re-orthogonalised
+    /// here). Each quad lies in the right/up plane through the
+    /// particle centre (spin-rotated in-plane), so its normal is
+    /// `cross(right, up)` — facing the camera for a right-handed
+    /// basis. Returns an empty mesh for an empty system, a degenerate
+    /// basis, or a zero-dimension atlas index.
+    pub fn build_mesh(&self, cam_right: [f32; 3], cam_up: [f32; 3], atlas: &AtlasIndex) -> Mesh {
+        if self.particles.is_empty() || atlas.width == 0 || atlas.height == 0 {
+            return Mesh::empty();
+        }
+        let Some((right, up)) = orthonormal_basis(cam_right, cam_up) else {
+            return Mesh::empty();
+        };
+        let normal = cross(right, up);
+        let normal_i8 = [
+            (normal[0].clamp(-1.0, 1.0) * 127.0).round() as i8,
+            (normal[1].clamp(-1.0, 1.0) * 127.0).round() as i8,
+            (normal[2].clamp(-1.0, 1.0) * 127.0).round() as i8,
+        ];
+        let mut mesh = Mesh::empty();
+        for p in &self.particles {
+            let (s, c) = p.angle.sin_cos();
+            // In-plane rotated axes (spin): still perpendicular to view.
+            let axis_r = [
+                right[0] * c + up[0] * s,
+                right[1] * c + up[1] * s,
+                right[2] * c + up[2] * s,
+            ];
+            let axis_u = [
+                -right[0] * s + up[0] * c,
+                -right[1] * s + up[1] * c,
+                -right[2] * s + up[2] * c,
+            ];
+            let half = p.size * 0.5 * p.scale_factor();
+            let alpha = p.alpha();
+            let base = mesh.vertices.len() as u32;
+            for (sr, su, cu, cv) in [
+                (-1.0f32, -1.0f32, 0.0f32, 0.0f32),
+                (1.0, -1.0, 1.0, 0.0),
+                (1.0, 1.0, 1.0, 1.0),
+                (-1.0, 1.0, 0.0, 1.0),
+            ] {
+                mesh.vertices.push(Vertex::new(
+                    [
+                        p.pos[0] + axis_r[0] * sr * half + axis_u[0] * su * half,
+                        p.pos[1] + axis_r[1] * sr * half + axis_u[1] * su * half,
+                        p.pos[2] + axis_r[2] * sr * half + axis_u[2] * su * half,
+                    ],
+                    [255, 255, 255, alpha],
+                    uv_in_rect(p.subrect, atlas.width, atlas.height, cu, cv),
+                    p.light,
+                    normal_i8,
+                ));
+            }
+            mesh.indices
+                .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+        mesh
+    }
+
+    /// [`build_mesh`](ParticleSystem::build_mesh) with the basis of a
+    /// render [`Camera`] (degrees), via `hand::camera_basis` (the
+    /// same right/up derivation the glow backend's view matrix uses).
+    pub fn build_mesh_for_camera(&self, cam: &Camera, atlas: &AtlasIndex) -> Mesh {
+        let yaw = if cam.yaw.is_finite() {
+            cam.yaw.to_radians()
+        } else {
+            0.0
+        };
+        let pitch = if cam.pitch.is_finite() {
+            cam.pitch.to_radians()
+        } else {
+            0.0
+        };
+        let (right, up, _forward) = crate::hand::camera_basis(yaw, pitch);
+        self.build_mesh(right, up, atlas)
+    }
+}
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// Normalise `right`, then the component of `up` orthogonal to it.
+/// `None` when either vector is non-finite or (near-)zero/parallel.
+fn orthonormal_basis(right: [f32; 3], up: [f32; 3]) -> Option<([f32; 3], [f32; 3])> {
+    let cleaned = |v: [f32; 3]| -> Option<[f32; 3]> {
+        if v.iter().all(|x| x.is_finite()) {
+            Some(v)
+        } else {
+            None
+        }
+    };
+    let right = cleaned(right)?;
+    let up = cleaned(up)?;
+    let rl = dot(right, right).sqrt();
+    if rl <= 1e-6 || !rl.is_finite() {
+        return None;
+    }
+    let right = [right[0] / rl, right[1] / rl, right[2] / rl];
+    let d = dot(up, right);
+    let ortho = [
+        up[0] - right[0] * d,
+        up[1] - right[1] * d,
+        up[2] - right[2] * d,
+    ];
+    let ul = dot(ortho, ortho).sqrt();
+    if ul <= 1e-6 || !ul.is_finite() {
+        return None;
+    }
+    Some((right, [ortho[0] / ul, ortho[1] / ul, ortho[2] / ul]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mc189_core::BlockId;
+    use std::collections::BTreeMap;
+
+    fn state(id: u8) -> BlockState {
+        BlockState::new(BlockId(id), 0)
+    }
+
+    /// Hand-built atlas: stone at (16,0), grass_side at (32,0),
+    /// missingno at (0,0), destroy_stage_N at (N*16, 16). 256x256.
+    fn test_atlas() -> AtlasIndex {
+        let mut rects = BTreeMap::new();
+        rects.insert("missingno".to_string(), [0u16, 0, 16, 16]);
+        rects.insert("blocks/stone".to_string(), [16u16, 0, 16, 16]);
+        rects.insert("blocks/grass_side".to_string(), [32u16, 0, 16, 16]);
+        rects.insert("blocks/dirt".to_string(), [48u16, 0, 16, 16]);
+        for n in 0..10u16 {
+            rects.insert(format!("blocks/destroy_stage_{n}"), [n * 16, 16, 16, 16]);
+        }
+        AtlasIndex {
+            rects,
+            width: 256,
+            height: 256,
+            skipped: Vec::new(),
+        }
+    }
+
+    fn assert_near(a: f32, b: f32, eps: f32, what: &str) {
+        assert!((a - b).abs() <= eps, "{what}: {a} vs {b} (eps {eps})");
+    }
+
+    fn mesh_bounds(mesh: &Mesh) -> ([f32; 3], [f32; 3]) {
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for v in &mesh.vertices {
+            for i in 0..3 {
+                lo[i] = lo[i].min(v.pos[i]);
+                hi[i] = hi[i].max(v.pos[i]);
+            }
+        }
+        (lo, hi)
+    }
+
+    #[test]
+    fn crack_stage_mapping_table() {
+        let table: [(f32, u8); 16] = [
+            (0.0, 0),
+            (0.09, 0),
+            (0.1, 1),
+            (0.19, 1),
+            (0.2, 2),
+            (0.35, 3),
+            (0.5, 5),
+            (0.55, 5),
+            (0.8, 8),
+            (0.89, 8),
+            (0.9, 9),
+            (0.99, 9),
+            (1.0, 9),
+            (1.5, 9),
+            (-0.5, 0),
+            (f32::NAN, 0),
+        ];
+        for (progress, want) in table {
+            assert_eq!(crack_stage(progress), want, "progress {progress}");
+        }
+        assert_eq!(crack_stage(f32::INFINITY), 9);
+        assert_eq!(crack_stage(f32::NEG_INFINITY), 0);
+        // Names: exact stage names, clamped above 9.
+        assert_eq!(crack_texture_name(0), "blocks/destroy_stage_0");
+        assert_eq!(crack_texture_name(9), "blocks/destroy_stage_9");
+        assert_eq!(crack_texture_name(200), "blocks/destroy_stage_9");
+    }
+
+    #[test]
+    fn crack_overlay_mesh_bounds_counts_and_uvs() {
+        let atlas = test_atlas();
+        let pos = BlockPos::new(3, 64, -2);
+        let mesh = build_crack_overlay_mesh(pos, 0.0, &atlas);
+        assert_eq!(mesh.vertices.len(), 24, "6 faces x 4 verts");
+        assert_eq!(mesh.indices.len(), 36);
+        let (lo, hi) = mesh_bounds(&mesh);
+        let pad = (CRACK_EXPAND - 1.0) * 0.5;
+        for i in 0..3 {
+            let base = [3.0f32, 64.0, -2.0][i];
+            assert_near(lo[i], base - pad, 1e-6, "lo");
+            assert_near(hi[i], base + 1.0 + pad, 1e-6, "hi");
+            assert_near(hi[i] - lo[i], CRACK_EXPAND, 1e-5, "extent");
+            assert!(hi[i] - lo[i] > 1.0, "overlay cube larger than block");
+        }
+        // Every vertex: full-bright, opaque white, UV inside the
+        // stage-0 rect (texels x 0..16, y 16..32 of 256x256, half-texel
+        // inset): u in [0.5/256, 15.5/256], v_gl likewise within the
+        // flipped band (conversion mirrors mesher::sprite_uv).
+        for v in &mesh.vertices {
+            assert_eq!(v.color, [255, 255, 255, 255]);
+            assert_eq!(v.light, [15, 15]);
+            let u = f32::from(v.uv[0]) / 65535.0;
+            let v_gl = f32::from(v.uv[1]) / 65535.0;
+            assert!(
+                (0.4 / 256.0..=15.6 / 256.0).contains(&u),
+                "u {u} outside stage-0 rect"
+            );
+            // GL v is flipped: stage-0 pixel band y 16..32 of 256
+            // lands at v_gl = 1 - v_pixel in ~0.873..=0.940.
+            assert!(
+                (1.0 - 32.6 / 256.0..=1.0 - 15.4 / 256.0).contains(&v_gl),
+                "v {v_gl} outside flipped stage-0 band"
+            );
+        }
+        // Index sanity: each quad references its own 4 verts.
+        for (i, quad) in mesh.indices.chunks_exact(6).enumerate() {
+            assert_eq!(
+                quad,
+                &[
+                    (i * 4) as u32,
+                    (i * 4 + 1) as u32,
+                    (i * 4 + 2) as u32,
+                    (i * 4) as u32,
+                    (i * 4 + 2) as u32,
+                    (i * 4 + 3) as u32
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn crack_overlay_stage_selects_texture_and_missing_sprite_is_empty() {
+        let atlas = test_atlas();
+        let pos = BlockPos::new(0, 64, 0);
+        let early = build_crack_overlay_mesh(pos, 0.05, &atlas);
+        let late = build_crack_overlay_mesh(pos, 0.95, &atlas);
+        assert_eq!(early.vertices.len(), 24);
+        assert_eq!(late.vertices.len(), 24);
+        // Stage 9 rect starts at texel x=144 vs stage 0 at x=0: the
+        // first corner UVs must differ clearly.
+        assert_ne!(early.vertices[0].uv, late.vertices[0].uv);
+        let u_late = f32::from(late.vertices[0].uv[0]) / 65535.0;
+        assert!(
+            u_late > 140.0 / 256.0,
+            "stage-9 u {u_late} should sit in the stage-9 rect"
+        );
+        // Procedural-style atlas without destroy stages: empty mesh,
+        // never a missingno cube.
+        let mut bare = test_atlas();
+        bare.rects.retain(|k, _| !k.contains("destroy_stage"));
+        let mesh = build_crack_overlay_mesh(pos, 0.5, &bare);
+        assert!(mesh.is_empty(), "missing destroy sprite draws nothing");
+        // Zero-dimension index: empty too.
+        let zero = AtlasIndex::default();
+        assert!(build_crack_overlay_mesh(pos, 0.5, &zero).is_empty());
+    }
+
+    #[test]
+    fn destroy_stage_files_exist_in_vanilla_tree() {
+        // Evidence test (skipped when the local tree is absent, like
+        // hand.rs's steve test): destroy_stage_0..9 are real
+        // `blocks/` category files the atlas collector packs.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../local-assets/vanilla-1.8.9/assets/minecraft/textures/blocks");
+        if !root.is_dir() {
+            return;
+        }
+        for n in 0..=9 {
+            let path = root.join(format!("destroy_stage_{n}.png"));
+            assert!(path.exists(), "missing {}", path.display());
+        }
+    }
+
+    #[test]
+    fn breaking_info_hand_times_match_vanilla() {
+        use mc189_sim::breaking::HeldTool;
+        let hand = HeldTool::hand();
+        let ticks = |id: u8| breaking_info_for(state(id)).break_time_ticks(&hand);
+        // Vanilla hand break times (ticks): dirt 15 (0.75 s), stone
+        // 150 (7.5 s, unharvestable divisor), glass 9, obsidian 5000.
+        assert_eq!(ticks(3), Some(15), "dirt");
+        assert_eq!(ticks(1), Some(150), "stone by hand");
+        assert_eq!(ticks(20), Some(9), "glass");
+        assert_eq!(ticks(49), Some(5000), "obsidian by hand");
+        assert_eq!(ticks(7), None, "bedrock unbreakable in survival");
+        // Wooden pickaxe (item 270) on stone: ceil(1.5*30/2) = 23.
+        let wood_pick = HeldTool::from_item_id(270);
+        assert_eq!(
+            breaking_info_for(state(1)).break_time_ticks(&wood_pick),
+            Some(23),
+            "stone by wood pick"
+        );
+        // Unknown-id fallback row: hardness 1.0 hand = 30 ticks.
+        assert_eq!(ticks(200), Some(30), "fallback row");
+    }
+
+    #[test]
+    fn b4_tick_drives_crack_progress_to_completion() {
+        use mc189_sim::breaking::{
+            tick_breaking, BreakEvent, BreakTickInput, BreakingState, HeldTool,
+        };
+        use mc189_sim::gamemode::GameMode;
+        let pos = BlockPos::new(1, 64, 2);
+        let info = breaking_info_for(state(3)); // dirt: 15 ticks by hand
+        let mut st: Option<BreakingState> = None;
+        let mut rng = JavaRandom::new(1);
+        let mk = |held: bool| BreakTickInput {
+            held_attack: held,
+            pos,
+            target: state(3),
+            info: &info,
+            tool: HeldTool::hand(),
+            gamemode: GameMode::Survival,
+            item_allows_break: false,
+        };
+        // 14 ticks: monotonic progress, crack stage reaches 9.
+        let mut last = 0.0f32;
+        for _ in 0..14 {
+            match tick_breaking(&mut st, &mk(true), &mut rng) {
+                BreakEvent::Progress(p) => {
+                    assert!(p > last, "progress monotonic: {last} -> {p}");
+                    last = p;
+                }
+                other => panic!("expected Progress, got {other:?}"),
+            }
+        }
+        assert_near(last, 14.0 / 15.0, 1e-5, "dirt progress after 14 ticks");
+        assert_eq!(crack_stage(last), 9);
+        // B4 progress feeds this module's overlay directly.
+        let mesh = build_crack_overlay_mesh(pos, last, &test_atlas());
+        assert_eq!(mesh.vertices.len(), 24);
+        // Tick 15 completes: state cleared, empty drops (no-drop slice).
+        match tick_breaking(&mut st, &mk(true), &mut rng) {
+            BreakEvent::Completed(c) => {
+                assert_eq!(c.pos, pos);
+                assert_eq!(c.target, state(3));
+                assert!(!c.instant);
+                assert!(c.drops.is_empty());
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+        assert!(st.is_none(), "state cleared on completion");
+        // Release mid-break clears via Idle.
+        let _ = tick_breaking(&mut st, &mk(true), &mut rng);
+        assert!(st.is_some());
+        assert_eq!(
+            tick_breaking(&mut st, &mk(false), &mut rng),
+            BreakEvent::Idle
+        );
+        assert!(st.is_none(), "state cleared on release");
+    }
+
+    #[test]
+    fn spawn_burst_count_bounds_and_air_noop() {
+        let atlas = test_atlas();
+        let mut sys = ParticleSystem::new(42);
+        let pos = BlockPos::new(8, 64, 8);
+        let n = sys.spawn_burst(pos, state(1), &atlas, [3, 12]);
+        assert_eq!(n, BURST_COUNT);
+        assert_eq!(sys.len(), BURST_COUNT);
+        assert!(!sys.is_empty());
+        for p in &sys.particles {
+            assert_near(p.age, 0.0, 1e-9, "fresh age");
+            assert!(
+                (0.5..=1.0).contains(&p.life),
+                "life {} in 0.5..=1.0",
+                p.life
+            );
+            assert!(
+                (0.02..=0.05).contains(&p.size),
+                "size {} in 0.02..=0.05",
+                p.size
+            );
+            assert!(
+                (-0.5..=0.5).contains(&p.vel[0]) && (-0.5..=0.5).contains(&p.vel[2]),
+                "horizontal vel {:?}",
+                p.vel
+            );
+            assert!(
+                (0.25..=1.0).contains(&p.vel[1]),
+                "up-biased vel_y {}",
+                p.vel[1]
+            );
+            for i in 0..3 {
+                let base = [8.0f32, 64.0, 8.0][i];
+                assert!(
+                    (base + 0.1..=base + 0.9).contains(&p.pos[i]),
+                    "spawn pos {:?} inside block",
+                    p.pos
+                );
+            }
+            // Sub-rect inside the stone sprite (16,0,16,16), 3x3 max.
+            assert!(p.subrect[0] >= 16 && p.subrect[0] + p.subrect[2] <= 32);
+            assert!(p.subrect[1] + p.subrect[3] <= 16);
+            assert!(p.subrect[2] >= 1 && p.subrect[2] <= 3);
+            assert_eq!(p.light, [3, 12]);
+            assert_eq!(p.alpha(), 255, "fresh particle opaque");
+            assert_near(p.scale_factor(), 1.0, 1e-6, "fresh scale");
+        }
+        // Air spawns nothing.
+        let mut air = ParticleSystem::new(42);
+        assert_eq!(air.spawn_burst(pos, BlockState::AIR, &atlas, [15, 15]), 0);
+        assert!(air.is_empty());
+    }
+
+    #[test]
+    fn spawn_burst_is_deterministic_per_seed() {
+        let atlas = test_atlas();
+        let pos = BlockPos::new(0, 64, 0);
+        let mut a = ParticleSystem::new(1234);
+        let mut b = ParticleSystem::new(1234);
+        a.spawn_burst(pos, state(1), &atlas, [15, 15]);
+        b.spawn_burst(pos, state(1), &atlas, [15, 15]);
+        assert_eq!(a.particles, b.particles, "same seed, same burst");
+        let mut c = ParticleSystem::new(98765);
+        c.spawn_burst(pos, state(1), &atlas, [15, 15]);
+        assert_ne!(a.particles, c.particles, "different seed, different burst");
+    }
+
+    #[test]
+    fn update_moves_gravity_drags_and_expires() {
+        let atlas = test_atlas();
+        let mut sys = ParticleSystem::new(7);
+        sys.spawn_burst(BlockPos::new(0, 64, 0), state(1), &atlas, [15, 15]);
+        let before: Vec<Particle> = sys.particles.clone();
+        // dt guards: 0 / negative / NaN change nothing.
+        for bad in [0.0f32, -1.0, f32::NAN, f32::INFINITY] {
+            sys.update(bad);
+            assert_eq!(sys.particles, before, "dt {bad} must be a no-op");
+        }
+        sys.update(0.1);
+        assert_eq!(sys.len(), before.len(), "nothing expires at 0.1s");
+        let mut moved = 0;
+        let mut vy_sum_before = 0.0f32;
+        let mut vy_sum_after = 0.0f32;
+        for (new, old) in sys.particles.iter().zip(before.iter()) {
+            assert_near(new.age, 0.1, 1e-6, "age advanced");
+            if new.pos != old.pos {
+                moved += 1;
+            }
+            vy_sum_before += old.vel[1];
+            vy_sum_after += new.vel[1];
+        }
+        assert!(moved > 0, "particles moved");
+        assert!(
+            vy_sum_after < vy_sum_before,
+            "gravity+drag lowers vy sum {vy_sum_before} -> {vy_sum_after}"
+        );
+        // Past every life (max 1.0s): all expired.
+        sys.update(2.0);
+        assert!(sys.is_empty(), "all particles expired after 2.1s total");
+        // update on empty is a quiet no-op.
+        sys.update(0.5);
+        assert!(sys.is_empty());
+    }
+
+    #[test]
+    fn billboard_corners_face_camera_plane() {
+        let atlas = test_atlas();
+        let mut sys = ParticleSystem::new(99);
+        sys.spawn_burst(BlockPos::new(8, 64, 8), state(1), &atlas, [15, 15]);
+        // Camera facing south (+Z): right = -X, up = +Y, forward = +Z.
+        let mesh = sys.build_mesh([-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], &atlas);
+        assert_eq!(mesh.vertices.len(), BURST_COUNT * 4);
+        assert_eq!(mesh.indices.len(), BURST_COUNT * 6);
+        for (qi, p) in sys.particles.iter().enumerate() {
+            let quad = &mesh.vertices[qi * 4..qi * 4 + 4];
+            for v in quad {
+                let off = [
+                    v.pos[0] - p.pos[0],
+                    v.pos[1] - p.pos[1],
+                    v.pos[2] - p.pos[2],
+                ];
+                // Billboard plane: zero component along forward (+Z).
+                assert_near(off[2], 0.0, 1e-6, "corner on billboard plane");
+                assert_eq!(v.normal, [0, 0, -127], "normal = cross(right, up)");
+                assert_eq!(v.light, [15, 15]);
+            }
+            // Quad spans a positive width across right and height
+            // across up (spin keeps both extents > 0 for a square).
+            let span = |axis: [f32; 3]| -> f32 {
+                let dots: Vec<f32> = quad
+                    .iter()
+                    .map(|v| {
+                        dot(
+                            [
+                                v.pos[0] - p.pos[0],
+                                v.pos[1] - p.pos[1],
+                                v.pos[2] - p.pos[2],
+                            ],
+                            axis,
+                        )
+                    })
+                    .collect();
+                dots.iter().copied().fold(f32::MIN, f32::max)
+                    - dots.iter().copied().fold(f32::MAX, f32::min)
+            };
+            assert!(span([-1.0, 0.0, 0.0]) > 0.0, "right span");
+            assert!(span([0.0, 1.0, 0.0]) > 0.0, "up span");
+        }
+        // Degenerate basis / empty system / zero-dim atlas: empty mesh.
+        assert!(sys.build_mesh([0.0; 3], [0.0, 1.0, 0.0], &atlas).is_empty());
+        assert!(sys
+            .build_mesh([-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], &AtlasIndex::default())
+            .is_empty());
+        let empty = ParticleSystem::new(1);
+        assert!(empty
+            .build_mesh([-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], &atlas)
+            .is_empty());
+    }
+
+    #[test]
+    fn billboard_shrinks_and_fades_with_age() {
+        let atlas = test_atlas();
+        let mut sys = ParticleSystem::new(2024);
+        sys.spawn_burst(BlockPos::new(8, 64, 8), state(1), &atlas, [15, 15]);
+        let right = [-1.0, 0.0, 0.0];
+        let up = [0.0, 1.0, 0.0];
+        let width_of = |mesh: &Mesh, p: &Particle| -> f32 {
+            // Quad 0 extent along world X (spin mixes axes, but the
+            // corner set's X span shrinks with the scale factor).
+            let c = &mesh.vertices[0..4];
+            let mut lo = f32::INFINITY;
+            let mut hi = f32::NEG_INFINITY;
+            for v in c {
+                lo = lo.min(v.pos[0]);
+                hi = hi.max(v.pos[0]);
+            }
+            let _ = p;
+            hi - lo
+        };
+        let before = sys.build_mesh(right, up, &atlas);
+        let w0 = width_of(&before, &sys.particles[0]);
+        let life0 = sys.particles[0].life;
+        // Age particle 0 to 80% of its life (others may expire; quad 0
+        // is min-age ordered by spawn, still index 0 if alive).
+        sys.update(life0 * 0.8);
+        assert!(!sys.is_empty());
+        let after = sys.build_mesh(right, up, &atlas);
+        let w1 = width_of(&after, &sys.particles[0]);
+        assert!(w1 < w0, "quad shrinks with age: {w0} -> {w1} (particle 0)");
+        // At 80% age remaining_frac=0.2 < 0.35: faded alpha < 255.
+        assert!(
+            sys.particles[0].alpha() < 255,
+            "aged particle fades, alpha={}",
+            sys.particles[0].alpha()
+        );
+        let alpha0 = after.vertices[0].color[3];
+        assert!(alpha0 < 255, "mesh carries the fade, alpha={alpha0}");
+    }
+
+    #[test]
+    fn build_mesh_for_camera_matches_explicit_basis() {
+        let atlas = test_atlas();
+        let mut sys = ParticleSystem::new(5);
+        sys.spawn_burst(BlockPos::new(8, 64, 8), state(1), &atlas, [15, 15]);
+        // yaw 0 / pitch 0 camera (degrees): matches hand::camera_basis
+        // (right=-X, up=+Y), so meshes agree vertex-for-vertex.
+        let cam = Camera {
+            pos: [8.5, 65.62, 8.5],
+            yaw: 0.0,
+            pitch: 0.0,
+            fov: 75.0,
+        };
+        let via_cam = sys.build_mesh_for_camera(&cam, &atlas);
+        let via_basis = sys.build_mesh([-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], &atlas);
+        assert_eq!(via_cam.vertices.len(), via_basis.vertices.len());
+        assert_eq!(via_cam.vertices, via_basis.vertices);
+    }
+}

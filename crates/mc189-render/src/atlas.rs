@@ -58,10 +58,14 @@
 //! # Packing
 //!
 //! Sprites are sorted by name (deterministic output), then shelf/
-//! grid-packed at a fixed `tile_size` pitch: cell `(col, row)` starts
-//! at `(col * tile_size, row * tile_size)`, with
-//! `cols = ceil(sqrt(cells))`. A sprite smaller than the tile keeps
-//! its real `w`/`h` in the rect; the rest of its cell stays
+//! grid-packed at a fixed pitch: cell `(col, row)` starts at
+//! `(col * pitch, row * pitch)` with `pitch = tile_size + 2 * gutter`
+//! (`gutter` defaults to 0; production block/item builds pass
+//! [`BLOCK_GUTTER`]), `cols = ceil(sqrt(cells))`. A sprite is copied
+//! at cell-origin + gutter and keeps its real `w`/`h` in the rect
+//! (only positions shift); the gutter ring around it is filled by
+//! edge extrusion (edges replicate the nearest edge texel, corners
+//! the corner texel), and any cell remainder beyond the ring stays
 //! transparent. The canvas is the grid size rounded up to a power of
 //! two in each axis. A procedural magenta/black checkerboard
 //! `missingno` tile (16×16 at production tile sizes, scaled down to
@@ -109,6 +113,13 @@ use std::path::{Path, PathBuf};
 const MAX_PNG_DIMENSION: u32 = 2048;
 /// Classic missing-no checkerboard size at production tile sizes.
 const MISSINGNO_SIZE: u32 = 16;
+
+/// Frozen block/item atlas gutter in texels per side (Wave 7 decision
+/// D-d): the block atlas is always mipmapped, so each sprite carries a
+/// 4-texel edge-extruded ring inside its pitch cell to stop neighbour
+/// bleed at mip levels. The entity atlas stays at gutter 0 (NEAREST,
+/// no mip chain -- no bleed mechanism, frozen).
+pub const BLOCK_GUTTER: u32 = 4;
 
 /// Sprite name → texel rect `[x, y, w, h]`, plus atlas dimensions
 /// (for UV normalisation) and the names skipped by the oversize
@@ -213,6 +224,9 @@ pub struct AtlasBuilder {
     pub mipmaps: u32,
     /// Behaviour for sprites larger than `tile_size`.
     pub on_too_large: TooLargePolicy,
+    /// Gutter texels per side inside each pitch cell (0 = legacy
+    /// gutterless packing, the default). See [`BLOCK_GUTTER`].
+    pub gutter: u32,
 }
 
 impl Default for AtlasBuilder {
@@ -221,6 +235,7 @@ impl Default for AtlasBuilder {
             tile_size: 16,
             mipmaps: 4,
             on_too_large: TooLargePolicy::Error,
+            gutter: 0,
         }
     }
 }
@@ -231,11 +246,21 @@ impl AtlasBuilder {
             tile_size,
             mipmaps,
             on_too_large: TooLargePolicy::Error,
+            gutter: 0,
         }
     }
 
     pub fn with_too_large_policy(mut self, policy: TooLargePolicy) -> Self {
         self.on_too_large = policy;
+        self
+    }
+
+    /// Set the per-side gutter ([`BLOCK_GUTTER`] for the production
+    /// block/item atlas). Pitch becomes `tile_size + 2 * gutter` and
+    /// the gutter ring is filled by edge extrusion; rects keep native
+    /// sprite dims (only positions shift).
+    pub fn with_gutter(mut self, gutter: u32) -> Self {
+        self.gutter = gutter;
         self
     }
 
@@ -246,7 +271,12 @@ impl AtlasBuilder {
         &self,
         prepared_assets_dir: &Path,
     ) -> Result<(crate::AtlasImage, AtlasIndex), AtlasError> {
-        build_atlas_inner(prepared_assets_dir, self.tile_size, self.on_too_large)
+        build_atlas_inner(
+            prepared_assets_dir,
+            self.tile_size,
+            self.on_too_large,
+            self.gutter,
+        )
     }
 }
 
@@ -364,7 +394,10 @@ pub fn build_entity_atlas(
             .map(|s| (*s).to_string())
             .collect();
         skipped.sort();
-        return pack_tiles(Vec::new(), tile_size, skipped);
+        // Frozen (Wave 7 D-d): entity gutter 0 -- NEAREST/no-mip
+        // sampling has no bleed mechanism, so entity rects/canvas
+        // stay byte-identical to the pre-gutter packing.
+        return pack_tiles(Vec::new(), tile_size, skipped, 0);
     };
     // Collect recursively under `entity/`, filtered to the allowlist.
     let mut sources = collect_category(&textures_root, "entity")?;
@@ -378,7 +411,8 @@ pub fn build_entity_atlas(
     skipped.extend(oversize_skipped);
     skipped.sort();
     skipped.dedup();
-    pack_tiles(tiles, tile_size, skipped)
+    // Frozen (Wave 7 D-d): entity gutter 0, see the soft-skip path above.
+    pack_tiles(tiles, tile_size, skipped, 0)
 }
 
 // ---------------------------------------------------------------------
@@ -870,6 +904,7 @@ fn build_atlas_inner(
     prepared_assets_dir: &Path,
     tile_size: u32,
     on_too_large: TooLargePolicy,
+    gutter: u32,
 ) -> Result<(crate::AtlasImage, AtlasIndex), AtlasError> {
     if tile_size == 0 {
         return Err(AtlasError::InvalidArgument(
@@ -884,7 +919,7 @@ fn build_atlas_inner(
     let textures_root = find_textures_root(prepared_assets_dir)?;
     let sources = collect_tiles(&textures_root)?;
     let (tiles, skipped) = decode_sources(&sources, tile_size, on_too_large)?;
-    pack_tiles(tiles, tile_size, skipped)
+    pack_tiles(tiles, tile_size, skipped, gutter)
 }
 
 /// A decoded sprite awaiting packing (shared by block/item and
@@ -949,23 +984,100 @@ fn decode_sources(
     Ok((tiles, skipped))
 }
 
-/// Grid-pack decoded tiles at fixed `tile_size` pitch plus the
-/// synthesized `missingno` last (pow2 canvas; see module docs).
-/// This is the exact packing the block/item atlas has always used.
+/// Fill the `gutter`-texel ring around the sprite rect at
+/// `(x, y, w, h)` by edge extrusion: left/right gutter texels
+/// replicate the nearest edge column, top/bottom replicate the
+/// nearest edge row, and corner blocks replicate the corner texel.
+/// The sprite texels themselves are upstream of every write, so the
+/// source edges read here are never overwritten. Rings are bounded
+/// to `gutter` steps -- by construction they stay inside the pitch
+/// cell and the (pow2 >= raw) canvas; the writes still clip to the
+/// canvas defensively.
+#[allow(clippy::too_many_arguments)]
+fn extrude_edge_gutter(
+    pixels: &mut [u8],
+    canvas_w: u32,
+    canvas_h: u32,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    gutter: u32,
+) {
+    if gutter == 0 || w == 0 || h == 0 {
+        return;
+    }
+    let cw = canvas_w as usize;
+    let get = |pixels: &[u8], gx: u32, gy: u32| -> [u8; 4] {
+        let at = ((gy as usize) * cw + gx as usize) * 4;
+        pixels[at..at + 4].try_into().unwrap()
+    };
+    let put = |pixels: &mut [u8], gx: u32, gy: u32, rgba: [u8; 4]| {
+        if gx < canvas_w && gy < canvas_h {
+            let at = ((gy as usize) * cw + gx as usize) * 4;
+            pixels[at..at + 4].copy_from_slice(&rgba);
+        }
+    };
+    let right = x + w - 1;
+    let bottom = y + h - 1;
+    // Top/bottom strips replicate the nearest edge row.
+    for d in 1..=gutter {
+        for cx in 0..w {
+            put(pixels, x + cx, y - d, get(pixels, x + cx, y));
+            put(pixels, x + cx, bottom + d, get(pixels, x + cx, bottom));
+        }
+    }
+    // Left/right strips replicate the nearest edge column.
+    for d in 1..=gutter {
+        for cy in 0..h {
+            put(pixels, x - d, y + cy, get(pixels, x, y + cy));
+            put(pixels, right + d, y + cy, get(pixels, right, y + cy));
+        }
+    }
+    // Corner blocks replicate the corner texel.
+    let corners = [
+        (x, y, x - gutter, y - gutter, gutter, gutter),
+        (right, y, right + 1, y - gutter, gutter, gutter),
+        (x, bottom, x - gutter, bottom + 1, gutter, gutter),
+        (right, bottom, right + 1, bottom + 1, gutter, gutter),
+    ];
+    for (sx, sy, bx, by, bw, bh) in corners {
+        let colour = get(pixels, sx, sy);
+        for dy in 0..bh {
+            for dx in 0..bw {
+                put(pixels, bx + dx, by + dy, colour);
+            }
+        }
+    }
+}
+
+/// Grid-pack decoded tiles at fixed pitch plus the synthesized
+/// `missingno` last (pow2 canvas; see module docs). Pitch is
+/// `tile_size + 2 * gutter` (checked); each sprite is copied at
+/// cell-origin + gutter (`FirstFrame` clipping as before) and its
+/// rect is `[x + gutter, y + gutter, copy_w, copy_h]` -- native dims,
+/// unchanged semantics for consumers, only positions shift. With
+/// `gutter == 0` this is byte-identical to the legacy packing.
+/// Missingno is padded the same way.
 fn pack_tiles(
     tiles: Vec<PackTile>,
     tile_size: u32,
     skipped: Vec<String>,
+    gutter: u32,
 ) -> Result<(crate::AtlasImage, AtlasIndex), AtlasError> {
+    let pitch = gutter
+        .checked_mul(2)
+        .and_then(|pad| tile_size.checked_add(pad))
+        .ok_or_else(|| AtlasError::Overflow("gutter pitch overflow".into()))?;
     // +1 cell for the synthesized missingno tile, packed last.
     let cells = tiles.len() + 1;
     let cols = ceil_sqrt(cells).max(1);
     let rows = (cells as u32).div_ceil(cols);
     let raw_w = cols
-        .checked_mul(tile_size)
+        .checked_mul(pitch)
         .ok_or_else(|| AtlasError::Overflow("canvas width overflow".into()))?;
     let raw_h = rows
-        .checked_mul(tile_size)
+        .checked_mul(pitch)
         .ok_or_else(|| AtlasError::Overflow("canvas height overflow".into()))?;
     let canvas_w = next_pow2(raw_w)?;
     let canvas_h = next_pow2(raw_h)?;
@@ -978,8 +1090,8 @@ fn pack_tiles(
     let mut rects: BTreeMap<String, [u16; 4]> = BTreeMap::new();
     for (i, tile) in tiles.iter().enumerate() {
         let i = i as u32;
-        let x = (i % cols) * tile_size;
-        let y = (i / cols) * tile_size;
+        let x = (i % cols) * pitch + gutter;
+        let y = (i / cols) * pitch + gutter;
         // FirstFrame tiles are clipped: copy only the rect region,
         // striding by the decoded sprite's full width.
         let copy_w = tile.width.min(tile_size);
@@ -991,6 +1103,16 @@ fn pack_tiles(
             pixels[dst_start..dst_start + nbytes]
                 .copy_from_slice(&tile.pixels[src_start..src_start + nbytes]);
         }
+        extrude_edge_gutter(
+            &mut pixels,
+            canvas_w,
+            canvas_h,
+            x,
+            y,
+            copy_w,
+            copy_h,
+            gutter,
+        );
         rects.insert(
             tile.name.clone(),
             [
@@ -1009,8 +1131,8 @@ fn pack_tiles(
     };
     {
         let i = tiles.len() as u32;
-        let x = (i % cols) * tile_size;
-        let y = (i / cols) * tile_size;
+        let x = (i % cols) * pitch + gutter;
+        let y = (i / cols) * pitch + gutter;
         let size = tile_size.min(MISSINGNO_SIZE);
         let cell = (size / 2).max(1);
         let magenta = [255u8, 0, 255, 255];
@@ -1025,6 +1147,7 @@ fn pack_tiles(
                 put(&mut pixels, x + tx, y + ty, colour);
             }
         }
+        extrude_edge_gutter(&mut pixels, canvas_w, canvas_h, x, y, size, size, gutter);
         rects.insert(
             "missingno".to_string(),
             [
@@ -1786,5 +1909,272 @@ mod tests {
                 "real rect for {name}"
             );
         }
+    }
+
+    // --- Gutter tests (Wave 7 I1, tile 16 / gutter 4) --------------------
+
+    #[test]
+    fn gutter4_extrudes_edges_corners_and_missingno_tile16() {
+        assert_eq!(BLOCK_GUTTER, 4, "frozen Wave-7 block gutter (D-d)");
+        // Coordinate-encoded sprite: every texel distinct, so edge /
+        // corner replication is fully observable.
+        let coord_px = |x: u32, y: u32| -> [u8; 4] {
+            [(x * 16) as u8, (y * 16) as u8, (((x << 4) | y) as u8), 255]
+        };
+        let mut rows: Vec<(u8, Vec<u8>)> = Vec::new();
+        for y in 0..16u32 {
+            let mut scanline = Vec::new();
+            for x in 0..16u32 {
+                scanline.extend_from_slice(&coord_px(x, y));
+            }
+            rows.push((0, scanline));
+        }
+        let tree = TempTree::new("gutter-coord");
+        tree.write_png(
+            &tree.texture_rel("blocks/coord.png"),
+            &encode_png(16, 16, 6, &rows),
+        );
+
+        let builder = AtlasBuilder::new(16, 4).with_gutter(BLOCK_GUTTER);
+        let (atlas, index) = builder.build(&tree.base).unwrap();
+
+        // 2 cells (coord + missingno), pitch 24: 2 cols x 1 row,
+        // raw 48x24 -> pow2 canvas 64x32.
+        assert_eq!((atlas.width, atlas.height), (64, 32));
+        assert_eq!(atlas.width.count_ones(), 1);
+        assert_eq!(atlas.height.count_ones(), 1);
+        // Rects shifted +gutter, native dims unchanged.
+        assert_eq!(index.get("blocks/coord"), Some([4, 4, 16, 16]));
+        assert_eq!(index.get("missingno"), Some([28, 4, 16, 16]));
+        // No two rects overlap.
+        let rects: Vec<[u16; 4]> = index.rects.values().copied().collect();
+        for i in 0..rects.len() {
+            for j in i + 1..rects.len() {
+                let (a, b) = (rects[i], rects[j]);
+                let overlap = a[0] < b[0] + b[2]
+                    && b[0] < a[0] + a[2]
+                    && a[1] < b[1] + b[3]
+                    && b[1] < a[1] + a[3];
+                assert!(!overlap, "rects {a:?} and {b:?} overlap");
+            }
+        }
+
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let at = (((y * atlas.width) + x) * 4) as usize;
+            atlas.pixels[at..at + 4].try_into().unwrap()
+        };
+        // Sprite interior copied intact at cell-origin + gutter.
+        for y in 0..16u32 {
+            for x in 0..16u32 {
+                assert_eq!(px(4 + x, 4 + y), coord_px(x, y));
+            }
+        }
+        // Edge extrusion: L<-col0, R<-last col, T<-row0, B<-last row.
+        for d in 1..=4u32 {
+            for t in 0..16u32 {
+                assert_eq!(px(4 - d, 4 + t), coord_px(0, t), "left gutter d={d} t={t}");
+                assert_eq!(
+                    px(19 + d, 4 + t),
+                    coord_px(15, t),
+                    "right gutter d={d} t={t}"
+                );
+                assert_eq!(px(4 + t, 4 - d), coord_px(t, 0), "top gutter d={d} t={t}");
+                assert_eq!(
+                    px(4 + t, 19 + d),
+                    coord_px(t, 15),
+                    "bottom gutter d={d} t={t}"
+                );
+            }
+        }
+        // Corner blocks replicate the corner texel.
+        for dy in 1..=4u32 {
+            for dx in 1..=4u32 {
+                assert_eq!(px(4 - dx, 4 - dy), coord_px(0, 0), "NW corner");
+                assert_eq!(px(19 + dx, 4 - dy), coord_px(15, 0), "NE corner");
+                assert_eq!(px(4 - dx, 19 + dy), coord_px(0, 15), "SW corner");
+                assert_eq!(px(19 + dx, 19 + dy), coord_px(15, 15), "SE corner");
+            }
+        }
+
+        // Missingno is padded the same way (16x16 checker, cell 8).
+        let missingno_px = |tx: u32, ty: u32| -> [u8; 4] {
+            if ((tx / 8) + (ty / 8)) % 2 == 0 {
+                [255, 0, 255, 255]
+            } else {
+                [0, 0, 0, 255]
+            }
+        };
+        for d in 1..=4u32 {
+            for t in 0..16u32 {
+                assert_eq!(px(28 - d, 4 + t), missingno_px(0, t));
+                assert_eq!(px(43 + d, 4 + t), missingno_px(15, t));
+                assert_eq!(px(28 + t, 4 - d), missingno_px(t, 0));
+                assert_eq!(px(28 + t, 19 + d), missingno_px(t, 15));
+            }
+            for e in 1..=4u32 {
+                assert_eq!(px(28 - d, 4 - e), missingno_px(0, 0));
+                assert_eq!(px(43 + d, 4 - e), missingno_px(15, 0));
+                assert_eq!(px(28 - d, 19 + e), missingno_px(0, 15));
+                assert_eq!(px(43 + d, 19 + e), missingno_px(15, 15));
+            }
+        }
+
+        // Half-texel UV inset is intact over the shifted rect.
+        let uv = index.uv_rect("blocks/coord");
+        let expected = [4.5f32 / 64.0, 4.5 / 32.0, 19.5 / 64.0, 19.5 / 32.0];
+        for i in 0..4 {
+            assert!(
+                (uv[i] - expected[i]).abs() < 1e-6,
+                "uv[{i}]={} want {}",
+                uv[i],
+                expected[i]
+            );
+        }
+    }
+
+    #[test]
+    fn gutter4_two_color_ring_is_edge_replication_and_dims_match_gutter0() {
+        let red = [255u8, 0, 0, 255];
+        let blue = [0u8, 0, 255, 255];
+        let two_px = |x: u32| -> [u8; 4] {
+            if x < 8 {
+                red
+            } else {
+                blue
+            }
+        };
+        let mut rows: Vec<(u8, Vec<u8>)> = Vec::new();
+        for _y in 0..16u32 {
+            let mut scanline = Vec::new();
+            for x in 0..16u32 {
+                scanline.extend_from_slice(&two_px(x));
+            }
+            rows.push((0, scanline));
+        }
+        let tree = TempTree::new("gutter-twocolor");
+        tree.write_png(
+            &tree.texture_rel("blocks/two.png"),
+            &encode_png(16, 16, 6, &rows),
+        );
+
+        let (atlas4, index4) = AtlasBuilder::new(16, 4)
+            .with_gutter(BLOCK_GUTTER)
+            .build(&tree.base)
+            .unwrap();
+        let (atlas0, index0) = build_atlas(&tree.base, 16, 4).unwrap();
+
+        // Same tile set, same order: positions shift to pitch 24,
+        // rect w/h stay native -- identical to the gutter-0 packing.
+        assert_eq!(index0.get("blocks/two"), Some([0, 0, 16, 16]));
+        assert_eq!(index0.get("missingno"), Some([16, 0, 16, 16]));
+        assert_eq!(index4.get("blocks/two"), Some([4, 4, 16, 16]));
+        assert_eq!(index4.get("missingno"), Some([28, 4, 16, 16]));
+        assert_eq!(
+            index4.rects.keys().collect::<Vec<_>>(),
+            index0.rects.keys().collect::<Vec<_>>()
+        );
+        for name in index0.rects.keys() {
+            assert_eq!(
+                index4.get(name).unwrap()[2..],
+                index0.get(name).unwrap()[2..],
+                "native dims changed for {name}"
+            );
+        }
+        // Pitch 16 -> 24 grows this canvas 32x16 -> 64x32.
+        assert_eq!((atlas0.width, atlas0.height), (32, 16));
+        assert_eq!((atlas4.width, atlas4.height), (64, 32));
+
+        // Every gutter texel in the 24x24 cell equals the nearest-edge
+        // 2-colour texel (clamp into the sprite rect).
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let at = (((y * atlas4.width) + x) * 4) as usize;
+            atlas4.pixels[at..at + 4].try_into().unwrap()
+        };
+        for gy in 0..24u32 {
+            for gx in 0..24u32 {
+                if !(4..20).contains(&gx) || !(4..20).contains(&gy) {
+                    let cx = gx.clamp(4, 19) - 4;
+                    assert_eq!(px(gx, gy), two_px(cx), "gutter texel ({gx},{gy})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gutter_canvas_grows_512_to_1024_and_gutter0_is_bit_identical() {
+        // Gutter defaults to 0 on every construction path.
+        assert_eq!(AtlasBuilder::default().gutter, 0);
+        assert_eq!(AtlasBuilder::new(16, 4).gutter, 0);
+        assert_eq!(AtlasBuilder::new(16, 4).with_gutter(7).gutter, 7);
+
+        // Pitch arithmetic is checked.
+        assert!(matches!(
+            pack_tiles(Vec::new(), 16, Vec::new(), u32::MAX),
+            Err(AtlasError::Overflow(_))
+        ));
+
+        // 482 sprites + missingno = 483 cells -> 22x22 grid.
+        // Gutter 0: raw 352 -> canvas 512. Gutter 4 (pitch 24):
+        // raw 528 -> canvas 1024 (the spec risk-note growth).
+        let make_tiles = || -> Vec<PackTile> {
+            (0..482)
+                .map(|i| PackTile {
+                    name: format!("blocks/t{i:03}"),
+                    width: 16,
+                    height: 16,
+                    full_width: 16,
+                    pixels: vec![3u8; 16 * 16 * 4],
+                })
+                .collect()
+        };
+        let (atlas0, index0) = pack_tiles(make_tiles(), 16, Vec::new(), 0).unwrap();
+        let (atlas4, index4) = pack_tiles(make_tiles(), 16, Vec::new(), BLOCK_GUTTER).unwrap();
+        assert_eq!((atlas0.width, atlas0.height), (512, 512));
+        assert_eq!((atlas4.width, atlas4.height), (1024, 1024));
+        assert_eq!(index0.rects.len(), 483);
+        assert_eq!(index4.rects.len(), 483);
+        for name in index0.rects.keys() {
+            assert_eq!(index0.get(name).unwrap()[2..], [16u16, 16][..], "{name}");
+            assert_eq!(index4.get(name).unwrap()[2..], [16u16, 16][..], "{name}");
+        }
+        // Tile 100: col 12, row 4 in the 22-col grid.
+        assert_eq!(index0.get("blocks/t100"), Some([192, 64, 16, 16]));
+        assert_eq!(index4.get("blocks/t100"), Some([292, 100, 16, 16]));
+        // Missingno is cell 482: col 20, row 21 in the 22-col grid.
+        assert_eq!(index0.get("missingno"), Some([320, 336, 16, 16]));
+        assert_eq!(index4.get("missingno"), Some([484, 508, 16, 16]));
+        // No two gutter-4 rects overlap.
+        let rects: Vec<[u16; 4]> = index4.rects.values().copied().collect();
+        for i in 0..rects.len() {
+            for j in i + 1..rects.len() {
+                let (a, b) = (rects[i], rects[j]);
+                let overlap = a[0] < b[0] + b[2]
+                    && b[0] < a[0] + a[2]
+                    && a[1] < b[1] + b[3]
+                    && b[1] < a[1] + a[3];
+                assert!(!overlap, "rects {a:?} and {b:?} overlap");
+            }
+        }
+
+        // Gutter-0 builds are bit-identical across the free fn, the
+        // builder default, explicit with_gutter(0), and Default.
+        let tree = TempTree::new("gutter-zero");
+        tree.write_png(
+            &tree.texture_rel("blocks/a.png"),
+            &solid_rgba_png(16, 16, [9, 9, 9, 255]),
+        );
+        let (img_free, idx_free) = build_atlas(&tree.base, 16, 4).unwrap();
+        let (img_new, idx_new) = AtlasBuilder::new(16, 4).build(&tree.base).unwrap();
+        let (img_g0, idx_g0) = AtlasBuilder::new(16, 4)
+            .with_gutter(0)
+            .build(&tree.base)
+            .unwrap();
+        let (img_def, idx_def) = AtlasBuilder::default().build(&tree.base).unwrap();
+        assert_eq!(img_free, img_new);
+        assert_eq!(img_free, img_g0);
+        assert_eq!(img_free, img_def);
+        assert_eq!(idx_free, idx_new);
+        assert_eq!(idx_free, idx_g0);
+        assert_eq!(idx_free, idx_def);
     }
 }

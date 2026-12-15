@@ -17,12 +17,26 @@ use mc189_world::{ChunkStorage, WorldAccess, WorldAccessMut};
 /// Gameplay voxel world backed by a [`mc189_world::ChunkStore`].
 pub struct VoxelWorld {
     pub store: mc189_world::ChunkStore,
+    /// Wave 7 I7 fluid-cell cache (spec §10): every loaded fluid cell
+    /// (ids 8..=11) as world `(x, y, z)`, rebuilt lazily by
+    /// [`VoxelWorld::fluid_cells`] when `fluid_dirty`. The play fluid
+    /// hook (I8) clones this snapshot each tick as `tick_fluids`'
+    /// `cells` argument.
+    fluid_cache: Vec<(i32, i32, i32)>,
+    /// Set on chunk load/unload and on every successful block edit
+    /// (any edit can create/destroy a fluid cell or open a path for
+    /// one); cleared only by a `fluid_cells` rebuild.
+    fluid_dirty: bool,
 }
 
 impl VoxelWorld {
     pub fn new() -> Self {
         Self {
             store: mc189_world::ChunkStore::new(),
+            fluid_cache: Vec::new(),
+            // Starts dirty: hand-built stores insert chunks directly
+            // via `store.insert_chunk`, bypassing `load_chunk`.
+            fluid_dirty: true,
         }
     }
 
@@ -40,7 +54,58 @@ impl VoxelWorld {
         fill_sky_light_from_heightmap(&mut chunk);
         // Not previously loaded (checked above), so no chunk is replaced.
         let _ = self.store.insert_chunk(chunk);
+        self.fluid_dirty = true;
         true
+    }
+
+    /// Evict one loaded chunk from the store (Wave 7 I7, spec §10):
+    /// the voxel half of stream eviction (play also drops the
+    /// renderer mesh + prepared/queue entries). Returns `false`
+    /// (no-op) when the chunk was not loaded. Re-loading the chunk
+    /// regenerates pristine terrain — EDITS ARE LOST (frozen
+    /// decision D-e; persistence is Waves 52–61).
+    pub fn unload_chunk(&mut self, pos: ChunkPos) -> bool {
+        let removed = self.store.remove_chunk(pos).is_some();
+        if removed {
+            self.fluid_dirty = true;
+        }
+        removed
+    }
+
+    /// Every fluid cell (block ids 8..=11: flowing/still water and
+    /// lava) in every loaded chunk, as world `(x, y, z)` (Wave 7
+    /// I7, spec §10). Rebuilds from a full scan only when dirty
+    /// (load/unload/edit — see `fluid_dirty`); cached otherwise, so
+    /// a clean call is a slice return. Scan order is deterministic:
+    /// chunks in `loaded_positions` order (x,z asc), then y, z, x
+    /// asc within the chunk. Cost when dirty: one pass over every
+    /// loaded chunk (bounded by the eviction cap, spec §15).
+    pub fn fluid_cells(&mut self) -> &[(i32, i32, i32)] {
+        if self.fluid_dirty {
+            self.fluid_cache.clear();
+            for pos in self.store.loaded_positions() {
+                let Some(chunk) = self.store.chunk_if_loaded(pos) else {
+                    continue;
+                };
+                let base_x = pos.x * 16;
+                let base_z = pos.z * 16;
+                for y in 0..256u16 {
+                    for z in 0..16u8 {
+                        for x in 0..16u8 {
+                            if matches!(chunk.get(x, y, z).id().get(), 8..=11) {
+                                self.fluid_cache.push((
+                                    base_x + i32::from(x),
+                                    i32::from(y),
+                                    base_z + i32::from(z),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            self.fluid_dirty = false;
+        }
+        &self.fluid_cache
     }
 
     pub fn is_loaded(&self, pos: ChunkPos) -> bool {
@@ -49,12 +114,17 @@ impl VoxelWorld {
 
     /// Set a block in a loaded chunk; see
     /// [`WorldAccessMut::set_block`] for the failure modes.
+    /// Marks the fluid cache dirty on success (Wave 7 I7).
     pub fn set_block(
         &mut self,
         pos: BlockPos,
         s: BlockState,
     ) -> Result<(), mc189_world::WorldError> {
-        self.store.set_block(pos, s)
+        let result = self.store.set_block(pos, s);
+        if result.is_ok() {
+            self.fluid_dirty = true;
+        }
+        result
     }
 
     /// Set a block, then recompute sky light for its chunk.
@@ -68,6 +138,8 @@ impl VoxelWorld {
         s: BlockState,
     ) -> Result<(), mc189_world::WorldError> {
         self.store.set_block(pos, s)?;
+        // Wave 7 I7: same fluid-dirty marking as `set_block`.
+        self.fluid_dirty = true;
         self.recompute_sky_light(pos.chunk_pos());
         Ok(())
     }
@@ -723,12 +795,16 @@ mod tests {
         assert!(!world.load_chunk(&gen, ChunkPos::new(0, 0)));
 
         // Sky-light fill: full brightness at the top, block light
-        // still zero. Wave-3 underwater fix: seed-42 column (0,0) is
-        // an 18-deep water column (heightmap 46 = first water cell,
-        // sand top at 45), so the heightmap cell itself is the BOTTOM
-        // water cell at saturating 15 - 2*18 = 0 (was flat 15 before
-        // the fix); the floor cell below mirrors that 0. Hand-derived
-        // underwater tables are pinned in the Wave-3 light tests.
+        // still zero. Wave-3 underwater fix: the heightmap cell is
+        // the BOTTOM water cell of its column, at saturating
+        // 15 - 2*depth (was flat 15 before the fix); the floor cell
+        // below mirrors that level. The depth is derived from the
+        // generated column itself (not a pinned constant): seed-42
+        // terrain premises moved with the R1/R2 worldgen fitting
+        // (18-deep column originally, shallow after biome/noise
+        // fixes), and R3 density fitting will move it again.
+        // Hand-derived underwater tables are pinned in the Wave-3
+        // light tests.
         let height = world.store.height_at(0, 0);
         assert!((1..256).contains(&height), "height {height}");
         assert_eq!(
@@ -736,16 +812,34 @@ mod tests {
             WATER,
             "seed-42 premise: heightmap cell is water"
         );
+        let mut depth: i32 = 0;
+        while world
+            .store
+            .block(BlockPos::new(0, height as i32 + depth, 0))
+            == WATER
+        {
+            depth += 1;
+        }
+        assert!(
+            depth >= 1,
+            "water column at seed-42 (0,0) has depth {depth}"
+        );
+        let expected = 15u8.saturating_sub(2 * depth as u8);
         assert_eq!(world.store.sky_light(BlockPos::new(0, 255, 0)), 15);
-        assert_eq!(world.store.sky_light(BlockPos::new(0, height as i32, 0)), 0);
+        assert_eq!(
+            world.store.sky_light(BlockPos::new(0, height as i32, 0)),
+            expected,
+            "bottom water cell: 15 - 2*depth (depth={depth})"
+        );
         // Below the heightmap the fill does not reach past the
-        // underwater floor mirror: sky light stays 0 here (raw-64
-        // hand-made pin is in the sky-fill parity test below).
+        // underwater floor mirror: the floor cell mirrors the bottom
+        // water cell's level (raw-64 hand-made pin is in the
+        // sky-fill parity test below).
         assert_eq!(
             world
                 .store
                 .sky_light(BlockPos::new(0, height as i32 - 1, 0)),
-            0
+            expected
         );
         assert_eq!(world.store.sky_light(BlockPos::new(15, 255, 15)), 15);
         assert_eq!(world.store.block_light(BlockPos::new(0, 255, 0)), 0);
@@ -1487,5 +1581,97 @@ mod tests {
         world.recompute_sky_light(ChunkPos::new(9, 9));
         assert!(!world.is_loaded(ChunkPos::new(9, 9)));
         assert_eq!(sky(&world, 8, 64, 8), 15);
+    }
+
+    // --- Wave-7 I7 fluid cache + unload (spec §10) -------------------
+
+    const FLOWING_WATER: BlockState = BlockState::new(BlockId(8), 8);
+    const FLOWING_LAVA: BlockState = BlockState::new(BlockId(11), 3);
+
+    /// Hand-made chunk: stone floor, one cell of each fluid id
+    /// (8 falling water, 9 still water, 10 still lava, 11 flowing
+    /// lava) at distinct columns, heightmap 64.
+    fn fluid_test_world() -> VoxelWorld {
+        let mut chunk = Chunk::new(ChunkPos::new(0, 0));
+        for z in 0..16u8 {
+            for x in 0..16u8 {
+                for y in 0..64u16 {
+                    chunk.set(x, y, z, STONE).unwrap();
+                }
+                chunk.heightmap[(z as usize) * 16 + x as usize] = 64;
+            }
+        }
+        chunk.set(1, 64, 1, FLOWING_WATER).unwrap();
+        chunk.set(2, 64, 2, WATER).unwrap();
+        chunk.set(3, 64, 3, LAVA).unwrap();
+        chunk.set(4, 64, 4, FLOWING_LAVA).unwrap();
+        let mut world = VoxelWorld::new();
+        let _ = world.store.insert_chunk(chunk);
+        world
+    }
+
+    #[test]
+    fn fluid_cells_scans_fluid_ids_only() {
+        let mut world = fluid_test_world();
+        let cells: Vec<(i32, i32, i32)> = world.fluid_cells().to_vec();
+        // Exactly the four fluid cells (y-asc scan order puts them in
+        // x order here since all share y=64 and x==z per column).
+        assert_eq!(cells, vec![(1, 64, 1), (2, 64, 2), (3, 64, 3), (4, 64, 4)]);
+        // Clean cache: a second call returns the same snapshot
+        // without rebuilding (identical contents).
+        assert_eq!(world.fluid_cells(), cells.as_slice());
+    }
+
+    #[test]
+    fn fluid_cells_rebuild_after_set_block_and_relight_edits() {
+        let mut world = fluid_test_world();
+        assert_eq!(world.fluid_cells().len(), 4);
+        // Placing water via the plain edit path marks dirty.
+        world.set_block(BlockPos::new(5, 64, 5), WATER).unwrap();
+        assert!(world.fluid_cells().contains(&(5, 64, 5)));
+        assert_eq!(world.fluid_cells().len(), 5);
+        // Removing it via the relight path marks dirty again.
+        world
+            .set_block_and_relight(BlockPos::new(5, 64, 5), BlockState::AIR)
+            .unwrap();
+        assert!(!world.fluid_cells().contains(&(5, 64, 5)));
+        assert_eq!(world.fluid_cells().len(), 4);
+        // A failed edit (unloaded chunk) must not spuriously rebuild
+        // away from the cached snapshot: contents unchanged.
+        let before: Vec<(i32, i32, i32)> = world.fluid_cells().to_vec();
+        assert!(world.set_block(BlockPos::new(100, 64, 100), WATER).is_err());
+        assert_eq!(world.fluid_cells(), before.as_slice());
+    }
+
+    #[test]
+    fn unload_chunk_evicts_and_remarks_fluid_dirty() {
+        let mut world = fluid_test_world();
+        let _ = world
+            .store
+            .insert_chunk(lit_flat_chunk(ChunkPos::new(1, 0)));
+        // Chunk (1,0) has no fluids; cache holds the 4 from (0,0).
+        assert_eq!(world.fluid_cells().len(), 4);
+        // Unloading an unloaded chunk is a no-op false.
+        assert!(!world.unload_chunk(ChunkPos::new(7, 7)));
+        assert_eq!(world.fluid_cells().len(), 4);
+        // Evicting (0,0) drops its cells from the rebuilt cache.
+        assert!(world.unload_chunk(ChunkPos::new(0, 0)));
+        assert!(!world.is_loaded(ChunkPos::new(0, 0)));
+        assert!(world.fluid_cells().is_empty());
+        // Second unload of the same chunk: still false.
+        assert!(!world.unload_chunk(ChunkPos::new(0, 0)));
+    }
+
+    #[test]
+    fn fluid_cells_negative_chunks_use_floor_coordinates() {
+        // Chunk (-1,-1): local (15, y, 15) is world (-1, y, -1) —
+        // base is cx*16 (floor), never a truncating offset.
+        let mut chunk = Chunk::new(ChunkPos::new(-1, -1));
+        chunk.set(15, 64, 15, WATER).unwrap();
+        chunk.set(0, 65, 0, FLOWING_WATER).unwrap();
+        let mut world = VoxelWorld::new();
+        let _ = world.store.insert_chunk(chunk);
+        let cells: Vec<(i32, i32, i32)> = world.fluid_cells().to_vec();
+        assert_eq!(cells, vec![(-1, 64, -1), (-16, 65, -16)]);
     }
 }

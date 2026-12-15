@@ -52,9 +52,9 @@
 //!   so there is no tail texture rect. Tail feathers, if any, are
 //!   painted on the body box. Wave-6 screenshot-compare is arbiter.
 //! - **Babies**: uniform `pose.scale = baby_scale (0.5)` only. The
-//!   §5 "×1.35 head-parts" baby ratio cannot be expressed by the
-//!   `model.rs` builder (no head-group scale in `PartPose`), so it
-//!   is not applied here; recorded as a deviation (spec R-7).
+//!   §5 "×1.35 head-parts" baby ratio is not applied here:
+//!   `head_scale` exists (W6) but is carried at 1.0 for all species
+//!   (no arbiter support); uniform 0.5 only (spec R-7 deviation).
 //!
 //! Placement pivots/offsets are the `model.rs` tables' recalled
 //! vanilla-style values constrained by the measured dims above;

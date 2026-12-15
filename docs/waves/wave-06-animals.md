@@ -1,12 +1,14 @@
 # Wave 6 — Animals III reference (mooshroom · natural spawning · screenshot arbiter)
 
-Status: **REFERENCE compiled from spec + tree, 2026-12-15 (I8 Batch B).**
+Status: **REFERENCE compiled from spec + tree, 2026-12-15 (I8 Batch B);
+F2 staleness sweep Wave-7 I5 (play-side items below are LANDED).**
 Counterparts: `docs/waves/wave-04-animals.md`, `docs/waves/wave-05-animals.md`.
 Spec: `docs/waves/wave-06-spec.md` (§11.4 is this document's charter).
 This pass transcribes **landed** tree state for the mooshroom, sounds,
 spawn director, and harness tools; play-side items (§3.6 envs, natural
-spawn wiring, pose-shot mode) are I7 **Batch C** work and are marked
-PENDING-I7 below — nothing pending is stated as landed. Disagreement
+spawn wiring, pose-shot mode) landed with I7 (**Batch C**, W6 gate
+PASS-WITH-EXCEPTIONS, `wave-06-verifier.md`) and are recorded as
+landed below (W7-I5 sweep verified by grep of `play.rs`). Disagreement
 between this doc and landed code is an R4 finding (spec §11.3/§11.4).
 
 Sources (read this pass): canonical params `MOOSHROOM_PARAMS`
@@ -17,12 +19,16 @@ mooshroom model derivation (`crates/mc189-render/src/model_mooshroom.rs`
 header); atlas allowlist (`crates/mc189-render/src/atlas.rs:266-318`,
 43 sprites); spawn director (`crates/mc189-sim/src/animal_spawn.rs`
 header + spec §9.2–§9.4); play envs (`crates/mc189-game/src/play.rs` —
-§3.6 envs **absent** at time of writing, grep-verified);
+§3.6 envs **landed W6 I7 Batch C**, grep-verified W7-I5:
+`CASCADE_POSE_SHOT` parse + ready line, `CASCADE_POSE`,
+`CASCADE_POSE_YAW_DEG`, `CASCADE_POSE_SHOT_EXIT_TICKS`,
+`CASCADE_SPAWN_ANIMALS3`, `CASCADE_NATURAL_SPAWN` all present);
 `sounds.json` key inventory probed directly (246 keys).
 
 Confidence key: **HIGH** measured/pin-verified · **MED** recalled but
 consistent with pixels/tree · **LOW/RECALL** memory-grade tripwires ·
-**PENDING-I7** specced (W6 §10) but not yet in tree.
+**LANDED-I7 (W6 Batch C)** play-side items specced at W6 §10 and landed
+by I7 in `play.rs` (W7-I5 wording).
 
 ---
 
@@ -124,7 +130,7 @@ include `mob.mooshroom.`/`mob.mushroom.`. Tests:
 
 ---
 
-## 4. Natural spawning (I6 sim landed; I7 wiring PENDING-I7)
+## 4. Natural spawning (I6 sim + I7 wiring landed, W6 Batch C)
 
 - **Director (landed):** `crates/mc189-sim/src/animal_spawn.rs` —
   `SpawnWorld` probe trait, `SpawnCategory`, `SpawnEntry`,
@@ -134,10 +140,13 @@ include `mob.mooshroom.`/`mob.mushroom.`. Tests:
   families; membership restrictions HIGH, weights/groups
   RECALL-LOW-MED, tests pin the table). Sim has no worldgen dep
   (F4) — the table is raw-`u8`-keyed in sim.
-- **Play wiring (PENDING-I7, §10.2):** `CASCADE_NATURAL_SPAWN=1`
-  (default OFF, D-a) ⇒ director `new(seed^0x53504157)`, `SpawnWorld`
-  adapter over `VoxelWorld`, walk-bounds rect from the loaded-desired
-  chunk set. Not in tree at time of writing (grep-verified).
+- **Play wiring (LANDED-I7, §10.2):** `CASCADE_NATURAL_SPAWN=1`
+  (default OFF, D-a) ⇒ director `new(seed^0x53504157)` (`play.rs`
+  `spawn_director: natural_spawn.then(|| SpawnDirector::new(seed ^
+  0x5350_4157))`, grep-verified W7-I5), `SpawnWorld` adapter over
+  `VoxelWorld`, walk-bounds rect from the loaded-desired chunk set.
+  Live-verified W6-T2 (`wave-06-t2.md` §2: 12 logged in-ring spawns,
+  PASS on log/probe evidence).
 - HIGH rows: mooshroom↔mushroom-field only `{14,15}` (mooshroom
   8·4–8, ground {110 mycelium, 2 grass}), ocelot↔jungle/edge,
   squid↔water (ocean+river, y∈[46,62]). Never natural: mule,
@@ -151,7 +160,9 @@ Landed (W4/W5, unchanged): `CASCADE_SPAWN_ANIMALS`,
 `CASCADE_SPAWN_ANIMALS2`, `CASCADE_TEMPT_ITEM`,
 `CASCADE_ANIMAL_VARIANT/MARKINGS`, `CASCADE_ANIMALS_LOG`.
 
-PENDING-I7 (W6 §3.6/§10, Batch C — specced, not in tree):
+LANDED-I7 (W6 §3.6/§10, Batch C — in `play.rs`, grep-verified W7-I5;
+pose-shot parse/ready line in `PlayApp::new()`, `pose_override` in the
+render loop):
 
 | Env | Meaning |
 |---|---|
@@ -171,7 +182,11 @@ yaw=..` on stderr. The harness (§6) parses exactly this.
 
 - **`tools/pose_shot.py`** — per shot: launch the release binary
   own-process with §3.6 envs (`--exit-ticks` default 400 so capture
-  finishes before natural exit), wait for the ready line, resolve
+  finishes before natural exit), wait for the ready line, sleep
+  `--present-delay` (default **1.6 s**, added W7-I5: the ready line
+  precedes the first present on a contended display — W6-T2 measured
+  ≥19/55 defective stock captures at delay≈0, a 1.5 s delay runner
+  fixed all 55; pid-match discipline unchanged), resolve
   the window **by pid match only** (foreign windows never touched),
   capture with `import -window`, await natural exit, save
   `/tmp/opencode/pose-shots/<kind>_<age>_<pose>_yaw<deg>.png`.
@@ -186,7 +201,9 @@ yaw=..` on stderr. The harness (§6) parses exactly this.
   ready-line parsing), no binary/display needed.
 - **`tools/compare_animals.py`** — writes
   `docs/waves/wave-06-pose-report.md`: centre-ROI mask (dist>24
-  from corner-median bg), aspect = bbox w/h vs frozen memory table
+  from **both** scene backgrounds — median of ROI top-3 rows
+  (sky) and bottom-3 rows (ground), Wave-7 §8 I5 replacing the W6
+  corner-median), aspect = bbox w/h vs frozen memory table
   ±15% (front/side: pig .71/1.14, sheep .48/.95, cow .50/.69,
   mooshroom .50/.69, chicken .43/.50, rabbit .55/.9, horse-family
   .45/1.5, wolf .5/1.1, ocelot .45/1.0, squid .9/.8, bat .8/.7 —
@@ -197,35 +214,40 @@ yaw=..` on stderr. The harness (§6) parses exactly this.
   LIMIT cases.
 - **§11.3b fine arbiter (I5/I6 Batch C2, not I8):** Rust zero-pose
   projected extents vs the same table — where part fixes get teeth.
+  Landed W6 Batch C2; re-run live by W6-T2 (3 passed,
+  `wave-06-t2.md` §4).
 
-Status at time of writing: both self-tests PASS; texture palettes
-verified against the real tree (mooshroom top colour (160,15,16),
-cow (63,48,36) — the §1.3 recolor). **Live captures: PENDING-I7**
-(§3.6 envs not landed; a probe run of `pose_shot.py --only pig`
-against the current release binary correctly reports
-`NO-READY-LINE` per shot and cleans up its own process group).
-Per-kind arbiter results are therefore all LIMIT (missing shots)
-until Batch C captures land — the Batch-C2 run of
-`compare_animals.py` replaces this placeholder with measured
-verdicts (exit gate §14.3).
+Status (W7-I5 sweep): both self-tests PASS (`pose_shot.py`
+40 checks incl. present-delay default/explicit-0;
+`compare_animals.py` 18 checks incl. two-tone scene-bg + F1
+`horse_black` synthetics); texture palettes verified against the
+real tree (mooshroom top colour (160,15,16), cow (63,48,36) — the
+§1.3 recolor). **Live captures LANDED W6 via the T2 delay runner**
+(§3.6 envs landed I7 Batch C; 55/55 tool-OK PNGs in
+`/tmp/opencode/pose-shots-w6/` — `wave-06-t2.md` §1.2). The stock
+harness at delay≈0 measured **≥19/55 defective** first-pass
+captures on the contended display (foreign-window content at
+identical geometry; pid-match ≠ content guarantee) — fixed in-tree
+by W7-I5's `--present-delay` (default 1.6 s). The W6
+`compare_animals.py` §11.3a run printed FAIL ×15, **artefact-proven**
+(corner-median mask = whole ROI, 94–100% of ROI px) — addressed
+tool-side by W7-I5 (scene backgrounds + F1 `horse_black` palette;
+F1 measured verdict-neutral, LOW, `wave-06-t2.md` §1.3); a W7
+re-run is reported in `wave-07-pose-report.md`.
 
-| Kind | Front | Side | Palette | Verdict |
-|---|---|---|---|---|
-| bat | PENDING-I7 | PENDING-I7 | PENDING-I7 | LIMIT |
-| pig | PENDING-I7 | PENDING-I7 | PENDING-I7 | LIMIT |
-| sheep | PENDING-I7 | PENDING-I7 | PENDING-I7 | LIMIT |
-| cow | PENDING-I7 | PENDING-I7 | PENDING-I7 | LIMIT |
-| mooshroom | PENDING-I7 | PENDING-I7 | PENDING-I7 | LIMIT |
-| chicken | PENDING-I7 | PENDING-I7 | PENDING-I7 | LIMIT |
-| squid | PENDING-I7 | PENDING-I7 | PENDING-I7 | LIMIT |
-| wolf | PENDING-I7 | PENDING-I7 | PENDING-I7 | LIMIT |
-| ocelot | PENDING-I7 | PENDING-I7 | PENDING-I7 | LIMIT |
-| horse | PENDING-I7 | PENDING-I7 | PENDING-I7 | LIMIT |
-| donkey | PENDING-I7 | PENDING-I7 | PENDING-I7 | LIMIT |
-| mule | PENDING-I7 | PENDING-I7 | PENDING-I7 | LIMIT |
-| skeleton_horse | PENDING-I7 | PENDING-I7 | PENDING-I7 | LIMIT |
-| zombie_horse | PENDING-I7 | PENDING-I7 | PENDING-I7 | LIMIT |
-| rabbit | PENDING-I7 | PENDING-I7 | PENDING-I7 | LIMIT |
+Recorded W6 arbiter verdicts (pointer: `wave-06-t2.md` §1.3/§4/§5;
+§11.3b Rust zero-pose extents are the working fine arbiter):
+
+| Kind / LOW item | Verdict (wave-06-t2.md) |
+|---|---|
+| cow (udder slab) | **CONFIRMED-OK** — pink udder flush under rear belly |
+| chicken (legs + col-36 line) | **CONFIRMED-OK** legs / omission stands |
+| sheep (2×6 strip / ears omitted) | **CONFIRMED-OK** ears / **LIMIT** strip (unobservable from side) |
+| horse (neck/muzzle/ears/tail + (80,0) plate) | **WRONG-EXTENT** by ±15% tripwire (front .56 vs .45 **+24%**, side 1.11 vs 1.50 **−26%**; screenshot side ~1.15 corroborates Rust) — parts present; geometry revisit is the W7-I3 evidence-gated item |
+| rabbit (44 px remnant omitted) | **CONFIRMED-OK** |
+| bat (107 px remnant omitted) | **LIMIT** — all 4 bat shots too small/lip-occluded to assess |
+| other kinds (§11.3a front/side/palette) | FAIL ×15 as printed = tool/scene artefact (whole-ROI mask), not evidence against the animals (`wave-06-t2.md` §1.3) |
+| natural spawn live | **PASS** log/probe (12 in-ring spawns) / **LIMIT** screenshot (occlusion) (`wave-06-t2.md` §2) |
 
 ---
 
@@ -264,8 +286,8 @@ from W4/W5 unchanged pending the §11.3 arbiter (§11.3b extents).
   I8's edit scope; owner I3/I4 (Batch-C successor work, §7.3). Sim
   **lib** tests (incl. all `animal_sounds`) pass; integration
   targets blocked until fixed.
-- **M-3 (kind-token spelling, PENDING-I7):** §3.6 tokens are not yet
-  defined in tree. Harness uses lowercase snake_case
-  (`skeleton_horse`, `zombie_horse`); if I7's parser differs, those
-  shots report `NO-READY-LINE` and the token map is a one-line fix
-  in `tools/pose_shot.py` `KINDS`.
+- **M-3 (kind-token spelling) — RESOLVED/verified (W7-I5):** play.rs
+  `POSE_KIND_TOKENS` (15 lowercase tokens, snake_case
+  `skeleton_horse`/`zombie_horse`, pinned by
+  `pose_shot_token_table_15_kinds_and_garbage`) exactly matches the
+  harness `KINDS` in `tools/pose_shot.py` — no mismatch, no fix owed.

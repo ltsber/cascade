@@ -1213,6 +1213,99 @@ mod tests {
     }
 
     #[test]
+    fn hand_forward_extent_guard() {
+        // Wave 7 spec §5.4 / R1 §B5: min forward extent (distance from
+        // the eye plane along camera forward to the closest hand/item
+        // vertex, from the real builder) must stay > 0.40 at idle/eat
+        // and > 0.0 at swing peak. The swing-peak item reaches only
+        // ~0.06 (spec §1#12), below Camera::NEAR (0.1) — the documented
+        // pre-existing near-clip — so its gate is being in front of
+        // the eye plane at all, not clearing NEAR.
+        let atlas = test_atlas();
+        let eye = [8.5, 65.62, 8.5];
+        let eye_f: V3 = [eye[0] as f32, eye[1] as f32, eye[2] as f32];
+        let fwd = camera_basis(0.0, 0.0).2;
+        let arm_cell = Some([96u16, 32, 16, 16]);
+        // Min forward extent over a built mesh's vertices. Item-only
+        // (arm_cell None) vs with-arm builds separate the item cube
+        // from the whole hand, both through the production builder.
+        let min_forward = |state: &HandState, with_arm: bool| -> f32 {
+            let (mesh, _) = build_hand_mesh_for_block(
+                state,
+                eye,
+                0.0,
+                0.0,
+                1,
+                &atlas,
+                if with_arm { arm_cell } else { None },
+            );
+            mesh.vertices
+                .iter()
+                .map(|v| dot(sub(v.pos, eye_f), fwd))
+                .fold(f32::INFINITY, f32::min)
+        };
+
+        let idle = HandState::new();
+        let mut eat = HandState::new();
+        eat.eating = true;
+        eat.update_frame(1.0);
+
+        let idle_item = min_forward(&idle, false);
+        let idle_hand = min_forward(&idle, true);
+        let eat_item = min_forward(&eat, false);
+        let eat_hand = min_forward(&eat, true);
+        assert!(
+            idle_item > 0.40,
+            "idle item min-forward {idle_item:.4} (hand {idle_hand:.4}) <= 0.40"
+        );
+        assert!(
+            idle_hand > 0.40,
+            "idle hand min-forward {idle_hand:.4} (item {idle_item:.4}) <= 0.40"
+        );
+        assert!(
+            eat_item > 0.40,
+            "eat item min-forward {eat_item:.4} (hand {eat_hand:.4}) <= 0.40"
+        );
+        assert!(
+            eat_hand > 0.40,
+            "eat hand min-forward {eat_hand:.4} (item {eat_item:.4}) <= 0.40"
+        );
+
+        // Full swing curve, sampled; the peak is p = 0.5.
+        let mut swing_curve_min = f32::INFINITY;
+        let mut swing_curve_min_t = 0.0f32;
+        for step in 0..=100 {
+            let t = step as f32 / 100.0;
+            let mut swinging = HandState::new();
+            swinging.swing_age_ticks = Some(t * SWING_DURATION_TICKS);
+            let hand_min = min_forward(&swinging, true);
+            if hand_min < swing_curve_min {
+                swing_curve_min = hand_min;
+                swing_curve_min_t = t;
+            }
+        }
+        let mut peak = HandState::new();
+        peak.swing_age_ticks = Some(SWING_DURATION_TICKS * 0.5);
+        let swing_peak_item = min_forward(&peak, false);
+        let swing_peak_hand = min_forward(&peak, true);
+        assert!(
+            swing_peak_item > 0.0,
+            "swing-peak item min-forward {swing_peak_item:.4} (hand {swing_peak_hand:.4}, \
+             curve min {swing_curve_min:.4} at t={swing_curve_min_t:.2}) <= 0.0"
+        );
+        assert!(
+            swing_peak_hand > 0.0,
+            "swing-peak hand min-forward {swing_peak_hand:.4} (item {swing_peak_item:.4}, \
+             curve min {swing_curve_min:.4} at t={swing_curve_min_t:.2}) <= 0.0"
+        );
+        assert!(
+            swing_curve_min > 0.0,
+            "swing curve min-forward {swing_curve_min:.4} at t={swing_curve_min_t:.2} \
+             (peak item {swing_peak_item:.4}, hand {swing_peak_hand:.4}) <= 0.0"
+        );
+    }
+
+    #[test]
     fn hand_mesh_follows_yaw_and_pitch() {
         let atlas = test_atlas();
         // Facing west (-X): screen-right is -Z, so the hand centre

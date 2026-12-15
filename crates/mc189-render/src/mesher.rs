@@ -1,7 +1,7 @@
 //! Chunk mesher (Agent 7 behavioral spec, see RESEARCH.md "Agent 7").
 //! Replaces the N19 empty stub.
 //!
-//! # Exact signature used (for central wiring)
+//! # Exact signatures used (for central wiring)
 //!
 //! ```ignore
 //! pub fn mesh_chunk(
@@ -10,7 +10,31 @@
 //!     opts: &RenderOpts,
 //!     atlas: &AtlasIndex,
 //! ) -> MeshedChunk
+//! pub fn mesh_chunk_with_models(
+//!     chunk: &Chunk,
+//!     nbrs: &dyn WorldAccess,
+//!     opts: &RenderOpts,
+//!     atlas: &AtlasIndex,
+//!     models: Option<&BlockModelSet>,
+//! ) -> MeshedChunk
 //! ```
+//!
+//! `mesh_chunk` is frozen for the glow backend call site
+//! (`glow_renderer.rs::prepare_chunk`, one line, unchanged); it
+//! delegates with `models == None`, i.e. the placeholder path below,
+//! byte-identical to pre-B3 behaviour. `mesh_chunk_with_models` is
+//! the B3 entry point: pass `Some(&set)` where `set` is a
+//! `crate::block_models::BlockModelSet` loaded once from the assets
+//! tree (`BlockModelSet::load_from_prepared`). **Integrator TODO**
+//! (glow_renderer.rs is outside B3's file set): store an
+//! `Option<BlockModelSet>` on `GlowRenderer` next to `atlas_index`,
+//! add `set_block_models(...)` mirroring `set_atlas_index`, load the
+//! set in play.rs next to the atlas, and change the one call in
+//! `prepare_chunk` to
+//! `mesher::mesh_chunk_with_models(chunk, nbrs, &opts,
+//! &self.atlas_index, self.block_models.as_ref())`. Until then the
+//! glow path keeps the placeholder — no signature break, no global
+//! state (B2 provides no `OnceLock` singleton, deliberately).
 //!
 //! * `MeshedChunk { solid, cutout_mipped, cutout, translucent }` holds
 //!   one `crate::Mesh` per render layer, because the landed
@@ -46,22 +70,33 @@
 //!
 //! # Simplifications / TODO registry join (v1 placeholders)
 //!
-//! * **Blockstate -> model resolution is not available yet**
-//!   (`mc189-registry` is built in parallel). [`cube_model`] returns
-//!   a placeholder full-cube template for every block that is not a
-//!   fluid and not in the known non-cube exclusion list, and
-//!   [`texture_name_for`] is a stub `"blocks/<name>"` sprite-key table
-//!   for common blocks (matching `atlas.rs` naming). Slabs, stairs,
-//!   plants, torches, etc. in `is_non_cube_placeholder` emit
-//!   **nothing** until real models land.
-//!   TODO(registry): replace both functions with blockstate ->
-//!   model-element lookup; keep cull/lighting/fluid code unchanged.
-//! * **Cullface buckets simplified to geometric faces**: vanilla keys
-//!   baked quads by their *declared* `cullface`, not the geometric
-//!   normal. The placeholder cube's declared direction always equals
-//!   its geometric normal, so culling here tests only the geometric
-//!   direction. When real models land, `FaceTemplate` must gain a
-//!   separate `cull_dir` and the cull test must use it.
+//! * **Real block models (B3)**: when a `BlockModelSet` is supplied
+//!   via [`mesh_chunk_with_models`], each non-fluid block resolves
+//!   its blockstate variant (meta/family rules in
+//!   `Mesher::explicit_blockstate` + generic fallbacks in
+//!   `Mesher::generic_blockstate_name`) and is baked from
+//!   `block_models::BuiltQuad`s — per-face textures, declared
+//!   `cullface` culling (cull iff the neighbour in the cull
+//!   direction hides the face per `should_cull`), `tintindex` biome
+//!   tint dispatch, element `shade`, model `ambientocclusion`, and
+//!   per-vertex AO/light via B2's `ao_sample_offsets` feeding the
+//!   same averaging core as the cube path. Blocks the set cannot
+//!   resolve (unknown id, unmapped family, missing variant/model)
+//!   fall back to the placeholder path unchanged: cube via
+//!   [`cube_model`]/`texture_name_for`, nothing for
+//!   [`is_non_cube_placeholder`] blocks. Fluids (8..=11) always use
+//!   the existing corner-height path, never block models (vanilla
+//!   fluid models are not blockstate elements).
+//! * **Grass overlay coplanar fix kept**: the real grass model
+//!   overlay element is coplanar with the side faces; the model
+//!   path offsets overlay quads 0.005 along their normal (the Wave 7
+//!   placeholder fix) to avoid z-fighting. Documented deviation.
+//! * **Stair shape / fence+wall heights simplified**: stair corner
+//!   shapes (`outer_*`/`inner_*`) need neighbour-stair context and
+//!   degrade to `shape=straight`; fence/pane connections *are*
+//!   computed from neighbours (east/north/south/west keys), cobble
+//!   wall (139) is not (placeholder cube). Snowy grass always
+//!   resolves `snowy=false` (snow cover is not in meta).
 //! * **AO corner-gating quirk skipped**: vanilla only consults the
 //!   diagonal (corner) cell under specific conditions (a known
 //!   off-by-one, RESEARCH Agent 7). v1 always consults it; replicate
@@ -89,13 +124,14 @@
 //!   fluid cells meeting at each corner, x10 weight at level 0 /
 //!   falling (meta >= 8), dry cells ignored. Formula-faithful to the
 //!   Agent 7 summary (deficit `(lvl + 1) / 9`, top -0.001, raw side
-//!   heights inset 0.001, double-sided sides, lower-half V) but a
+//!   heights inset 0.001, single-sided sides since Wave 7, lower-half V) but a
 //!   simplification of vanilla's exact corner reduction; verify
 //!   against differential screenshots before claiming parity.
 //! * Leaves are never AO occluders in fancy mode (not opaque cubes);
 //!   in fast mode they are opaque (see `is_opaque_cube_opts`).
 
 use crate::atlas::AtlasIndex;
+use crate::block_models::{BlockModelSet, BuiltQuad};
 use crate::{GraphicsMode, Mesh, RenderLayer, RenderOpts, Vertex};
 use mc189_core::{BiomeId, BlockId, BlockPos, BlockState, ChunkPos};
 use mc189_world::{Chunk, WorldAccess};
@@ -338,13 +374,11 @@ pub const CUBE_FACES: [FaceTemplate; 6] = [
     },
 ];
 
-/// Placeholder model resolution. Returns the full cube for cube-like
-/// blocks, and an empty slice for fluids (handled by the fluid path)
-/// and for [`is_non_cube_placeholder`] blocks.
-///
-/// TODO(registry): join with `mc189-registry` blockstate ->
-/// model-element resolution; per-element `cullface`, tint index and
-/// shape (slabs/stairs/plants) all arrive from there.
+/// Placeholder model resolution — the fallback used when no
+/// `BlockModelSet` is supplied or a block fails to resolve against
+/// it. Returns the full cube for cube-like blocks, and an empty
+/// slice for fluids (handled by the fluid path) and for
+/// [`is_non_cube_placeholder`] blocks.
 pub fn cube_model(state: BlockState) -> &'static [FaceTemplate] {
     if state.is_air() || is_fluid(state) || is_non_cube_placeholder(state.id()) {
         return &[];
@@ -352,10 +386,10 @@ pub fn cube_model(state: BlockState) -> &'static [FaceTemplate] {
     &CUBE_FACES
 }
 
-/// Block IDs whose real shape is not a full cube. v1 emits nothing
-/// for them (registry join will supply real elements). Partial list
-/// of well-known 1.8.9 non-cubes; anything not listed and not a
-/// fluid is drawn as a placeholder cube.
+/// Block IDs whose real shape is not a full cube. With no model
+/// resolving for them they emit nothing (pre-B3 behaviour);
+/// anything not listed and not a fluid is drawn as a placeholder
+/// cube. Partial list of well-known 1.8.9 non-cubes.
 pub fn is_non_cube_placeholder(id: BlockId) -> bool {
     matches!(
         id.get(),
@@ -917,6 +951,8 @@ struct Mesher<'a> {
     nbrs: &'a dyn WorldAccess,
     opts: &'a RenderOpts,
     atlas: &'a AtlasIndex,
+    /// Real block models (B3); `None` = placeholder-only path.
+    models: Option<&'a BlockModelSet>,
     /// Mixed-brightness cache: world pos -> (sky, block), clamped 0..15.
     light_cache: HashMap<BlockPos, (f32, f32)>,
 }
@@ -1052,7 +1088,22 @@ impl<'a> Mesher<'a> {
         let side2 = step(centre, t2, sign(t2));
         let corner_pos = step(side1, t2, sign(t2));
 
-        let samples = [centre, side1, side2, corner_pos];
+        self.ao_light_from_samples([centre, side1, side2, corner_pos], centre_light, true)
+    }
+
+    /// Shared AO/light averaging core (extracted from
+    /// [`Self::ao_and_light`]; cube-path arithmetic unchanged).
+    /// `samples` are `[centre, side1, side2, corner]` cells;
+    /// `ao_path == false` yields the flat centre sample, factor 1.
+    fn ao_light_from_samples(
+        &mut self,
+        samples: [BlockPos; 4],
+        centre_light: (f32, f32),
+        ao_path: bool,
+    ) -> (f32, f32, f32) {
+        if !ao_path {
+            return (1.0, centre_light.0, centre_light.1);
+        }
         let mut occ_sum = 0.0f32;
         let mut sky_sum = 0.0f32;
         let mut block_sum = 0.0f32;
@@ -1132,7 +1183,8 @@ impl<'a> Mesher<'a> {
             // Grass block special case (two-element model): a second,
             // tinted overlay element on the four sides only, in the
             // cutout-mipped layer (tintindex 0). Placeholder geometry
-            // is the full side inset outward by 0.002 (vanilla's
+            // is the full side inset outward by 0.005 (Wave 7, was
+            // 0.002 — depth precision with `FAR` reduced; vanilla's
             // overlay element is a partial strip; registry join will
             // supply the real element).
             if is_grass && dir.is_horizontal() {
@@ -1145,9 +1197,9 @@ impl<'a> Mesher<'a> {
                     // borrowed immutably below via index copies).
                     let base = verts[i];
                     v.pos = [
-                        base.pos[0] + n[0] * 0.002,
-                        base.pos[1] + n[1] * 0.002,
-                        base.pos[2] + n[2] * 0.002,
+                        base.pos[0] + n[0] * 0.005,
+                        base.pos[1] + n[1] * 0.005,
+                        base.pos[2] + n[2] * 0.005,
                     ];
                     v.uv = sprite_uv(self.atlas, orect_name, face.uvs[i][0], face.uvs[i][1]);
                     // Base side tint is white, so base.color already
@@ -1161,6 +1213,543 @@ impl<'a> Mesher<'a> {
                 }
                 push_quad(out.layer_mut(RenderLayer::CutoutMipped), overts);
             }
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Real block models (B3): resolution + quad emission. Reuses the
+    // cube path's tint/light/AO machinery; fluids never enter here.
+    // -----------------------------------------------------------------
+
+    /// Dominant-axis face direction of a (possibly diagonal) normal.
+    fn dominant_face_dir(normal: [f32; 3]) -> FaceDir {
+        let (ax, ay, az) = (normal[0].abs(), normal[1].abs(), normal[2].abs());
+        if ay >= ax && ay >= az {
+            if normal[1] >= 0.0 {
+                FaceDir::Up
+            } else {
+                FaceDir::Down
+            }
+        } else if ax >= az {
+            if normal[0] >= 0.0 {
+                FaceDir::East
+            } else {
+                FaceDir::West
+            }
+        } else if normal[2] >= 0.0 {
+            FaceDir::South
+        } else {
+            FaceDir::North
+        }
+    }
+
+    /// Light/shade direction for a built quad: geometric face dir, or
+    /// dominant axis for diagonally-rotated quads (cross plants).
+    fn quad_light_dir(quad: &BuiltQuad) -> FaceDir {
+        quad.face_dir
+            .unwrap_or_else(|| Self::dominant_face_dir(quad.normal))
+    }
+
+    /// Per-vertex AO/light for one model quad corner. Axis-aligned
+    /// quads use B2's `ao_sample_offsets` (centre/side/corner cells)
+    /// through the shared averaging core; diagonal quads fall back
+    /// to the dominant-axis `ao_and_light` approximation.
+    fn quad_ao_and_light(
+        &mut self,
+        pos: BlockPos,
+        quad: &BuiltQuad,
+        idx: usize,
+        ao_enabled: bool,
+    ) -> (f32, f32, f32) {
+        if let Some(offsets) = quad.ao_sample_offsets() {
+            let cell = |o: [i32; 3]| BlockPos::new(pos.x + o[0], pos.y + o[1], pos.z + o[2]);
+            let samples = [
+                cell(offsets[idx][0]),
+                cell(offsets[idx][1]),
+                cell(offsets[idx][2]),
+                cell(offsets[idx][3]),
+            ];
+            let centre_light = self.light_at(samples[0]);
+            return self.ao_light_from_samples(samples, centre_light, ao_enabled);
+        }
+        let dir = Self::quad_light_dir(quad);
+        self.ao_and_light(pos, dir, quad.positions[idx], ao_enabled)
+    }
+
+    /// Biome tint for one built quad: `tintindex` present dispatches
+    /// on texture (leaves -> foliage, water -> water, else grass
+    /// colormap, the vanilla tintindex-0 default); absent keeps the
+    /// placeholder grass-top/leaves behaviour via `tint_for`.
+    fn model_tint_for(
+        state: BlockState,
+        quad: &BuiltQuad,
+        centre_raw: u8,
+        temp: f32,
+        rain: f32,
+    ) -> [f32; 3] {
+        if quad.tintindex.is_some() {
+            if quad.texture.contains("leaves") {
+                leaves_tint_color(state, centre_raw, temp, rain)
+            } else if quad.texture.contains("water") {
+                tint_for(state, FaceDir::Up, centre_raw, temp, rain)
+            } else {
+                grass_tint_color(centre_raw, temp, rain)
+            }
+        } else if matches!(state.id().get(), 2 | 18) {
+            tint_for(state, Self::quad_light_dir(quad), centre_raw, temp, rain)
+        } else {
+            [1.0, 1.0, 1.0]
+        }
+    }
+
+    /// Render layer for one built quad: state layer by default, the
+    /// grass overlay goes to CutoutMipped (pre-B3 pin), plant-like
+    /// cutout shapes to CutoutMipped, other alpha-test shapes
+    /// (torch, rails, ladder, signs…) to Cutout. v1 approximation —
+    /// the registry will own authoritative layers.
+    fn model_layer_for(state: BlockState, quad: &BuiltQuad, opts: &RenderOpts) -> RenderLayer {
+        if state.id().get() == 2 && quad.texture == "blocks/grass_side_overlay" {
+            return RenderLayer::CutoutMipped;
+        }
+        let base = render_layer_for(state, opts);
+        if base != RenderLayer::Solid {
+            return base;
+        }
+        match state.id().get() {
+            // Plants / crops / flowers (vanilla CUTOUT_MIPPED).
+            6 | 30 | 31 | 37 | 38 | 39 | 40 | 59 | 83 | 104 | 105 | 106 | 111 | 115 | 140 | 141
+            | 142 | 175 => RenderLayer::CutoutMipped,
+            // Alpha-test shapes (vanilla CUTOUT).
+            27 | 28 | 50 | 51 | 55 | 63 | 65 | 66 | 68 | 69 | 75 | 76 | 131 | 132 | 144 | 157
+            | 176 | 177 => RenderLayer::Cutout,
+            _ => RenderLayer::Solid,
+        }
+    }
+
+    /// Fence/pane connection key from neighbours (v1 rule: connects
+    /// to opaque cubes and to fence/pane/wall-family blocks).
+    fn connection_key(&self, pos: BlockPos) -> String {
+        let connects = |dir: FaceDir| -> bool {
+            let o = dir.offset();
+            let s = self.block_at(BlockPos::new(pos.x + o[0], pos.y + o[1], pos.z + o[2]));
+            is_opaque_cube_opts(s, self.opts)
+                || matches!(
+                    s.id().get(),
+                    85 | 102 | 139 | 160 | 188 | 189 | 190 | 191 | 192
+                )
+        };
+        format!(
+            "east={},north={},south={},west={}",
+            connects(FaceDir::East),
+            connects(FaceDir::North),
+            connects(FaceDir::South),
+            connects(FaceDir::West)
+        )
+    }
+
+    /// Explicit family resolution `(blockstate name, variant key)`
+    /// for blocks whose variant is not selection-by-meta alone:
+    /// slabs (type file + half bit), stairs (facing/half, shape
+    /// straight — corner shapes need neighbour stairs), fences and
+    /// panes (neighbour connections), torch (facing meta), grass
+    /// (snowy), logs/leaves/planks/sponge (species/axis/wet bits).
+    /// Meta conventions follow `mc189-sim::collision` (slab bit3 =
+    /// top, stairs facing `meta&3` = S/W/N/E, bit2 = upside-down).
+    fn explicit_blockstate(&self, pos: BlockPos, state: BlockState) -> Option<(String, String)> {
+        let id = state.id().get();
+        let meta = state.meta();
+        const DYE: [&str; 16] = [
+            "white",
+            "orange",
+            "magenta",
+            "light_blue",
+            "yellow",
+            "lime",
+            "pink",
+            "gray",
+            "silver",
+            "cyan",
+            "purple",
+            "blue",
+            "brown",
+            "green",
+            "red",
+            "black",
+        ];
+        let half = if meta & 8 != 0 { "top" } else { "bottom" };
+        let r = match id {
+            44 => {
+                const T: [&str; 8] = [
+                    "stone_slab",
+                    "sandstone_slab",
+                    "wood_old_slab",
+                    "cobblestone_slab",
+                    "brick_slab",
+                    "stone_brick_slab",
+                    "nether_brick_slab",
+                    "quartz_slab",
+                ];
+                (T[(meta & 7) as usize].to_string(), format!("half={half}"))
+            }
+            126 => {
+                const T: [&str; 6] = [
+                    "oak_slab",
+                    "spruce_slab",
+                    "birch_slab",
+                    "jungle_slab",
+                    "acacia_slab",
+                    "dark_oak_slab",
+                ];
+                (
+                    T.get((meta & 7) as usize)?.to_string(),
+                    format!("half={half}"),
+                )
+            }
+            182 if meta & 7 == 0 => ("red_sandstone_slab".to_string(), format!("half={half}")),
+            43 => {
+                const T: [&str; 8] = [
+                    "stone_double_slab",
+                    "sandstone_double_slab",
+                    "wood_old_double_slab",
+                    "cobblestone_double_slab",
+                    "brick_double_slab",
+                    "stone_brick_double_slab",
+                    "nether_brick_double_slab",
+                    "quartz_double_slab",
+                ];
+                (T[(meta & 7) as usize].to_string(), String::new())
+            }
+            125 => {
+                const T: [&str; 6] = [
+                    "oak_double_slab",
+                    "spruce_double_slab",
+                    "birch_double_slab",
+                    "jungle_double_slab",
+                    "acacia_double_slab",
+                    "dark_oak_double_slab",
+                ];
+                (T.get((meta & 7) as usize)?.to_string(), String::new())
+            }
+            181 if meta & 7 == 0 => ("red_sandstone_double_slab".to_string(), String::new()),
+            53 | 67 | 108 | 109 | 114 | 128 | 134 | 135 | 136 | 156 | 163 | 164 | 180 => {
+                let name = match id {
+                    53 => "oak_stairs",
+                    67 => "stone_stairs",
+                    108 => "brick_stairs",
+                    109 => "stone_brick_stairs",
+                    114 => "nether_brick_stairs",
+                    128 => "sandstone_stairs",
+                    134 => "spruce_stairs",
+                    135 => "birch_stairs",
+                    136 => "jungle_stairs",
+                    156 => "quartz_stairs",
+                    163 => "acacia_stairs",
+                    164 => "dark_oak_stairs",
+                    _ => "red_sandstone_stairs",
+                };
+                let facing = ["south", "west", "north", "east"][(meta & 3) as usize];
+                let half = if meta & 4 != 0 { "top" } else { "bottom" };
+                (
+                    name.to_string(),
+                    format!("facing={facing},half={half},shape=straight"),
+                )
+            }
+            85 | 188 | 189 | 190 | 191 | 192 => {
+                let name = match id {
+                    85 => "fence",
+                    188 => "spruce_fence",
+                    189 => "birch_fence",
+                    190 => "jungle_fence",
+                    191 => "acacia_fence",
+                    _ => "dark_oak_fence",
+                };
+                (name.to_string(), self.connection_key(pos))
+            }
+            160 => ("glass_pane".to_string(), self.connection_key(pos)),
+            102 => (
+                format!("{}_stained_glass_pane", DYE[(meta & 15) as usize]),
+                self.connection_key(pos),
+            ),
+            50 => {
+                // Vanilla torch meta: 1 east, 2 west, 3 south, 4 north, else up.
+                let facing = match meta {
+                    1 => "east",
+                    2 => "west",
+                    3 => "south",
+                    4 => "north",
+                    _ => "up",
+                };
+                ("torch".to_string(), format!("facing={facing}"))
+            }
+            2 => ("grass".to_string(), "snowy=false".to_string()),
+            17 => {
+                const T: [&str; 4] = ["oak_log", "spruce_log", "birch_log", "jungle_log"];
+                let axis = match (meta >> 2) & 3 {
+                    0 => "y",
+                    1 => "x",
+                    2 => "z",
+                    _ => return None,
+                };
+                (T[(meta & 3) as usize].to_string(), format!("axis={axis}"))
+            }
+            162 => {
+                let name = if meta & 1 == 0 {
+                    "acacia_log"
+                } else {
+                    "dark_oak_log"
+                };
+                let axis = match (meta >> 2) & 3 {
+                    0 => "y",
+                    1 => "x",
+                    2 => "z",
+                    _ => return None,
+                };
+                (name.to_string(), format!("axis={axis}"))
+            }
+            18 => {
+                const T: [&str; 4] = [
+                    "oak_leaves",
+                    "spruce_leaves",
+                    "birch_leaves",
+                    "jungle_leaves",
+                ];
+                (T[(meta & 3) as usize].to_string(), "normal".to_string())
+            }
+            161 => ("acacia_leaves".to_string(), "normal".to_string()),
+            5 => {
+                const T: [&str; 6] = [
+                    "oak_planks",
+                    "spruce_planks",
+                    "birch_planks",
+                    "jungle_planks",
+                    "acacia_planks",
+                    "dark_oak_planks",
+                ];
+                (
+                    T.get((meta & 7) as usize)?.to_string(),
+                    "normal".to_string(),
+                )
+            }
+            19 => ("sponge".to_string(), format!("wet={}", meta & 1 != 0)),
+            _ => return None,
+        };
+        Some(r)
+    }
+
+    /// Generic blockstate-file name for simple cube blocks (single
+    /// or `normal`/`meta=`-keyed variants). Names verified against
+    /// the 1.8.9 blockstate file list; a wrong/missing name simply
+    /// fails resolution and keeps the placeholder cube.
+    fn generic_blockstate_name(state: BlockState) -> Option<String> {
+        let id = state.id().get();
+        let meta = state.meta();
+        const DYE: [&str; 16] = [
+            "white",
+            "orange",
+            "magenta",
+            "light_blue",
+            "yellow",
+            "lime",
+            "pink",
+            "gray",
+            "silver",
+            "cyan",
+            "purple",
+            "blue",
+            "brown",
+            "green",
+            "red",
+            "black",
+        ];
+        let name: &str =
+            match id {
+                1 => {
+                    const T: [&str; 7] = [
+                        "stone",
+                        "granite",
+                        "smooth_granite",
+                        "diorite",
+                        "smooth_diorite",
+                        "andesite",
+                        "smooth_andesite",
+                    ];
+                    T.get((meta & 7) as usize)?
+                }
+                3 => ["dirt", "coarse_dirt", "podzol"].get(meta as usize)?,
+                4 => "cobblestone",
+                7 => "bedrock",
+                12 => ["sand", "red_sand"][(meta & 1) as usize],
+                13 => "gravel",
+                14 => "gold_ore",
+                15 => "iron_ore",
+                16 => "coal_ore",
+                20 => "glass",
+                21 => "lapis_ore",
+                22 => "lapis_block",
+                24 => ["sandstone", "chiseled_sandstone", "smooth_sandstone"]
+                    .get((meta & 3) as usize)?,
+                35 => return Some(format!("{}_wool", DYE[(meta & 15) as usize])),
+                41 => "gold_block",
+                42 => "iron_block",
+                45 => "brick_block",
+                46 => "tnt",
+                47 => "bookshelf",
+                49 => "obsidian",
+                52 => "mob_spawner",
+                56 => "diamond_ore",
+                57 => "diamond_block",
+                73 | 74 => "redstone_ore",
+                79 => "ice",
+                80 => "snow",
+                82 => "clay",
+                86 => "pumpkin",
+                87 => "netherrack",
+                88 => "soul_sand",
+                89 => "glowstone",
+                91 => "lit_pumpkin",
+                95 => return Some(format!("{}_stained_glass", DYE[(meta & 15) as usize])),
+                98 => [
+                    "stonebrick",
+                    "mossy_stonebrick",
+                    "cracked_stonebrick",
+                    "chiseled_stonebrick",
+                ]
+                .get((meta & 3) as usize)?,
+                103 => "melon_block",
+                110 => "mycelium",
+                121 => "end_stone",
+                129 => "emerald_ore",
+                133 => "emerald_block",
+                152 => "redstone_block",
+                153 => "quartz_ore",
+                168 => ["prismarine", "prismarine_bricks", "dark_prismarine"]
+                    .get((meta & 3) as usize)?,
+                169 => "sea_lantern",
+                171 => return Some(format!("{}_carpet", DYE[(meta & 15) as usize])),
+                172 => {
+                    return Some(if meta & 15 == 0 {
+                        "hardened_clay".to_string()
+                    } else {
+                        format!("{}_stained_hardened_clay", DYE[(meta & 15) as usize])
+                    })
+                }
+                173 => "coal_block",
+                174 => "packed_ice",
+                179 => ["red_sandstone", "smooth_red_sandstone"].get((meta & 3) as usize)?,
+                _ => return None,
+            };
+        Some(name.to_string())
+    }
+
+    /// Resolve built quads for one block against the supplied model
+    /// set: explicit family rule first, then generic name with
+    /// `variant_for_meta` / `""` / `"normal"` / single-variant
+    /// fallbacks. `None` (no set, or nothing resolves) keeps the
+    /// placeholder path in `run`.
+    fn resolve_model_quads(&self, pos: BlockPos, state: BlockState) -> Option<Vec<BuiltQuad>> {
+        let set = self.models?;
+        if let Some((name, key)) = self.explicit_blockstate(pos, state) {
+            if let Ok(quads) = set.build_quads(&name, &key) {
+                if !quads.is_empty() {
+                    return Some(quads);
+                }
+            }
+        }
+        let name = Self::generic_blockstate_name(state)?;
+        if let Ok(variant) = set.variant_for_meta(&name, state.meta()) {
+            if let Ok(quads) = set.build_quads_for_ref(variant) {
+                if !quads.is_empty() {
+                    return Some(quads);
+                }
+            }
+        }
+        for key in ["", "normal", "inventory"] {
+            if let Ok(quads) = set.build_quads(&name, key) {
+                if !quads.is_empty() {
+                    return Some(quads);
+                }
+            }
+        }
+        if let Some(def) = set.blockstate(&name) {
+            if def.variants.len() == 1 {
+                if let Ok(quads) = set.build_quads(&name, &def.variants[0].key) {
+                    if !quads.is_empty() {
+                        return Some(quads);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Emit one block from its built model quads: declared-cullface
+    /// culling, tintindex tint, element shade, AO/light. The grass
+    /// overlay is offset 0.005 along its normal (see module docs).
+    fn mesh_model_block(
+        &mut self,
+        out: &mut MeshedChunk,
+        pos: BlockPos,
+        state: BlockState,
+        quads: &[BuiltQuad],
+    ) {
+        let wx = pos.x as f32;
+        let wy = pos.y as f32;
+        let wz = pos.z as f32;
+        let needs_tint =
+            Self::needs_biome_tint(state) || quads.iter().any(|q| q.tintindex.is_some());
+        let (centre_raw, temp, rain) = if needs_tint {
+            let raw = self.biome_at(pos.x, pos.z).to_raw_u8();
+            let (t, r) = self.biome_temp_rain_avg(pos.x, pos.z);
+            (raw, t, r)
+        } else {
+            (0, 0.8, 0.4)
+        };
+        let own_block_light = self.nbrs.block_light(pos);
+        let ao_path = self.opts.smooth_lighting && own_block_light == 0;
+
+        for quad in quads {
+            // Declared-cullface culling (first version): cull iff
+            // the neighbour in the cull direction hides the face
+            // (`should_cull`: opaque cube, glass-glass, ice-ice,
+            // leaves-leaves fancy). No cullface = never culled.
+            if let Some(cd) = quad.cull_dir {
+                let o = cd.offset();
+                let npos = BlockPos::new(pos.x + o[0], pos.y + o[1], pos.z + o[2]);
+                let nstate = self.block_at(npos);
+                if should_cull(state, nstate, self.opts) {
+                    continue;
+                }
+            }
+            let dir = Self::quad_light_dir(quad);
+            let shade = if quad.shade { dir.shade() } else { 1.0 };
+            let tint = Self::model_tint_for(state, quad, centre_raw, temp, rain);
+            let normal = quad.normal_i8();
+            let layer = Self::model_layer_for(state, quad, self.opts);
+            let ao_enabled = ao_path && quad.ambient_occlusion;
+            let is_overlay = state.id().get() == 2 && quad.texture == "blocks/grass_side_overlay";
+            let n = quad.normal;
+            let mut verts = [Vertex::new([0.0; 3], [0; 4], [0; 2], [0; 2], normal); 4];
+            for (i, vert) in verts.iter_mut().enumerate() {
+                let (ao, sky, block) = self.quad_ao_and_light(pos, quad, i, ao_enabled);
+                let mut p = [
+                    wx + quad.positions[i][0],
+                    wy + quad.positions[i][1],
+                    wz + quad.positions[i][2],
+                ];
+                if is_overlay {
+                    p[0] += n[0] * 0.005;
+                    p[1] += n[1] * 0.005;
+                    p[2] += n[2] * 0.005;
+                }
+                *vert = Vertex::new(
+                    p,
+                    color8(tint, shade * ao),
+                    sprite_uv(self.atlas, &quad.texture, quad.uvs[i][0], quad.uvs[i][1]),
+                    Self::light_nibbles(sky, block),
+                    normal,
+                );
+            }
+            push_quad(out.layer_mut(layer), verts);
         }
     }
 
@@ -1281,10 +1870,15 @@ impl<'a> Mesher<'a> {
         }
 
         // Sides: raw corner heights (NO 0.125 drop in 1.8.9), edges
-        // inset 0.001 from the cell bounds, double-sided (8 vertices:
-        // outward quad + reversed quad), V restricted to the lower
-        // half of the sprite (0 .. 0.5). Flat lighting at own cell;
-        // partial-side interpolation skipped in v1 (module docs).
+        // inset 0.001 from the cell bounds, single outward quad per
+        // side, V restricted to the lower half of the sprite
+        // (0 .. 0.5). Flat lighting at own cell; partial-side
+        // interpolation skipped in v1 (module docs).
+        // Wave 7: the reversed (inside-facing) back quad is deleted —
+        // under the renderer's global no-cull (`CULL_FACE` disabled in
+        // the glow backend) a front+back pair at the same position
+        // only double-blends the translucent side. Coupling: enabling
+        // CULL_FACE must restore back quad, KD#17 residual.
         let own_light = self.light_at(pos);
         type FluidSide = (FaceDir, (i32, i32), (i32, i32));
         let sides: [FluidSide; 4] = [
@@ -1326,39 +1920,6 @@ impl<'a> Mesher<'a> {
                 mk(edge(ca), [0.0, 0.5], normal, shade, own_light),
             ];
             push_quad(&mut out.translucent, front);
-            // Reversed (inside-facing) copy; normal flipped.
-            let rnormal = [-normal[0], -normal[1], -normal[2]];
-            let back = [
-                Vertex::new(
-                    front[3].pos,
-                    front[3].color,
-                    front[3].uv,
-                    front[3].light,
-                    rnormal,
-                ),
-                Vertex::new(
-                    front[2].pos,
-                    front[2].color,
-                    front[2].uv,
-                    front[2].light,
-                    rnormal,
-                ),
-                Vertex::new(
-                    front[1].pos,
-                    front[1].color,
-                    front[1].uv,
-                    front[1].light,
-                    rnormal,
-                ),
-                Vertex::new(
-                    front[0].pos,
-                    front[0].color,
-                    front[0].uv,
-                    front[0].light,
-                    rnormal,
-                ),
-            ];
-            push_quad(&mut out.translucent, back);
         }
     }
 
@@ -1375,12 +1936,16 @@ impl<'a> Mesher<'a> {
                     }
                     let pos = BlockPos::new(base_x + lx as i32, ly as i32, base_z + lz as i32);
                     if is_fluid(state) {
+                        // Fluids always use the corner-height path,
+                        // never block models (module docs).
                         self.mesh_fluid_block(&mut out, pos, state);
+                    } else if let Some(quads) = self.resolve_model_quads(pos, state) {
+                        self.mesh_model_block(&mut out, pos, state, &quads);
                     } else if !cube_model(state).is_empty() {
                         self.mesh_cube_block(&mut out, pos, state);
                     }
                     // else: known non-cube placeholder, emits nothing
-                    // in v1 (registry join TODO, module docs).
+                    // (no model resolved; see module docs).
                 }
             }
         }
@@ -1404,11 +1969,29 @@ pub fn mesh_chunk(
     opts: &RenderOpts,
     atlas: &AtlasIndex,
 ) -> MeshedChunk {
+    mesh_chunk_with_models(chunk, nbrs, opts, atlas, None)
+}
+
+/// Mesh one chunk with real block models (B3 entry point).
+///
+/// `models` is a once-loaded [`BlockModelSet`] (see
+/// `block_models::BlockModelSet::load_from_prepared`); pass `None`
+/// for the placeholder path. Blocks the set cannot resolve fall
+/// back to the placeholder cube / non-cube exclusion exactly as
+/// before; fluids always use the corner-height path.
+pub fn mesh_chunk_with_models(
+    chunk: &Chunk,
+    nbrs: &dyn WorldAccess,
+    opts: &RenderOpts,
+    atlas: &AtlasIndex,
+    models: Option<&BlockModelSet>,
+) -> MeshedChunk {
     let mut m = Mesher {
         chunk,
         nbrs,
         opts,
         atlas,
+        models,
         light_cache: HashMap::new(),
     };
     m.run()
@@ -1651,8 +2234,9 @@ mod tests {
             "water top y {max_y}, want ~{expect_top}"
         );
         assert!((max_y - 10.889).abs() < 0.002, "water top ~.889: {max_y}");
-        // 1 top + 1 bottom + 4 sides x 2 (double-sided) = 10 quads.
-        assert_eq!(quads(&out.translucent), 10);
+        // 1 top + 1 bottom + 4 sides x 1 (single-sided since Wave 7;
+        // the reversed back quads double-blended under no-cull) = 6.
+        assert_eq!(quads(&out.translucent), 6);
     }
 
     #[test]
@@ -1683,6 +2267,26 @@ mod tests {
             .vertices
             .iter()
             .any(|v| v.color[1] > v.color[0] && v.color[1] > v.color[2] && v.color[0] < 200));
+        // Overlay offset pinned at 0.005 (Wave 7, was 0.002): the
+        // east overlay sits at x = 9 + 0.005 and the south at
+        // z = 9 + 0.005 for the block at (8,10,8); no vert remains
+        // at the old 0.002 offset planes.
+        let near = |x: f32, target: f32| (x - target).abs() < 1e-4;
+        assert!(out
+            .cutout_mipped
+            .vertices
+            .iter()
+            .any(|v| near(v.pos[0], 9.005)));
+        assert!(out
+            .cutout_mipped
+            .vertices
+            .iter()
+            .any(|v| near(v.pos[2], 9.005)));
+        assert!(out
+            .cutout_mipped
+            .vertices
+            .iter()
+            .all(|v| !near(v.pos[0], 9.002) && !near(v.pos[2], 9.002)));
         // Top face (solid, normal up) tinted: green channel dominant.
         let top = out
             .solid
@@ -2170,5 +2774,551 @@ mod tests {
         // Intentional: ender chest texture is entity/chest/ender.png,
         // which the atlas (blocks/ + items/ only) never packs.
         assert_eq!(tex(130, 0, FaceDir::North), "missingno");
+    }
+
+    // -- B3 real-model integration --------------------------------------
+    //
+    // Synthetic model tree replicating vanilla 1.8.9 geometry for
+    // slab / stairs / fence / torch / grass (element boxes and face
+    // cullfaces copied from the vanilla JSON shapes), loaded through
+    // the real `BlockModelSet` filesystem loader.
+
+    fn write_model_tree(tag: &str, files: &[(&str, &str)]) -> BlockModelSet {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "mc189-mesher-b3-{tag}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let mc = base.join("assets/minecraft");
+        for (rel, text) in files {
+            let p = mc.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, text).unwrap();
+        }
+        let set = BlockModelSet::load_from_prepared(&base).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+        set
+    }
+
+    const SYNTH_CUBE: &str = r##"{
+        "textures": {"all": "blocks/stone"},
+        "elements": [{"from":[0,0,0],"to":[16,16,16],"faces":{
+            "down":{"uv":[0,0,16,16],"texture":"#all","cullface":"down"},
+            "up":{"uv":[0,0,16,16],"texture":"#all","cullface":"up"},
+            "north":{"uv":[0,0,16,16],"texture":"#all","cullface":"north"},
+            "south":{"uv":[0,0,16,16],"texture":"#all","cullface":"south"},
+            "west":{"uv":[0,0,16,16],"texture":"#all","cullface":"west"},
+            "east":{"uv":[0,0,16,16],"texture":"#all","cullface":"east"}}}] }"##;
+
+    const SYNTH_SLAB: &str = r##"{
+        "textures": {"bottom":"blocks/stone_slab_top","top":"blocks/stone_slab_top","side":"blocks/stone_slab_side"},
+        "elements": [{"from":[0,0,0],"to":[16,8,16],"faces":{
+            "down":{"uv":[0,0,16,16],"texture":"#bottom","cullface":"down"},
+            "up":{"uv":[0,0,16,16],"texture":"#top"},
+            "north":{"uv":[0,8,16,16],"texture":"#side","cullface":"north"},
+            "south":{"uv":[0,8,16,16],"texture":"#side","cullface":"south"},
+            "west":{"uv":[0,8,16,16],"texture":"#side","cullface":"west"},
+            "east":{"uv":[0,8,16,16],"texture":"#side","cullface":"east"}}}] }"##;
+
+    const SYNTH_UPPER_SLAB: &str = r##"{
+        "textures": {"bottom":"blocks/stone_slab_top","top":"blocks/stone_slab_top","side":"blocks/stone_slab_side"},
+        "elements": [{"from":[0,8,0],"to":[16,16,16],"faces":{
+            "down":{"uv":[0,0,16,16],"texture":"#bottom"},
+            "up":{"uv":[0,0,16,16],"texture":"#top","cullface":"up"},
+            "north":{"uv":[0,0,16,8],"texture":"#side","cullface":"north"},
+            "south":{"uv":[0,0,16,8],"texture":"#side","cullface":"south"},
+            "west":{"uv":[0,0,16,8],"texture":"#side","cullface":"west"},
+            "east":{"uv":[0,0,16,8],"texture":"#side","cullface":"east"}}}] }"##;
+
+    const SYNTH_STAIRS: &str = r##"{
+        "textures": {"bottom":"blocks/planks_oak","top":"blocks/planks_oak","side":"blocks/planks_oak"},
+        "elements": [
+          {"from":[0,0,0],"to":[16,8,16],"faces":{
+            "down":{"uv":[0,0,16,16],"texture":"#bottom","cullface":"down"},
+            "up":{"uv":[0,0,16,16],"texture":"#top"},
+            "north":{"uv":[0,8,16,16],"texture":"#side","cullface":"north"},
+            "south":{"uv":[0,8,16,16],"texture":"#side","cullface":"south"},
+            "west":{"uv":[0,8,16,16],"texture":"#side","cullface":"west"},
+            "east":{"uv":[0,8,16,16],"texture":"#side","cullface":"east"}}},
+          {"from":[8,8,0],"to":[16,16,16],"faces":{
+            "down":{"uv":[8,0,16,16],"texture":"#bottom","cullface":"down"},
+            "up":{"uv":[8,0,16,16],"texture":"#top","cullface":"up"},
+            "north":{"uv":[0,0,8,8],"texture":"#side","cullface":"north"},
+            "south":{"uv":[8,0,16,8],"texture":"#side","cullface":"south"},
+            "west":{"uv":[0,0,16,8],"texture":"#side"},
+            "east":{"uv":[0,0,16,16],"texture":"#side","cullface":"east"}}}] }"##;
+
+    const SYNTH_FENCE_POST: &str = r##"{
+        "textures": {"texture":"blocks/planks_oak"},
+        "elements": [{"from":[6,0,6],"to":[10,16,10],"faces":{
+            "down":{"uv":[6,6,10,10],"texture":"#texture","cullface":"down"},
+            "up":{"uv":[6,6,10,10],"texture":"#texture","cullface":"up"},
+            "north":{"uv":[6,0,10,16],"texture":"#texture"},
+            "south":{"uv":[6,0,10,16],"texture":"#texture"},
+            "west":{"uv":[6,0,10,16],"texture":"#texture"},
+            "east":{"uv":[6,0,10,16],"texture":"#texture"}}}] }"##;
+
+    const SYNTH_FENCE_EW: &str = r##"{
+        "textures": {"texture":"blocks/planks_oak"},
+        "elements": [
+          {"from":[6,0,6],"to":[10,16,10],"faces":{
+            "down":{"uv":[6,6,10,10],"texture":"#texture","cullface":"down"},
+            "up":{"uv":[6,6,10,10],"texture":"#texture","cullface":"up"},
+            "north":{"uv":[6,0,10,16],"texture":"#texture"},
+            "south":{"uv":[6,0,10,16],"texture":"#texture"},
+            "west":{"uv":[6,0,10,16],"texture":"#texture"},
+            "east":{"uv":[6,0,10,16],"texture":"#texture"}}},
+          {"from":[0,8,6],"to":[6,12,10],"faces":{
+            "west":{"uv":[0,8,16,12],"texture":"#texture","cullface":"west"},
+            "north":{"uv":[0,8,6,12],"texture":"#texture"}}},
+          {"from":[10,8,6],"to":[16,12,10],"faces":{
+            "east":{"uv":[0,8,16,12],"texture":"#texture","cullface":"east"},
+            "north":{"uv":[10,8,16,12],"texture":"#texture"}}}] }"##;
+
+    const SYNTH_TORCH: &str = r##"{
+        "ambientocclusion": false,
+        "textures": {"torch":"blocks/torch_on"},
+        "elements": [
+          {"from":[7,0,7],"to":[9,10,9],"shade":false,"faces":{
+            "down":{"uv":[7,13,9,15],"texture":"#torch"},
+            "up":{"uv":[7,6,9,8],"texture":"#torch"}}},
+          {"from":[7,0,0],"to":[9,16,16],"shade":false,"faces":{
+            "west":{"uv":[0,0,16,16],"texture":"#torch"},
+            "east":{"uv":[0,0,16,16],"texture":"#torch"}}},
+          {"from":[0,0,7],"to":[16,16,9],"shade":false,"faces":{
+            "north":{"uv":[0,0,16,16],"texture":"#torch"},
+            "south":{"uv":[0,0,16,16],"texture":"#torch"}}}] }"##;
+
+    const SYNTH_GRASS: &str = r##"{
+        "textures": {"bottom":"blocks/dirt","top":"blocks/grass_top","side":"blocks/grass_side","overlay":"blocks/grass_side_overlay"},
+        "elements": [
+          {"from":[0,0,0],"to":[16,16,16],"faces":{
+            "down":{"uv":[0,0,16,16],"texture":"#bottom","cullface":"down"},
+            "up":{"uv":[0,0,16,16],"texture":"#top","cullface":"up","tintindex":0},
+            "north":{"uv":[0,0,16,16],"texture":"#side","cullface":"north"},
+            "south":{"uv":[0,0,16,16],"texture":"#side","cullface":"south"},
+            "west":{"uv":[0,0,16,16],"texture":"#side","cullface":"west"},
+            "east":{"uv":[0,0,16,16],"texture":"#side","cullface":"east"}}},
+          {"from":[0,0,0],"to":[16,16,16],"faces":{
+            "north":{"uv":[0,0,16,16],"texture":"#overlay","tintindex":0,"cullface":"north"},
+            "south":{"uv":[0,0,16,16],"texture":"#overlay","tintindex":0,"cullface":"south"},
+            "west":{"uv":[0,0,16,16],"texture":"#overlay","tintindex":0,"cullface":"west"},
+            "east":{"uv":[0,0,16,16],"texture":"#overlay","tintindex":0,"cullface":"east"}}}] }"##;
+
+    fn synthetic_model_set() -> BlockModelSet {
+        write_model_tree(
+            "synthetic",
+            &[
+                (
+                    "blockstates/stone_slab.json",
+                    r##"{"variants":{"half=bottom":{"model":"half_slab_test"},"half=top":{"model":"upper_slab_test"}}}"##,
+                ),
+                (
+                    "blockstates/oak_stairs.json",
+                    r##"{"variants":{"facing=east,half=bottom,shape=straight":{"model":"stairs_test"},"facing=east,half=top,shape=straight":{"model":"stairs_test","x":180}}}"##,
+                ),
+                (
+                    "blockstates/fence.json",
+                    r##"{"variants":{"east=false,north=false,south=false,west=false":{"model":"fence_post_test"},"east=true,north=false,south=false,west=true":{"model":"fence_ew_test"}}}"##,
+                ),
+                (
+                    "blockstates/torch.json",
+                    r##"{"variants":{"facing=up":{"model":"torch_test"}}}"##,
+                ),
+                (
+                    "blockstates/grass.json",
+                    r##"{"variants":{"snowy=false":{"model":"grass_test"}}}"##,
+                ),
+                (
+                    "blockstates/stone.json",
+                    r##"{"variants":{"normal":{"model":"cube_test"}}}"##,
+                ),
+                ("models/block/cube_test.json", SYNTH_CUBE),
+                ("models/block/half_slab_test.json", SYNTH_SLAB),
+                ("models/block/upper_slab_test.json", SYNTH_UPPER_SLAB),
+                ("models/block/stairs_test.json", SYNTH_STAIRS),
+                ("models/block/fence_post_test.json", SYNTH_FENCE_POST),
+                ("models/block/fence_ew_test.json", SYNTH_FENCE_EW),
+                ("models/block/torch_test.json", SYNTH_TORCH),
+                ("models/block/grass_test.json", SYNTH_GRASS),
+            ],
+        )
+    }
+
+    /// Atlas with a distinct 16px slot per sprite (slot = index).
+    fn model_atlas() -> AtlasIndex {
+        let names = [
+            "blocks/stone",
+            "blocks/dirt",
+            "blocks/grass_top",
+            "blocks/grass_side",
+            "blocks/grass_side_overlay",
+            "blocks/stone_slab_top",
+            "blocks/stone_slab_side",
+            "blocks/planks_oak",
+            "blocks/torch_on",
+            "missingno",
+        ];
+        let mut rects: BTreeMap<String, [u16; 4]> = BTreeMap::new();
+        for (i, n) in names.iter().enumerate() {
+            rects.insert(n.to_string(), [(i * 16) as u16, 0, 16, 16]);
+        }
+        AtlasIndex {
+            rects,
+            width: 256,
+            height: 256,
+            skipped: Vec::new(),
+        }
+    }
+
+    fn u_in_slot(u: u16, slot: f32) -> bool {
+        let lo = slot * 16.0 / 256.0 * 65535.0;
+        let hi = (slot + 1.0) * 16.0 / 256.0 * 65535.0;
+        (u as f32) >= lo - 1.0 && (u as f32) <= hi + 1.0
+    }
+
+    fn mesh_one(chunk: &Chunk, set: Option<&BlockModelSet>) -> MeshedChunk {
+        let world = TestWorld::new(chunk.clone());
+        mesh_chunk_with_models(chunk, &world, &RenderOpts::default(), &model_atlas(), set)
+    }
+
+    #[test]
+    fn model_slab_half_height_and_side_culling() {
+        let set = synthetic_model_set();
+        let mut c = Chunk::new(ChunkPos::new(0, 0));
+        c.set(8, 10, 8, BlockState::new(BlockId::new(44), 0))
+            .unwrap();
+        let out = mesh_one(&c, Some(&set));
+        // Full slab element: 6 faces, but support is the bottom half
+        // only (y in [10, 10.5]) where the placeholder cube reached 11.
+        assert_eq!(quads(&out.solid), 6);
+        assert!(out
+            .solid
+            .vertices
+            .iter()
+            .all(|v| v.pos[1] >= 10.0 && v.pos[1] <= 10.5));
+        assert!(out.solid.vertices.iter().any(|v| v.pos[1] == 10.5));
+        assert_indices_in_bounds(&out.solid);
+
+        // Top-half slab (meta bit3): support [10.5, 11].
+        let mut c = Chunk::new(ChunkPos::new(0, 0));
+        c.set(8, 10, 8, BlockState::new(BlockId::new(44), 8))
+            .unwrap();
+        let out = mesh_one(&c, Some(&set));
+        assert_eq!(quads(&out.solid), 6);
+        assert!(out
+            .solid
+            .vertices
+            .iter()
+            .all(|v| v.pos[1] >= 10.5 && v.pos[1] <= 11.0));
+
+        // Surrounded laterally and below by stone: the slab's four
+        // side faces and bottom (all declared cullfaces) are culled;
+        // only its top plane (y=10.5, no cullface) remains in the
+        // slab box — strictly fewer slab quads than a cube's faces.
+        let mut c = Chunk::new(ChunkPos::new(0, 0));
+        let stone = BlockState::new(BlockId::new(1), 0);
+        c.set(8, 10, 8, BlockState::new(BlockId::new(44), 0))
+            .unwrap();
+        c.set(9, 10, 8, stone).unwrap();
+        c.set(7, 10, 8, stone).unwrap();
+        c.set(8, 10, 9, stone).unwrap();
+        c.set(8, 10, 7, stone).unwrap();
+        c.set(8, 9, 8, stone).unwrap();
+        let out = mesh_one(&c, Some(&set));
+        let in_slab_box =
+            |v: &Vertex| v.pos[0] >= 8.0 && v.pos[0] <= 9.0 && v.pos[2] >= 8.0 && v.pos[2] <= 9.0;
+        let top_planes = out
+            .solid
+            .vertices
+            .chunks_exact(4)
+            .filter(|q| q.iter().all(|v| in_slab_box(v) && v.pos[1] == 10.5))
+            .count();
+        assert_eq!(top_planes, 1, "only the uncullable slab top remains");
+        // No slab side quad survives: no horizontal-normal quad fully
+        // inside the slab box (the stone below's top face at y=10 is
+        // vertical-normal and legitimately remains).
+        assert!(!out.solid.vertices.chunks_exact(4).any(|q| {
+            q.iter()
+                .all(|v| in_slab_box(v) && v.pos[1] >= 10.0 && v.pos[1] <= 10.5)
+                && q.iter().all(|v| v.normal[1] == 0)
+        }));
+        // And no down-facing quad at the slab bottom plane y=10
+        // inside the box (bottom culled by the stone below).
+        assert!(!out.solid.vertices.chunks_exact(4).any(|q| {
+            q.iter().all(|v| in_slab_box(v) && v.pos[1] == 10.0)
+                && q.iter().all(|v| v.normal == [0, -127, 0])
+        }));
+    }
+
+    #[test]
+    fn model_stairs_quads_and_shape() {
+        let set = synthetic_model_set();
+        let mut c = Chunk::new(ChunkPos::new(0, 0));
+        // Meta 3 = facing east, bottom half.
+        c.set(8, 10, 8, BlockState::new(BlockId::new(53), 3))
+            .unwrap();
+        let out = mesh_one(&c, Some(&set));
+        // Two elements x six faces, no neighbours to cull against.
+        assert_eq!(quads(&out.solid), 12);
+        assert_indices_in_bounds(&out.solid);
+        // Tall back half only above y=10.5, and only on the east half.
+        for v in &out.solid.vertices {
+            if v.pos[1] > 10.5 {
+                assert!(
+                    v.pos[0] >= 8.5,
+                    "upper step vert west of tall half: {:?}",
+                    v.pos
+                );
+            }
+        }
+        assert!(out
+            .solid
+            .vertices
+            .iter()
+            .any(|v| v.pos[0] == 8.0 && v.pos[1] == 11.0 - 0.5));
+
+        // Upside-down (meta 3|4): variant x=180 flips the base slab
+        // to the top half (top plane at y=11); the step hangs in the
+        // lower half, still only on the tall (east) side.
+        let mut c = Chunk::new(ChunkPos::new(0, 0));
+        c.set(8, 10, 8, BlockState::new(BlockId::new(53), 7))
+            .unwrap();
+        let out = mesh_one(&c, Some(&set));
+        assert_eq!(quads(&out.solid), 12);
+        assert!(out.solid.vertices.iter().any(|v| v.pos[1] == 11.0));
+        for v in &out.solid.vertices {
+            assert!(v.pos[1] >= 10.0 && v.pos[1] <= 11.0);
+            if v.pos[1] < 10.5 {
+                assert!(
+                    v.pos[0] >= 8.5,
+                    "lower step vert west of tall half: {:?}",
+                    v.pos
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn model_fence_post_and_connected_arms() {
+        let set = synthetic_model_set();
+        // Isolated: post only, inset footprint x/z in [8.375, 8.625].
+        let mut c = Chunk::new(ChunkPos::new(0, 0));
+        c.set(8, 10, 8, BlockState::new(BlockId::new(85), 0))
+            .unwrap();
+        let out = mesh_one(&c, Some(&set));
+        assert_eq!(quads(&out.solid), 6);
+        assert!(out.solid.vertices.iter().all(|v| v.pos[0] >= 8.375
+            && v.pos[0] <= 8.625
+            && v.pos[2] >= 8.375
+            && v.pos[2] <= 8.625));
+
+        // Stone neighbours east+west: connection key selects the
+        // post+arms model; arms reach the block edges (x=8 and x=9)
+        // in the arm band y in [10.5, 10.75].
+        let mut c = Chunk::new(ChunkPos::new(0, 0));
+        let stone = BlockState::new(BlockId::new(1), 0);
+        c.set(8, 10, 8, BlockState::new(BlockId::new(85), 0))
+            .unwrap();
+        c.set(9, 10, 8, stone).unwrap();
+        c.set(7, 10, 8, stone).unwrap();
+        let out = mesh_one(&c, Some(&set));
+        let arm_vert = |v: &Vertex, x: f32| {
+            v.pos[0] == x
+                && v.pos[1] >= 10.5
+                && v.pos[1] <= 10.75
+                && v.pos[2] >= 8.375
+                && v.pos[2] <= 8.625
+        };
+        assert!(
+            out.solid.vertices.iter().any(|v| arm_vert(v, 8.0)),
+            "west arm reaches edge"
+        );
+        assert!(
+            out.solid.vertices.iter().any(|v| arm_vert(v, 9.0)),
+            "east arm reaches edge"
+        );
+        assert_indices_in_bounds(&out.solid);
+    }
+
+    #[test]
+    fn model_torch_small_box_unshaded_cutout() {
+        let set = synthetic_model_set();
+        let mut c = Chunk::new(ChunkPos::new(0, 0));
+        // Meta 5 = floor torch (facing=up).
+        c.set(8, 10, 8, BlockState::new(BlockId::new(50), 5))
+            .unwrap();
+        let out = mesh_one(&c, Some(&set));
+        assert_eq!(quads(&out.cutout), 6);
+        assert!(out.solid.is_empty() && out.translucent.is_empty());
+        // shade=false elements + ambientocclusion=false model:
+        // every vertex full white, regardless of face direction.
+        assert!(out
+            .cutout
+            .vertices
+            .iter()
+            .all(|v| v.color == [255, 255, 255, 255]));
+        // The stick box [7,0,7]-[9,10,9] appears as small-footprint
+        // quads (its up/down faces).
+        assert!(out
+            .cutout
+            .vertices
+            .chunks_exact(4)
+            .any(|q| q.iter().all(|v| {
+                v.pos[0] >= 8.4375 && v.pos[0] <= 8.5625 && v.pos[2] >= 8.4375 && v.pos[2] <= 8.5625
+            })));
+        assert_indices_in_bounds(&out.cutout);
+    }
+
+    #[test]
+    fn model_grass_faces_textures_and_cullface() {
+        let set = synthetic_model_set();
+        let mut c = Chunk::new(ChunkPos::new(0, 0));
+        c.set(8, 10, 8, BlockState::new(BlockId::new(2), 0))
+            .unwrap();
+        let out = mesh_one(&c, Some(&set));
+        assert_eq!(quads(&out.solid), 6);
+        assert_eq!(quads(&out.cutout_mipped), 4);
+        let solid = &out.solid.vertices;
+        // Per-face textures via atlas slots: top=grass_top(2),
+        // bottom=dirt(1), sides=grass_side(3), overlay slot(4).
+        assert!(solid
+            .iter()
+            .filter(|v| v.normal == [0, 127, 0])
+            .all(|v| u_in_slot(v.uv[0], 2.0)));
+        assert!(solid
+            .iter()
+            .filter(|v| v.normal == [0, -127, 0])
+            .all(|v| u_in_slot(v.uv[0], 1.0)));
+        assert!(solid
+            .iter()
+            .filter(|v| v.normal[1] == 0)
+            .all(|v| u_in_slot(v.uv[0], 3.0)));
+        assert!(out
+            .cutout_mipped
+            .vertices
+            .iter()
+            .all(|v| u_in_slot(v.uv[0], 4.0)));
+        // Overlay offset 0.005 preserved (east overlay at x=9.005).
+        assert!(out
+            .cutout_mipped
+            .vertices
+            .iter()
+            .any(|v| (v.pos[0] - 9.005).abs() < 1e-4));
+        // Top tinted green-dominant (tintindex 0 -> grass tint).
+        let top = solid.iter().find(|v| v.normal == [0, 127, 0]).unwrap();
+        assert!(top.color[1] > top.color[0] && top.color[1] > top.color[2]);
+
+        // Stone below: declared down cullface culls grass bottom
+        // (5 grass faces left); stone's own top is culled by the
+        // opaque grass (5 stone faces). Air-below case above kept 6.
+        let stone = BlockState::new(BlockId::new(1), 0);
+        let mut c = Chunk::new(ChunkPos::new(0, 0));
+        c.set(8, 11, 8, BlockState::new(BlockId::new(2), 0))
+            .unwrap();
+        c.set(8, 10, 8, stone).unwrap();
+        let out = mesh_one(&c, Some(&set));
+        assert_eq!(quads(&out.solid), 10);
+        assert_eq!(
+            out.solid
+                .vertices
+                .iter()
+                .filter(|v| v.normal == [0, -127, 0])
+                .count(),
+            4,
+            "only the stone bottom faces down; grass bottom culled"
+        );
+
+        // Stone above: up cullface culls grass top.
+        let mut c = Chunk::new(ChunkPos::new(0, 0));
+        c.set(8, 10, 8, BlockState::new(BlockId::new(2), 0))
+            .unwrap();
+        c.set(8, 11, 8, stone).unwrap();
+        let out = mesh_one(&c, Some(&set));
+        assert_eq!(quads(&out.solid), 10);
+        assert_eq!(
+            out.solid
+                .vertices
+                .iter()
+                .filter(|v| v.normal == [0, 127, 0])
+                .count(),
+            4,
+            "only the stone top faces up; grass top culled"
+        );
+    }
+
+    #[test]
+    fn model_fallbacks_preserved() {
+        let set = synthetic_model_set();
+        // No set (legacy mesh_chunk): slab still emits nothing.
+        let mut c = Chunk::new(ChunkPos::new(0, 0));
+        c.set(8, 10, 8, BlockState::new(BlockId::new(44), 0))
+            .unwrap();
+        let out = mesh_one(&c, None);
+        assert!(out.is_empty());
+
+        // Empty set: stone falls back to the placeholder cube.
+        let mut c = Chunk::new(ChunkPos::new(0, 0));
+        c.set(8, 10, 8, BlockState::new(BlockId::new(1), 0))
+            .unwrap();
+        let out = mesh_one(&c, Some(&BlockModelSet::default()));
+        assert_eq!(quads(&out.solid), 6);
+        // With the synthetic set, stone resolves via the generic
+        // `stone` blockstate (normal variant) to the cube model.
+        let out = mesh_one(&c, Some(&set));
+        assert_eq!(quads(&out.solid), 6);
+        assert!(out.solid.vertices.iter().all(|v| u_in_slot(v.uv[0], 0.0)));
+
+        // Unknown id with a set: placeholder cube (missingno slot),
+        // never a panic, never the non-cube exclusion.
+        let mut c = Chunk::new(ChunkPos::new(0, 0));
+        c.set(8, 10, 8, BlockState::new(BlockId::new(200), 0))
+            .unwrap();
+        let out = mesh_one(&c, Some(&set));
+        assert_eq!(quads(&out.solid), 6);
+        assert!(out.solid.vertices.iter().all(|v| u_in_slot(v.uv[0], 9.0)));
+    }
+
+    #[test]
+    fn model_real_tree_smoke() {
+        let root = match std::env::var_os("CASCADE_ASSETS") {
+            Some(v) if !v.is_empty() => std::path::PathBuf::from(v),
+            _ => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../local-assets/vanilla-1.8.9"),
+        };
+        if !root.join("assets/minecraft/blockstates").is_dir() {
+            return; // soft-skip without runtime assets (as in B2)
+        }
+        let set = BlockModelSet::load_from_prepared(&root).unwrap();
+        let mut c = Chunk::new(ChunkPos::new(0, 0));
+        c.set(8, 64, 8, BlockState::new(BlockId::new(44), 0))
+            .unwrap(); // stone slab
+        c.set(10, 64, 8, BlockState::new(BlockId::new(53), 3))
+            .unwrap(); // oak stairs east
+        c.set(12, 64, 8, BlockState::new(BlockId::new(50), 5))
+            .unwrap(); // torch up
+        c.set(14, 64, 8, BlockState::new(BlockId::new(2), 0))
+            .unwrap(); // grass
+        c.set(8, 64, 12, BlockState::new(BlockId::new(85), 0))
+            .unwrap(); // oak fence
+        let out = mesh_one(&c, Some(&set));
+        // slab 6 + stairs 12 + grass 6 + fence post 6 = 30 solid;
+        // torch 6 cutout; grass overlay 4 cutout-mipped. All blocks
+        // isolated (no shared faces), so counts are exact.
+        assert_eq!(quads(&out.solid), 30, "solid: slab+stairs+grass+fence");
+        assert_eq!(quads(&out.cutout), 6, "torch faces");
+        assert_eq!(quads(&out.cutout_mipped), 4, "grass overlay");
+        assert!(out.translucent.is_empty());
+        // Slab support stays in the bottom half of its cell.
+        assert!(out
+            .solid
+            .vertices
+            .iter()
+            .filter(|v| v.pos[0] >= 8.0 && v.pos[0] <= 9.0 && v.pos[2] >= 8.0 && v.pos[2] <= 9.0)
+            .all(|v| v.pos[1] >= 64.0 && v.pos[1] <= 64.5));
+        assert_indices_in_bounds(&out.solid);
+        assert_indices_in_bounds(&out.cutout);
     }
 }

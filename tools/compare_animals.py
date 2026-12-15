@@ -5,9 +5,13 @@ silhouette-aspect + texture-palette checks of pose-shot PNGs
 pixel-diff vs Mojang (spec D-c: no Mojang binaries, F1).
 
 Method (frozen thresholds, spec §11.3):
-- Mask: centre ROI (x 20%..80%, y 15%..85% of the frame); a pixel
-  is foreground when its RGB distance from the corner-median
-  background colour exceeds 24. Aspect = mask bbox width/height.
+- Mask: centre ROI (x 20%..80%, y 15%..85% of the frame); scene
+  backgrounds are the median RGB of the ROI top-3 rows (sky) and
+  bottom-3 rows (ground) — Wave-7 §8 I5 scene-aware replacement
+  for the W6 corner-median, which pooled sky/grass/HUD corners
+  (W6-T2: mask covered 94–100% of the ROI, 15/15 FAIL artefact).
+  A pixel is foreground when its RGB distance from BOTH scene
+  backgrounds exceeds 24. Aspect = mask bbox width/height.
 - Aspect tripwire: measured aspect within +/-15% of the frozen
   memory table (front = yaw0 shot, side = yaw90 shot):
   pig .71/1.14, sheep .48/.95, cow .50/.69, mooshroom .50/.69,
@@ -85,7 +89,11 @@ TEXTURES = {
     "mooshroom": "entity/cow/mooshroom",
     "chicken": "entity/chicken",
     "rabbit": "entity/rabbit/brown",
-    "horse": "entity/horse/horse_brown",
+    # F1 (Wave-7 §8 I5): runtime pose specimen is variant 0
+    # (play.rs spawn_with_variant(..., 0, 0) -> horse_coat_model
+    # (state.variant)); coat 0 = horse_black
+    # (model_horse_wolf_ocelot.rs HORSE_COAT_TEXTURES[0]), not brown.
+    "horse": "entity/horse/horse_black",
     "donkey": "entity/horse/donkey",
     "mule": "entity/horse/mule",
     "skeleton_horse": "entity/horse/horse_skeleton",
@@ -96,7 +104,7 @@ TEXTURES = {
     "bat": "entity/bat",
 }
 
-MASK_DIST = 24            # RGB euclidean distance from corner-median bg
+MASK_DIST = 24            # RGB euclidean distance from both scene bgs
 ROI_X = (0.20, 0.80)      # centre-ROI fractions
 ROI_Y = (0.15, 0.85)
 MIN_MASK_PX = 20          # below this the silhouette is LIMIT, not measured
@@ -248,19 +256,38 @@ def _median(values):
     return s[n // 2] if n % 2 else (s[n // 2 - 1] + s[n // 2]) // 2
 
 
-def corner_median_bg(rows, w, h):
-    """Median RGB of the four 5x5 corner patches (pooled)."""
-    samples = ([], [], [])
-    for cy, cx in ((0, 0), (0, w - 5), (h - 5, 0), (h - 5, w - 5)):
-        for dy in range(5):
-            y = min(max(cy + dy, 0), h - 1)
-            row = rows[y]
-            for dx in range(5):
-                x = min(max(cx + dx, 0), w - 1)
+def scene_backgrounds(rows, w, h):
+    """Scene-aware backgrounds (Wave-7 §8 I5): (top, bottom) median
+    RGB of the centre ROI's top-3 rows and bottom-3 rows — in a
+    3D pose scene these sample sky (above the skyline) and
+    ground (below the subject) instead of pooling all four frame
+    corners (sky + grass + HUD) into one median."""
+    x0, x1, y0, y1 = roi_bounds(w, h)
+
+    def _median_rows(ys):
+        samples = ([], [], [])
+        for y in ys:
+            row = rows[min(max(y, 0), h - 1)]
+            for x in range(x0, x1):
                 i = x * 4
                 for ch in range(3):
                     samples[ch].append(row[i + ch])
-    return tuple(_median(s) for s in samples)
+        return tuple(_median(s) for s in samples)
+
+    top = _median_rows(range(y0, min(y0 + 3, y1)))
+    bottom = _median_rows(range(max(y1 - 3, y0), y1))
+    return (top, bottom)
+
+
+def is_foreground(r, g, b, bgs):
+    """Foreground iff RGB distance from BOTH scene backgrounds
+    exceeds MASK_DIST (shared by silhouette + palette_match_frac)."""
+    thresh2 = MASK_DIST * MASK_DIST
+    for (br, bgc, bb) in bgs:
+        dr, dg, db = r - br, g - bgc, b - bb
+        if dr * dr + dg * dg + db * db <= thresh2:
+            return False
+    return True
 
 
 def roi_bounds(w, h):
@@ -269,24 +296,20 @@ def roi_bounds(w, h):
 
 
 def silhouette(rows, w, h):
-    """Centre-ROI mask vs corner-median bg (euclidean dist > 24).
-    Returns dict(bg, mask_px, bbox, aspect) or the mask count with
-    aspect None when empty."""
-    bg = corner_median_bg(rows, w, h)
+    """Centre-ROI mask vs both scene backgrounds (euclidean
+    dist > 24 from each; Wave-7 §8 I5). Returns dict(bgs,
+    mask_px, bbox, aspect) or the mask count with aspect None
+    when empty."""
+    bgs = scene_backgrounds(rows, w, h)
     x0, x1, y0, y1 = roi_bounds(w, h)
-    thresh2 = MASK_DIST * MASK_DIST
     minx = miny = None
     maxx = maxy = -1
     count = 0
-    br, bgc, bb = bg
     for y in range(y0, y1):
         row = rows[y]
         for x in range(x0, x1):
             i = x * 4
-            dr = row[i] - br
-            dg = row[i + 1] - bgc
-            db = row[i + 2] - bb
-            if dr * dr + dg * dg + db * db > thresh2:
+            if is_foreground(row[i], row[i + 1], row[i + 2], bgs):
                 count += 1
                 if minx is None or x < minx:
                     minx = x
@@ -303,7 +326,7 @@ def silhouette(rows, w, h):
         bh = maxy - miny + 1
         bbox = (minx, miny, maxx, maxy)
         aspect = bw / bh if bh else None
-    return {"bg": bg, "mask_px": count, "bbox": bbox, "aspect": aspect}
+    return {"bgs": bgs, "mask_px": count, "bbox": bbox, "aspect": aspect}
 
 
 def palette_match_frac(rows, w, h, sil, palette):
@@ -312,9 +335,7 @@ def palette_match_frac(rows, w, h, sil, palette):
     if not sil["mask_px"] or not palette:
         return None
     x0, x1, y0, y1 = roi_bounds(w, h)
-    bg = sil["bg"]
-    thresh2 = MASK_DIST * MASK_DIST
-    br, bgc, bb = bg
+    bgs = sil["bgs"]
     scaled = []
     for (r, g, b) in palette:
         for f in PALETTE_FACTORS:
@@ -325,10 +346,7 @@ def palette_match_frac(rows, w, h, sil, palette):
         row = rows[y]
         for x in range(x0, x1):
             i = x * 4
-            dr = row[i] - br
-            dg = row[i + 1] - bgc
-            db = row[i + 2] - bb
-            if dr * dr + dg * dg + db * db <= thresh2:
+            if not is_foreground(row[i], row[i + 1], row[i + 2], bgs):
                 continue
             r, g, b = row[i], row[i + 1], row[i + 2]
             for (sr, sg, sb) in scaled:
@@ -467,7 +485,9 @@ def render_report(results, shots_dir, assets_root):
         "",
         f"- shots dir: `{shots_dir}`",
         f"- assets root: `{assets_root}`",
-        f"- mask: dist>24 from corner-median bg, centre ROI "
+        f"- mask: dist>24 from BOTH scene backgrounds (median of "
+        f"ROI top-3 rows = sky, bottom-3 rows = ground; Wave-7 §8 "
+        f"I5), centre ROI "
         f"x{ROI_X[0]:.0%}..{ROI_X[1]:.0%} y{ROI_Y[0]:.0%}..{ROI_Y[1]:.0%}",
         "",
         "| Kind | Front aspect (yaw0) | Side aspect (yaw90) | "
@@ -486,9 +506,10 @@ def render_report(results, shots_dir, assets_root):
     lines.append("")
     lines.append("Verdicts: PASS = all checks pass; FAIL = any evaluated "
                  "check fails; LIMIT = shot/texture missing or silhouette "
-                 "empty (nothing failed). Missing live shots are "
-                 "PENDING-I7 captures (§10.3 envs land in Batch C), not "
-                 "passes.")
+                 "empty (nothing failed). Missing live shots are LIMIT "
+                 "(captures via tools/pose_shot.py not yet taken), not "
+                 "passes. Wave-6 captures/verdicts: docs/waves/"
+                 "wave-06-t2.md.")
     return "\n".join(lines) + "\n"
 
 
@@ -504,6 +525,20 @@ def _rect_rgb(w, h, bg, rect, colour):
     rows = []
     for y in range(h):
         row = bytearray(bytes(bg) * w)
+        if y0 <= y < y1:
+            for x in range(x0, x1):
+                row[x * 3:x * 3 + 3] = bytes(colour)
+        rows.append(bytes(row))
+    return rows
+
+
+def _two_tone_rgb(w, h, sky, ground, skyline, rect, colour):
+    """Sky/ground two-tone frame (rows < skyline = sky, else
+    ground) with a subject rect straddling the skyline."""
+    x0, y0, x1, y1 = rect
+    rows = []
+    for y in range(h):
+        row = bytearray(bytes(sky if y < skyline else ground) * w)
         if y0 <= y < y1:
             for x in range(x0, x1):
                 row[x * 3:x * 3 + 3] = bytes(colour)
@@ -561,6 +596,54 @@ def run_self_test():
               res["palette_frac"] == 1.0, f"got {res['palette_frac']}")
         check("synthetic pig verdict PASS", res["verdict"] == "PASS",
               f"got {res['verdict']} notes={res['notes']}")
+
+        # Scene-aware bg (Wave-7 §8 I5): two-tone sky/ground frame,
+        # subject straddling the skyline. Old corner-median pooled
+        # sky+ground and masked ~the whole ROI; scene_backgrounds
+        # must recover sky/ground and mask ≈ subject only.
+        sky, ground = (110, 160, 220), (80, 140, 60)
+        write_png_stdlib(shots / "pig_adult_idle_yaw0.png", 200, 200,
+                         _two_tone_rgb(200, 200, sky, ground, 100,
+                                       (65, 50, 136, 150), (200, 60, 60)))
+        _w, _h, _rows = read_png_stdlib(shots / "pig_adult_idle_yaw0.png")
+        check("scene_backgrounds = (sky, ground) medians",
+              scene_backgrounds(_rows, _w, _h) == (sky, ground),
+              f"got {scene_backgrounds(_rows, _w, _h)}")
+        check("is_foreground needs dist>24 from BOTH bgs",
+              not is_foreground(*sky, (sky, ground))
+              and not is_foreground(*ground, (sky, ground))
+              and is_foreground(200, 60, 60, (sky, ground)))
+        pig2 = evaluate_kind("pig", shots, assets)
+        check("two-tone pig front mask == subject px (71x100)",
+              pig2["front_mask"] == 71 * 100,
+              f"got {pig2['front_mask']} (ROI is 120x140=16800)")
+        check("two-tone pig front aspect within ±15% of .71",
+              pig2["front_ok"] is True
+              and abs(pig2["front_aspect"] - 0.71) <= 0.02,
+              f"got {pig2['front_aspect']}")
+
+        # F1 (Wave-7 §8 I5): horse palette reads coat 0 = horse_black
+        # (runtime variant-0 specimen), not the brown coat. Synthetic
+        # black-coat horse on a two-tone scene must PASS end-to-end;
+        # with the brown mapping the texture would be missing (LIMIT).
+        check("F1 horse texture == entity/horse/horse_black (coat 0)",
+              TEXTURES["horse"] == "entity/horse/horse_black")
+        horse_tex = (assets / "assets" / "minecraft" / "textures"
+                     / "entity" / "horse")
+        horse_tex.mkdir(parents=True, exist_ok=True)
+        write_png_stdlib(horse_tex / "horse_black.png", 16, 16,
+                         _solid_rgb(16, 16, (20, 20, 20)))
+        write_png_stdlib(shots / "horse_adult_idle_yaw0.png", 400, 200,
+                         _two_tone_rgb(400, 200, sky, ground, 100,
+                                       (178, 50, 223, 150), (20, 20, 20)))
+        write_png_stdlib(shots / "horse_adult_idle_yaw90.png", 400, 200,
+                         _two_tone_rgb(400, 200, sky, ground, 100,
+                                       (125, 50, 275, 150), (20, 20, 20)))
+        horse = evaluate_kind("horse", shots, assets)
+        check("synthetic black-coat horse verdict PASS (F1 palette)",
+              horse["verdict"] == "PASS" and horse["palette_frac"] == 1.0,
+              f"got {horse['verdict']} pal={horse['palette_frac']} "
+              f"notes={horse['notes']}")
 
         # FAIL case: side rect 200x100 -> aspect 2.0 vs exp 1.14.
         write_png_stdlib(shots / "cow_adult_idle_yaw90.png", 220, 200,
@@ -648,7 +731,8 @@ def main(argv=None):
 
     if not shots_dir.exists():
         print(f"ERROR: shots dir missing: {shots_dir} "
-              "(run tools/pose_shot.py first, after I7 lands §3.6 envs)",
+              "(run tools/pose_shot.py first; §3.6 envs landed in "
+              "play.rs at W6 I7)",
               file=sys.stderr)
         return 2
 
