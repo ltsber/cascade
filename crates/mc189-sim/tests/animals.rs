@@ -5,8 +5,9 @@
 //! end-to-end runs the in-file unit tests (goal-ctx and empty-scheduler
 //! bridge level) deliberately do not cover: wander displacement through
 //! the collision bridge, graze pitch via render pose, tempt approach per
-//! species, panic flee distance, swim surface band, baby AABB with the
-//! inert Wave-4 `FollowParent` wiring, and two-seed determinism.
+//! species, panic flee distance, swim surface band, baby AABB halved
+//! with the live-parent `FollowParent` wiring (Wave-6 successor to the
+//! Wave-4 inert wiring), and two-seed determinism.
 //!
 //! Fixtures mirror `animals.rs`'s own test worlds: `FlatWorld` has its
 //! top solid block at y=63 (surface/feet y=64), unbounded in x/z;
@@ -366,11 +367,12 @@ fn swim_pig_floats_in_surface_band_not_bed() {
 }
 
 // ---------------------------------------------------------------------------
-// Baby (spec §5: AABB halved; FollowParent inert Wave 4 — parent_pos=None)
+// Baby (spec §5: AABB halved; Wave-6 successor — FollowParent follows
+// the live parent, superseding the Wave-4 inert-parent wiring)
 // ---------------------------------------------------------------------------
 
 #[test]
-fn baby_pig_halved_aabb_follow_parent_inert_wave4() {
+fn baby_pig_halved_aabb_follows_live_parent_wave6() {
     let world = FlatWorld::GRASS;
     let mut w = AnimalWorld::new(7);
     let mother = w.spawn(AnimalKind::Pig.params(), [10.5, SURFACE_Y, 0.5], false);
@@ -389,11 +391,13 @@ fn baby_pig_halved_aabb_follow_parent_inert_wave4() {
         "baby AABB must be halved both dims: adult {adult_w}x{adult_h}, baby {baby_w}x{baby_h}"
     );
     // Settle both on the ground with empty schedulers, then install
-    // the baby's species scheduler. On the first active tick the
-    // baby must move at WanderLand walk speed (0.22), NOT at
-    // FollowParent's 1.25 toward the mother 10 blocks east: the
-    // bridge sets parent_pos=None in Wave 4 (animals.rs), so
-    // FollowParent is inert until Wave-5 breeding wires a parent.
+    // the baby's species scheduler and wire the live parent (the
+    // Wave-5 breeding/`parent_id` path — mirrors the live-parent
+    // scenario in tests/animals_wave5.rs). On the first active tick
+    // the baby must follow the mother 10 blocks east at
+    // FollowParent's 1.25: velocity toward her must exceed walk
+    // speed (0.22), superseding the Wave-4 inert-parent assertion
+    // (parent_pos=None) this test used to pin.
     for _ in 0..5 {
         w.tick(&world, SPAWN, None);
     }
@@ -402,14 +406,22 @@ fn baby_pig_halved_aabb_follow_parent_inert_wave4() {
         let params = *b.params;
         b.scheduler = species_scheduler(&params);
         b.entity.persistence_required = true;
+        b.parent_id = Some(mother);
     }
     w.tick(&world, SPAWN, None);
     let b = w.get(baby).unwrap();
     let speed_xz = (b.entity.vel[0] * b.entity.vel[0] + b.entity.vel[2] * b.entity.vel[2]).sqrt();
     assert!(
-        approx(speed_xz, f64::from(b.params.walk_speed), 1e-9),
-        "baby first active tick speed {speed_xz} must be walk speed {} \
-         (FollowParent inert in Wave 4, not its 1.25)",
+        b.entity.vel[0] > f64::from(b.params.walk_speed),
+        "baby first active tick velocity toward the live mother (+x) must exceed \
+         walk speed {} (got vel {:?})",
+        b.params.walk_speed,
+        b.entity.vel
+    );
+    assert!(
+        approx(speed_xz, 1.25, 1e-9),
+        "baby first active tick speed {speed_xz} must be FollowParent 1.25 \
+         toward the live mother, not walk speed {}",
         b.params.walk_speed
     );
     // The baby then lives a normal wander life at the halved AABB:

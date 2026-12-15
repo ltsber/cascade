@@ -79,15 +79,19 @@ in order, before new wave work beyond Wave 4 Batch A:
   sliders, text shadow/tint per vanilla. Persist settings to disk; apply
   live (FOV, render distance -> streaming radius, graphics/smooth ->
   re-prepare, GUI scale -> zoom, sensitivity/invert -> look, bobbing).
-- [ ] **Gamemode toggle + HUD visibility** (user report 2026-12-14: "no hunger
-  and health, don't know how to switch to survival"): survival/creative
-  toggle key in play.rs using sim GameMode rules (M1 module exists);
-  hearts/hunger shown only in Survival/Adventure (vanilla), hotbar always;
-  hunger/health actually tick in survival (starve/regen via tick_survival).
+- [x] **Gamemode toggle + HUD visibility** — DONE (D2-verified in tree
+  2026-12-15): `G` dev-toggle Creative<->Survival (`gamemode_after_toggle`
+  `play.rs:574-577`, edge-detect call site `:3282-3285`, `set_gamemode`
+  `:2768-2781`) using sim GameMode rules; vitals gated on
+  `gamemode.hunger_affects()` (`show_vitals`, `play.rs:3813`), survival
+  tick likewise gated (`tick_survival`, `play.rs:3410-3411`); pin
+  `gamemode_toggle_cycle_and_rules` (`play.rs:4108`). Live play not re-run
+  by D2 (no live run in this pass) — certifying live reruns remain open
+  below. — `Implemented` (wiring verified in tree)
 - [ ] **Fluid flow simulation** (user report: "water not spreading"): 1.8.9
   flowing liquids in voxel tick — downward priority, spread 7, level meta,
   falling state, lava slow + obsidian interaction note. Raycast-through-
-  fluids + underwater light owned by WATERFIX agent (running). Update (D2,
+  fluids + underwater light owned by WATERFIX agent (see D2 update below). Update (D2,
   2026-12-15): the WATERFIX sub-item is DONE in tree — raycast passes through
   fluids (`voxel.rs:985` `raycast_passes_through_fluids_deliberate_diff_from_former_play`)
   and underwater floor relight is test-pinned (`voxel.rs:1430`); fluid-flow
@@ -592,6 +596,131 @@ banner stays IN PROGRESS until the Verifier runs the full gate
   model parts (KD#24, incl. carried KD#20 rows); pathfinding/terrain
   chase handling for the wolf ridge stall (KD#28). Horse riding stays
   deferred to Wave 39+ (log §6 Decision 3/§7).
+
+## Wave 6 (Animals III) — 2026-12-15
+
+Evidence: `docs/waves/wave-06-spec.md` (S1),
+`docs/waves/wave-06-log.md` (D1; IN PROGRESS at log time,
+§§3–5/G37–G45 — predates R4/T1), `docs/waves/wave-06-r1.md`
+(R1 PASS), `docs/waves/wave-06-r2.md` (R2 PASS),
+`docs/waves/wave-06-r3.md` (R3 PASS), `docs/waves/wave-06-r4.md`
+(R4 **CONDITIONAL PASS**), `docs/waves/wave-06-t1.md` (T1 PASS,
+849), `KNOWN_DIFFERENCES.md` #24/#27/#28 Wave-6 annotations +
+#29–#32 (D2). **Exit gate PENDING (NOT met — do not claim green):**
+no `wave-06-t2.md`, `wave-06-perf1.md`/`wave-06-perf2.md`,
+`wave-06-safety.md`, `wave-06-verifier.md`, or
+`wave-06-pose-report.md` in-tree at D2 check, and
+`crates/mc189-sim/tests/animals_wave6.rs` absent; the banner
+stays IN PROGRESS until the Verifier runs `gate.sh` default +
+`--release` on the settled tree (log §1/§5).
+
+- [x] Entity atlas 43 (I1) — DONE: `"entity/cow/mooshroom"` inserted
+  sorted (index 7) → 43 sprites, 44 cells → 1024×1024 canvas
+  unchanged, block path diff-empty (R1 PASS, log §3.1).
+  — `Implemented`
+- [x] Model core `head_scale` (I2) — DONE: `PART_MUSHROOM_1..3` =
+  29–31 (not head-group), `TEX_MOOSHROOM`, `PartPose.head_scale`
+  appended (Default 1.0, helpers emit 1.0, exact-1.0 skip ⇒
+  bit-identical; NaN/≤0 guards) (R1 PASS, log §3.2; notes N1/N2).
+  — `Implemented`
+- [x] Sim III (I3) — DONE: `AnimalKind::Mooshroom` spawn 96,
+  `MOOSHROOM_PARAMS` cow-identical except kind/spawn, `ids()`,
+  bowl→`Stewed`/shears→`MooshroomSheared` (stays mooshroom,
+  repeatable; bucket `NotApplicable`), wheat same-kind breeding,
+  `WalkBounds` bridge + `health_frac` (R2 PASS, log §3.3).
+  — `Implemented`
+- [x] Goals III: edge guard + `PreyAttack` (I4) — DONE:
+  `WanderLand`/`HopMove` treat `ahead_out_of_bounds` like
+  `ahead_blocked` (KD#27 partial — loaded-area only); `PreyAttack`
+  replaces `AttackOnCollide` at the same wolf/ocelot indices only
+  (zero RNG draws; stall >200 ticks ⇒ 100t cooldown, delegation
+  skipped — KD#28 Fixed headless); mooshroom = cow row (8 goals,
+  no Graze); `tests/animals.rs` successor landed (R2 PASS,
+  log §3.4). — `Implemented`
+- [x] Mooshroom model (I5) — DONE: true cow clone at
+  `TEX_MOOSHROOM`, caps = ∅ painted-only pixel-gated (KD#29);
+  §8.2 LOW items all dispositioned skip-documented with recounts,
+  no geometry change claimed (R3 PASS, log §3.5/§3.7).
+  — `Implemented`
+- [x] Spawn director (I6) — DONE: own-stream director (§9.2 draw
+  order, §9.3 ring/caps/light validity incl. bat-no-ceiling-rule,
+  §9.4 61-id table — KD#30 confidence notes: weights/groups
+  RECALL-LOW-MED, bat-in-all-61 RECALL-LOW, membership HIGH);
+  horse/wolf/ocelot arbiter genuinely doc-only (chestnut 4627,
+  (80,0) plate, wolf-tail split, ocelot snout; R3 PASS,
+  log §3.6/§3.7). — `Implemented`
+- [x] Sounds mooshroom (I8) — DONE as a map: mooshroom shares the
+  cow keys (`mob.cow.{say,hurt,step}` — no `mob.mooshroom.*` keys
+  in the 246-key `sounds.json`), shear row FALLBACK/LOW; still no
+  playback (KD#22; R4 §B1 PASS, sounds 9/9 in the R4 run).
+  — `Implemented` (map only)
+- [x] Play integration (I7) — DONE: `CASCADE_SPAWN_ANIMALS3`
+  showcase, stew/shear gives logs, `CASCADE_NATURAL_SPAWN`
+  director + `SpawnWorld` adapter (`seed ^ 0x53504157`), walk
+  bounds every tick, `CASCADE_POSE_SHOT`/`pose_override`,
+  clamped-log/id-prune/wolf-`health_frac` minors (R4 §A PASS;
+  game tests 143 = 137 + 6 new, clippy clean — log §3.10 as
+  grep-present, superseded by R4). Live remainder PARTIAL,
+  recorded via KD#31 (wolf yaw90 detachment) / KD#32 (bat hang)
+  — formal T2 live package below still pending. — `Implemented`
+- [x] Pose/compare harness (I8) — DONE: `tools/pose_shot.py`
+  (55-shot set, own-child-window only) + `tools/compare_animals.py`
+  (±15% aspect / palette, never pixel-diff vs Mojang); self-tests
+  pose 34/34 + compare 12/12 PASS re-run by R4 (R4 §B2/B3
+  PASS-WITH-MINOR: F1 horse palette reads `horse_brown` vs
+  runtime `horse_black`, F2 stale PENDING-I7 wording — both
+  integrator-fixable minors under R4 CONDITIONAL PASS).
+  — `Implemented` (harness; live captures pending)
+- [x] Reviews R1–R4 — DONE: R1 PASS (I1+I2), R2 PASS (I3+I4),
+  R3 PASS (I5+I6), R4 **CONDITIONAL PASS** (I7 PASS; I8
+  PASS-WITH-MINOR F1/F2 above, F3 LIMIT specimen position-match).
+  — `Implemented` (reviews landed; F1/F2 minors open)
+- [x] T1 full matrix — DONE: `wave-06-t1.md` all stage groups
+  PASS; workspace **849 passed, 0 failed** reconciled zero-lost
+  vs the 803 Wave-5 floor (render 110 incl. 5 mooshroom, sim 275
+  incl. spawn 12, game 143, others 321); fmt/clippy/build/goldens/
+  smokes/python clean. — `Tested` (T1 level; Verifier re-run
+  still pending below)
+- [x] Docs (D2) — DONE in this pass: KD#24/#27/#28 Wave-6
+  annotations + new KD#29–#32, this Wave-6 section; docs only,
+  no code/cargo. — `Implemented` (docs)
+- [ ] T2 pose/arbiter + natural demo — PENDING: no
+  `wave-06-t2.md` and no `wave-06-pose-report.md` in-tree at D2
+  check. Owed: adversarial set (bounds-None control, KD#28 ridge
+  re-run, mooshroom baby/bowl/shear×3, missing-assets boot,
+  garbage pose envs) + live 55-shot pose set → per-species
+  verdict ×15 (KD#24/KD#20 LOW parts, KD#29 caps revisit) +
+  natural-spawn demo (≥3 min, ≥1 in-ring spawn logged +
+  screenshot) + showcase-III shot/stew-shear logs (log §5
+  #3/#10/#11, G41/G42). — `Incomplete`
+- [ ] Batch-C integration file — OWED:
+  `crates/mc189-sim/tests/animals_wave6.rs` (§7.3) absent at D2
+  check (successor edit in `tests/animals.rs` landed, R2 §B6);
+  §7.3 behaviours are unit-pinned piecemeal (R2/R3) but the file
+  and its count are owed — T1's 849 does not include it
+  (log §5 #8, G39). — `Incomplete`
+- [ ] PERF1/PERF2 — PENDING: no perf verdict files in-tree.
+  Bound/bare certification attempted-or-labelled per D-d
+  (competitor-free + load1<2 window, RD=3 pin per landed runbook
+  G4, else INCONCLUSIVE-contended — absent attempts fail §14.4);
+  spawn-tick µs + pose cost (PERF1), bare/debug + legacy G5 +
+  0-vs-natural FPS pair (PERF2) (log §5 #4, G40). The top-queue
+  certification-reruns bullet stays open. — `Incomplete`
+- [ ] Safety audit — PENDING: no `wave-06-safety.md` in-tree
+  (`check_public_tree.py --history`, no-assets-in-diff, F2/F5/F8
+  audit; log §5 #6). — `Incomplete`
+- [ ] Verifier + exit gate — PENDING (**do not claim green**):
+  no `wave-06-verifier.md` in-tree; `scripts/gate.sh` default
+  **and** `--release` on the settled, committed tree still owed
+  (T1's 849 is a T1 figure, not the Verifier sign-off), with
+  R1–R4 PASS-or-fixed (R4 conditional minors F1/F2 above),
+  T2/PERF/Safety/D2 artifacts in-tree, and the integrator
+  independent rebuild/tally (log §1/§5 #6). — `Incomplete`
+- [ ] Wave-7+ follow-ups — wolf head/tail yaw90 visual model fix
+  candidate (KD#31); remaining LOW-part verdicts ride the T2
+  captures (KD#24); KD#27 spawn-edge cases stay open (KD#30
+  spawn-table confidence rides the live demo). Horse riding
+  stays deferred to Wave 39+ (log Decision 7). — `Incomplete`
 
 ## Phase 1 — Inspect the actual 1.8.9 installation (complete inventory)
 

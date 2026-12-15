@@ -32,8 +32,9 @@
 //! Rabbit — `entity/rabbit/brown.png` 64×32 (898 opaque px). All eight
 //! skins verified **alpha-identical** (898 px, byte-equal alpha), so
 //! geometry is derived once and `variant` selects only the texture.
-//! The tiling below covers 864/898 px with every face 100% except the
-//! ear end faces (80%):
+//! The tiling below covers 854/898 px with every face 100% except the
+//! ear end faces (80%; face-rect-union recount, R3 §A1 — the earlier
+//! 864 figure summed bounding-rect areas):
 //!
 //! | Part | Size (dx,dy,dz) | Tex off | Conf | Pixel evidence (measured) |
 //! |---|---|---|---|---|
@@ -45,7 +46,7 @@
 //! | Hind shins ×2 | 1,4,1 | (21,15), (35,15) | dims **HIGH**, identity MED | unfolds 4×5 all faces 100% (strips cols21-24 / cols35-38 rows15-19) |
 //! | Haunches ×2 | 13,3,1 | (16,20) shared | dims **HIGH**, identity MED-LOW | unfold 28×4 cols16-43 rows20-23 all faces 100% (maximal tiling of the remaining solid block; identity is the recalled thigh-slab reading) |
 //! | Hind feet ×2 | 1,7,1 | (15,24), (33,24) | dims **HIGH**, identity MED | unfolds 4×8 cols15-18 / cols33-36 rows24-31 all faces 100% |
-//! | Remnants omitted | — | — | **LOW** | 34 opaque px in no unfold: 6px at rows9-10 cols32-35 (below head west face), 28px single row31 strip cols8-43 minus foot ends. Recorded, not modelled (W6 screenshot arbiter, W4 sheep-strip precedent) |
+//! | Remnants omitted | — | — | **LOW** | 44 opaque px in no unfold (854/898 covered, R3 §A1 recount): 6px at rows9-10 cols32-35 (below head west face), 28px single row31 strip cols8-43 minus foot ends, plus 10 bounding-corner px at rows15/20/24 on the shin/haunch/foot unfolds (row15 cols{21,24,35,38}, row20 cols{16,43}, row24 cols{15,18,33,36}). Recorded, not modelled (W6 screenshot arbiter, W4 sheep-strip precedent) |
 //!
 //! Deviation from the spec §8.1 candidate ("head, 2 ears, body,
 //! 4 legs, tail puff"): pixels resolve **13 boxes** — the hind leg is

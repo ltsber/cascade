@@ -2,6 +2,7 @@
 //!
 //! Spec: `docs/waves/wave-04-spec.md` §6 (factory/priorities), §5 (frozen
 //! additive `AiContext` probe/pose fields: `ahead_blocked`,
+//! `ahead_out_of_bounds` (Wave 6 §3.3, I3 bridge),
 //! `standing_on_grass`, `head_yaw_add`, `head_pitch`), §2/F7 (goal-native
 //! speeds are the species values the factory passes through; existing
 //! goal structs are unchanged).
@@ -25,7 +26,7 @@
 //! | `Wander` (existing) | **no** | Stays for hostiles/Wave 39, per spec §6.5 — do not edit it. `WanderLand` below supersedes it for animals. |
 //! | `WatchClosest{6.0}` | yes | Lowest LOOK fallback before `Graze`. |
 //! | `Mate` / `AvoidEntity` | no | Superseded for animals by Wave-5 `MateNear`/`AvoidPlayer` (below), keyed on the bridge-computed `mate_pos`/`player_pos` ctx fields. `entities::Mate`/`AvoidEntity` themselves untouched. |
-//! | `AttackOnCollide` | yes (Wave 5) | Reused unchanged by [`wolf_wild_scheduler`]: `can_use` on `ctx.target.is_some()`, ≤2.0 melee, 20t cooldown, damage into `ctx.damage_dealt`. The Wave-5 bridge (§6.1.2/6.1.5) is what sets `target` from prey/attacker and applies the damage. R2 C2 adds one gated wrapper around it, [`KillerBunnyAttack`] (killer-bunny flag + target gate, then pure delegation — the inner goal itself is unchanged). `LeapAtTarget` was read and deliberately **not** inserted: it appears in no §7.2 scheduler row. |
+//! | `AttackOnCollide` | yes (Wave 5; wrapped Wave 6) | Wolf/ocelot prey rows held it unchanged in Wave 5 (`can_use` on `ctx.target.is_some()`, ≤2.0 melee, 20t cooldown, damage into `ctx.damage_dealt`; bridge §6.1.2/6.1.5 sets `target` and applies damage); Wave 6 replaces those four row slots with [`PreyAttack`] delegating to it at the same indices. R2 C2's gated wrapper [`KillerBunnyAttack`] still delegates to it directly (killer-bunny flag + target gate, pure delegation). `LeapAtTarget` was read and deliberately **not** inserted: it appears in no §7.2 scheduler row. |
 //!
 //! # Wave 5 status (I4)
 //!
@@ -46,12 +47,15 @@
 //! descent is bounded by ordinary bridge floor collision. If the
 //! integrator adds a `floor_dist` probe later, the fly tick gains
 //! the symmetric clamp in one place.
-//! Prey wiring (§7.2/§6.1.2): wolf/ocelot rows insert the existing
-//! `AttackOnCollide` unchanged, keyed on `ctx.target` (bridge-set
-//! from `prey_pos`/attacker); damage application is bridge-side
-//! (§6.1.5). `LeapAtTarget` appears in no §7.2 row and is not
-//! inserted. Attack speed/damage are factory candidates pinned as
-//! consts in this file (no damage field exists on `SpeciesParams`).
+//! Prey wiring (§7.2/§6.1.2): wolf/ocelot rows key on
+//! `ctx.target` (bridge-set from `prey_pos`/attacker); damage
+//! application is bridge-side (§6.1.5). Wave 5 inserted the
+//! existing `AttackOnCollide` unchanged; Wave 6 (§7.2) inserts
+//! [`PreyAttack`] — the same delegation plus the KD#28 stall
+//! tracker — at those slots. `LeapAtTarget` appears in no §7.2
+//! row and is not inserted. Attack speed/damage are factory
+//! candidates pinned as consts in this file (no damage field
+//! exists on `SpeciesParams`).
 //! R2 condition C2 (integrator decision, Wave 5): the §7.2 rabbit
 //! row originally contained no attack goal, so the bridge's
 //! killer-bunny target assignment (§6.1.2) had nothing acting on it.
@@ -60,6 +64,29 @@
 //! `ctx.killer_bunny` flag (rabbit variant 7 + named) plus a
 //! bridge-set `ctx.target`, delegating melee to the unchanged
 //! [`AttackOnCollide`]. Rabbit goal count 11 -> 12.
+//!
+//! # Wave 6 status (I4, spec §7)
+//!
+//! Edge-aware wander (KD#27 goal half): [`WanderLand`] and
+//! [`HopMove`] treat the I3 bridge probe `ctx.ahead_out_of_bounds`
+//! exactly like `ahead_blocked` — shared heading re-pick, horizontal
+//! velocity zeroed that tick, bout clock frozen. The re-pick draws
+//! are the goals' existing `ctx.rng` heading draws (no new draw
+//! shapes; `None` rng keeps the deterministic +137° fallback), so
+//! draw discipline is unchanged. Bounds cover the loaded area only;
+//! loaded-terrain cliff falls stay vanilla.
+//!
+//! Ridge stall (KD#28): the new [`PreyAttack`] goal wraps
+//! [`AttackOnCollide`] for the wolf (wild + tamed) and ocelot
+//! (wild + tamed) prey rows only, at the same scheduler indices
+//! (counts unchanged). `entities::AttackOnCollide` itself is
+//! untouched (hostiles/Wave 39, killer bunny) — `PreyAttack`
+//! delegates chase/melee to its inner instance and adds a
+//! deterministic stall tracker (zero RNG draws, ever): per tick,
+//! `dist < last_dist − 0.05` resets the no-progress counter, else
+//! it increments; counter `> 200` arms a 100-tick cooldown during
+//! which `can_use` is false, zeroes horizontal velocity on the
+//! trigger tick, and resets the tracker.
 //!
 //! # New goals
 //!
@@ -75,7 +102,8 @@
 //!   water/solid edges: the bridge probe `ctx.ahead_blocked` is computed
 //!   for the *current* yaw before the tick, so on a blocked probe the goal
 //!   turns away and does not walk that tick; the next tick's probe covers
-//!   the new heading. A stuck check (commanded to move, on ground, next
+//!   the new heading. Wave 6: `ctx.ahead_out_of_bounds` (walk-bounds
+//!   edge, I3 bridge) takes the identical turn-away branch. A stuck check (commanded to move, on ground, next
 //!   tick at the same XZ) re-picks the heading — this is the
 //!   `collided_horizontally` re-pick of spec §6.5 expressed through state
 //!   the frozen `AiContext` actually carries (the flag itself lives on
@@ -105,7 +133,8 @@
 //!   bridge gravity (no mover change). Heading re-picked per bout
 //!   like `WanderLand`, with `ahead_blocked` turn-away on grounded
 //!   hop ticks (bout clock does not advance while blocked) and the
-//!   same stuck re-pick.
+//!   same stuck re-pick. Wave 6: `ahead_out_of_bounds` shares that
+//!   grounded turn-away branch (airborne arcs stay committed).
 //! - [`SquidSwim`] — MOVE, squid (Wave 5 §7.1): rng phases — rise
 //!   10–30t (`vel_y=+0.08`, heading speed 0.06), sink 20–60t
 //!   (`vel_y=−0.06`, speed 0.03); dry ⇒ unusable. No surface-seeking
@@ -128,6 +157,11 @@
 //!   melee at rabbit index 2; `can_use` iff `ctx.killer_bunny` and a
 //!   bridge-set `ctx.target` is present, tick delegates unchanged to
 //!   an inner [`AttackOnCollide`] (no RNG draws either way).
+//! - [`PreyAttack`] — MOVE (Wave 6 §7.2, KD#28): wolf/ocelot prey
+//!   melee wrapping an inner [`AttackOnCollide`] (same chase speed,
+//!   ≤2.0 melee, 20t cooldown, `damage_dealt`) plus the stall
+//!   tracker described in the Wave-6 status note. Zero RNG draws
+//!   in `can_use` and `tick` on every path.
 //!
 //! # Clock contract
 //!
@@ -371,11 +405,17 @@ impl Goal for WanderLand {
         if self.stuck_triggered(ctx) {
             self.begin_bout(ctx);
         }
-        // Water/solid edge ahead for the *current* yaw: turn away and do
-        // not walk this tick. The bout clock does not advance while
-        // blocked, so the (new) heading walk resumes when the bridge
-        // probe clears on a later tick.
-        if ctx.ahead_blocked {
+        // Water/solid edge ahead for the *current* yaw, or the
+        // walk-bounds edge (`ahead_out_of_bounds`, Wave 6 §7.1 —
+        // treated exactly like `ahead_blocked`, shared re-pick):
+        // turn away and do not walk this tick. The bout clock does
+        // not advance while blocked, so the (new) heading walk
+        // resumes when the bridge probe clears on a later tick.
+        // Draw discipline: the re-pick is this goal's existing
+        // heading draw (`repick_heading_value`, `ctx.rng` when
+        // present, deterministic +137° fallback otherwise) — the
+        // out-of-bounds branch introduces no new draw shapes.
+        if ctx.ahead_blocked || ctx.ahead_out_of_bounds {
             self.repick_heading(ctx);
             ctx.entity.yaw = self.heading_deg;
             ctx.entity.vel[0] = 0.0;
@@ -742,11 +782,14 @@ impl Goal for HopMove {
             self.repick_heading(ctx);
         }
         if ctx.entity.on_ground {
-            // Water/solid edge ahead for the *current* yaw: turn
+            // Water/solid edge ahead for the *current* yaw, or the
+            // walk-bounds edge (`ahead_out_of_bounds`, Wave 6 §7.1 —
+            // exactly like `ahead_blocked`, WanderLand parity): turn
             // away and do not hop this tick. The bout clock does not
-            // advance while blocked (WanderLand parity); airborne
-            // ticks never consult the probe — the arc is committed.
-            if ctx.ahead_blocked {
+            // advance while blocked; airborne ticks never consult
+            // either probe — the arc is committed. Draw discipline:
+            // the shared existing heading re-pick draws only.
+            if ctx.ahead_blocked || ctx.ahead_out_of_bounds {
                 self.repick_heading(ctx);
                 ctx.entity.yaw = self.heading_deg;
                 ctx.entity.vel[0] = 0.0;
@@ -1238,6 +1281,160 @@ impl Goal for KillerBunnyAttack {
 }
 
 // ---------------------------------------------------------------------------
+// PreyAttack (Wave 6 §7.2 — KD#28 ridge-stall timeout, wolf/ocelot prey)
+// ---------------------------------------------------------------------------
+
+/// Stall progress epsilon (blocks, spec §7.2): a tick counts as
+/// progress iff the target distance fell by strictly more than
+/// this versus the previous tick's distance.
+pub const PREY_STALL_PROGRESS_EPSILON: f64 = 0.05;
+/// Consecutive no-progress ticks tolerated before the stall
+/// cooldown arms: the trigger is `since_progress > 200`, i.e. the
+/// 201st consecutive non-progress tick (spec §7.2).
+pub const PREY_STALL_LIMIT_TICKS: u32 = 200;
+/// Stall cooldown length in ticks (spec §7.2: `cooldown_until =
+/// tick + 100`); `can_use` is false throughout it.
+pub const PREY_STALL_COOLDOWN_TICKS: u32 = 100;
+
+/// Prey melee with a ridge-stall timeout (KD#28): wraps an inner
+/// [`AttackOnCollide`] unchanged — chase at the factory attack
+/// speed, melee at ≤2.0, 20-tick inner cooldown, damage into
+/// `ctx.damage_dealt` (bridge-applied) — and adds the spec §7.2
+/// stall tracker on top.
+///
+/// Tracker semantics (per ticked tick carrying a target, distance
+/// measured pre-move against `ctx.target`): `dist < last_dist −
+/// 0.05` ⇒ `since_progress = 0`, else `since_progress += 1`;
+/// `last_dist` then updates to this tick's distance. The first
+/// tick after construction/target-loss starts from
+/// `last_dist = +∞`, so it always counts as progress. When
+/// `since_progress > 200` the goal arms the stall cooldown
+/// (`cooldown_until_tick = tick_count + 100`, mirrored into
+/// `cooldown_ticks_left` for frozen-clock direct tickers), resets
+/// the tracker, zeroes horizontal velocity (`vel_y` stays
+/// bridge-owned, WanderLand-parity), and does not delegate that
+/// tick. While the cooldown runs `can_use` is false (the
+/// scheduler falls through to the next goal) and a direct tick
+/// only burns the internal countdown with horizontal velocity
+/// zeroed — no chase, no damage. Expiry is by the ctx tick clock
+/// (`tick_count >= cooldown_until_tick`); the internal countdown
+/// alone expires it for direct-tick callers that freeze
+/// `tick_count`. Losing the target resets the tracker (the
+/// cooldown, if any, is unaffected). Progress is defined solely
+/// by distance decrease, per spec: dealing damage does not by
+/// itself reset the stall clock.
+///
+/// Draw discipline: **zero RNG draws** on every path — neither
+/// `can_use` nor `tick` (including stall trigger and cooldown)
+/// touches `ctx.rng`, so swapping this goal into the wolf/ocelot
+/// rows at the plain [`AttackOnCollide`] indices is
+/// determinism-neutral for every species.
+#[derive(Debug, Clone, Copy)]
+pub struct PreyAttack {
+    pub inner: AttackOnCollide,
+    /// Previous tick's target distance; `+∞` means "no baseline"
+    /// (next tick counts as progress).
+    pub last_dist: f64,
+    /// Consecutive ticks without >[`PREY_STALL_PROGRESS_EPSILON`]
+    /// distance decrease.
+    pub since_progress: u32,
+    /// Absolute stall-cooldown expiry on the ctx clock (0 = none).
+    pub cooldown_until_tick: u64,
+    /// Internal stall-cooldown countdown (advanced only when
+    /// ticked directly during cooldown).
+    pub cooldown_ticks_left: u32,
+}
+
+impl PreyAttack {
+    pub fn new(speed: f32, damage: f32) -> Self {
+        Self {
+            inner: AttackOnCollide::new(speed, damage),
+            last_dist: f64::INFINITY,
+            since_progress: 0,
+            cooldown_until_tick: 0,
+            cooldown_ticks_left: 0,
+        }
+    }
+
+    /// True while the stall cooldown suppresses the goal. Pure
+    /// (no state mutation) so scheduler probing stays
+    /// side-effect free: absolute-clock expiry wins over a stale
+    /// internal countdown left by ticks that never ran.
+    fn in_stall_cooldown(&self, ctx: &AiContext) -> bool {
+        self.cooldown_ticks_left > 0
+            && (self.cooldown_until_tick == 0 || ctx.tick_count < self.cooldown_until_tick)
+    }
+
+    fn clear_stall_cooldown(&mut self) {
+        self.cooldown_until_tick = 0;
+        self.cooldown_ticks_left = 0;
+    }
+
+    fn reset_tracker(&mut self) {
+        self.last_dist = f64::INFINITY;
+        self.since_progress = 0;
+    }
+}
+
+impl Goal for PreyAttack {
+    fn mutex(&self) -> u8 {
+        // Delegated: the inner goal's MOVE bit, exactly like the
+        // plain AttackOnCollide row this replaces.
+        self.inner.mutex()
+    }
+
+    fn can_use(&mut self, ctx: &AiContext) -> bool {
+        let cooling = self.in_stall_cooldown(ctx);
+        !cooling && self.inner.can_use(ctx)
+    }
+
+    fn tick(&mut self, ctx: &mut AiContext) {
+        if self.in_stall_cooldown(ctx) {
+            // Direct-tick callers only: burn the internal
+            // countdown (production callers never tick us here —
+            // `can_use` is false). Frozen-clock expiry lands when
+            // the countdown reaches zero.
+            if self.cooldown_ticks_left > 0 {
+                self.cooldown_ticks_left -= 1;
+            }
+            if self.cooldown_ticks_left > 0 {
+                ctx.entity.vel[0] = 0.0;
+                ctx.entity.vel[2] = 0.0;
+                return;
+            }
+            self.clear_stall_cooldown();
+        } else if self.cooldown_ticks_left > 0 || self.cooldown_until_tick > 0 {
+            // Absolute-clock expiry reached with no direct
+            // cooldown tick in between: clear and resume below.
+            self.clear_stall_cooldown();
+        }
+        let Some(target) = ctx.target else {
+            // No target: the chase is over — reset the tracker
+            // (a resumed/new target starts from a +∞ baseline).
+            self.reset_tracker();
+            self.inner.tick(ctx);
+            return;
+        };
+        let d = dist(ctx.entity.pos, target);
+        if d < self.last_dist - PREY_STALL_PROGRESS_EPSILON {
+            self.since_progress = 0;
+        } else {
+            self.since_progress = self.since_progress.saturating_add(1);
+        }
+        self.last_dist = d;
+        if self.since_progress > PREY_STALL_LIMIT_TICKS {
+            self.reset_tracker();
+            self.cooldown_until_tick = ctx.tick_count + u64::from(PREY_STALL_COOLDOWN_TICKS);
+            self.cooldown_ticks_left = PREY_STALL_COOLDOWN_TICKS;
+            ctx.entity.vel[0] = 0.0;
+            ctx.entity.vel[2] = 0.0;
+            return;
+        }
+        self.inner.tick(ctx);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Species scheduler factory (spec §6)
 // ---------------------------------------------------------------------------
 
@@ -1344,11 +1541,12 @@ fn horse_family_scheduler(p: &SpeciesParams) -> AiScheduler {
     sched
 }
 
-/// §7.2 wild-ocelot row: `Swim, AvoidPlayer, Panic, Tempt×2,
-/// AttackOnCollide, WanderLand, IdleLook, WatchClosest`. The
+/// §7.2 wild-ocelot row (Wave 6 §7.2): `Swim, AvoidPlayer, Panic,
+/// Tempt×2, PreyAttack, WanderLand, IdleLook, WatchClosest`. The
 /// `AvoidPlayer` fish list is the species tempt table (raw fish /
 /// raw salmon); its flee speed is the species panic speed
-/// candidate.
+/// candidate. `PreyAttack` (KD#28) sits at the plain
+/// `AttackOnCollide` index 5 — same slot, same count.
 fn ocelot_wild_scheduler(p: &SpeciesParams) -> AiScheduler {
     let mut sched = AiScheduler::new();
     sched.add_goal(Box::new(Swim));
@@ -1359,7 +1557,7 @@ fn ocelot_wild_scheduler(p: &SpeciesParams) -> AiScheduler {
     )));
     sched.add_goal(Box::new(Panic::new(p.panic_speed)));
     add_tempt_goals(&mut sched, p.walk_speed, p.tempt_foods);
-    sched.add_goal(Box::new(AttackOnCollide::new(
+    sched.add_goal(Box::new(PreyAttack::new(
         attack_speed(p),
         OCELOT_ATTACK_DAMAGE,
     )));
@@ -1369,12 +1567,14 @@ fn ocelot_wild_scheduler(p: &SpeciesParams) -> AiScheduler {
     sched
 }
 
-/// §7.2 tamed-wolf row: `Swim, AttackOnCollide, FollowOwner,
-/// WanderLand, IdleLook, WatchClosest`.
+/// §7.2 tamed-wolf row (Wave 6 §7.2): `Swim, PreyAttack,
+/// FollowOwner, WanderLand, IdleLook, WatchClosest` — the
+/// KD#28 stall-timeout goal at the plain `AttackOnCollide`
+/// index 1.
 fn wolf_tamed_scheduler(p: &SpeciesParams) -> AiScheduler {
     let mut sched = AiScheduler::new();
     sched.add_goal(Box::new(Swim));
-    sched.add_goal(Box::new(AttackOnCollide::new(
+    sched.add_goal(Box::new(PreyAttack::new(
         attack_speed(p),
         WOLF_ATTACK_DAMAGE,
     )));
@@ -1385,12 +1585,14 @@ fn wolf_tamed_scheduler(p: &SpeciesParams) -> AiScheduler {
     sched
 }
 
-/// §7.2 tamed-ocelot (cat) row: `Swim, AttackOnCollide, FollowOwner,
-/// MateNear, Tempt×2, WanderLand, IdleLook, WatchClosest`.
+/// §7.2 tamed-ocelot (cat) row (Wave 6 §7.2): `Swim, PreyAttack,
+/// FollowOwner, MateNear, Tempt×2, WanderLand, IdleLook,
+/// WatchClosest` — `PreyAttack` at the plain `AttackOnCollide`
+/// index 1.
 fn ocelot_tamed_scheduler(p: &SpeciesParams) -> AiScheduler {
     let mut sched = AiScheduler::new();
     sched.add_goal(Box::new(Swim));
-    sched.add_goal(Box::new(AttackOnCollide::new(
+    sched.add_goal(Box::new(PreyAttack::new(
         attack_speed(p),
         OCELOT_ATTACK_DAMAGE,
     )));
@@ -1408,11 +1610,11 @@ fn ocelot_tamed_scheduler(p: &SpeciesParams) -> AiScheduler {
 ///
 /// | Kind(s) | Scheduler |
 /// |---|---|
-/// | Pig/Sheep/Cow/Chicken | Swim, Panic, MateNear, Tempt×n, FollowParent, WanderLand, IdleLook, WatchClosest{6}, Graze (sheep only) |
+/// | Pig/Sheep/Cow/Chicken/Mooshroom | Swim, Panic, MateNear, Tempt×n, FollowParent, WanderLand, IdleLook, WatchClosest{6}, Graze (sheep only; Mooshroom = cow row exactly, Wave 6 §7.2) |
 /// | Rabbit | Swim, Panic, KillerBunnyAttack (R2 C2, index 2), MateNear, Tempt×3, FollowParent, HopMove, IdleLook, WatchClosest, Graze |
 /// | Horse/Donkey/Mule/Skeleton/Zombie | Swim, Panic, MateNear (horse/donkey), Tempt×n, FollowParent, WanderLand, IdleLook, WatchClosest, Graze |
-/// | Wolf (wild) | Swim, AttackOnCollide, WanderLand, IdleLook, WatchClosest |
-/// | Ocelot (wild) | Swim, AvoidPlayer, Panic, Tempt×2, AttackOnCollide, WanderLand, IdleLook, WatchClosest |
+/// | Wolf (wild) | Swim, PreyAttack, WanderLand, IdleLook, WatchClosest |
+/// | Ocelot (wild) | Swim, AvoidPlayer, Panic, Tempt×2, PreyAttack, WanderLand, IdleLook, WatchClosest |
 /// | Squid | SquidSwim, WatchClosest{6} |
 /// | Bat | BatFlutter, WatchClosest{6} |
 ///
@@ -1421,14 +1623,16 @@ fn ocelot_tamed_scheduler(p: &SpeciesParams) -> AiScheduler {
 /// the wild row.
 pub fn species_scheduler(p: &SpeciesParams) -> AiScheduler {
     match p.kind {
-        AnimalKind::Pig | AnimalKind::Sheep | AnimalKind::Cow | AnimalKind::Chicken => {
-            build_scheduler(
-                p.walk_speed,
-                p.panic_speed,
-                p.tempt_foods,
-                p.kind == AnimalKind::Sheep,
-            )
-        }
+        AnimalKind::Pig
+        | AnimalKind::Sheep
+        | AnimalKind::Cow
+        | AnimalKind::Mooshroom
+        | AnimalKind::Chicken => build_scheduler(
+            p.walk_speed,
+            p.panic_speed,
+            p.tempt_foods,
+            p.kind == AnimalKind::Sheep,
+        ),
         AnimalKind::Rabbit => rabbit_scheduler(p),
         AnimalKind::Horse
         | AnimalKind::Donkey
@@ -1468,21 +1672,25 @@ pub fn squid_scheduler() -> AiScheduler {
     sched
 }
 
-/// Wave-5 §7.2 wild-wolf row: `Swim`, `AttackOnCollide` (prey /
-/// attacker), `WanderLand`, `IdleLook`, `WatchClosest{6}`.
+/// Wave-5 §7.2 wild-wolf row (Wave 6 §7.2): `Swim`, `PreyAttack`
+/// (prey / attacker), `WanderLand`, `IdleLook`, `WatchClosest{6}`.
 ///
-/// Prey wiring is reuse, not a new goal: [`AttackOnCollide`] is
-/// inserted unchanged and keys off `ctx.target`, which the Wave-5
-/// bridge sets to the nearest prey (≤ aggro range) or the attacker
-/// of a hurt tamed wolf (§6.1.2); damage application is bridge-side
-/// (§6.1.5). `LeapAtTarget` is deliberately absent — no §7.2 row
-/// contains it. Speeds/damage are caller-supplied (future
-/// `WOLF_PARAMS`) so this factory invents no numbers; note there is
-/// no `Panic`/`Tempt`/`FollowParent` in the wild row.
+/// Prey wiring keys off `ctx.target`, which the Wave-5 bridge
+/// sets to the nearest prey (≤ aggro range) or the attacker of a
+/// hurt tamed wolf (§6.1.2); damage application is bridge-side
+/// (§6.1.5). Wave 6 swaps the row's plain `AttackOnCollide` for
+/// [`PreyAttack`] at the same index 1 (same count, zero extra
+/// RNG draws): the inner `AttackOnCollide` in `entities.rs` stays
+/// verbatim for hostiles/killer-bunny, and `PreyAttack` adds only
+/// the deterministic KD#28 stall tracker around it.
+/// `LeapAtTarget` is deliberately absent — no §7.2 row contains
+/// it. Speeds/damage are caller-supplied (future `WOLF_PARAMS`)
+/// so this factory invents no numbers; note there is no
+/// `Panic`/`Tempt`/`FollowParent` in the wild row.
 pub fn wolf_wild_scheduler(walk_speed: f32, attack_speed: f32, attack_damage: f32) -> AiScheduler {
     let mut sched = AiScheduler::new();
     sched.add_goal(Box::new(Swim));
-    sched.add_goal(Box::new(AttackOnCollide::new(attack_speed, attack_damage)));
+    sched.add_goal(Box::new(PreyAttack::new(attack_speed, attack_damage)));
     sched.add_goal(Box::new(WanderLand::new(walk_speed)));
     sched.add_goal(Box::new(IdleLook::new()));
     sched.add_goal(Box::new(WatchClosest::new(WATCH_RANGE)));
@@ -1503,9 +1711,9 @@ pub fn bat_scheduler() -> AiScheduler {
 /// row — the wild-vs-tamed swap mechanism: this file returns both
 /// tables, the bridge picks.
 ///
-/// - Wolf tamed: `Swim, AttackOnCollide, FollowOwner, WanderLand,
+/// - Wolf tamed: `Swim, PreyAttack, FollowOwner, WanderLand,
 ///   IdleLook, WatchClosest`.
-/// - Ocelot tamed: `Swim, AttackOnCollide, FollowOwner, MateNear,
+/// - Ocelot tamed: `Swim, PreyAttack, FollowOwner, MateNear,
 ///   Tempt×2, WanderLand, IdleLook, WatchClosest`.
 ///
 /// Any other kind falls back to its wild row (no tame swap applies;
@@ -2518,8 +2726,9 @@ mod tests {
 
     #[test]
     fn wolf_wild_scheduler_priority_attack_wander_no_panic() {
-        // §7.2 wild row: Swim0 AttackOnCollide1 WanderLand2 IdleLook3
-        // WatchClosest4. No Panic, no Tempt, no FollowParent.
+        // §7.2 wild row: Swim0 PreyAttack1 WanderLand2 IdleLook3
+        // WatchClosest4 (Wave 6: PreyAttack at the old
+        // AttackOnCollide slot). No Panic/Tempt/FollowParent.
         let mut sched = wolf_wild_scheduler(WALK, 0.3, 4.0);
         assert_eq!(sched.goals.len(), 5);
         let mut e = grounded_entity();
@@ -2533,12 +2742,12 @@ mod tests {
         assert_eq!(idx, Some(0), "Swim");
         assert!(approx(vel[1], 0.12, 1e-12));
         // Prey (ctx.target, bridge-set per §6.1.2) at 10 blocks:
-        // AttackOnCollide chases at attack speed, no damage yet.
+        // PreyAttack chases at attack speed, no damage yet.
         let (idx, vel) = sched_tick(&mut sched, &mut e, &mut rng, |ctx| {
             ctx.target = Some([10.0, 64.0, 0.0]);
             ctx.tick_count = 1;
         });
-        assert_eq!(idx, Some(1), "AttackOnCollide");
+        assert_eq!(idx, Some(1), "PreyAttack");
         assert!(vel[0] > 0.0, "chases prey at +x: {vel:?}");
         let attack_mag = (vel[0] * vel[0] + vel[2] * vel[2]).sqrt();
         assert!(
@@ -2554,7 +2763,7 @@ mod tests {
             assert_eq!(idx, Some(1));
             assert!(
                 approx(f64::from(ctx.damage_dealt), 4.0, 1e-12),
-                "AttackOnCollide damage_dealt reuse, got {}",
+                "PreyAttack inner AttackOnCollide damage reuse, got {}",
                 ctx.damage_dealt
             );
         }
@@ -2905,12 +3114,12 @@ mod tests {
         assert_eq!(
             tamed_scheduler(&params(AnimalKind::Wolf)).goals.len(),
             6,
-            "wolf tamed: Swim Attack FollowOwner Wander Idle Watch"
+            "wolf tamed: Swim PreyAttack FollowOwner Wander Idle Watch"
         );
         assert_eq!(
             tamed_scheduler(&params(AnimalKind::Ocelot)).goals.len(),
             9,
-            "ocelot tamed: Swim Attack FollowOwner MateNear Tempt2 Wander Idle Watch"
+            "ocelot tamed: Swim PreyAttack FollowOwner MateNear Tempt2 Wander Idle Watch"
         );
         // Non-swapping kinds fall back to the wild row.
         assert_eq!(
@@ -3128,7 +3337,7 @@ mod tests {
     #[test]
     fn scheduler_ocelot_wild_avoid_vs_sneak_tempt_and_tamed_swap() {
         // Wild row (9 goals): Swim0 AvoidPlayer1 Panic2 Tempt3
-        // Tempt4 AttackOnCollide5 WanderLand6 IdleLook7 WatchClosest8.
+        // Tempt4 PreyAttack5 WanderLand6 IdleLook7 WatchClosest8.
         let mut sched = species_scheduler(&params(AnimalKind::Ocelot));
         assert_eq!(sched.goals.len(), 9);
         let mut e = grounded_entity();
@@ -3152,7 +3361,7 @@ mod tests {
         });
         assert_eq!(idx, Some(3), "sneak+fish: Tempt approaches");
         assert!(vel[0] > 0.0, "approaches held fish at +x: {vel:?}");
-        // Tamed swap: index 1 is now AttackOnCollide (needs a
+        // Tamed swap: index 1 is now PreyAttack (needs a
         // target), and FollowOwner sits at index 2.
         let mut sched = tamed_scheduler(&params(AnimalKind::Ocelot));
         let mut e = grounded_entity();
@@ -3209,5 +3418,504 @@ mod tests {
         });
         assert_eq!(idx, Some(0), "SquidSwim via species_scheduler");
         assert!(approx(vel[1], SQUID_RISE_VEL_Y, 1e-12));
+    }
+
+    // -- Wave 6: edge-aware wander ------------------------------------------
+
+    #[test]
+    fn wanderland_out_of_bounds_repick_zero_vel_existing_draws_only() {
+        // Fake ctx: no wall ahead (`ahead_blocked` false throughout),
+        // only the walk-bounds probe fires — turn-away must still run.
+        let mut e = grounded_entity();
+        e.yaw = 10.0;
+        let mut rng = JavaRandom::new(42);
+        let mut goal = WanderLand::new(WALK);
+        let mut ctx = AiContext::with_rng(&mut e, &mut rng);
+        ctx.tick_count = 0;
+        ctx.ahead_blocked = false;
+        ctx.ahead_out_of_bounds = true;
+        assert!(goal.can_use(&ctx), "bounds edge does not block can_use");
+        goal.tick(&mut ctx);
+        // Replicate the existing draw discipline exactly: begin_bout
+        // heading float + bout-length int_bound, then the shared
+        // repick loop (≤8 heading floats, +137° fallback).
+        let mut expect = JavaRandom::new(42);
+        let begin_heading = expect.next_float() * 360.0;
+        let bout = 40 + (expect.next_int_bound(81) as u32);
+        let mut repicked = norm360(begin_heading + 137.0);
+        for _ in 0..8 {
+            let cand = expect.next_float() * 360.0;
+            if (cand - begin_heading).abs() > 1e-6 {
+                repicked = cand;
+                break;
+            }
+        }
+        assert!(
+            (goal.heading_deg - begin_heading).abs() > 1e-6,
+            "out-of-bounds tick must repick away from bout heading {begin_heading}, got {}",
+            goal.heading_deg
+        );
+        assert!(
+            approx(f64::from(goal.heading_deg), f64::from(repicked), 1e-6),
+            "repick uses the existing heading draw: {} vs replicated {repicked}",
+            goal.heading_deg
+        );
+        assert_eq!(
+            ctx.rng.as_deref().unwrap().raw_seed(),
+            expect.raw_seed(),
+            "out-of-bounds repick consumed exactly the existing heading draws"
+        );
+        assert!(
+            approx(ctx.entity.vel[0], 0.0, 1e-12) && approx(ctx.entity.vel[2], 0.0, 1e-12),
+            "out-of-bounds tick must not walk, vel={:?}",
+            ctx.entity.vel
+        );
+        assert_eq!(
+            goal.ticks_left, bout,
+            "bout clock frozen while out of bounds"
+        );
+        assert!(approx(
+            f64::from(ctx.entity.yaw),
+            f64::from(goal.heading_deg),
+            1e-6
+        ));
+        // Probe clears: walk resumes along the repicked heading and
+        // the bout clock advances again.
+        ctx.tick_count = 1;
+        ctx.ahead_out_of_bounds = false;
+        goal.tick(&mut ctx);
+        assert!(approx(vel_xz_mag(ctx.entity), f64::from(WALK), 1e-9));
+        assert_eq!(
+            goal.ticks_left,
+            bout - 1,
+            "bout clock resumes after the edge"
+        );
+    }
+
+    #[test]
+    fn hopmove_out_of_bounds_grounded_turns_away_airborne_committed() {
+        // Grounded: same turn-away as ahead_blocked, no wall probe set.
+        let mut e = grounded_entity();
+        let mut rng = JavaRandom::new(11);
+        let mut goal = hop_phase_goal(0.3, 10.0);
+        let mut ctx = AiContext::with_rng(&mut e, &mut rng);
+        ctx.tick_count = 3;
+        ctx.ahead_blocked = false;
+        ctx.ahead_out_of_bounds = true;
+        goal.tick(&mut ctx);
+        assert!(
+            (goal.heading_deg - 10.0).abs() > 1e-6,
+            "grounded out-of-bounds must repick away from 10, got {}",
+            goal.heading_deg
+        );
+        assert!(
+            approx(ctx.entity.vel[1], 0.0, 1e-12),
+            "no hop launched toward the bounds edge: {:?}",
+            ctx.entity.vel
+        );
+        assert!(approx(ctx.entity.vel[0], 0.0, 1e-12) && approx(ctx.entity.vel[2], 0.0, 1e-12));
+        assert_eq!(
+            goal.ticks_left, 30,
+            "bout clock does not advance at the edge"
+        );
+        assert!(approx(
+            f64::from(ctx.entity.yaw),
+            f64::from(goal.heading_deg),
+            1e-6
+        ));
+        // No-rng fallback: deterministic +137° turn, zero draws exist
+        // to consume (existing WanderLand-parity fallback).
+        let mut e2 = grounded_entity();
+        let mut goal2 = hop_phase_goal(0.3, 10.0);
+        let mut ctx2 = AiContext::new(&mut e2);
+        ctx2.tick_count = 3;
+        ctx2.ahead_out_of_bounds = true;
+        goal2.tick(&mut ctx2);
+        assert!(
+            approx(f64::from(goal2.heading_deg), 147.0, 1e-6),
+            "no-rng repick fallback is +137° (10 -> 147), got {}",
+            goal2.heading_deg
+        );
+        // Airborne: the arc is committed — probe ignored entirely.
+        let mut e3 = grounded_entity();
+        e3.on_ground = false;
+        e3.vel = [0.0, -0.2, 0.0];
+        let mut rng3 = JavaRandom::new(11);
+        let mut goal3 = hop_phase_goal(0.3, 10.0);
+        let mut ctx3 = AiContext::with_rng(&mut e3, &mut rng3);
+        ctx3.tick_count = 4;
+        ctx3.ahead_out_of_bounds = true;
+        goal3.tick(&mut ctx3);
+        assert!(
+            approx(f64::from(goal3.heading_deg), 10.0, 1e-12),
+            "airborne heading unchanged at a bounds edge, got {}",
+            goal3.heading_deg
+        );
+        assert!(
+            approx(ctx3.entity.vel[1], -0.2, 1e-12),
+            "airborne vel_y untouched: {:?}",
+            ctx3.entity.vel
+        );
+        assert!(approx(
+            vel_xz_mag(ctx3.entity),
+            f64::from(0.3_f32) * HOP_AIR_DRIFT_FACTOR,
+            1e-9
+        ));
+        assert_eq!(goal3.ticks_left, 29, "airborne bout clock advances");
+    }
+
+    // -- Wave 6: PreyAttack ---------------------------------------------------
+
+    #[test]
+    fn preyattack_delegates_chase_melee_cooldown_zero_rng() {
+        let mut goal = PreyAttack::new(0.3, 4.0);
+        assert_eq!(goal.mutex(), MUTEX_MOVE, "delegates AttackOnCollide mutex");
+        assert!(approx(
+            f64::from(goal.inner.speed),
+            f64::from(0.3_f32),
+            1e-12
+        ));
+        assert!(approx(f64::from(goal.inner.damage), 4.0, 1e-12));
+        assert!(approx(PREY_STALL_PROGRESS_EPSILON, 0.05, 1e-12));
+        assert_eq!(PREY_STALL_LIMIT_TICKS, 200);
+        assert_eq!(PREY_STALL_COOLDOWN_TICKS, 100);
+        let mut e = grounded_entity();
+        let mut rng = JavaRandom::new(42);
+        let mut ctx = AiContext::with_rng(&mut e, &mut rng);
+        let seed = |c: &AiContext| c.rng.as_deref().unwrap().raw_seed();
+        let before = seed(&ctx);
+        ctx.target = Some([10.0, 64.0, 0.0]);
+        ctx.tick_count = 0;
+        assert!(goal.can_use(&ctx), "target present: engages");
+        assert_eq!(seed(&ctx), before, "can_use consumed no RNG draw");
+        goal.tick(&mut ctx);
+        assert!(
+            ctx.entity.vel[0] > 0.0,
+            "chases prey at +x: {:?}",
+            ctx.entity.vel
+        );
+        assert!(
+            approx(vel_xz_mag(ctx.entity), f64::from(0.3_f32), 1e-9),
+            "attack speed"
+        );
+        assert!(
+            approx(f64::from(ctx.damage_dealt), 0.0, 1e-12),
+            "out of melee"
+        );
+        assert_eq!(seed(&ctx), before, "chase tick consumed no RNG draw");
+        // Melee: inner damage + 20t cooldown reused unchanged.
+        ctx.target = Some([1.0, 64.0, 0.0]);
+        ctx.tick_count = 1;
+        goal.tick(&mut ctx);
+        assert!(
+            approx(f64::from(ctx.damage_dealt), 4.0, 1e-12),
+            "melee damage via delegation, got {}",
+            ctx.damage_dealt
+        );
+        assert_eq!(goal.inner.cooldown, 20, "inner AttackOnCollide cooldown");
+        ctx.tick_count = 2;
+        goal.tick(&mut ctx);
+        assert!(
+            approx(f64::from(ctx.damage_dealt), 4.0, 1e-12),
+            "inner cooldown blocks the immediate second hit"
+        );
+        assert_eq!(seed(&ctx), before, "melee ticks consumed no RNG draws");
+        // No target: inactive (inner AttackOnCollide gate).
+        ctx.target = None;
+        assert!(!goal.can_use(&ctx));
+        assert_eq!(seed(&ctx), before);
+    }
+
+    #[test]
+    fn preyattack_stall_timeout_cooldown_then_resume() {
+        let mut goal = PreyAttack::new(0.3, 4.0);
+        let mut e = grounded_entity(); // pos [0,64,0], never stepped: stuck chase
+        let mut rng = JavaRandom::new(42);
+        let mut ctx = AiContext::with_rng(&mut e, &mut rng);
+        let seed = |c: &AiContext| c.rng.as_deref().unwrap().raw_seed();
+        let before = seed(&ctx);
+        ctx.target = Some([10.0, 64.0, 0.0]);
+        // Tick 0 counts as progress (last_dist=+inf baseline); ticks
+        // 1..=200 accumulate since_progress 1..=200 without triggering.
+        for t in 0..=200u64 {
+            ctx.tick_count = t;
+            assert!(goal.can_use(&ctx), "tick {t} still engaging");
+            goal.tick(&mut ctx);
+            assert!(
+                approx(ctx.entity.vel[0], f64::from(0.3_f32), 1e-9),
+                "tick {t} delegates chase toward the stuck target: {:?}",
+                ctx.entity.vel
+            );
+            assert_eq!(
+                goal.since_progress, t as u32,
+                "no-progress counter at tick {t}"
+            );
+            assert_eq!(
+                goal.cooldown_until_tick, 0,
+                "no cooldown before the trigger"
+            );
+            assert_eq!(goal.cooldown_ticks_left, 0);
+        }
+        // Tick 201: since would reach 201 > 200 — stall trigger.
+        ctx.tick_count = 201;
+        goal.tick(&mut ctx);
+        assert!(
+            approx(ctx.entity.vel[0], 0.0, 1e-12) && approx(ctx.entity.vel[2], 0.0, 1e-12),
+            "trigger tick zeroes horizontal velocity: {:?}",
+            ctx.entity.vel
+        );
+        assert_eq!(goal.since_progress, 0, "tracker reset on trigger");
+        assert!(
+            goal.last_dist.is_infinite(),
+            "tracker baseline reset on trigger"
+        );
+        assert_eq!(
+            goal.cooldown_until_tick, 301,
+            "cooldown_until = trigger tick + 100"
+        );
+        assert_eq!(goal.cooldown_ticks_left, PREY_STALL_COOLDOWN_TICKS);
+        assert_eq!(seed(&ctx), before, "stall ticks consumed no RNG draws");
+        // Cooldown suppresses even a melee-range target: a direct
+        // tick deals no damage and only zeroes velocity.
+        ctx.target = Some([1.0, 64.0, 0.0]);
+        ctx.tick_count = 250;
+        assert!(
+            !goal.can_use(&ctx),
+            "can_use false inside the stall cooldown"
+        );
+        goal.tick(&mut ctx);
+        assert!(
+            approx(f64::from(ctx.damage_dealt), 0.0, 1e-12),
+            "no melee damage during stall cooldown, got {}",
+            ctx.damage_dealt
+        );
+        assert!(
+            approx(ctx.entity.vel[0], 0.0, 1e-12) && approx(ctx.entity.vel[2], 0.0, 1e-12),
+            "direct cooldown tick keeps velocity zeroed: {:?}",
+            ctx.entity.vel
+        );
+        ctx.target = Some([10.0, 64.0, 0.0]);
+        ctx.tick_count = 300;
+        assert!(!goal.can_use(&ctx), "still cooling at trigger+99");
+        // Resume exactly at expiry: delegates the chase again.
+        ctx.tick_count = 301;
+        assert!(goal.can_use(&ctx), "cooldown expires at tick+100");
+        goal.tick(&mut ctx);
+        assert!(
+            approx(ctx.entity.vel[0], f64::from(0.3_f32), 1e-9),
+            "resume tick delegates chase again: {:?}",
+            ctx.entity.vel
+        );
+        assert_eq!(goal.cooldown_until_tick, 0, "cooldown cleared on resume");
+        assert_eq!(goal.cooldown_ticks_left, 0);
+        assert_eq!(goal.since_progress, 0, "fresh baseline counts as progress");
+        assert_eq!(seed(&ctx), before, "cooldown/resume consumed no RNG draws");
+    }
+
+    #[test]
+    fn preyattack_progress_epsilon_target_loss_and_sustained_close() {
+        // Epsilon boundary (0.05, per-tick): a 0.04 decrease does not
+        // count, a following 0.06 decrease resets the counter.
+        let mut goal = PreyAttack::new(0.3, 4.0);
+        goal.last_dist = 10.0;
+        goal.since_progress = 7;
+        let mut e = grounded_entity();
+        let mut rng = JavaRandom::new(1);
+        let mut ctx = AiContext::with_rng(&mut e, &mut rng);
+        ctx.target = Some([9.96, 64.0, 0.0]);
+        ctx.tick_count = 0;
+        goal.tick(&mut ctx);
+        assert_eq!(goal.since_progress, 8, "0.04 decrease is not progress");
+        assert!(approx(goal.last_dist, 9.96, 1e-9));
+        ctx.target = Some([9.90, 64.0, 0.0]);
+        ctx.tick_count = 1;
+        goal.tick(&mut ctx);
+        assert_eq!(goal.since_progress, 0, "0.06 decrease resets the counter");
+        ctx.tick_count = 2;
+        goal.tick(&mut ctx);
+        assert_eq!(
+            goal.since_progress, 1,
+            "unchanged distance accumulates again"
+        );
+
+        // Sustained closing never arms the cooldown (entity steps
+        // into each delegated velocity; arrival oscillates around
+        // the target with progress on alternating ticks).
+        let mut g2 = PreyAttack::new(0.3, 4.0);
+        let mut e2 = grounded_entity();
+        let mut rng2 = JavaRandom::new(2);
+        let mut c2 = AiContext::with_rng(&mut e2, &mut rng2);
+        c2.target = Some([10.0, 64.0, 0.0]);
+        for t in 0..300u64 {
+            c2.tick_count = t;
+            assert!(g2.can_use(&c2), "closing chase stays engaged at tick {t}");
+            g2.tick(&mut c2);
+            assert_eq!(
+                g2.cooldown_ticks_left, 0,
+                "no stall cooldown while closing, tick {t}"
+            );
+            assert_eq!(g2.cooldown_until_tick, 0, "tick {t}");
+            step_pos(c2.entity);
+        }
+
+        // Target loss resets the tracker (fresh +inf baseline next).
+        let mut g3 = PreyAttack::new(0.3, 4.0);
+        let mut e3 = grounded_entity();
+        let mut rng3 = JavaRandom::new(3);
+        let mut c3 = AiContext::with_rng(&mut e3, &mut rng3);
+        c3.target = Some([10.0, 64.0, 0.0]);
+        for t in 0..50u64 {
+            c3.tick_count = t;
+            g3.tick(&mut c3);
+        }
+        assert_eq!(g3.since_progress, 49, "50 stuck ticks accumulate 0..49");
+        c3.target = None;
+        c3.tick_count = 50;
+        g3.tick(&mut c3);
+        assert_eq!(g3.since_progress, 0, "target loss resets the counter");
+        assert!(
+            g3.last_dist.is_infinite(),
+            "target loss resets the baseline"
+        );
+        c3.target = Some([5.0, 64.0, 0.0]);
+        c3.tick_count = 51;
+        g3.tick(&mut c3);
+        assert_eq!(
+            g3.since_progress, 0,
+            "new target first tick counts as progress"
+        );
+        assert!(approx(g3.last_dist, 5.0, 1e-9));
+    }
+
+    #[test]
+    fn prey_rows_use_preattack_at_same_indices_counts_unchanged() {
+        // Counts pinned (same slots the plain AttackOnCollide held).
+        assert_eq!(species_scheduler(&params(AnimalKind::Wolf)).goals.len(), 5);
+        assert_eq!(tamed_scheduler(&params(AnimalKind::Wolf)).goals.len(), 6);
+        assert_eq!(
+            species_scheduler(&params(AnimalKind::Ocelot)).goals.len(),
+            9
+        );
+        assert_eq!(tamed_scheduler(&params(AnimalKind::Ocelot)).goals.len(), 9);
+        // Wave 6 §7.2: Mooshroom row = cow row exactly (same count,
+        // no Graze) — first idle tick reaches WanderLand at index 5.
+        assert_eq!(
+            species_scheduler(&params(AnimalKind::Mooshroom))
+                .goals
+                .len(),
+            species_scheduler(&params(AnimalKind::Cow)).goals.len(),
+            "mooshroom scheduler = cow scheduler"
+        );
+        let mut sched = species_scheduler(&params(AnimalKind::Mooshroom));
+        let mut e = grounded_entity();
+        let mut rng = JavaRandom::new(42);
+        let (idx, _) = sched_tick(&mut sched, &mut e, &mut rng, |ctx| {
+            ctx.tick_count = 0;
+        });
+        assert_eq!(idx, Some(5), "mooshroom WanderLand at the cow index 5");
+        // Wild wolf: PreyAttack at index 1 chases at attack speed.
+        let mut sched = species_scheduler(&params(AnimalKind::Wolf));
+        let mut e = grounded_entity();
+        let mut rng = JavaRandom::new(42);
+        let expect = f64::from(attack_speed(&params(AnimalKind::Wolf)));
+        let (idx, vel) = sched_tick(&mut sched, &mut e, &mut rng, |ctx| {
+            ctx.target = Some([10.0, 64.0, 0.0]);
+            ctx.tick_count = 0;
+        });
+        assert_eq!(idx, Some(1), "wild wolf PreyAttack");
+        assert!(vel[0] > 0.0, "chases prey at +x: {vel:?}");
+        assert!(
+            approx((vel[0] * vel[0] + vel[2] * vel[2]).sqrt(), expect, 1e-9),
+            "wild wolf attack speed {expect}: {vel:?}"
+        );
+        // Tamed wolf: PreyAttack still index 1 (before FollowOwner).
+        let mut sched = tamed_scheduler(&params(AnimalKind::Wolf));
+        let mut e = grounded_entity();
+        let (idx, vel) = sched_tick(&mut sched, &mut e, &mut rng, |ctx| {
+            ctx.target = Some([10.0, 64.0, 0.0]);
+            ctx.tick_count = 0;
+        });
+        assert_eq!(idx, Some(1), "tamed wolf PreyAttack");
+        assert!(vel[0] > 0.0, "chases prey at +x: {vel:?}");
+        // Wild ocelot: PreyAttack at index 5 (after Swim, AvoidPlayer,
+        // Panic, Tempt×2) when no flee/fish goal claims the tick.
+        let mut sched = species_scheduler(&params(AnimalKind::Ocelot));
+        let mut e = grounded_entity();
+        let expect = f64::from(attack_speed(&params(AnimalKind::Ocelot)));
+        let (idx, vel) = sched_tick(&mut sched, &mut e, &mut rng, |ctx| {
+            ctx.target = Some([10.0, 64.0, 0.0]);
+            ctx.tick_count = 0;
+        });
+        assert_eq!(idx, Some(5), "wild ocelot PreyAttack");
+        assert!(vel[0] > 0.0, "chases prey at +x: {vel:?}");
+        assert!(
+            approx((vel[0] * vel[0] + vel[2] * vel[2]).sqrt(), expect, 1e-9),
+            "wild ocelot attack speed {expect}: {vel:?}"
+        );
+        // Tamed ocelot: PreyAttack at index 1 (before FollowOwner).
+        let mut sched = tamed_scheduler(&params(AnimalKind::Ocelot));
+        let mut e = grounded_entity();
+        let (idx, _) = sched_tick(&mut sched, &mut e, &mut rng, |ctx| {
+            ctx.target = Some([10.0, 64.0, 0.0]);
+            ctx.tick_count = 0;
+        });
+        assert_eq!(idx, Some(1), "tamed ocelot PreyAttack");
+    }
+
+    #[test]
+    fn preyattack_probes_leave_nonprey_seed_sequence_unchanged() {
+        // Interleave a prey chase (can_use + tick, own entity) into
+        // the non-prey WanderLand/IdleLook seeded sequence on the
+        // SAME rng stream: PreyAttack draws zero RNG, so the
+        // sequence must be bit-identical to the unprobed one.
+        fn with_prey_probes(seed: i64) -> Vec<(f32, f32)> {
+            let mut e = grounded_entity();
+            let mut prey_e = grounded_entity();
+            let mut rng = JavaRandom::new(seed);
+            let mut wander = WanderLand::new(WALK);
+            let mut idle = IdleLook::new();
+            let mut prey = PreyAttack::new(0.3, 4.0);
+            let mut out = Vec::new();
+            // Carried across per-iteration ctxs, mirroring
+            // `seeded_sequence`'s single reused ctx (its
+            // head_yaw_add persists through wander ticks).
+            let mut head_yaw_add = 0.0f32;
+            for t in 0..300u64 {
+                // Per-iteration ctx so its rng borrow ends before
+                // the prey probe borrows the same stream.
+                let tup = {
+                    let mut ctx = AiContext::with_rng(&mut e, &mut rng);
+                    ctx.tick_count = t;
+                    ctx.ahead_blocked = false;
+                    ctx.ahead_out_of_bounds = false;
+                    ctx.head_yaw_add = head_yaw_add;
+                    if wander.can_use(&ctx) {
+                        wander.tick(&mut ctx);
+                        step_pos(ctx.entity);
+                    } else if idle.can_use(&ctx) {
+                        idle.tick(&mut ctx);
+                    }
+                    head_yaw_add = ctx.head_yaw_add;
+                    (wander.heading_deg, ctx.head_yaw_add)
+                };
+                {
+                    let mut pc = AiContext::with_rng(&mut prey_e, &mut rng);
+                    pc.tick_count = t;
+                    pc.target = Some([10.0, 64.0, 0.0]);
+                    assert!(prey.can_use(&pc), "prey probe engages at tick {t}");
+                    prey.tick(&mut pc);
+                    step_pos(pc.entity);
+                }
+                out.push(tup);
+            }
+            out
+        }
+        for seed in [42_i64, 777] {
+            assert_eq!(
+                with_prey_probes(seed),
+                seeded_sequence(seed),
+                "seed {seed}: PreyAttack probes must not perturb the non-prey sequence"
+            );
+        }
     }
 }

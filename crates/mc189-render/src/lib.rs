@@ -40,6 +40,7 @@ pub mod mesher;
 pub mod model;
 pub mod model_cow_chicken;
 pub mod model_horse_wolf_ocelot;
+pub mod model_mooshroom;
 pub mod model_pig_sheep;
 pub mod model_rabbit_squid_bat;
 

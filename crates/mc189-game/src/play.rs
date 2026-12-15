@@ -26,6 +26,7 @@ use mc189_render::model_horse_wolf_ocelot::{
     donkey_model, horse_coat_model, horse_pose, mule_model, ocelot_model, ocelot_pose,
     skeleton_horse_model, wolf_model, wolf_pose, zombie_horse_model,
 };
+use mc189_render::model_mooshroom::{mooshroom_model, mooshroom_pose};
 use mc189_render::model_pig_sheep::{pig_model, pig_saddle_parts, pig_sheep_pose, sheep_model};
 use mc189_render::model_rabbit_squid_bat::{
     bat_model, bat_pose, rabbit_model, rabbit_pose, squid_model, squid_pose,
@@ -36,8 +37,10 @@ use mc189_render::{
 };
 use mc189_sim::animal_goals::{species_scheduler, tamed_scheduler};
 use mc189_sim::animal_sounds::sound_name;
+use mc189_sim::animal_spawn::{SpawnDirector, SpawnWorld};
 use mc189_sim::animals::{
     AnimalEvent, AnimalKind, AnimalRenderState, AnimalTickInput, AnimalWorld, InteractOutcome,
+    WalkBounds,
 };
 use mc189_sim::collision::move_entity;
 use mc189_sim::gamemode::GameMode;
@@ -775,7 +778,9 @@ fn held_item_for_interact(
 
 /// Whether an [`InteractOutcome`] carries a `consume` flag (the
 /// unit variants `Milked`/`SitToggled`/`Bucked`/`Disturbed`/`None`/
-/// `NotApplicable` never do).
+/// `NotApplicable` never do). Wave-6 `Stewed{consume}` (bowl) and
+/// `MooshroomSheared{consume}` (shears, always false from the sim)
+/// join the same rule (spec §10.1).
 fn outcome_consumes(outcome: InteractOutcome) -> bool {
     match outcome {
         InteractOutcome::FedLove { consume }
@@ -784,7 +789,9 @@ fn outcome_consumes(outcome: InteractOutcome) -> bool {
         | InteractOutcome::Sheared { consume }
         | InteractOutcome::Saddled { consume }
         | InteractOutcome::Armored { consume }
-        | InteractOutcome::Collared { consume } => consume,
+        | InteractOutcome::Collared { consume }
+        | InteractOutcome::Stewed { consume }
+        | InteractOutcome::MooshroomSheared { consume } => consume,
         InteractOutcome::TameRoll { consume, .. } => consume,
         InteractOutcome::None
         | InteractOutcome::SitToggled { .. }
@@ -807,6 +814,14 @@ fn outcome_consumes(outcome: InteractOutcome) -> bool {
 ///   net count is unchanged; the give is counted + logged.
 /// - `Sheared`: wool (35) has no slot to land in (no item entities
 ///   / inventory yet, Wave 39+) — counted as dropped + logged.
+/// - `Stewed` (Wave 6 §10.1): the generic consume rule above eats
+///   the bowl iff the selected slot actually holds it and there is
+///   no `CASCADE_TEMPT_ITEM` override; stew (282) has no slot to
+///   land in (id-only hotbar, no inventory yet), so the give is
+///   counted + logged as `gives=282(mushroom_stew)`.
+/// - `MooshroomSheared` (Wave 6 §10.1): 5 × red mushroom (40) has
+///   no slot to land in either — counted as dropped (+5) + logged
+///   as `gives=40(red_mushroom)x5 dropped`.
 #[allow(clippy::too_many_arguments)]
 fn apply_interact_outcome(
     outcome: InteractOutcome,
@@ -816,6 +831,8 @@ fn apply_interact_outcome(
     counts: &mut [u32; HOTBAR.len()],
     wool_dropped: &mut u32,
     milk_given: &mut u32,
+    stew_given: &mut u32,
+    red_mushroom_dropped: &mut u32,
 ) -> String {
     if outcome_consumes(outcome) && override_item.is_none() {
         if let Some(item) = held_item {
@@ -832,6 +849,14 @@ fn apply_interact_outcome(
         InteractOutcome::Sheared { .. } => {
             *wool_dropped = wool_dropped.saturating_add(1);
             format!("gives=35(wool) dropped wool_total={wool_dropped}")
+        }
+        InteractOutcome::Stewed { .. } => {
+            *stew_given = stew_given.saturating_add(1);
+            format!("gives=282(mushroom_stew) stew_total={stew_given}")
+        }
+        InteractOutcome::MooshroomSheared { .. } => {
+            *red_mushroom_dropped = red_mushroom_dropped.saturating_add(5);
+            format!("gives=40(red_mushroom)x5 dropped red_mushroom_total={red_mushroom_dropped}")
         }
         _ => String::new(),
     }
@@ -1089,6 +1114,267 @@ fn spawn_showcase_animals2(
     ids
 }
 
+/// Wave-6 SHOWCASE III plan (spec §10.1): adult + baby mooshroom at
+/// centre ±2.5 in x (and +2.5 in z, in front of the spawn view like
+/// the W4/W5 plans, so both sit inside the synchronously loaded
+/// centre chunk from `[8.5, _, 8.5]`).
+const ANIMAL3_SPAWNS: [(AnimalKind, [f64; 2], bool); 2] = [
+    (AnimalKind::Mooshroom, [2.5, 2.5], false),
+    (AnimalKind::Mooshroom, [-2.5, 2.5], true),
+];
+
+/// Spawn the Wave-6 showcase III into `animals` around `centre`:
+/// [`ANIMAL3_SPAWNS`] via `spawn`, species scheduler installed,
+/// `persistence_required` so the showcase never despawns, yaw
+/// facing `centre`. Returns the spawned ids in plan order.
+fn spawn_showcase_animals3(
+    animals: &mut AnimalWorld,
+    world: &VoxelWorld,
+    centre: [f64; 3],
+) -> Vec<u32> {
+    let mut ids = Vec::with_capacity(ANIMAL3_SPAWNS.len());
+    for &(kind, offset, baby) in &ANIMAL3_SPAWNS {
+        let x = centre[0] + offset[0];
+        let z = centre[2] + offset[1];
+        let params = kind.params();
+        let id = animals.spawn(params, [x, surface_y(world, x, z), z], baby);
+        if let Some(state) = animals.get_mut(id) {
+            state.scheduler = species_scheduler(state.params);
+            state.entity.persistence_required = true;
+            state.entity.yaw = yaw_deg_facing([x, z], [centre[0], centre[2]]);
+        }
+        ids.push(id);
+    }
+    ids
+}
+
+// ---------------------------------------------------------------------------
+// Wave-6 natural spawning (spec §10.2): `SpawnWorld` adapter over
+// `VoxelWorld`, loaded-desired chunk list, walk bounds. The director
+// itself lives in mc189-sim (`animal_spawn`); play only probes.
+// ---------------------------------------------------------------------------
+
+/// [`SpawnWorld`] adapter over the chunk store (spec §10.2): block
+/// id from `store.block`, biome raw byte from `store.biome`, light
+/// = max(sky, block) light at the cell, chunk loaded = the store's
+/// `is_chunk_loaded`. Unloaded cells read air / biome 0 / light 0
+/// through the store's total `WorldAccess` semantics.
+struct SpawnWorldAdapter<'a>(&'a VoxelWorld);
+
+impl SpawnWorld for SpawnWorldAdapter<'_> {
+    fn spawn_block_id(&self, x: i32, y: i32, z: i32) -> u16 {
+        u16::from(self.0.store.block(BlockPos::new(x, y, z)).id().get())
+    }
+
+    fn spawn_biome_raw(&self, x: i32, z: i32) -> u8 {
+        self.0.store.biome(x, z).to_raw_u8()
+    }
+
+    fn spawn_light(&self, x: i32, y: i32, z: i32) -> u8 {
+        let pos = BlockPos::new(x, y, z);
+        self.0
+            .store
+            .sky_light(pos)
+            .max(self.0.store.block_light(pos))
+    }
+
+    fn spawn_chunk_loaded(&self, cx: i32, cz: i32) -> bool {
+        self.0.store.is_chunk_loaded(ChunkPos::new(cx, cz))
+    }
+}
+
+/// Sorted-unique `(cx, cz)` list of the desired chunks around
+/// `centre` at `radius` that are actually loaded (spec §10.2: the
+/// director's `loaded_chunks` argument and the walk-bounds source).
+fn loaded_desired_chunk_list(world: &VoxelWorld, centre: ChunkPos, radius: i32) -> Vec<(i32, i32)> {
+    let mut loaded: Vec<(i32, i32)> = desired_chunks(centre, radius)
+        .into_iter()
+        .filter(|p| world.is_loaded(*p))
+        .map(|p| (p.x, p.z))
+        .collect();
+    loaded.sort_unstable();
+    loaded.dedup();
+    loaded
+}
+
+/// Walk rect covering `chunks` (spec §10.2): x from the smallest
+/// chunk's west edge (`cx*16`) to the largest chunk's east edge
+/// (`cx*16+16`, the continuous edge past its last block column;
+/// the probe treats rect edges as inclusive-inside). Empty ⇒
+/// `None` (no bounds that tick).
+fn walk_bounds_for_loaded_chunks(chunks: &[(i32, i32)]) -> Option<WalkBounds> {
+    let mut iter = chunks.iter();
+    let &(first_x, first_z) = iter.next()?;
+    let (mut min_cx, mut max_cx, mut min_cz, mut max_cz) = (first_x, first_x, first_z, first_z);
+    for &(cx, cz) in iter {
+        min_cx = min_cx.min(cx);
+        max_cx = max_cx.max(cx);
+        min_cz = min_cz.min(cz);
+        max_cz = max_cz.max(cz);
+    }
+    Some(WalkBounds {
+        min_x: f64::from(min_cx) * 16.0,
+        max_x: f64::from(max_cx) * 16.0 + 16.0,
+        min_z: f64::from(min_cz) * 16.0,
+        max_z: f64::from(max_cz) * 16.0 + 16.0,
+    })
+}
+
+/// Drop tracked ids the world no longer holds (spec §10.4 / R4-2:
+/// silent despawns leave stale ids behind; `Died` already removes
+/// its id, this prune catches everything else). Runs atop
+/// `tick_animals` every tick.
+fn prune_animal_ids(ids: &mut Vec<u32>, animals: &AnimalWorld) {
+    ids.retain(|&id| animals.get(id).is_some());
+}
+
+// ---------------------------------------------------------------------------
+// Wave-6 pose-shot envs (spec §3.6/§10.3): one posed specimen for
+// the I8 screenshot arbiter harness (`tools/pose_shot.py`).
+// ---------------------------------------------------------------------------
+
+/// `CASCADE_POSE` value (spec §3.6): the frozen pose a pose-shot
+/// specimen is rendered in. Absent/garbage parses to `Idle`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PoseKind {
+    Idle,
+    Walk,
+    Graze,
+    Sit,
+    Hang,
+    Fly,
+    Swim,
+}
+
+impl PoseKind {
+    fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some("walk") => Self::Walk,
+            Some("graze") => Self::Graze,
+            Some("sit") => Self::Sit,
+            Some("hang") => Self::Hang,
+            Some("fly") => Self::Fly,
+            Some("swim") => Self::Swim,
+            _ => Self::Idle,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Walk => "walk",
+            Self::Graze => "graze",
+            Self::Sit => "sit",
+            Self::Hang => "hang",
+            Self::Fly => "fly",
+            Self::Swim => "swim",
+        }
+    }
+}
+
+/// One parsed `CASCADE_POSE_SHOT=<kind>:<adult|baby>` specimen
+/// (spec §3.6): kind + its lowercase token, age, pose, yaw and the
+/// exit budget, plus the spawned animal id and tick bookkeeping.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PoseShot {
+    kind: AnimalKind,
+    kind_name: &'static str,
+    baby: bool,
+    pose: PoseKind,
+    yaw_deg: f32,
+    exit_ticks: u64,
+    /// Forced player feet position (centre column surface; the eye
+    /// sits 1.62 above it — see the forcing site in `update`).
+    player_pos: [f64; 3],
+    /// Specimen spawn anchor: the specimen is reset here (+ env
+    /// yaw, zero velocity) after every animal tick so it stays
+    /// posed in front of the forced camera for the harness shot
+    /// (its scheduler still runs — goals/walk-phase/head motion
+    /// during the tick are real, only the displacement is undone).
+    spawn_pos: [f64; 3],
+    id: u32,
+    ticks: u64,
+    exit_sent: bool,
+}
+
+/// The 15 lowercase pose-shot kind tokens (spec §3.6, spawn-id
+/// order of `AnimalKind::all()`, multiword kinds in snake_case —
+/// the exact spelling `tools/pose_shot.py` sends).
+const POSE_KIND_TOKENS: [(&str, AnimalKind); 15] = [
+    ("bat", AnimalKind::Bat),
+    ("pig", AnimalKind::Pig),
+    ("sheep", AnimalKind::Sheep),
+    ("cow", AnimalKind::Cow),
+    ("chicken", AnimalKind::Chicken),
+    ("squid", AnimalKind::Squid),
+    ("wolf", AnimalKind::Wolf),
+    ("mooshroom", AnimalKind::Mooshroom),
+    ("ocelot", AnimalKind::Ocelot),
+    ("horse", AnimalKind::Horse),
+    ("donkey", AnimalKind::Donkey),
+    ("mule", AnimalKind::Mule),
+    ("skeleton_horse", AnimalKind::SkeletonHorse),
+    ("zombie_horse", AnimalKind::ZombieHorse),
+    ("rabbit", AnimalKind::Rabbit),
+];
+
+/// `CASCADE_POSE_SHOT=<kind>:<adult|baby>` parse (spec §3.6):
+/// exact lowercase token + age; anything else (unknown kind/age,
+/// missing colon, uppercase, extras) yields `None` (pose-shot off,
+/// logged by the caller).
+fn parse_pose_shot_token(raw: &str) -> Option<(AnimalKind, &'static str, bool)> {
+    let (kind_token, age) = raw.trim().split_once(':')?;
+    let baby = match age {
+        "adult" => false,
+        "baby" => true,
+        _ => return None,
+    };
+    POSE_KIND_TOKENS
+        .iter()
+        .find(|(name, _)| *name == kind_token)
+        .map(|(name, kind)| (*kind, *name, baby))
+}
+
+/// `CASCADE_POSE_YAW_DEG=<f32>` parse (spec §3.6): trimmed decimal;
+/// absent, garbage or non-finite input yields 0.0 (facing south).
+fn parse_pose_yaw_deg(raw: Option<&str>) -> f32 {
+    raw.and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
+}
+
+/// `CASCADE_POSE_SHOT_EXIT_TICKS=<u64>` parse (spec §3.6): trimmed
+/// decimal; absent/garbage yields the 40-tick default; 0 = never.
+fn parse_pose_exit_ticks(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(40)
+}
+
+/// Canonical yaw token for the ready line: integral values print
+/// without a decimal point (`90`, matching `pose_shot.py`'s
+/// `format_yaw`), `-0` normalizes to `0`.
+fn fmt_pose_yaw(yaw: f32) -> String {
+    let yaw = if yaw == 0.0 { 0.0 } else { yaw };
+    format!("{yaw}")
+}
+
+/// Pure render-snapshot pose override (spec §10.3): walk ⇒
+/// `walk_phase = 2.0`, graze ⇒ `head_pitch = 0.85`, sit ⇒
+/// `sitting`, hang ⇒ `hanging`, fly ⇒ clears `hanging`, swim ⇒
+/// `vel_y = 0.05`; idle is the identity. Applied only to the
+/// pose-shot specimen's snapshot in the render loop.
+fn pose_override(mut state: AnimalRenderState, pose: PoseKind) -> AnimalRenderState {
+    match pose {
+        PoseKind::Idle => {}
+        PoseKind::Walk => state.walk_phase = 2.0,
+        PoseKind::Graze => state.head_pitch = 0.85,
+        PoseKind::Sit => state.sitting = true,
+        PoseKind::Hang => state.hanging = true,
+        PoseKind::Fly => state.hanging = false,
+        PoseKind::Swim => state.vel_y = 0.05,
+    }
+    state
+}
+
 /// Ray vs feet-centre AABB pick over fabricated entries
 /// `(id, feet_pos, width, height)` (spec §10.3 geometry core):
 /// nearest entry whose box (`pos ± width/2`, `pos.y..pos.y+height`)
@@ -1241,11 +1527,16 @@ fn load_entity_atlas(dir: &std::path::Path) -> Option<(AtlasImage, AtlasIndex)> 
 /// overlay when saddled; horse coat/markings/armor layers (saddle
 /// is state-only — no saddle texture exists, I6 KD); wolf
 /// tame/angry texture swap + collar overlay + sit pose via
-/// `wolf_pose` (health fraction is not on the render snapshot, so
-/// the tail-droop health term reads a full-health 1.0); ocelot
+/// `wolf_pose` with the snapshot's `health_frac` (Wave-6 §10.4;
+/// was a hardcoded 1.0 before the field landed); ocelot
 /// wild/tamed morph by `variant`; bat hang inversion
-/// (`body_pitch = π`) and squid tentacle swing + `vel_y` tilt via
-/// their pose helpers. Love hearts are particles — skipped.
+/// (`body_pitch = π`, from `state.hanging`) and squid tentacle
+/// swing + `vel_y` tilt via their pose helpers. Wave-6 mooshroom
+/// arm: the cow-clone table at the mooshroom texture
+/// (`model_mooshroom`, painted-only caps per §8.1). LIMIT (spec
+/// §10.4): the wolf `collar_color` is not tinted — `build_part_mesh`
+/// has no per-part tint hook, so the collar overlay always samples
+/// its texture as-is. Love hearts are particles — skipped.
 fn build_animal_mesh(state: &AnimalRenderState, atlas: &AtlasImage, index: &AtlasIndex) -> Mesh {
     let scale = render_scale(state);
     // "Following" for the tail-wag helpers: a tamed, standing
@@ -1282,6 +1573,10 @@ fn build_animal_mesh(state: &AnimalRenderState, atlas: &AtlasImage, index: &Atla
         AnimalKind::Cow => (
             cow_model(),
             cow_pose(state.walk_phase, state.head_yaw, state.head_pitch, scale),
+        ),
+        AnimalKind::Mooshroom => (
+            mooshroom_model(),
+            mooshroom_pose(state.walk_phase, state.head_yaw, state.head_pitch, scale),
         ),
         AnimalKind::Chicken => (
             chicken_model(),
@@ -1366,7 +1661,7 @@ fn build_animal_mesh(state: &AnimalRenderState, atlas: &AtlasImage, index: &Atla
             ),
         ),
         AnimalKind::Wolf => (
-            wolf_model(state.tamed, state.angry, state.sitting, 1.0),
+            wolf_model(state.tamed, state.angry, state.sitting, state.health_frac),
             wolf_pose(
                 state.walk_phase,
                 state.head_yaw,
@@ -1374,7 +1669,7 @@ fn build_animal_mesh(state: &AnimalRenderState, atlas: &AtlasImage, index: &Atla
                 state.tick,
                 following,
                 state.sitting,
-                1.0,
+                state.health_frac,
                 scale,
             ),
         ),
@@ -1951,6 +2246,14 @@ struct PlayApp {
     spawn_animals: bool,
     /// `CASCADE_SPAWN_ANIMALS2=1` Wave-5 showcase enable.
     spawn_animals2: bool,
+    /// `CASCADE_SPAWN_ANIMALS3=1` Wave-6 showcase enable.
+    spawn_animals3: bool,
+    /// Natural-spawn director (`CASCADE_NATURAL_SPAWN=1`, spec
+    /// §10.2): `SpawnDirector::new(seed ^ 0x53504157)` when the env
+    /// gate is on, `None` (director unused, zero draws) when off.
+    spawn_director: Option<SpawnDirector>,
+    /// Parsed pose-shot specimen (`CASCADE_POSE_SHOT`, spec §10.3).
+    pose_shot: Option<PoseShot>,
     /// Spawn-order animal ids (showcase spawns, then `Born`
     /// appends / `Died` removals in `tick_animals`): the id list
     /// `pick_animal` + the probe counts resolve through
@@ -1962,6 +2265,12 @@ struct PlayApp {
     /// Milk buckets given by milking (325 stays 325 in the slot —
     /// id-only stacks; the give is counted + logged, spec §10.4).
     animal_milk_given: u32,
+    /// Mushroom stews given by bowl-on-mooshroom (282 has no slot
+    /// to land in; counted + logged, spec §10.1).
+    animal_stew_given: u32,
+    /// Red mushrooms dropped by mooshroom shearing (40 ×5 per
+    /// shear; no slot to land in, counted + logged, spec §10.1).
+    animal_red_mushroom_dropped: u32,
     /// `CASCADE_ANIMALS_LOG=1`: log animal events + 120-frame probe.
     animals_log: bool,
     /// `CASCADE_TEMPT_ITEM=<id>` held-item override for tempt.
@@ -2050,6 +2359,31 @@ impl PlayApp {
         // chunk columns. Env-off: empty `AnimalWorld` only.
         let spawn_animals = env_is_one(std::env::var("CASCADE_SPAWN_ANIMALS").ok());
         let spawn_animals2 = env_is_one(std::env::var("CASCADE_SPAWN_ANIMALS2").ok());
+        let spawn_animals3 = env_is_one(std::env::var("CASCADE_SPAWN_ANIMALS3").ok());
+        // Wave-6 natural spawn gate (spec §10.2): exact "1" only,
+        // default OFF.
+        let natural_spawn = env_is_one(std::env::var("CASCADE_NATURAL_SPAWN").ok());
+        // Wave-6 pose-shot parse (§3.6/§10.3), once: unknown kind or
+        // age ⇒ pose-shot off + log line.
+        let pose_shot_spec = match std::env::var("CASCADE_POSE_SHOT").ok() {
+            Some(raw) => match parse_pose_shot_token(&raw) {
+                Some(spec) => Some(spec),
+                None => {
+                    eprintln!(
+                        "cascade-pose-shot: ignoring invalid CASCADE_POSE_SHOT={raw:?} (off)"
+                    );
+                    None
+                }
+            },
+            None => None,
+        };
+        let pose_kind = PoseKind::parse(std::env::var("CASCADE_POSE").ok().as_deref());
+        let pose_yaw = parse_pose_yaw_deg(std::env::var("CASCADE_POSE_YAW_DEG").ok().as_deref());
+        let pose_exit_ticks = parse_pose_exit_ticks(
+            std::env::var("CASCADE_POSE_SHOT_EXIT_TICKS")
+                .ok()
+                .as_deref(),
+        );
         let killer_bunny = env_is_one(std::env::var("CASCADE_KILLER_BUNNY").ok());
         let animal_variant =
             parse_animal_variant(std::env::var("CASCADE_ANIMAL_VARIANT").ok().as_deref());
@@ -2060,7 +2394,12 @@ impl PlayApp {
         let entity_atlas = match assets_root.as_deref() {
             Some(dir) => load_entity_atlas(dir),
             None => {
-                if spawn_animals || spawn_animals2 {
+                if spawn_animals
+                    || spawn_animals2
+                    || spawn_animals3
+                    || natural_spawn
+                    || pose_shot_spec.is_some()
+                {
                     eprintln!("cascade play: no asset tree for entity atlas; animals not drawn");
                 }
                 None
@@ -2110,10 +2449,61 @@ impl PlayApp {
                     .collect::<Vec<_>>()
                     .join(","),
                 entity_atlas.is_some(),
-                animal_variant,
-                animal_markings,
+                // R4-1 (§10.4): log the clamped values the plan
+                // actually spawns with, not the raw env numbers.
+                animal_variant.min(6),
+                animal_markings.min(4),
                 killer_bunny,
             );
+        }
+        if spawn_animals3 {
+            let ids = spawn_showcase_animals3(&mut animals, &world, [8.5, spawn_y, 8.5]);
+            animal_ids.extend(ids.iter().copied());
+            eprintln!(
+                "cascade play: spawned {} Wave-6 showcase animals (ids {}, entity_atlas={})",
+                ids.len(),
+                ids.iter()
+                    .map(|i| i.to_string())
+                    .collect::<Vec<_>>()
+                    .join(","),
+                entity_atlas.is_some(),
+            );
+        }
+        // Pose-shot specimen (§10.3): [centre + (0, surface, 4.0)]
+        // with the env yaw, species scheduler + persistence. The
+        // ready line is the I8 harness handshake (printed once,
+        // here in `new()`).
+        let mut pose_shot: Option<PoseShot> = None;
+        if let Some((kind, kind_name, baby)) = pose_shot_spec {
+            let x = 8.5;
+            let z = 8.5 + 4.0;
+            let params = kind.params();
+            let spawn_pos = [x, surface_y(&world, x, z), z];
+            let id = animals.spawn_with_variant(params, spawn_pos, baby, 0, 0);
+            if let Some(state) = animals.get_mut(id) {
+                state.scheduler = species_scheduler(state.params);
+                state.entity.persistence_required = true;
+                state.entity.yaw = pose_yaw;
+            }
+            animal_ids.push(id);
+            eprintln!(
+                "cascade-pose-shot: ready kind={kind_name} pose={} yaw={}",
+                pose_kind.name(),
+                fmt_pose_yaw(pose_yaw)
+            );
+            pose_shot = Some(PoseShot {
+                kind,
+                kind_name,
+                baby,
+                pose: pose_kind,
+                yaw_deg: pose_yaw,
+                exit_ticks: pose_exit_ticks,
+                player_pos: [8.5, surface_y(&world, 8.5, 8.5), 8.5],
+                spawn_pos,
+                id,
+                ticks: 0,
+                exit_sent: false,
+            });
         }
         Ok(Self {
             renderer,
@@ -2164,9 +2554,14 @@ impl PlayApp {
             entity_atlas,
             spawn_animals,
             spawn_animals2,
+            spawn_animals3,
+            spawn_director: natural_spawn.then(|| SpawnDirector::new(seed ^ 0x5350_4157)),
+            pose_shot,
             animal_ids,
             animal_wool_dropped: 0,
             animal_milk_given: 0,
+            animal_stew_given: 0,
+            animal_red_mushroom_dropped: 0,
             animals_log,
             tempt_item,
             animal_first_pig,
@@ -2492,6 +2887,45 @@ impl PlayApp {
     /// tamed scheduler table (the bridge's tame roll already
     /// installs it — this guarantees the swap on the event).
     fn tick_animals(&mut self, sneaking: bool) {
+        // R4-2 prune (§10.4): silent despawns leave stale ids;
+        // drop them before anything resolves through `animal_ids`.
+        prune_animal_ids(&mut self.animal_ids, &self.animals);
+        // Walk bounds every tick (spec §10.2, independent of the
+        // natural-spawn env): the rect of the loaded-desired chunk
+        // set around the stream centre/radius (empty ⇒ `None`).
+        let loaded_chunks =
+            loaded_desired_chunk_list(&self.world, self.stream_center, self.stream_radius);
+        let walk_bounds = walk_bounds_for_loaded_chunks(&loaded_chunks);
+        // Natural spawning (spec §10.2): director tick BEFORE
+        // `tick_with_input`, per sim tick. Frozen while a screen
+        // is open because the caller gates this whole method on
+        // the `!screens_active` accumulator loop. Env-off ⇒ the
+        // director is `None`, unused, zero draws.
+        if let Some(director) = &mut self.spawn_director {
+            let adapter = SpawnWorldAdapter(&self.world);
+            let spawned =
+                director.tick(&mut self.animals, &adapter, self.player.pos, &loaded_chunks);
+            for id in spawned {
+                if !self.animal_ids.contains(&id) {
+                    self.animal_ids.push(id);
+                }
+                if self.animals_log {
+                    if let Some(state) = self.animals.get(id) {
+                        eprintln!(
+                            "cascade-spawn: kind={:?} pos={:?} id={id}",
+                            state.kind(),
+                            state.entity.pos
+                        );
+                    }
+                }
+            }
+        }
+        // Pose-shot auto-exit bookkeeping (§10.3): one count per
+        // animal tick; the `Close` viewport command itself is sent
+        // from `update` (which owns `ctx`) once the budget lapses.
+        if let Some(shot) = &mut self.pose_shot {
+            shot.ticks += 1;
+        }
         let held = tempt_item_for(self.tempt_item, self.selected, &self.hotbar_counts);
         let events = self.animals.tick_with_input(
             &self.world,
@@ -2499,6 +2933,7 @@ impl PlayApp {
                 player_pos: self.player.pos,
                 held_item: held,
                 sneaking,
+                walk_bounds,
             },
         );
         for ev in events {
@@ -2552,6 +2987,18 @@ impl PlayApp {
                 _ => {}
             }
         }
+        // Pose-shot stationary anchor (§10.3 + task): undo the
+        // specimen's tick displacement (back to its spawn anchor,
+        // env yaw, zero velocity) so the forced camera still sees
+        // it at capture time even for fast/flying kinds. The
+        // scheduler above ran normally for the tick.
+        if let Some(shot) = self.pose_shot {
+            if let Some(state) = self.animals.get_mut(shot.id) {
+                state.entity.pos = shot.spawn_pos;
+                state.entity.yaw = shot.yaw_deg;
+                state.entity.vel = [0.0, 0.0, 0.0];
+            }
+        }
     }
 
     /// Build and draw one mesh per animal render state within the
@@ -2564,7 +3011,12 @@ impl PlayApp {
     /// Skips all work when the entity atlas is absent or no animals
     /// exist (spec §9).
     fn build_animal_meshes(&mut self, cam: [f64; 3]) -> (usize, usize) {
-        if !self.spawn_animals && !self.spawn_animals2 {
+        if !(self.spawn_animals
+            || self.spawn_animals2
+            || self.spawn_animals3
+            || self.spawn_director.is_some()
+            || self.pose_shot.is_some())
+        {
             return (0, 0);
         }
         let Some((atlas, index)) = &self.entity_atlas else {
@@ -2574,9 +3026,27 @@ impl PlayApp {
             return (0, 0);
         }
         let states = self.animals.render_states(cam, 64.0);
+        // Pose-shot specimen snapshot match (§10.3): the specimen's
+        // live feet position identifies its snapshot (render states
+        // carry no id); only that state gets `pose_override`.
+        let pose_specimen = self
+            .pose_shot
+            .as_ref()
+            .and_then(|shot| self.animals.get(shot.id).map(|s| (s.entity.pos, shot.pose)));
         let mut verts = 0usize;
         for state in &states {
-            let mesh = build_animal_mesh(state, atlas, index);
+            let is_specimen = pose_specimen.is_some_and(|(pos, _)| {
+                (state.pos[0] - pos[0]).powi(2)
+                    + (state.pos[1] - pos[1]).powi(2)
+                    + (state.pos[2] - pos[2]).powi(2)
+                    < 1e-6
+            });
+            let mesh = match (is_specimen, pose_specimen) {
+                (true, Some((_, pose))) => {
+                    build_animal_mesh(&pose_override(*state, pose), atlas, index)
+                }
+                _ => build_animal_mesh(state, atlas, index),
+            };
             verts += mesh.vertices.len();
             self.renderer.draw_mesh(&mesh, RenderLayer::Entity);
         }
@@ -2784,7 +3254,10 @@ impl eframe::App for PlayApp {
             // absolute `CursorMoved` - it cannot inject spurious look.
             ctx.send_viewport_cmd(ViewportCommand::CursorPosition(rect.center()));
         }
-        if was_captured && self.captured && !screens_active {
+        // Pose-shot (§10.3): input is ignored — the mouse-look
+        // application below is skipped while a specimen is armed
+        // (the forced pose is re-asserted before the tick loop).
+        if was_captured && self.captured && !screens_active && self.pose_shot.is_none() {
             if let Some(m) = motion {
                 // Vanilla sensitivity curve on top of the nominal
                 // look_delta base (v=0.5 => multiplier 1.0); invert
@@ -2877,12 +3350,25 @@ impl eframe::App for PlayApp {
         // no animal tick. The accumulator is drained so resuming
         // does not burst through stale ticks; streaming + rendering
         // continue below.
-        let forward = if screens_active {
+        //
+        // Pose-shot (§10.3): the player is forced every frame to
+        // the centre column surface (feet at `surface_y`, so the
+        // eye sits at `surface_y + 1.62`), yaw 0 / pitch 0 facing
+        // the specimen 4 blocks south, velocity zeroed, and
+        // movement input zeroed below (input ignored).
+        let pose_active = self.pose_shot.is_some();
+        if let Some(shot) = &self.pose_shot {
+            self.player.pos = shot.player_pos;
+            self.player.yaw = 0.0;
+            self.player.pitch = 0.0;
+            self.player.vel = [0.0, 0.0, 0.0];
+        }
+        let forward = if screens_active || pose_active {
             0.0
         } else {
             (w_down as i32 - s_down as i32) as f32
         };
-        let strafe = if screens_active {
+        let strafe = if screens_active || pose_active {
             0.0
         } else {
             (a_down as i32 - d_down as i32) as f32
@@ -2890,7 +3376,13 @@ impl eframe::App for PlayApp {
         self.accumulator += f64::from(dt);
         let mut ticks = 0;
         while !screens_active && self.accumulator >= TICK_SECS && ticks < 8 {
-            self.step_player(forward, strafe, jump, sneak, sprint);
+            self.step_player(
+                forward,
+                strafe,
+                jump && !pose_active,
+                sneak && !pose_active,
+                sprint && !pose_active,
+            );
             // Hand walk-bob + swing countdown advance per tick.
             // View bobbing off: feed the frozen anchor (zero delta,
             // swing still advances — see `bob_observe_pos`).
@@ -2955,12 +3447,27 @@ impl eframe::App for PlayApp {
             // accumulator — no second timer; sneak feeds the
             // ocelot tempt/tame gates). Frozen while a screen is
             // open because this whole loop is `!screens_active`.
-            self.tick_animals(sneak);
+            self.tick_animals(sneak && !pose_active);
             self.accumulator -= TICK_SECS;
             ticks += 1;
         }
         if ticks == 8 || screens_active {
             self.accumulator = 0.0;
+        }
+        // Pose-shot auto-exit (§10.3): once the tick budget lapses
+        // (0 = never), close the window so the harness's own
+        // process exits naturally after the capture.
+        let pose_exit_due = match &mut self.pose_shot {
+            Some(shot)
+                if shot.exit_ticks > 0 && shot.ticks >= shot.exit_ticks && !shot.exit_sent =>
+            {
+                shot.exit_sent = true;
+                true
+            }
+            _ => false,
+        };
+        if pose_exit_due {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
         }
 
         let pc = BlockPos::new(
@@ -3038,6 +3545,8 @@ impl eframe::App for PlayApp {
                 &mut self.hotbar_counts,
                 &mut self.animal_wool_dropped,
                 &mut self.animal_milk_given,
+                &mut self.animal_stew_given,
+                &mut self.animal_red_mushroom_dropped,
             );
             if self.animals_log {
                 eprintln!(
@@ -3269,7 +3778,11 @@ impl eframe::App for PlayApp {
             true,
         );
 
-        if !self.captured && !self.screens.is_open() {
+        // Pose-shot (§10.3): the click-to-capture overlay is
+        // suppressed — it would cover the centred specimen in
+        // harness captures (input is ignored in pose mode, so the
+        // prompt has no purpose there).
+        if !self.captured && !self.screens.is_open() && self.pose_shot.is_none() {
             hud_box(
                 ctx,
                 "cascade-hud-overlay",
@@ -4198,6 +4711,7 @@ mod tests {
             "entity/sheep/sheep",
             "entity/sheep/sheep_fur",
             "entity/cow/cow",
+            "entity/cow/mooshroom",
             "entity/chicken",
         ] {
             rects.insert(name.to_string(), [0u16, 0, 64, 64]);
@@ -4238,6 +4752,7 @@ mod tests {
             love_ticks: 0,
             vel_y: 0.0,
             growth_progress: 1.0,
+            health_frac: 1.0,
         };
         let adult = build_animal_mesh(&base, &image, &index);
         assert_eq!(adult.vertices.len(), 7 * 24, "pig: 7 parts x 24 verts");
@@ -4343,6 +4858,7 @@ mod tests {
             love_ticks: 0,
             vel_y: 0.0,
             growth_progress: 1.0,
+            health_frac: 1.0,
         }
     }
 
@@ -4460,7 +4976,7 @@ mod tests {
     #[test]
     fn apply_interact_outcome_consume_milk_shear_rules() {
         let mut counts = HOTBAR_INITIAL_COUNTS;
-        let (mut wool, mut milk) = (0u32, 0u32);
+        let (mut wool, mut milk, mut stew, mut red_mushroom) = (0u32, 0u32, 0u32, 0u32);
         // Consume decrements the matching slot (apple slot 11).
         let note = apply_interact_outcome(
             InteractOutcome::FedLove { consume: true },
@@ -4470,6 +4986,8 @@ mod tests {
             &mut counts,
             &mut wool,
             &mut milk,
+            &mut stew,
+            &mut red_mushroom,
         );
         assert_eq!(counts[11], 0);
         assert!(note.is_empty());
@@ -4486,6 +5004,8 @@ mod tests {
             &mut counts,
             &mut wool,
             &mut milk,
+            &mut stew,
+            &mut red_mushroom,
         );
         assert_eq!(counts[11], HOTBAR_INITIAL_COUNTS[11]);
         // Slot-id mismatch never decrements.
@@ -4497,6 +5017,8 @@ mod tests {
             &mut counts,
             &mut wool,
             &mut milk,
+            &mut stew,
+            &mut red_mushroom,
         );
         assert_eq!(counts[11], HOTBAR_INITIAL_COUNTS[11]);
         // Milked: net count unchanged (325 -> milk bucket 325),
@@ -4509,6 +5031,8 @@ mod tests {
             &mut counts,
             &mut wool,
             &mut milk,
+            &mut stew,
+            &mut red_mushroom,
         );
         assert_eq!(counts[0], HOTBAR_INITIAL_COUNTS[0]);
         assert_eq!(milk, 1);
@@ -4522,10 +5046,51 @@ mod tests {
             &mut counts,
             &mut wool,
             &mut milk,
+            &mut stew,
+            &mut red_mushroom,
         );
         assert_eq!(wool, 1);
         assert!(note.contains("gives=35(wool)"), "{note}");
         assert!(note.contains("dropped"), "{note}");
+        // Wave-6 Stewed: bowl (320) is not any HOTBAR slot id, so
+        // the consume rule cannot decrement here (slot mismatch);
+        // the stew give is counted + logged regardless (§10.1).
+        // With the tempt override the debug bowl is never spent.
+        assert!(outcome_consumes(InteractOutcome::Stewed { consume: true }));
+        let note = apply_interact_outcome(
+            InteractOutcome::Stewed { consume: true },
+            Some(320),
+            Some(320),
+            0,
+            &mut counts,
+            &mut wool,
+            &mut milk,
+            &mut stew,
+            &mut red_mushroom,
+        );
+        assert_eq!(stew, 1);
+        assert_eq!(counts[0], HOTBAR_INITIAL_COUNTS[0]);
+        assert!(note.contains("gives=282(mushroom_stew)"), "{note}");
+        // Wave-6 MooshroomSheared: 5 red mushrooms dropped per
+        // shear, repeatable (§10.1, sim keeps it a mooshroom).
+        assert!(!outcome_consumes(InteractOutcome::MooshroomSheared {
+            consume: false
+        }));
+        for _ in 0..2 {
+            let note = apply_interact_outcome(
+                InteractOutcome::MooshroomSheared { consume: false },
+                Some(359),
+                None,
+                0,
+                &mut counts,
+                &mut wool,
+                &mut milk,
+                &mut stew,
+                &mut red_mushroom,
+            );
+            assert!(note.contains("gives=40(red_mushroom)x5 dropped"), "{note}");
+        }
+        assert_eq!(red_mushroom, 10);
         // Sit toggle: no count/counter change.
         apply_interact_outcome(
             InteractOutcome::SitToggled { sitting: true },
@@ -4535,6 +5100,8 @@ mod tests {
             &mut counts,
             &mut wool,
             &mut milk,
+            &mut stew,
+            &mut red_mushroom,
         );
         assert_eq!((wool, milk), (1, 1));
     }
@@ -4635,6 +5202,7 @@ mod tests {
         for name in [
             "entity/pig/pig",
             "entity/pig/pig_saddle",
+            "entity/cow/mooshroom",
             "entity/rabbit/brown",
             "entity/rabbit/white",
             "entity/rabbit/caerbannog",
@@ -4758,6 +5326,32 @@ mod tests {
             .iter()
             .zip(&wolf_stand.vertices)
             .any(|(a, b)| a.pos != b.pos));
+        // Wave-6 (§10.4): the snapshot health_frac now drives the
+        // sitting wolf's tail droop — a 0-health sitting wolf
+        // poses differently from a full-health one (was hardcoded
+        // 1.0; `wolf_sit` above is the health_frac=1.0 arm).
+        let wolf_hurt_sit = build_animal_mesh(
+            &AnimalRenderState {
+                tamed: true,
+                sitting: true,
+                health_frac: 0.0,
+                ..render_state_for(AnimalKind::Wolf)
+            },
+            &image,
+            &index,
+        );
+        assert_eq!(wolf_hurt_sit.vertices.len(), wolf_sit.vertices.len());
+        assert!(wolf_hurt_sit
+            .vertices
+            .iter()
+            .zip(&wolf_sit.vertices)
+            .any(|(a, b)| a.pos != b.pos));
+        // Wave-6 mooshroom arm: the 9-part cow clone at 64x32.
+        assert_eq!(
+            verts(&render_state_for(AnimalKind::Mooshroom)),
+            9 * 24,
+            "mooshroom: 9 parts x 24 verts"
+        );
         // Ocelot wild + tamed morph both build.
         assert!(verts(&render_state_for(AnimalKind::Ocelot)) > 0);
         assert!(
@@ -4775,5 +5369,207 @@ mod tests {
             }),
             8 * 24
         );
+    }
+
+    #[test]
+    fn animal3_spawn_plan_shape_and_spawn_installs() {
+        // Spec §10.1: adult + baby mooshroom at centre ±2.5x.
+        assert_eq!(ANIMAL3_SPAWNS.len(), 2);
+        assert!(ANIMAL3_SPAWNS
+            .iter()
+            .all(|(k, _, _)| *k == AnimalKind::Mooshroom));
+        assert!(!ANIMAL3_SPAWNS[0].2);
+        assert!(ANIMAL3_SPAWNS[1].2);
+        assert_eq!(ANIMAL3_SPAWNS[0].1[0].abs(), 2.5);
+        assert_eq!(ANIMAL3_SPAWNS[1].1[0].abs(), 2.5);
+        for (_, off, _) in &ANIMAL3_SPAWNS {
+            assert!((8.5 + off[0]) >= 0.0 && (8.5 + off[0]) < 16.0);
+            assert!((8.5 + off[1]) >= 0.0 && (8.5 + off[1]) < 16.0);
+        }
+        let world = animal_test_world();
+        let mut animals = AnimalWorld::new(31);
+        let ids = spawn_showcase_animals3(&mut animals, &world, [8.5, 64.0, 8.5]);
+        assert_eq!(ids.len(), 2);
+        for &id in &ids {
+            let s = animals.get(id).expect("spawned mooshroom present");
+            assert!(!s.scheduler.goals.is_empty(), "scheduler installed {id}");
+            assert!(s.entity.persistence_required, "persistent showcase3 {id}");
+            assert_eq!(s.entity.pos[1], 64.0, "surface spawn {id}");
+        }
+        assert!(!animals.get(ids[0]).unwrap().is_baby);
+        assert!(animals.get(ids[1]).unwrap().is_baby);
+        // Facing the centre: adult at (+2.5,+2.5) looks back NW
+        // (yaw 135), baby at (-2.5,+2.5) looks back NE (yaw -135).
+        let yaw_a = animals.get(ids[0]).unwrap().entity.yaw;
+        let yaw_b = animals.get(ids[1]).unwrap().entity.yaw;
+        assert!((yaw_a - 135.0).abs() < 1e-3, "adult yaw {yaw_a}");
+        assert!((yaw_b + 135.0).abs() < 1e-3, "baby yaw {yaw_b}");
+    }
+
+    #[test]
+    fn pose_shot_token_table_15_kinds_and_garbage() {
+        // All 15 lowercase tokens × both ages (spec §3.6), in
+        // `AnimalKind::all()` spawn-id order.
+        let token_kinds: Vec<AnimalKind> = POSE_KIND_TOKENS.iter().map(|(_, k)| *k).collect();
+        assert_eq!(token_kinds, AnimalKind::all().to_vec());
+        for (name, kind) in POSE_KIND_TOKENS {
+            assert_eq!(
+                parse_pose_shot_token(&format!("{name}:adult")),
+                Some((kind, name, false)),
+                "{name}:adult"
+            );
+            assert_eq!(
+                parse_pose_shot_token(&format!("{name}:baby")),
+                Some((kind, name, true)),
+                "{name}:baby"
+            );
+        }
+        for garbage in [
+            "",
+            "pig",
+            "pig:",
+            ":adult",
+            "pig:old",
+            "dragon:adult",
+            "Pig:adult",
+            "pig:ADULT",
+            "pig:adult:extra",
+            "skeleton-horse:adult",
+            "skeletonhorse:adult",
+        ] {
+            assert_eq!(parse_pose_shot_token(garbage), None, "{garbage:?}");
+        }
+    }
+
+    #[test]
+    fn pose_env_parse_tables() {
+        // CASCADE_POSE: the 7 frozen values; absent/garbage ⇒ idle.
+        assert_eq!(PoseKind::parse(Some("idle")), PoseKind::Idle);
+        assert_eq!(PoseKind::parse(Some("walk")), PoseKind::Walk);
+        assert_eq!(PoseKind::parse(Some("graze")), PoseKind::Graze);
+        assert_eq!(PoseKind::parse(Some("sit")), PoseKind::Sit);
+        assert_eq!(PoseKind::parse(Some("hang")), PoseKind::Hang);
+        assert_eq!(PoseKind::parse(Some("fly")), PoseKind::Fly);
+        assert_eq!(PoseKind::parse(Some("swim")), PoseKind::Swim);
+        assert_eq!(PoseKind::parse(None), PoseKind::Idle);
+        assert_eq!(PoseKind::parse(Some("dance")), PoseKind::Idle);
+        for pose in [
+            PoseKind::Idle,
+            PoseKind::Walk,
+            PoseKind::Graze,
+            PoseKind::Sit,
+            PoseKind::Hang,
+            PoseKind::Fly,
+            PoseKind::Swim,
+        ] {
+            assert_eq!(PoseKind::parse(Some(pose.name())), pose, "{}", pose.name());
+        }
+        // Yaw: decimal, garbage/non-finite ⇒ 0.
+        assert_eq!(parse_pose_yaw_deg(Some("90")), 90.0);
+        assert_eq!(parse_pose_yaw_deg(Some(" 45.5 ")), 45.5);
+        assert_eq!(parse_pose_yaw_deg(Some("-180")), -180.0);
+        assert_eq!(parse_pose_yaw_deg(Some("junk")), 0.0);
+        assert_eq!(parse_pose_yaw_deg(Some("inf")), 0.0);
+        assert_eq!(parse_pose_yaw_deg(Some("NaN")), 0.0);
+        assert_eq!(parse_pose_yaw_deg(None), 0.0);
+        assert_eq!(fmt_pose_yaw(90.0), "90");
+        assert_eq!(fmt_pose_yaw(0.0), "0");
+        assert_eq!(fmt_pose_yaw(-0.0), "0");
+        assert_eq!(fmt_pose_yaw(45.5), "45.5");
+        // Exit ticks: default 40, 0 = never, garbage ⇒ default.
+        assert_eq!(parse_pose_exit_ticks(None), 40);
+        assert_eq!(parse_pose_exit_ticks(Some("0")), 0);
+        assert_eq!(parse_pose_exit_ticks(Some("12")), 12);
+        assert_eq!(parse_pose_exit_ticks(Some(" 7 ")), 7);
+        assert_eq!(parse_pose_exit_ticks(Some("junk")), 40);
+        assert_eq!(parse_pose_exit_ticks(Some("-1")), 40);
+    }
+
+    #[test]
+    fn pose_override_all_seven_poses() {
+        let base = AnimalRenderState {
+            walk_phase: 9.0,
+            head_pitch: 0.1,
+            sitting: false,
+            hanging: false,
+            vel_y: -3.0,
+            ..render_state_for(AnimalKind::Pig)
+        };
+        // Idle (and mismatch-by-omission) is the identity.
+        assert_eq!(pose_override(base, PoseKind::Idle), base);
+        let walked = pose_override(base, PoseKind::Walk);
+        assert_eq!(walked.walk_phase, 2.0);
+        assert_eq!(walked.head_pitch, 0.1);
+        let grazed = pose_override(base, PoseKind::Graze);
+        assert_eq!(grazed.head_pitch, 0.85);
+        assert_eq!(grazed.walk_phase, 9.0);
+        let sat = pose_override(base, PoseKind::Sit);
+        assert!(sat.sitting);
+        assert!(!sat.hanging);
+        let hung = pose_override(base, PoseKind::Hang);
+        assert!(hung.hanging);
+        // Fly clears a hanging snapshot.
+        let flying = pose_override(
+            AnimalRenderState {
+                hanging: true,
+                ..base
+            },
+            PoseKind::Fly,
+        );
+        assert!(!flying.hanging);
+        let swam = pose_override(base, PoseKind::Swim);
+        assert_eq!(swam.vel_y, 0.05);
+    }
+
+    #[test]
+    fn spawn_adapter_loaded_list_and_walk_bounds() {
+        let world = animal_test_world(); // chunk (0,0) only, stone y<64
+                                         // Adapter probes over the store (§10.2).
+        let adapter = SpawnWorldAdapter(&world);
+        assert_eq!(adapter.spawn_block_id(8, 63, 8), 1, "stone top");
+        assert_eq!(adapter.spawn_block_id(8, 64, 8), 0, "air above");
+        assert_eq!(adapter.spawn_block_id(100, 63, 100), 0, "unloaded = air");
+        assert_eq!(adapter.spawn_biome_raw(8, 8), 0);
+        let pos = BlockPos::new(8, 200, 8);
+        assert_eq!(
+            adapter.spawn_light(8, 200, 8),
+            world.store.sky_light(pos).max(world.store.block_light(pos))
+        );
+        assert!(adapter.spawn_chunk_loaded(0, 0));
+        assert!(!adapter.spawn_chunk_loaded(1, 0));
+        // Loaded-desired list: only the loaded centre chunk.
+        assert_eq!(loaded_desired_chunk_list(&world, cp(0, 0), 1), vec![(0, 0)]);
+        assert!(loaded_desired_chunk_list(&world, cp(9, 9), 2).is_empty());
+        // Walk rect (§10.2): chunk-block edges, empty ⇒ None.
+        assert_eq!(walk_bounds_for_loaded_chunks(&[]), None);
+        assert_eq!(
+            walk_bounds_for_loaded_chunks(&[(0, 0)]),
+            Some(WalkBounds {
+                min_x: 0.0,
+                max_x: 16.0,
+                min_z: 0.0,
+                max_z: 16.0,
+            })
+        );
+        assert_eq!(
+            walk_bounds_for_loaded_chunks(&[(-1, 2), (3, -2)]),
+            Some(WalkBounds {
+                min_x: -16.0,
+                max_x: 64.0,
+                min_z: -32.0,
+                max_z: 48.0,
+            })
+        );
+    }
+
+    #[test]
+    fn prune_animal_ids_drops_stale_entries() {
+        let mut animals = AnimalWorld::new(3);
+        let live = animals.spawn(AnimalKind::Pig.params(), [0.0, 64.0, 0.0], false);
+        let mut ids = vec![live, 9999, live];
+        prune_animal_ids(&mut ids, &animals);
+        assert_eq!(ids, vec![live, live], "stale id dropped, live kept");
+        prune_animal_ids(&mut ids, &animals);
+        assert_eq!(ids, vec![live, live]);
     }
 }

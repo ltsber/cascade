@@ -921,6 +921,11 @@ pub struct AiContext<'a> {
     // animals.rs (rabbit variant 7 + `entity.named`, spec §6.1.2);
     // gates `animal_goals::KillerBunnyAttack`. Default false.
     pub killer_bunny: bool,
+    // Additive Wave-6 field (wave-06-spec §3.3): bridge-computed in
+    // animals.rs from `AnimalTickInput.walk_bounds` — true when the
+    // point 2.0 blocks ahead of the feet centre along yaw lies outside
+    // the walk rect. Default false in both constructors.
+    pub ahead_out_of_bounds: bool,
 }
 
 impl<'a> AiContext<'a> {
@@ -952,6 +957,7 @@ impl<'a> AiContext<'a> {
             prey_pos: None,
             ceiling_dist: 16.0,
             killer_bunny: false,
+            ahead_out_of_bounds: false,
         }
     }
 

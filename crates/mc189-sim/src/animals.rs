@@ -55,6 +55,16 @@
 //! tamed animals never despawn (skipping the despawn draw — the one
 //! documented stream change, §6.1.8).
 //!
+//! Wave-6 bridge additions (wave-06-spec §3.3/§6): optional walk
+//! bounds ([`AnimalTickInput::walk_bounds`]; `tick` passes `None`, so
+//! the Wave-5 path is bit-identical) feed the `ahead_out_of_bounds`
+//! probe — the point 2.0 blocks ahead along yaw is outside the rect —
+//! copied into `AiContext` pre-scheduler, and clamp the tamed
+//! teleport destination xz into the rect inset by 1.0 (degenerate
+//! rect ⇒ clamp skipped). Render snapshots gain `health_frac`.
+//! The mooshroom (§3.1/§6.3) is a cow-valued Land kind whose bowl /
+//! shears interactions queue the reused `Milked` / `Shear` events.
+//!
 //! Determinism (F5): one [`JavaRandom`] per [`AnimalWorld`], seeded in
 //! [`AnimalWorld::new`]; goals, egg resets and despawn draws all draw
 //! from that single stream in spawn order, so same seed + same world +
@@ -136,6 +146,12 @@ pub const ITEM_RAW_FISH: u16 = 349;
 pub const ITEM_HORSE_ARMOR_IRON: u16 = 418;
 pub const ITEM_HORSE_ARMOR_GOLD: u16 = 420;
 pub const ITEM_HORSE_ARMOR_DIAMOND: u16 = 419;
+/// Wave-6 mooshroom items (wave-06-spec §3.2, frozen ids): bowl 320
+/// used on an adult mooshroom yields mushroom stew 282; shearing an
+/// adult mooshroom drops (caller-side) 5 × red mushroom 40.
+pub const ITEM_BOWL: u16 = 320;
+pub const ITEM_RED_MUSHROOM: u16 = 40;
+pub const ITEM_MUSHROOM_STEW: u16 = 282;
 
 /// How the bridge integrates movement for a species (spec §3.1/§6.1.4).
 /// `Land` is the Wave-4 path verbatim; `Squid` is the land path in dry
@@ -162,6 +178,7 @@ pub enum AnimalKind {
     Bat,
     Squid,
     Wolf,
+    Mooshroom,
     Ocelot,
     Horse,
     Donkey,
@@ -182,6 +199,7 @@ impl AnimalKind {
             AnimalKind::Bat => 65,
             AnimalKind::Squid => 94,
             AnimalKind::Wolf => 95,
+            AnimalKind::Mooshroom => 96,
             AnimalKind::Ocelot => 98,
             AnimalKind::Horse
             | AnimalKind::Donkey
@@ -203,6 +221,7 @@ impl AnimalKind {
             AnimalKind::Bat => &BAT_PARAMS,
             AnimalKind::Squid => &SQUID_PARAMS,
             AnimalKind::Wolf => &WOLF_PARAMS,
+            AnimalKind::Mooshroom => &MOOSHROOM_PARAMS,
             AnimalKind::Ocelot => &OCELOT_PARAMS,
             AnimalKind::Horse => &HORSE_PARAMS,
             AnimalKind::Donkey => &DONKEY_PARAMS,
@@ -213,9 +232,9 @@ impl AnimalKind {
         }
     }
 
-    /// All 14 kinds, in spawn-id order (horse-family variants share
+    /// All 15 kinds, in spawn-id order (horse-family variants share
     /// spawn id 100 and stay grouped).
-    pub fn all() -> [AnimalKind; 14] {
+    pub fn all() -> [AnimalKind; 15] {
         [
             AnimalKind::Bat,
             AnimalKind::Pig,
@@ -224,6 +243,7 @@ impl AnimalKind {
             AnimalKind::Chicken,
             AnimalKind::Squid,
             AnimalKind::Wolf,
+            AnimalKind::Mooshroom,
             AnimalKind::Ocelot,
             AnimalKind::Horse,
             AnimalKind::Donkey,
@@ -336,6 +356,34 @@ pub const SHEEP_PARAMS: SpeciesParams = SpeciesParams {
 pub const COW_PARAMS: SpeciesParams = SpeciesParams {
     kind: AnimalKind::Cow,
     spawn_type: 92,
+    width: 0.9,
+    height: 1.3,
+    health: 10.0,
+    walk_speed: 0.21,
+    panic_speed: 0.34,
+    tempt_foods: &[296],
+    fall_clamp: 0.0,
+    baby_scale: 0.5,
+    mover: Mover::Land,
+    breed_foods: &[296],
+    prey_kinds: &[],
+    aggro_range: 0.0,
+    heal_foods: &[],
+    tame_item: None,
+    tame_chance: 0.0,
+    tempt_requires_sneak: false,
+    growth_ticks: 24000,
+    tex_w: 64,
+    tex_h: 32,
+};
+
+/// Mooshroom: cow values (0.9×1.3, health 10, wheat 296 tempt/breed,
+/// walk 0.21, panic 0.34), spawn type 96, sprite 64×32, Land mover
+/// (wave-06-spec §3.1 frozen). No variant: `variant`/`markings` stay 0
+/// for spawns through [`AnimalWorld::spawn`] (§6.1).
+pub const MOOSHROOM_PARAMS: SpeciesParams = SpeciesParams {
+    kind: AnimalKind::Mooshroom,
+    spawn_type: 96,
     width: 0.9,
     height: 1.3,
     health: 10.0,
@@ -874,15 +922,40 @@ pub enum InteractOutcome {
     Bucked,
     Disturbed,
     NotApplicable,
+    // Wave-6 additions (wave-06-spec §3.2/§6.3, appended): adult
+    // mooshroom + bowl (`Stewed{true}`: the caller consumes the bowl
+    // for mushroom stew 282 and the bridge queues `Milked`), and
+    // adult mooshroom + shears (`MooshroomSheared{false}`: shears are
+    // never consumed, the bridge queues `Shear`, and the animal
+    // stays a mooshroom with no persistent state — repeatable).
+    Stewed { consume: bool },
+    MooshroomSheared { consume: bool },
+}
+
+/// Axis-aligned walk rectangle in world xz (wave-06-spec §3.3):
+/// `min_x..=max_x` × `min_z..=max_z`, inclusive. Feeds the
+/// `ahead_out_of_bounds` probe and the tamed-teleport clamp; it never
+/// constrains ordinary movement by itself (goals treat the probe
+/// like `ahead_blocked`). A rect narrower/deeper than 2.0 blocks on
+/// an axis has an empty 1.0-inset interior (degenerate) and is
+/// skipped by the teleport clamp.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WalkBounds {
+    pub min_x: f64,
+    pub max_x: f64,
+    pub min_z: f64,
+    pub max_z: f64,
 }
 
 /// Per-tick player input for the bridge (spec §3.4). `tick` is the
-/// `sneaking: false` shorthand.
+/// `sneaking: false` shorthand. Wave-6 appended `walk_bounds`;
+/// `tick` passes `None` (bit-identical Wave-5 behaviour).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AnimalTickInput {
     pub player_pos: [f64; 3],
     pub held_item: Option<u16>,
     pub sneaking: bool,
+    pub walk_bounds: Option<WalkBounds>,
 }
 
 /// Snapshot for the renderer (spec §5): pose inputs only, no scheduler
@@ -917,6 +990,9 @@ pub struct AnimalRenderState {
     pub vel_y: f64,
     /// 0 = newborn baby, 1 = adult (see `AnimalState::growth_progress`).
     pub growth_progress: f32,
+    // -- Wave-6 addition (wave-06-spec §3.3, filled in render_states) --
+    /// `clamp(entity.health / params.health, 0, 1)` at snapshot time.
+    pub health_frac: f32,
 }
 
 /// All live animals plus the single shared RNG stream (F5).
@@ -1067,6 +1143,7 @@ impl AnimalWorld {
                 player_pos,
                 held_item: player_held_item,
                 sneaking: false,
+                walk_bounds: None,
             },
         )
     }
@@ -1082,6 +1159,7 @@ impl AnimalWorld {
         let player_pos = input.player_pos;
         let player_held_item = input.held_item;
         let sneaking = input.sneaking;
+        let walk_bounds = input.walk_bounds;
         self.tick_count += 1;
         let tick_count = self.tick_count;
         let mut events = std::mem::take(&mut self.pending_events);
@@ -1129,6 +1207,11 @@ impl AnimalWorld {
                     .clamp(0.0, CEILING_PROBE_CAP),
                 None => CEILING_PROBE_CAP,
             };
+            // Wave-6 probe (§3.3): bounds set AND the point 2.0 ahead
+            // along yaw lies outside the rect (edges inclusive-inside).
+            // Computed pre-scheduler from the pre-move position/yaw.
+            let ahead_out_of_bounds =
+                walk_bounds.is_some_and(|b| ahead_point_out_of_bounds(pos_before, yaw_deg, &b));
             let nearby: Vec<[f64; 3]> = animals
                 .iter()
                 .enumerate()
@@ -1240,6 +1323,7 @@ impl AnimalWorld {
                 // scheduler's `KillerBunnyAttack` goal. It carries no
                 // RNG draw; non-killer rabbits probe it false.
                 ctx.killer_bunny = killer_bunny;
+                ctx.ahead_out_of_bounds = ahead_out_of_bounds;
                 let ran = scheduler.tick(&mut ctx);
                 let pose_out = (ctx.head_yaw_add, ctx.head_pitch, ctx.hanging);
                 let damage = ctx.damage_dealt;
@@ -1437,8 +1521,19 @@ impl AnimalWorld {
                 {
                     let off_x = (rng.next_double() * 2.0 - 1.0) * 2.0;
                     let off_z = (rng.next_double() * 2.0 - 1.0) * 2.0;
-                    state.entity.pos =
-                        [player_pos[0] + off_x, player_pos[1], player_pos[2] + off_z];
+                    let mut dest = [player_pos[0] + off_x, player_pos[1], player_pos[2] + off_z];
+                    // Wave-6 (§3.3): with bounds set, clamp the
+                    // destination xz into the rect inset by 1.0.
+                    // Degenerate rect (inset empty on either axis)
+                    // skips the clamp — the teleport itself still
+                    // happens, to the unclamped destination.
+                    if let Some(b) = walk_bounds {
+                        if inset_non_empty(&b) {
+                            dest[0] = dest[0].clamp(b.min_x + 1.0, b.max_x - 1.0);
+                            dest[2] = dest[2].clamp(b.min_z + 1.0, b.max_z - 1.0);
+                        }
+                    }
+                    state.entity.pos = dest;
                 }
             }
 
@@ -1578,8 +1673,23 @@ impl AnimalWorld {
                 love_ticks: a.love_ticks,
                 vel_y: a.entity.vel[1],
                 growth_progress: a.growth_progress(),
+                // §3.3: clamp(health / params.health, 0, 1); all
+                // shipped params have positive health, the guard only
+                // keeps a hypothetical zero-health param from
+                // producing NaN/inf fractions.
+                health_frac: if a.params.health > 0.0 {
+                    (a.entity.health / a.params.health).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                },
             })
             .collect()
+    }
+
+    /// Live animal ids in spawn order (wave-06-spec §3.2; the spawn
+    /// director counts categories through this list).
+    pub fn ids(&self) -> Vec<u32> {
+        self.animals.iter().map(|a| a.entity.id).collect()
     }
 
     pub fn len(&self) -> usize {
@@ -1608,7 +1718,8 @@ impl AnimalWorld {
 
     /// Right-click interaction (spec §6.3 precedence, first match
     /// wins; `consume` in the outcome tells the caller to decrement
-    /// the held stack). Order: shears/sheep, bucket/cow,
+    /// the held stack). Order: shears/sheep, mooshroom shears/bowl/
+    /// bucket (Wave-6 §6.3), bucket/cow,
     /// saddle (pig, then tamed living horse-family), armor
     /// (living horse-family), dye/tamed-wolf collar, wolf/ocelot
     /// tame items, empty-hand (sit toggle, then horse ride attempt),
@@ -1666,6 +1777,35 @@ impl AnimalWorld {
             st.wool_regrow_ticks = WOOL_REGROW_TICKS;
             st.pending_shear = true;
             return InteractOutcome::Sheared { consume: false };
+        }
+        // 1b. Wave-6 mooshroom branches (§6.3, after sheep-shear,
+        // before bucket/cow, first-match): shears + adult mooshroom
+        // consumes nothing, queues `Shear`, and sets no persistent
+        // state — the animal stays a mooshroom and the shear is
+        // repeatable (no regrow timer is modelled; documented
+        // simplification). Baby shear is a blocked `None`.
+        if item == Some(ITEM_SHEARS) && kind == AnimalKind::Mooshroom {
+            if is_baby {
+                return InteractOutcome::None;
+            }
+            self.pending_events.push(AnimalEvent::Shear { id });
+            return InteractOutcome::MooshroomSheared { consume: false };
+        }
+        // 1c. Bowl + adult mooshroom: `Stewed{true}` (caller consumes
+        // the bowl for mushroom stew 282) and queues `Milked` (event
+        // reuse — play/sounds distinguish by kind). Baby is `None`.
+        if item == Some(ITEM_BOWL) && kind == AnimalKind::Mooshroom {
+            if is_baby {
+                return InteractOutcome::None;
+            }
+            self.pending_events.push(AnimalEvent::Milked { id });
+            return InteractOutcome::Stewed { consume: true };
+        }
+        // 1d. Bucket + mooshroom: the bucket/milk category is cow-only
+        // (frozen §6.3) — `NotApplicable` for adult and baby alike,
+        // never `Milked`. Wheat falls through to the foods path.
+        if item == Some(ITEM_BUCKET) && kind == AnimalKind::Mooshroom {
+            return InteractOutcome::NotApplicable;
         }
         // 2. Bucket + adult cow.
         if item == Some(ITEM_BUCKET) && kind == AnimalKind::Cow {
@@ -2011,6 +2151,25 @@ fn block_below_is_grass(world: &dyn BlockWorld, pos: [f64; 3]) -> bool {
     world.block_at(bx, by, bz).id().get() == 2
 }
 
+/// Wave-6 bounds probe (§3.3): true when the point 2.0 blocks ahead
+/// of the feet centre along yaw (0° = +z, forward = `(-sin, cos)`,
+/// same convention as [`ahead_is_blocked`]) lies outside `bounds`.
+/// The rect edges are inclusive-inside: a probe point exactly on
+/// `min`/`max` counts as inside.
+fn ahead_point_out_of_bounds(pos: [f64; 3], yaw_deg: f32, bounds: &WalkBounds) -> bool {
+    let yaw = f64::from(yaw_deg).to_radians();
+    let px = pos[0] - yaw.sin() * 2.0;
+    let pz = pos[2] + yaw.cos() * 2.0;
+    px < bounds.min_x || px > bounds.max_x || pz < bounds.min_z || pz > bounds.max_z
+}
+
+/// True when the 1.0-inset interior of `bounds` is non-empty on both
+/// axes (`min + 1.0 <= max - 1.0`), so a teleport destination can be
+/// clamped into it (§3.3 degenerate-rect skip).
+fn inset_non_empty(bounds: &WalkBounds) -> bool {
+    bounds.min_x + 1.0 <= bounds.max_x - 1.0 && bounds.min_z + 1.0 <= bounds.max_z - 1.0
+}
+
 /// Solid-or-liquid block at feet level, [`AHEAD_PROBE_DIST`] ahead of the
 /// feet centre along yaw (0° = +z, forward = `(-sin, cos)`).
 fn ahead_is_blocked(world: &dyn BlockWorld, pos: [f64; 3], yaw_deg: f32) -> bool {
@@ -2111,6 +2270,14 @@ mod tests {
         assert_eq!(PIG_PARAMS.health, 10.0);
         assert_eq!(SHEEP_PARAMS.health, 8.0);
         assert_eq!(COW_PARAMS.health, 10.0);
+        // Wave-6 §3.1/§6.1: mooshroom is cow-valued, spawn type 96
+        // (its MOB_TABLE size row is checked by the loop above).
+        assert_eq!(MOOSHROOM_PARAMS.spawn_type, 96);
+        assert_eq!(MOOSHROOM_PARAMS.health, 10.0);
+        assert_eq!(MOOSHROOM_PARAMS.walk_speed, 0.21);
+        assert_eq!(MOOSHROOM_PARAMS.panic_speed, 0.34);
+        assert_eq!(MOOSHROOM_PARAMS.mover, Mover::Land);
+        assert_eq!(MOOSHROOM_PARAMS.fall_clamp, 0.0);
         assert_eq!(CHICKEN_PARAMS.health, 4.0);
         assert_eq!(PIG_PARAMS.tempt_foods, &[391, 392]);
         assert_eq!(SHEEP_PARAMS.tempt_foods, &[296]);
@@ -2125,8 +2292,16 @@ mod tests {
         assert_eq!(PIG_PARAMS.breed_foods, &[391, 392]);
         assert_eq!(SHEEP_PARAMS.breed_foods, &[296]);
         assert_eq!(COW_PARAMS.breed_foods, &[296]);
+        assert_eq!(MOOSHROOM_PARAMS.tempt_foods, &[296]);
+        assert_eq!(MOOSHROOM_PARAMS.breed_foods, &[296]);
         assert_eq!(CHICKEN_PARAMS.breed_foods, &[295, 361, 362]);
-        for p in [PIG_PARAMS, SHEEP_PARAMS, COW_PARAMS, CHICKEN_PARAMS] {
+        for p in [
+            PIG_PARAMS,
+            SHEEP_PARAMS,
+            COW_PARAMS,
+            MOOSHROOM_PARAMS,
+            CHICKEN_PARAMS,
+        ] {
             assert_eq!(p.growth_ticks, 24000);
             assert_eq!((p.tex_w, p.tex_h), (64, 32));
             assert!(p.prey_kinds.is_empty() && p.aggro_range == 0.0);
@@ -3335,6 +3510,7 @@ mod tests {
                 player_pos: PLAYER_NEAR,
                 held_item: Some(349),
                 sneaking: false,
+                walk_bounds: None,
             },
         );
         w.tick_with_input(
@@ -3343,6 +3519,7 @@ mod tests {
                 player_pos: PLAYER_NEAR,
                 held_item: Some(349),
                 sneaking: true,
+                walk_bounds: None,
             },
         );
         assert_eq!(
@@ -3406,5 +3583,416 @@ mod tests {
         assert_eq!(a.entity.pos, before, "sitting wolf must not move");
         assert_eq!(a.entity.vel[0], 0.0);
         assert_eq!(a.entity.vel[2], 0.0);
+    }
+
+    // ------------------------------------------------------------------
+    // Wave-6 tests (wave-06-spec §3.1–3.3/§6: mooshroom, walk bounds)
+    // ------------------------------------------------------------------
+
+    /// Recorder for the bridge-filled `ahead_out_of_bounds` probe.
+    type BoundsSeen = Rc<RefCell<Vec<bool>>>;
+    struct BoundsRecorder {
+        seen: BoundsSeen,
+    }
+    impl Goal for BoundsRecorder {
+        fn mutex(&self) -> u8 {
+            MUTEX_MOVE
+        }
+        fn can_use(&mut self, _ctx: &AiContext) -> bool {
+            true
+        }
+        fn tick(&mut self, ctx: &mut AiContext) {
+            self.seen.borrow_mut().push(ctx.ahead_out_of_bounds);
+        }
+    }
+
+    fn tick_with_bounds(
+        w: &mut AnimalWorld,
+        world: &dyn BlockWorld,
+        bounds: Option<WalkBounds>,
+    ) -> Vec<AnimalEvent> {
+        w.tick_with_input(
+            world,
+            AnimalTickInput {
+                player_pos: PLAYER_NEAR,
+                held_item: None,
+                sneaking: false,
+                walk_bounds: bounds,
+            },
+        )
+    }
+
+    #[test]
+    fn mooshroom_spawn_variant_zero_and_ids() {
+        let mut w = AnimalWorld::new(61);
+        let a = w.spawn(&MOOSHROOM_PARAMS, [0.5, 64.0, 0.5], false);
+        let b = w.spawn_with_variant(&MOOSHROOM_PARAMS, [2.5, 64.0, 0.5], true, 0, 0);
+        let c = w.spawn(&PIG_PARAMS, [4.5, 64.0, 0.5], false);
+        assert_eq!(w.ids(), vec![a, b, c], "ids() is spawn order (§3.2)");
+        for id in [a, b] {
+            let m = w.get(id).unwrap();
+            assert_eq!(m.params.kind, AnimalKind::Mooshroom);
+            assert_eq!(m.variant, 0, "mooshroom variant always 0 (§6.1)");
+            assert_eq!(m.markings, 0);
+            assert_eq!(m.entity.kind, EntityKind::Mob(96));
+            assert_eq!(m.entity.health, 10.0);
+        }
+        assert!(w.get(b).unwrap().is_baby);
+        assert_eq!(
+            (
+                w.get(b).unwrap().effective_width(),
+                w.get(b).unwrap().effective_height()
+            ),
+            (0.45, 0.65),
+            "baby mooshroom AABB is half of 0.9x1.3"
+        );
+        assert_eq!(AnimalKind::all().len(), 15);
+        assert_eq!(AnimalKind::all()[7], AnimalKind::Mooshroom);
+    }
+
+    #[test]
+    fn mooshroom_settles_wanders_and_tempts_to_wheat() {
+        let world = FlatWorld;
+        // Settle + wander (entities::Wander stands in for the goal
+        // row; the mooshroom scheduler row itself is I4's §7.2).
+        let mut w = AnimalWorld::new(67);
+        let id = w.spawn(&MOOSHROOM_PARAMS, [0.5, 64.0, 0.5], false);
+        tick_n(&mut w, &world, 5);
+        {
+            let a = w.get(id).unwrap();
+            assert_eq!(a.entity.pos, [0.5, 64.0, 0.5], "settled rest pos");
+            assert!(a.entity.on_ground);
+            assert_eq!(a.entity.vel, [0.0; 3]);
+        }
+        w.get_mut(id)
+            .unwrap()
+            .scheduler
+            .add_goal(Box::new(Wander::new(0.21)));
+        tick_n(&mut w, &world, 80);
+        let a = w.get(id).unwrap();
+        assert!(
+            a.walk_phase > 0.0,
+            "wander advanced walk_phase {}",
+            a.walk_phase
+        );
+        let moved = (a.entity.pos[0] - 0.5).abs() + (a.entity.pos[2] - 0.5).abs();
+        assert!(
+            moved > 0.5,
+            "wander displaced the mooshroom: {:?}",
+            a.entity.pos
+        );
+        assert_eq!(a.entity.pos[1], 64.0, "stays on the flat floor");
+
+        // Tempt wiring: wheat 296 targets the player, carrot does not.
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let mut w = AnimalWorld::new(67);
+        let id = w.spawn(&MOOSHROOM_PARAMS, [0.5, 64.0, 0.5], false);
+        w.get_mut(id)
+            .unwrap()
+            .scheduler
+            .add_goal(Box::new(CtxRecorder {
+                seen: Rc::clone(&seen),
+            }));
+        w.tick(&world, [5.5, 64.0, 0.5], Some(296));
+        w.tick(&world, [5.5, 64.0, 0.5], Some(391));
+        w.tick(&world, [5.5, 64.0, 0.5], None);
+        assert_eq!(
+            *seen.borrow(),
+            vec![(true, Some(296)), (false, Some(391)), (false, None)],
+            "mooshroom tempt target only for wheat"
+        );
+    }
+
+    #[test]
+    fn mooshroom_bowl_stew_bucket_not_applicable() {
+        let world = FlatWorld;
+        assert_eq!(ITEM_BOWL, 320);
+        assert_eq!(ITEM_MUSHROOM_STEW, 282);
+        assert_eq!(ITEM_RED_MUSHROOM, 40);
+        let mut w = AnimalWorld::new(71);
+        let id = w.spawn(&MOOSHROOM_PARAMS, [0.5, 64.0, 0.5], false);
+        // Bowl -> Stewed{consume:true} (caller swaps bowl for stew
+        // 282) + Milked queued for the next tick (§3.2/§6.3 reuse).
+        assert_eq!(
+            w.interact(id, Some(ITEM_BOWL), false),
+            InteractOutcome::Stewed { consume: true }
+        );
+        let ev = w.tick(&world, PLAYER_NEAR, None);
+        assert!(ev.contains(&AnimalEvent::Milked { id }), "{ev:?}");
+        // Bucket is cow-only: NotApplicable, and no Milked queues.
+        assert_eq!(
+            w.interact(id, Some(ITEM_BUCKET), false),
+            InteractOutcome::NotApplicable
+        );
+        let ev = w.tick(&world, PLAYER_NEAR, None);
+        assert!(
+            !ev.iter().any(|e| matches!(e, AnimalEvent::Milked { .. })),
+            "bucket must not milk a mooshroom: {ev:?}"
+        );
+        // Baby: bowl is a blocked None; bucket stays NotApplicable.
+        let baby = w.spawn(&MOOSHROOM_PARAMS, [2.5, 64.0, 0.5], true);
+        assert_eq!(
+            w.interact(baby, Some(ITEM_BOWL), false),
+            InteractOutcome::None
+        );
+        assert_eq!(
+            w.interact(baby, Some(ITEM_BUCKET), false),
+            InteractOutcome::NotApplicable
+        );
+        // Dead mooshroom: every category is NotApplicable.
+        assert!(w.hurt(id, 999.0, None));
+        assert_eq!(
+            w.interact(id, Some(ITEM_BOWL), false),
+            InteractOutcome::NotApplicable
+        );
+    }
+
+    #[test]
+    fn mooshroom_shear_repeatable_stays_mooshroom() {
+        let world = FlatWorld;
+        let mut w = AnimalWorld::new(73);
+        let id = w.spawn(&MOOSHROOM_PARAMS, [0.5, 64.0, 0.5], false);
+        // Shear x3: each consumes nothing, queues Shear, sets no
+        // persistent state, and the animal remains a mooshroom (§6.3).
+        for i in 0..3 {
+            assert_eq!(
+                w.interact(id, Some(ITEM_SHEARS), false),
+                InteractOutcome::MooshroomSheared { consume: false },
+                "shear #{i}"
+            );
+            let ev = w.tick(&world, PLAYER_NEAR, None);
+            assert!(
+                ev.contains(&AnimalEvent::Shear { id }),
+                "shear #{i}: {ev:?}"
+            );
+            let a = w.get(id).unwrap();
+            assert_eq!(
+                a.params.kind,
+                AnimalKind::Mooshroom,
+                "shear #{i} keeps kind"
+            );
+            assert!(!a.sheared, "shear #{i} sets no sheared state");
+            assert_eq!(a.wool_regrow_ticks, 0, "no regrow timer (§6.3 KD)");
+            assert_eq!(a.entity.health, 10.0);
+        }
+        // Baby shear is a blocked None and queues nothing.
+        let baby = w.spawn(&MOOSHROOM_PARAMS, [2.5, 64.0, 0.5], true);
+        assert_eq!(
+            w.interact(baby, Some(ITEM_SHEARS), false),
+            InteractOutcome::None
+        );
+        let hear = w.tick(&world, PLAYER_NEAR, None);
+        assert!(
+            !hear
+                .iter()
+                .any(|e| matches!(e, AnimalEvent::Shear { id: bid } if *bid == baby)),
+            "baby shear must queue no event: {hear:?}"
+        );
+    }
+
+    #[test]
+    fn mooshroom_breeds_with_wheat_same_cooldown() {
+        let world = FlatWorld;
+        let mut w = AnimalWorld::new(79);
+        let a_id = w.spawn(&MOOSHROOM_PARAMS, [0.5, 64.0, 0.5], false);
+        let b_id = w.spawn(&MOOSHROOM_PARAMS, [1.5, 64.0, 0.5], false);
+        for pid in [a_id, b_id] {
+            assert_eq!(
+                w.interact(pid, Some(296), false),
+                InteractOutcome::FedLove { consume: true }
+            );
+            assert_eq!(w.get(pid).unwrap().love_ticks, BREED_LOVE_TICKS);
+        }
+        let ev = w.tick(&world, PLAYER_NEAR, None);
+        let baby_id = ev
+            .iter()
+            .find_map(|e| match e {
+                AnimalEvent::Born { id, kind } if *kind == AnimalKind::Mooshroom => Some(*id),
+                _ => None,
+            })
+            .expect("mooshroom baby born");
+        assert_eq!(w.len(), 3);
+        {
+            let baby = w.get(baby_id).unwrap();
+            assert!(baby.is_baby);
+            assert_eq!(baby.variant, 0);
+            assert_eq!(baby.parent_id, Some(a_id));
+            assert_eq!(baby.entity.pos, [1.0, 64.0, 0.5], "midpoint spawn");
+        }
+        for pid in [a_id, b_id] {
+            let p = w.get(pid).unwrap();
+            assert_eq!(p.love_ticks, 0, "parent love consumed");
+            assert_eq!(p.breed_cooldown_ticks, BREED_COOLDOWN_TICKS);
+        }
+        // Cooldown blocks re-feeding love; wheat grows the baby.
+        assert_eq!(w.interact(a_id, Some(296), false), InteractOutcome::None);
+        assert_eq!(
+            w.interact(baby_id, Some(296), false),
+            InteractOutcome::Grew { consume: true }
+        );
+        assert_eq!(w.get(baby_id).unwrap().growth_left_ticks, 24000 - 2400);
+    }
+
+    #[test]
+    fn ahead_out_of_bounds_probe_edges_and_none_control() {
+        let world = FlatWorld;
+        let bounds = WalkBounds {
+            min_x: -10.0,
+            max_x: 2.0,
+            min_z: -10.0,
+            max_z: 10.0,
+        };
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let mut w = AnimalWorld::new(83);
+        let id = w.spawn(&MOOSHROOM_PARAMS, [0.5, 64.0, 0.5], false);
+        w.get_mut(id)
+            .unwrap()
+            .scheduler
+            .add_goal(Box::new(BoundsRecorder {
+                seen: Rc::clone(&seen),
+            }));
+        // Facing east (+x, yaw -90): probe point x=2.5 > max_x 2.0.
+        w.get_mut(id).unwrap().entity.yaw = -90.0;
+        tick_with_bounds(&mut w, &world, Some(bounds));
+        // Same edge, generous rect: probe point inside.
+        tick_with_bounds(
+            &mut w,
+            &world,
+            Some(WalkBounds {
+                max_x: 10.0,
+                ..bounds
+            }),
+        );
+        // No bounds: tick() bit-identical control — always false.
+        tick_with_bounds(&mut w, &world, None);
+        w.tick(&world, PLAYER_NEAR, None);
+        // Facing west (yaw 90): probe point x=-1.5 inside the rect.
+        w.get_mut(id).unwrap().entity.yaw = 90.0;
+        tick_with_bounds(&mut w, &world, Some(bounds));
+        // Facing south (+z, yaw 0) near the north edge max_z: move
+        // the animal to z=9.5 first so the probe lands at z=11.5.
+        w.get_mut(id).unwrap().entity.pos = [0.5, 64.0, 9.5];
+        w.get_mut(id).unwrap().entity.yaw = 0.0;
+        tick_with_bounds(
+            &mut w,
+            &world,
+            Some(WalkBounds {
+                max_z: 10.0,
+                ..bounds
+            }),
+        );
+        assert_eq!(
+            *seen.borrow(),
+            vec![true, false, false, false, false, true],
+            "ahead_out_of_bounds only at the loaded edge facing out"
+        );
+        // Default false in the plain constructor too (§3.3).
+        let mut e = Entity::mob(1, 96, [0.0, 0.0, 0.0]);
+        assert!(!AiContext::new(&mut e).ahead_out_of_bounds);
+    }
+
+    #[test]
+    fn tamed_teleport_clamped_to_bounds_inset_and_degenerate_skip() {
+        let world = FlatWorld;
+        let player = [40.5, 64.0, 0.5];
+        // Seed 31: the first two next_double draws are the teleport
+        // offsets (wolf spawn + empty scheduler draw nothing).
+        let mut expect_rng = JavaRandom::new(31);
+        let off_x = (expect_rng.next_double() * 2.0 - 1.0) * 2.0;
+        let off_z = (expect_rng.next_double() * 2.0 - 1.0) * 2.0;
+        let unclamped = [player[0] + off_x, 64.0, player[2] + off_z];
+
+        // Rect east of the player: inset x in [41, 43], z in [-3, 3].
+        let bounds = WalkBounds {
+            min_x: 40.0,
+            max_x: 44.0,
+            min_z: -4.0,
+            max_z: 4.0,
+        };
+        let mut w = AnimalWorld::new(31);
+        let wolf = w.spawn(&WOLF_PARAMS, [0.5, 64.0, 0.5], false);
+        w.get_mut(wolf).unwrap().tamed = true;
+        w.tick_with_input(
+            &world,
+            AnimalTickInput {
+                player_pos: player,
+                held_item: None,
+                sneaking: false,
+                walk_bounds: Some(bounds),
+            },
+        );
+        let pos = w.get(wolf).unwrap().entity.pos;
+        assert_eq!(
+            pos,
+            [
+                unclamped[0].clamp(bounds.min_x + 1.0, bounds.max_x - 1.0),
+                64.0,
+                unclamped[2].clamp(bounds.min_z + 1.0, bounds.max_z - 1.0),
+            ],
+            "teleport destination clamped into the 1.0 inset"
+        );
+        assert!((41.0..=43.0).contains(&pos[0]) && (-3.0..=3.0).contains(&pos[2]));
+
+        // Degenerate rect (width 1.0 < 2.0): clamp skipped, teleport
+        // still lands on the unclamped destination.
+        let degenerate = WalkBounds {
+            max_x: 41.0,
+            ..bounds
+        };
+        let mut w = AnimalWorld::new(31);
+        let wolf = w.spawn(&WOLF_PARAMS, [0.5, 64.0, 0.5], false);
+        w.get_mut(wolf).unwrap().tamed = true;
+        w.tick_with_input(
+            &world,
+            AnimalTickInput {
+                player_pos: player,
+                held_item: None,
+                sneaking: false,
+                walk_bounds: Some(degenerate),
+            },
+        );
+        assert_eq!(
+            w.get(wolf).unwrap().entity.pos,
+            unclamped,
+            "degenerate rect skips only the clamp"
+        );
+    }
+
+    #[test]
+    fn health_frac_render_values_clamped() {
+        let mut w = AnimalWorld::new(89);
+        let pig = w.spawn(&PIG_PARAMS, [0.5, 64.0, 0.5], false);
+        let wolf = w.spawn(&WOLF_PARAMS, [1.5, 64.0, 0.5], false);
+        let moosh = w.spawn(&MOOSHROOM_PARAMS, [2.5, 64.0, 0.5], false);
+        w.get_mut(pig).unwrap().entity.health = 5.0; // 5/10
+        w.get_mut(wolf).unwrap().entity.health = 2.0; // 2/8
+                                                      // Mooshroom stays full; then probe the clamp ends.
+        let rs = w.render_states([0.5, 64.0, 0.5], 10.0);
+        let frac = |kind: AnimalKind| {
+            rs.iter()
+                .find(|r| r.kind == kind)
+                .expect("rendered")
+                .health_frac
+        };
+        assert_eq!(frac(AnimalKind::Pig), 0.5);
+        assert_eq!(frac(AnimalKind::Wolf), 0.25);
+        assert_eq!(frac(AnimalKind::Mooshroom), 1.0);
+        w.get_mut(moosh).unwrap().entity.health = 25.0; // overheal clamps
+        w.get_mut(pig).unwrap().entity.health = -4.0; // dead-pending clamps
+        let rs = w.render_states([0.5, 64.0, 0.5], 10.0);
+        assert_eq!(
+            rs.iter()
+                .find(|r| r.kind == AnimalKind::Mooshroom)
+                .unwrap()
+                .health_frac,
+            1.0
+        );
+        assert_eq!(
+            rs.iter()
+                .find(|r| r.kind == AnimalKind::Pig)
+                .unwrap()
+                .health_frac,
+            0.0
+        );
     }
 }

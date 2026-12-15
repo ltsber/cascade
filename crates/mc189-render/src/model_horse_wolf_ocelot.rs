@@ -24,18 +24,21 @@
 //! confirmed) and Wave-6 screenshot-compare is the pixel arbiter.
 //!
 //! Cross-cutting measurements (all HIGH):
-//! - All 7 horse coats are alpha-identical (4620 opaque px; black vs
-//!   brown alpha diff = 0) — one geometry, coat = texture swap.
+//! - Six of 7 horse coats are alpha-identical (4620 opaque px; black
+//!   vs brown alpha diff = 0); chestnut differs — **4627 px, +7 px at
+//!   row 68 cols {2,3,4,51–54}** (alpha 1–2; W6 I6 PIL re-decode
+//!   2026-12-15, spec §1.7) — still one geometry, coat = texture swap.
 //!   Donkey/mule differ from brown by 276 alpha px, zombie horse by
 //!   228, skeleton horse by 1968 (bone gaps — same boxes, transparent
 //!   faces) — same geometry, own texture file, is the right model.
 //! - Markings (514/580/399/1296 px) and armor (1639/1615/1605 px)
 //!   alpha is a strict subset of the coat alpha (0 px outside) —
 //!   overlays duplicate core boxes at the same tex offsets.
-//! - **No saddle texture exists on disk** (`horse/` holds 18 files,
-//!   none saddle): saddle is state-only (spec §9.1/§9.3). The
-//!   `saddled` parameter below is accepted and deliberately adds no
-//!   parts; a test pins saddled == unsaddled geometry.
+//! - **No saddle texture exists on disk** (`horse/` holds 15 files
+//!   + 3 armor files = 18 recursive, none saddle): saddle is
+//!     state-only (spec §9.1/§9.3). The `saddled` parameter below is
+//!     accepted and deliberately adds no parts; a test pins
+//!     saddled == unsaddled geometry.
 //! - Wolf angry vs wild: alpha identical (941 px), colour-only diff
 //!   (837 px) — texture swap by state, one geometry.
 //! - Wolf tame vs wild: alpha diff is exactly 26 px at cols28-35
@@ -71,6 +74,38 @@
 //! | Ocelot tail | 3,9,1 | (40,2) cat/* | HIGH | all faces 100% (8x10 cols40-47 rows2-11); dark ring bands at rows3 and 6 = tail stripes. Tail-tip px cols42-45 rows0-1 (8px) above the unfold unmodelled LOW. |
 //! | Ocelot legs x4 | 2,6,2 | (0,16) FL/BL, (8,16) FR/BR cat/* | MED (FL/BL HIGH) | (0,16) rect: all faces 100%. (8,16) rect: solid only to row20 (cols8-15 rows21-23 transparent in texture) — FR/BR lower side faces sample transparent texels (LOW anomaly; boxes keep dy=6 so feet reach the ground plane of the shared body). |
 //! | Ocelot snout | — none — | — | LOW (absence) | No candidate box fits the jagged cols0-15 rows10-15 tex region (~48px) at better than ~55% per face; muzzle is painted on the head box (cow precedent). Region left unmodelled, W6 arbiter. |
+//!
+//! ## W6 arbiter disposition (Batch-C2, evidence-gated §9.5 — I6)
+//!
+//! Re-decoded 2026-12-15 (own PIL pass over the runtime PNGs);
+//! outcome is **doc-only, no geometry change** — before/after
+//! zero-pose extents are identical, pinned by
+//! `w6_arbiter_zero_pose_extents_pinned`:
+//! - Horse neck/muzzle/ears/tail placements stay RECALL LOW-MED:
+//!   texture pixels pin box sizes/UVs (table above) but cannot
+//!   discriminate placement pivots. Zero-pose extents (pinned in
+//!   the test below: horse front/side .56/1.11, wolf .73/1.18,
+//!   ocelot .53/1.03) exceed the §11.3 RECALL-LOW ±15% tripwire
+//!   for horse/wolf — a flag for the I8 capture arbiter, not
+//!   proof against the HIGH PIL box evidence, so no placement is
+//!   moved on the tripwire alone. The (80,0) plate stays omitted:
+//!   cols80–115 rows0–11
+//!   are 296/432 opaque in brown, the ear-right unfold (80,1)
+//!   already claims cols80–83 rows1–6, and no recalled part claims
+//!   the remainder — a plate box would double-sample claimed
+//!   texels.
+//! - Wolf body/tail split stays (6,9,6)+(13,4,2): the tail rect
+//!   cols21–50 rows7–12 is 180/180 opaque and the candidate splits
+//!   are alpha-identical over the same union, so extents cannot
+//!   discriminate (§9.5 condition) — KD stands. Tail droop is
+//!   already parameterised by `health_frac` in [`wolf_model`]
+//!   (play-side wiring is I7 §10.4, not geometry here).
+//! - Ocelot snout stays omitted (cols0–15 rows10–15 re-decodes to
+//!   40 jagged opaque px; no candidate box fits). FR/BR leg anomaly
+//!   stands as modelled: the (8,16) rect is opaque rows16–20 and
+//!   fully transparent rows21–23 (re-verified), while FL/BL (0,16)
+//!   is opaque throughout — dy=6 is kept so feet reach the ground
+//!   plane and the transparent lower texels discard at render.
 //!
 //! Placement pivots/offsets (px) are recalled vanilla-style values
 //! constrained by the measured dims and the AABB heights (horse
@@ -229,7 +264,8 @@ pub fn cat_texture(tamed: bool, variant: u8) -> &'static str {
 ///   on the tier texture when `armor` is 1..=3 (armor alpha likewise
 ///   subsets the coat);
 /// - `saddled`: **state-only** — there is no saddle texture on disk
-///   (18 files in `horse/`, none saddle; spec §1.3/§9.1 KD), so the
+///   (15 files + 3 armor files in `horse/`, none saddle; spec
+///   §1.3/§9.1 KD), so the
 ///   flag intentionally adds no parts (pinned by test).
 pub fn horse_model(
     base_texture: &'static str,
@@ -1251,5 +1287,62 @@ mod tests {
         );
         assert_eq!(ocelot_pose(0.0, 0.0, 0.0, 0, false, 1.0).scale, 1.0);
         let _ = bbox_px(&neutral); // bbox helper exercised
+    }
+
+    #[test]
+    fn w6_arbiter_zero_pose_extents_pinned() {
+        // W6 §9.5/§11.3b characterization: zero-pose (default
+        // PartPose, scale 1) projected extents in model px for the
+        // bare adult horse/wolf/ocelot. The §9.5 arbiter outcome is
+        // doc-only (no geometry change), so before == after; this
+        // pin gives any future placement fix a before/after extent
+        // row to diff against. Extents are (min, max) per axis from
+        // the built meshes; front aspect = width/height, side
+        // aspect = depth/height. Values execution-pinned below.
+        let extents = |mesh: &crate::Mesh| -> ([f32; 3], [f32; 3]) { bbox_px(mesh) };
+        let horse = build128(&horse_coat_model(1, 0, false, 0), &PartPose::default());
+        let wolf = build64(&wolf_model(false, false, false, 1.0), &PartPose::default());
+        let ocelot = build64(&ocelot_model(false, 0), &PartPose::default());
+        let (h_min, h_max) = extents(&horse);
+        let (w_min, w_max) = extents(&wolf);
+        let (o_min, o_max) = extents(&ocelot);
+        // Sanity invariants that must hold regardless of the pinned
+        // numbers: ground contact at y=0, positive extents, horse
+        // strictly the largest silhouette.
+        for (name, mn, mx) in [
+            ("horse", h_min, h_max),
+            ("wolf", w_min, w_max),
+            ("ocelot", o_min, o_max),
+        ] {
+            assert_eq!(mn[1], 0.0, "{name} feet must touch y=0");
+            assert!(
+                mx[0] > mn[0] && mx[1] > mn[1] && mx[2] > mn[2],
+                "{name} positive extents"
+            );
+        }
+        assert!(h_max[1] > w_max[1] && h_max[1] > o_max[1]);
+        // Execution-pinned zero-pose extents (model px, tolerance
+        // 0.01 for rotated-part float dust). Before == after for
+        // the W6 doc-only arbiter; a future placement fix must
+        // update these rows with its before/after numbers.
+        let close = |got: f32, want: f32, what: &str| {
+            assert!((got - want).abs() <= 0.01, "{what}: got {got}, want {want}");
+        };
+        close(h_min[0], -10.0, "horse min x");
+        close(h_max[0], 10.0, "horse max x");
+        close(h_max[1], 36.0, "horse max y (mane top)");
+        close(h_min[2], -14.841278, "horse min z (tail ribbon)");
+        close(h_max[2], 25.0, "horse max z (muzzle front)");
+        close(w_min[0], -6.5, "wolf min x (tail ribbon width)");
+        close(w_max[0], 6.5, "wolf max x");
+        close(w_min[1], 0.0, "wolf min y");
+        close(w_max[1], 17.790163, "wolf max y (raised tail tip)");
+        close(w_min[2], -8.928547, "wolf min z");
+        close(w_max[2], 12.0, "wolf max z (snout front)");
+        close(o_min[0], -5.0, "ocelot min x");
+        close(o_max[0], 5.0, "ocelot max x");
+        close(o_max[1], 19.0, "ocelot max y (ear tips)");
+        close(o_min[2], -9.648548, "ocelot min z (curled tail)");
+        close(o_max[2], 10.0, "ocelot max z (head front)");
     }
 }

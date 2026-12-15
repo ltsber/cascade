@@ -79,7 +79,16 @@
 //!   part-local pose above and before `scale`/entity yaw. At
 //!   `body_pitch=0` that stage is skipped, so Wave-4 zero-pose meshes
 //!   are bit-identical. Bat wings reuse `PART_WING_LEFT/RIGHT` +
-//!   `wing_roll` (no new ids).
+//!   `wing_roll` (no new ids). Wave-6 addition: `head_scale` uniformly
+//!   scales head-group points about the `PART_HEAD` pivot **before**
+//!   `Ry(head_yaw) * Rx(head_pitch + graze_pitch)` (normals are
+//!   unchanged: a uniform scale does not rotate directions);
+//!   non-finite/<=0 reads as 1.0 and exactly 1.0 skips the stage, so
+//!   Wave-4/5 meshes are bit-identical. Mooshroom cap parts
+//!   (`PART_MUSHROOM_1..=3`, Wave 6) are body-attached, **not** head
+//!   group: head yaw/pitch/scale leave them untouched, while their
+//!   base rotation still applies about their own pivot and they take
+//!   the all-parts `body_pitch` stage like every other part.
 //! - Face shading is baked by the rotated (post-base, post-pose,
 //!   pre-entity-yaw) normal's dominant axis: +Y 255, -Y 128, +/-Z 204,
 //!   +/-X 153, alpha 255; `hurt` multiplies RGB by (1.0, 0.3, 0.3).
@@ -187,6 +196,14 @@ pub const PART_TENTACLE_6: u8 = 26;
 pub const PART_TENTACLE_7: u8 = 27;
 /// Part id: wolf collar overlay (layer>=2, Wave 5; not head group).
 pub const PART_COLLAR: u8 = 28;
+/// Part id: mooshroom cap 1 (Wave 6; body-attached, not head group —
+/// head yaw/pitch/`head_scale` do not move it; its base rotation is
+/// about its own pivot and it takes the `body_pitch` stage).
+pub const PART_MUSHROOM_1: u8 = 29;
+/// Part id: mooshroom cap 2 (Wave 6; body-attached, not head group).
+pub const PART_MUSHROOM_2: u8 = 30;
+/// Part id: mooshroom cap 3 (Wave 6; body-attached, not head group).
+pub const PART_MUSHROOM_3: u8 = 31;
 
 /// Entity atlas sprite name for the pig texture (atlas allowlist name).
 pub const TEX_PIG: &str = "entity/pig/pig";
@@ -196,6 +213,9 @@ pub const TEX_SHEEP: &str = "entity/sheep/sheep";
 pub const TEX_SHEEP_FUR: &str = "entity/sheep/sheep_fur";
 /// Entity atlas sprite name for the cow texture.
 pub const TEX_COW: &str = "entity/cow/cow";
+/// Entity atlas sprite name for the mooshroom texture (Wave 6;
+/// 64x32, alpha-identical to the cow texture per spec §1.3).
+pub const TEX_MOOSHROOM: &str = "entity/cow/mooshroom";
 /// Entity atlas sprite name for the chicken texture.
 pub const TEX_CHICKEN: &str = "entity/chicken";
 
@@ -225,7 +245,8 @@ pub struct PartBox {
 /// Per-frame pose for [`build_part_mesh`] (frozen Wave-4 spec §4 fields).
 /// Angles are radians; `scale` is a uniform model scale about the feet
 /// origin (1.0 = adult). Non-finite angles read as 0 and a non-finite or
-/// non-positive `scale` reads as 1.
+/// non-positive `scale` reads as 1. Wave-6 `head_scale` follows the
+/// same guard (non-finite/<=0 reads as 1.0, the bit-identical default).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PartPose {
     pub head_yaw: f32,
@@ -242,6 +263,11 @@ pub struct PartPose {
     pub body_pitch: f32,
     /// Wave-5: `Ry` about each tail part's own pivot. 0.0 = no wag.
     pub tail_wag: f32,
+    /// Wave-6: uniform scale of head-group points about the
+    /// `PART_HEAD` pivot, applied before head yaw/pitch. 1.0 = no
+    /// scaling (the stage is skipped, so Wave-4/5 meshes are
+    /// bit-identical); non-finite or <= 0 reads as 1.0.
+    pub head_scale: f32,
 }
 
 impl Default for PartPose {
@@ -255,6 +281,7 @@ impl Default for PartPose {
             scale: 1.0,
             body_pitch: 0.0,
             tail_wag: 0.0,
+            head_scale: 1.0,
         }
     }
 }
@@ -403,7 +430,26 @@ fn pose_point(
     p: [f32; 3],
 ) -> [f32; 3] {
     let local = if is_head_group(part.id) {
-        let r = rot_y(rot_x(sub(p, head_pivot), head_pitch), pose.head_yaw);
+        // Wave-6 head-scale stage: uniform scale of the head-group
+        // offset about the PART_HEAD pivot, before head yaw/pitch.
+        // Skipped at exactly 1.0 (like the body_pitch==0 skip below)
+        // so Wave-4/5 meshes stay bit-identical; non-finite/<=0 => 1.0.
+        let head_scale = if pose.head_scale.is_finite() && pose.head_scale > 0.0 {
+            pose.head_scale
+        } else {
+            1.0
+        };
+        let rel = sub(p, head_pivot);
+        let rel = if head_scale != 1.0 {
+            [
+                rel[0] * head_scale,
+                rel[1] * head_scale,
+                rel[2] * head_scale,
+            ]
+        } else {
+            rel
+        };
+        let r = rot_y(rot_x(rel, head_pitch), pose.head_yaw);
         add(head_pivot, r)
     } else if leg_index(part.id).is_some()
         || part.id == PART_WING_LEFT
@@ -1160,6 +1206,7 @@ pub fn quadruped_pose(
         scale,
         body_pitch: 0.0,
         tail_wag: 0.0,
+        head_scale: 1.0,
     }
 }
 
@@ -1200,6 +1247,7 @@ pub fn chicken_pose(
         scale,
         body_pitch: 0.0,
         tail_wag: 0.0,
+        head_scale: 1.0,
     }
 }
 
@@ -2229,5 +2277,311 @@ mod tests {
         for k in 0..24 {
             assert_eq!(rest.vertices[72 + k].pos, pitched.vertices[72 + k].pos);
         }
+    }
+
+    #[test]
+    fn wave6_mushroom_ids_texture_and_head_group_are_frozen() {
+        assert_eq!(PART_COLLAR, 28);
+        assert_eq!(PART_MUSHROOM_1, 29);
+        assert_eq!(PART_MUSHROOM_2, 30);
+        assert_eq!(PART_MUSHROOM_3, 31);
+        assert_eq!(TEX_MOOSHROOM, "entity/cow/mooshroom");
+        // Body-attached, not head group (spec §3.4): mushroom ids must
+        // not route through the head pivot under yaw/pitch/scale, and
+        // carry no leg-swing slot.
+        for id in [PART_MUSHROOM_1, PART_MUSHROOM_2, PART_MUSHROOM_3] {
+            assert!(!is_head_group(id), "id {id} not in head group");
+            assert_eq!(leg_index(id), None, "id {id} has no leg swing slot");
+        }
+        assert!(is_head_group(PART_HEAD), "head itself stays in head group");
+        // Representative cap boxes sampling the red body-top rect
+        // (28,4) on the 64x32 mooshroom texture fit (spec §5
+        // fits_in_texture check; the mooshroom part table is I5's).
+        for (id, tex_offset) in [
+            (PART_MUSHROOM_1, [28u16, 4]),
+            (PART_MUSHROOM_2, [36, 4]),
+            (PART_MUSHROOM_3, [44, 4]),
+        ] {
+            let cap = PartBox {
+                id,
+                offset: [0.0, 22.0, 0.0],
+                size: [4.0, 2.0, 4.0],
+                tex_offset,
+                pivot: [0.0, 22.0, 0.0],
+                rotation: NO_ROT,
+                mirror: false,
+                layer: 0,
+                texture: TEX_MOOSHROOM,
+            };
+            assert_eq!(cap.texture, TEX_MOOSHROOM);
+            assert_eq!(unfold_rect(&cap), [tex_offset[0], 4, 16, 6]);
+            assert!(
+                fits_in_texture(&cap, 64, 32),
+                "cap id {id} unfold {:?} must fit 64x32",
+                unfold_rect(&cap)
+            );
+        }
+    }
+
+    #[test]
+    fn wave6_head_scale_defaults_to_one_in_pose_and_helpers() {
+        assert_eq!(PartPose::default().head_scale, 1.0);
+        assert_eq!(quadruped_pose(1.0, 0.1, 0.2, 0.3, 0.5).head_scale, 1.0);
+        assert_eq!(chicken_pose(1.0, 0.1, 0.2, true, 7, 0.5).head_scale, 1.0);
+    }
+
+    #[test]
+    fn head_scale_one_is_bit_identical_to_wave5_meshes() {
+        // Explicit 1.0 (the Default) must not change a single f32: the
+        // builder skips the scale stage exactly like body_pitch == 0,
+        // so every Wave-4/5 zero-pose (and posed) mesh is unchanged.
+        let posed = PartPose {
+            head_yaw: 0.3,
+            head_pitch: 0.4,
+            graze_pitch: 0.1,
+            leg_swing: [0.2, -0.2, 0.1, -0.1],
+            wing_roll: 0.3,
+            body_pitch: 0.15,
+            tail_wag: 0.2,
+            ..PartPose::default()
+        };
+        let explicit = PartPose {
+            head_scale: 1.0,
+            ..posed
+        };
+        for model in [
+            pig_model(),
+            sheep_model(false),
+            cow_model(),
+            chicken_model(),
+        ] {
+            assert_eq!(build(&model, &posed), build(&model, &explicit));
+            assert_eq!(
+                build(&model, &PartPose::default()),
+                build(
+                    &model,
+                    &PartPose {
+                        head_scale: 1.0,
+                        ..PartPose::default()
+                    }
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn head_scale_guards_fall_back_to_one() {
+        let parts = cow_model();
+        let base_pose = PartPose {
+            head_yaw: 0.3,
+            head_pitch: 0.4,
+            ..PartPose::default()
+        };
+        let base = build(&parts, &base_pose);
+        for bad in [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.0,
+            -0.0,
+            -0.5,
+            -1.0,
+        ] {
+            let pose = PartPose {
+                head_scale: bad,
+                ..base_pose
+            };
+            assert_eq!(
+                build(&parts, &pose),
+                base,
+                "head_scale {bad} must read as 1.0"
+            );
+        }
+    }
+
+    #[test]
+    fn head_scale_shrinks_and_grows_only_head_group_about_head_pivot() {
+        // Head pivot (0,20,0)px; head box x[-4,4] y[16,24] z[0,8].
+        let head = part(
+            PART_HEAD,
+            [-4.0, 16.0, 0.0],
+            [8.0, 8.0, 8.0],
+            [0, 0],
+            [0.0, 20.0, 0.0],
+            NO_ROT,
+            false,
+        );
+        let body = part(
+            PART_BODY,
+            [-4.0, 8.0, -4.0],
+            [8.0, 8.0, 8.0],
+            [28, 8],
+            [0.0, 12.0, 0.0],
+            NO_ROT,
+            false,
+        );
+        let cap = part(
+            PART_MUSHROOM_1,
+            [-2.0, 22.0, -2.0],
+            [4.0, 2.0, 4.0],
+            [28, 4],
+            [0.0, 22.0, 0.0],
+            NO_ROT,
+            false,
+        );
+        let parts = [head, body, cap];
+        fn slice(m: &Mesh, i: usize) -> Vec<Vertex> {
+            m.vertices[i * 24..i * 24 + 24].to_vec()
+        }
+        let rest = build(&parts, &PartPose::default());
+        let (mn, mx) = bbox_px(&Mesh::new(slice(&rest, 0), vec![]));
+        pos_near(mn, [-4.0, 16.0, 0.0], 1e-3, "head rest min");
+        pos_near(mx, [4.0, 24.0, 8.0], 1e-3, "head rest max");
+        // 0.5 shrinks head-group verts about the head pivot:
+        // x[-2,2] y[18,22] z[0,4].
+        let shrunk_pose = PartPose {
+            head_scale: 0.5,
+            ..PartPose::default()
+        };
+        let shrunk = build(&parts, &shrunk_pose);
+        let (mn, mx) = bbox_px(&Mesh::new(slice(&shrunk, 0), vec![]));
+        pos_near(mn, [-2.0, 18.0, 0.0], 1e-3, "head 0.5 min");
+        pos_near(mx, [2.0, 22.0, 4.0], 1e-3, "head 0.5 max");
+        // Corner px (-4,24,8) -> rel (-4,4,8) -> *0.5 -> (-2,22,4)px.
+        assert!(
+            shrunk.vertices[..24].iter().any(|v| {
+                (v.pos[0] + 0.125).abs() < 1e-4
+                    && (v.pos[1] - 1.375).abs() < 1e-4
+                    && (v.pos[2] - 0.25).abs() < 1e-4
+            }),
+            "head_scale 0.5 corner vertex"
+        );
+        // 1.35 grows only the head group about the same pivot:
+        // x[-5.4,5.4] y[14.6,25.4] z[0,10.8].
+        let grown_pose = PartPose {
+            head_scale: 1.35,
+            ..PartPose::default()
+        };
+        let grown = build(&parts, &grown_pose);
+        let (mn, mx) = bbox_px(&Mesh::new(slice(&grown, 0), vec![]));
+        pos_near(mn, [-5.4, 14.6, 0.0], 1e-3, "head 1.35 min");
+        pos_near(mx, [5.4, 25.4, 10.8], 1e-3, "head 1.35 max");
+        // Body (slice 1) and mushroom cap (slice 2) are bit-identical
+        // under both scales; head normals are unchanged (uniform
+        // scale rotates no direction).
+        for scaled in [&shrunk, &grown] {
+            for i in [1usize, 2] {
+                for (a, b) in slice(scaled, i).iter().zip(slice(&rest, i).iter()) {
+                    assert_eq!(a.pos, b.pos, "slice {i} untouched by head_scale");
+                    assert_eq!(a.normal, b.normal, "slice {i} normal untouched");
+                }
+            }
+            for (a, b) in slice(scaled, 0).iter().zip(slice(&rest, 0).iter()) {
+                assert_eq!(a.normal, b.normal, "head normal unchanged by scale");
+            }
+            assert!(
+                slice(scaled, 0)
+                    .iter()
+                    .zip(slice(&rest, 0).iter())
+                    .any(|(a, b)| a.pos != b.pos),
+                "head verts move under head_scale"
+            );
+        }
+        // Scale applies before head pitch (about the same pivot):
+        // corner rel scaled (-2,2,4), Rx(90deg) -> (-2,-4,2), +pivot
+        // (0,20,0) => (-2,16,2)px = (-0.125, 1.0, 0.125) blocks.
+        let pitched_pose = PartPose {
+            head_pitch: core::f32::consts::FRAC_PI_2,
+            head_scale: 0.5,
+            ..PartPose::default()
+        };
+        let pitched = build(&parts, &pitched_pose);
+        assert!(
+            pitched.vertices[..24].iter().any(|v| {
+                (v.pos[0] + 0.125).abs() < 1e-4
+                    && (v.pos[1] - 1.0).abs() < 1e-4
+                    && (v.pos[2] - 0.125).abs() < 1e-4
+            }),
+            "head_scale 0.5 composed with head pitch corner"
+        );
+    }
+
+    #[test]
+    fn mushroom_part_rotation_about_own_pivot() {
+        // Mushroom cap pivot (0,22,0)px, box x[-2,2] y[20,24] z[0,4]
+        // (rel own pivot y[-2,2], z[0,4]). Its base Rx(+90deg) must
+        // rotate about its OWN pivot: (y,z)->(-z,y) sends the box to
+        // x[-2,2] y[18,22] z[-2,2] — a rotation about the head or body
+        // pivot would land it somewhere else entirely.
+        let body = part(
+            PART_BODY,
+            [-4.0, 8.0, -4.0],
+            [8.0, 8.0, 8.0],
+            [28, 8],
+            [0.0, 12.0, 0.0],
+            NO_ROT,
+            false,
+        );
+        let cap = part(
+            PART_MUSHROOM_1,
+            [-2.0, 20.0, 0.0],
+            [4.0, 4.0, 4.0],
+            [28, 4],
+            [0.0, 22.0, 0.0],
+            [core::f32::consts::FRAC_PI_2, 0.0, 0.0],
+            false,
+        );
+        let parts = [body, cap];
+        let rest = build(&parts, &PartPose::default());
+        let (mn, mx) = bbox_px(&Mesh::new(rest.vertices[24..].to_vec(), vec![]));
+        pos_near(mn, [-2.0, 18.0, -2.0], 1e-3, "cap own-pivot rotated min");
+        pos_near(mx, [2.0, 22.0, 2.0], 1e-3, "cap own-pivot rotated max");
+        // Corner px (2,24,4): rel own pivot (2,2,4) -> Rx90 (2,-4,2)
+        // -> (2,18,2)px = (0.125, 1.125, 0.125) blocks; top-face
+        // normal +Y rotates to +Z under the same base rotation.
+        assert!(
+            rest.vertices[24..].iter().any(|v| {
+                (v.pos[0] - 0.125).abs() < 1e-4
+                    && (v.pos[1] - 1.125).abs() < 1e-4
+                    && (v.pos[2] - 0.125).abs() < 1e-4
+            }),
+            "cap corner rotated about own pivot"
+        );
+        assert_eq!(rest.vertices[24].normal, [0, 0, 127]);
+        // Not head group: head yaw/pitch/scale leave the cap slice
+        // (and the body slice) bit-identical.
+        let head_pose = PartPose {
+            head_yaw: 0.5,
+            head_pitch: 0.7,
+            head_scale: 2.0,
+            ..PartPose::default()
+        };
+        let head_moved = build(&parts, &head_pose);
+        for k in 0..48 {
+            assert_eq!(
+                rest.vertices[k].pos, head_moved.vertices[k].pos,
+                "cap/body vert {k} untouched by head pose"
+            );
+            assert_eq!(rest.vertices[k].normal, head_moved.vertices[k].normal);
+        }
+        // Body-attached: the all-parts body_pitch stage still applies
+        // (Rx(pi) about the body pivot (0,12,0): cap y[18,22] ->
+        // y[2,6]); corner (2,18,2)px -> (2,6,-2)px.
+        let body_pose = PartPose {
+            body_pitch: core::f32::consts::PI,
+            ..PartPose::default()
+        };
+        let flipped = build(&parts, &body_pose);
+        let (mn, mx) = bbox_px(&Mesh::new(flipped.vertices[24..].to_vec(), vec![]));
+        pos_near(mn, [-2.0, 2.0, -2.0], 1e-3, "cap body-pitch min");
+        pos_near(mx, [2.0, 6.0, 2.0], 1e-3, "cap body-pitch max");
+        assert!(
+            flipped.vertices[24..].iter().any(|v| {
+                (v.pos[0] - 0.125).abs() < 1e-4
+                    && (v.pos[1] - 0.375).abs() < 1e-4
+                    && (v.pos[2] + 0.125).abs() < 1e-4
+            }),
+            "cap corner under body_pitch stage"
+        );
     }
 }

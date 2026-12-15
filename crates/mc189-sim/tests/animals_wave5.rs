@@ -157,6 +157,7 @@ fn tick_in(
             player_pos: player,
             held_item: held,
             sneaking,
+            walk_bounds: None,
         },
     )
 }

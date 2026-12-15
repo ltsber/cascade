@@ -1,4 +1,5 @@
-//! Wave 4 + Wave 5 (I8, specs §10 / §11.1): pure [`AnimalEvent`] →
+//! Wave 4 + Wave 5 + Wave 6 (I8, specs W4 §10 / W5 §11.1 / W6 §11.1):
+//! pure [`AnimalEvent`] →
 //! 1.8.9 sound-event-name mapper. **No audio playback** — Wave 72
 //! consumes this; I7 only logs the names. Specs froze exactly one
 //! function for this unit ([`sound_name`]); there is deliberately
@@ -34,11 +35,18 @@
 //! | Bat (5) | `mob.bat.{idle,hurt,death,loop,takeoff}` |
 //! | Squid (0) | no `mob.squid.*` keys at all — silent in 1.8.9 |
 //!
+//! Wave-6 addition, same file (246 keys total, re-verified 2026-12-15):
+//!
+//! | Species | Keys present in `sounds.json` |
+//! |---|---|
+//! | Mooshroom (0) | no `mob.mooshroom.*` and no `mob.mushroom.*` keys at all — shares the cow keys (`mob.cow.{say,hurt,step}`) per spec §11.1 |
+//!
 //! Absent on disk (verified by key lookup): `mob.pig.hurt`,
 //! `mob.sheep.hurt`, `mob.sheep.death`, `mob.cow.death`,
 //! `mob.chicken.death`, `mob.cat.death`, any `mob.mule.*` /
 //! `mob.horse.mule.*`, `mob.horse.skeleton.angry`,
 //! `mob.horse.zombie.angry`, any `mob.squid.*`, any `mob.ocelot.*`,
+//! any `mob.mooshroom.*` / `mob.mushroom.*`,
 //! any dedicated `*.tame` / `*.born` / `*.grow*` / `*.milk*` key, and
 //! any per-species `*.eat` (only the player-wide `random.eat` exists).
 //! [`AnimalEvent`] has no Step/Eat/Hop/Takeoff variants, so the
@@ -77,6 +85,7 @@
 //! | Ocelot | `mob.cat.meow` | `mob.cat.hitt` | `mob.cat.hiss` | Ambient/Hurt DIRECT/HIGH via shared cat keys (no `mob.ocelot.*`); Died FALLBACK (no `mob.cat.death`) LOW per spec §11.1 |
 //! | Squid | — | — | — | all None HIGH: zero squid keys in 1.8.9 sounds.json |
 //! | Bat | `mob.bat.idle` | `mob.bat.hurt` | `mob.bat.death` | all DIRECT/HIGH |
+//! | Mooshroom | `mob.cow.say` | `mob.cow.hurt` | `mob.cow.hurt` | Ambient/Hurt: key DIRECT, assignment FALLBACK/MED (no `mob.mooshroom.*` keys; shares cow — spec §11.1); Died FALLBACK/MED (mirrors cow) |
 //!
 //! Derived rows (same key as a core row, assignment is the fallback):
 //!
@@ -101,6 +110,7 @@
 //! | Pig | — | — | — | — | — |
 //! | Sheep | — | — | — | — | `mob.sheep.shear` DIRECT/HIGH |
 //! | Cow | — | — | `mob.cow.say` FALLBACK/MED (spec §11.1) | — | — |
+//! | Mooshroom | — | — | `mob.cow.say` FALLBACK/MED (stew queues `Milked`, spec §3.2/§6.3) | — | `mob.cow.say` FALLBACK/LOW (shear queues `Shear`; the 5 red-mushroom drops are the item outcome, not a sound) |
 //! | Chicken | — | — | — | `mob.chicken.plop` DIRECT key (plop is the egg-lay sound) MED | — |
 //! | Rabbit | — | — | — | — | — |
 //! | Horse | `mob.horse.idle` FALLBACK/MED (spec §11.1) | `mob.horse.angry` MED | — | — | — |
@@ -120,10 +130,15 @@
 //! either, so both `Tamed` and `Bucked` are `None` for them; `Bucked`
 //! is emitted only by a failed untamed horse-family ride attempt
 //! (spec §6.3/§9.3), so it is `None` for every non-horse kind;
-//! `Milked` is emitted only for an adult cow (bucket interact,
-//! spec §6.3), so it is `None` for every other kind (cow maps to
-//! `mob.cow.say` above); `LayEgg` only chickens carry an egg timer;
-//! `Shear` only sheep are sheared. Squid is `None` for **every**
+//! `Milked` is emitted only for an adult cow (bucket interact)
+//! and for the mooshroom bowl→stew interact (spec §3.2/§6.3 — stew
+//! queues `Milked{id}`), so it is `None` for every other kind (cow
+//! and mooshroom map to `mob.cow.say` above); `LayEgg` only
+//! chickens carry an egg timer; `Shear` is emitted only for sheep
+//! (shears) and for an adult mooshroom (spec §6.3 — shear queues
+//! `Shear{id}` and drops 5 red mushrooms as the item outcome; the
+//! animal stays a mooshroom), so mooshroom maps to `mob.cow.say`
+//! FALLBACK/LOW and every other kind is `None`. Squid is `None` for **every**
 //! event, including the derived Attack/Born/GrownUp rows (HIGH).
 
 use crate::animals::{AnimalEvent, AnimalKind};
@@ -134,6 +149,9 @@ fn ambient_name(kind: AnimalKind) -> Option<&'static str> {
         AnimalKind::Pig => "mob.pig.say",
         AnimalKind::Sheep => "mob.sheep.say",
         AnimalKind::Cow => "mob.cow.say",
+        // FALLBACK/MED assignment (key DIRECT): no mob.mooshroom.*
+        // keys exist; mooshroom shares the cow say key (spec §11.1).
+        AnimalKind::Mooshroom => "mob.cow.say",
         AnimalKind::Chicken => "mob.chicken.say",
         AnimalKind::Rabbit => "mob.rabbit.idle",
         AnimalKind::Horse => "mob.horse.idle",
@@ -162,6 +180,9 @@ fn hurt_name(kind: AnimalKind) -> Option<&'static str> {
         AnimalKind::Pig => "mob.pig.say",
         AnimalKind::Sheep => "mob.sheep.say",
         AnimalKind::Cow => "mob.cow.hurt",
+        // FALLBACK/MED assignment (key DIRECT): shares mob.cow.hurt
+        // (spec §11.1; no mob.mooshroom.* keys exist).
+        AnimalKind::Mooshroom => "mob.cow.hurt",
         AnimalKind::Chicken => "mob.chicken.hurt",
         AnimalKind::Rabbit => "mob.rabbit.hurt",
         AnimalKind::Horse => "mob.horse.hit",
@@ -189,6 +210,8 @@ fn death_name(kind: AnimalKind) -> Option<&'static str> {
         // module table). Chicken death fallback is LOW (Wave-4 row).
         AnimalKind::Sheep => "mob.sheep.say",
         AnimalKind::Cow => "mob.cow.hurt",
+        // FALLBACK/MED (spec §11.1): mirrors cow Died → mob.cow.hurt.
+        AnimalKind::Mooshroom => "mob.cow.hurt",
         AnimalKind::Chicken => "mob.chicken.say",
         AnimalKind::Rabbit => "mob.rabbit.death",
         AnimalKind::Horse => "mob.horse.death",
@@ -234,8 +257,12 @@ pub fn sound_name(kind: AnimalKind, ev: &AnimalEvent) -> Option<&'static str> {
             _ => None,
         },
         AnimalEvent::Shear { .. } => match kind {
-            // Only sheep are sheared (Wave-4+5 interact table).
+            // Sheep shearing (Wave-4+5 interact table).
             AnimalKind::Sheep => Some("mob.sheep.shear"),
+            // FALLBACK/LOW (spec §11.1): shearing an adult mooshroom
+            // queues Shear (spec §3.2/§6.3); the 5 red mushrooms are
+            // the item outcome, not a sound — cow say is the feedback.
+            AnimalKind::Mooshroom => Some("mob.cow.say"),
             _ => None,
         },
         // Spec §11.1: Attack → attacker's Hurt key (target_id,
@@ -275,9 +302,10 @@ pub fn sound_name(kind: AnimalKind, ev: &AnimalEvent) -> Option<&'static str> {
             kind: born_kind, ..
         } => ambient_name(*born_kind),
         AnimalEvent::Milked { .. } => match kind {
-            // FALLBACK/MED (spec §11.1): only cows are milked; cow
-            // say is the milking feedback. None elsewhere.
-            AnimalKind::Cow => Some("mob.cow.say"),
+            // FALLBACK/MED (spec §11.1): only cows are milked (bucket)
+            // and mooshrooms stewed (bowl queues Milked, spec §6.3);
+            // cow say is the feedback. None elsewhere.
+            AnimalKind::Cow | AnimalKind::Mooshroom => Some("mob.cow.say"),
             _ => None,
         },
         // FALLBACK/MED (spec §11.1): Ambient key; squid ⇒ None.
@@ -324,13 +352,13 @@ mod tests {
     }
 
     /// Full kind × event table from the module doc (spec §11.1: every
-    /// combination of the 14 kinds × 11 events either maps or
+    /// combination of the 15 kinds × 11 events either maps or
     /// explicitly returns None). Column order matches [`ev`]:
     /// Hurt, Died, Ambient, LayEgg, Shear, Attack, Bucked, Tamed,
     /// Born, Milked, GrownUp.
     #[test]
     fn full_mapping_table() {
-        let expected: [(K, [Option<&str>; 11]); 14] = [
+        let expected: [(K, [Option<&str>; 11]); 15] = [
             (
                 K::Pig,
                 [
@@ -377,6 +405,22 @@ mod tests {
                     Some("mob.cow.say"),  // Born
                     Some("mob.cow.say"),  // Milked (spec MED fallback)
                     Some("mob.cow.say"),  // GrownUp
+                ],
+            ),
+            (
+                K::Mooshroom,
+                [
+                    Some("mob.cow.hurt"), // Hurt (key DIRECT, assign FALLBACK/MED)
+                    Some("mob.cow.hurt"), // Died (FALLBACK/MED, mirrors cow)
+                    Some("mob.cow.say"),  // Ambient (key DIRECT, assign FALLBACK/MED)
+                    None,                 // LayEgg: chickens only
+                    Some("mob.cow.say"),  // Shear (FALLBACK/LOW, spec §11.1)
+                    Some("mob.cow.hurt"), // Attack = attacker Hurt key
+                    None,                 // Bucked: horse-family only
+                    None,                 // Tamed: never tamed
+                    Some("mob.cow.say"),  // Born = Ambient fallback
+                    Some("mob.cow.say"),  // Milked/stew (spec MED fallback)
+                    Some("mob.cow.say"),  // GrownUp = Ambient fallback
                 ],
             ),
             (
@@ -585,6 +629,8 @@ mod tests {
             (K::Rabbit, K::Ocelot, Some("mob.cat.hiss")),
             (K::Ocelot, K::Wolf, Some("mob.wolf.death")),
             (K::Bat, K::ZombieHorse, Some("mob.horse.zombie.death")),
+            (K::Pig, K::Mooshroom, Some("mob.cow.hurt")),
+            (K::Mooshroom, K::Pig, Some("mob.pig.death")),
         ] {
             let event = AnimalEvent::Died {
                 id: 3,
@@ -608,6 +654,8 @@ mod tests {
             (K::Horse, K::Donkey, Some("mob.horse.donkey.idle")),
             (K::Donkey, K::Mule, Some("mob.horse.idle")),
             (K::Rabbit, K::Ocelot, Some("mob.cat.meow")),
+            (K::Pig, K::Mooshroom, Some("mob.cow.say")),
+            (K::Mooshroom, K::Sheep, Some("mob.sheep.say")),
         ] {
             let event = AnimalEvent::Born {
                 id: 3,
@@ -695,6 +743,53 @@ mod tests {
     }
 
     #[test]
+    fn mooshroom_shares_cow_keys_except_shear() {
+        // Spec §11.1: no mob.mooshroom.* keys exist (sounds.json has
+        // zero mooshroom/mushroom keys), so every mooshroom cell
+        // equals the cow cell — except Shear, where cow is None
+        // (cows are not sheared) and mooshroom maps to mob.cow.say
+        // FALLBACK/LOW (shear queues Shear, spec §6.3; the red
+        // mushroom drops are the item outcome, not a sound).
+        for variant in 0..11u8 {
+            if variant == 4 {
+                continue; // Shear: pinned separately below
+            }
+            assert_eq!(
+                sound_name(K::Mooshroom, &ev(K::Mooshroom, variant)),
+                sound_name(K::Cow, &ev(K::Cow, variant)),
+                "mooshroom variant {variant} must share the cow key"
+            );
+        }
+        assert_eq!(sound_name(K::Cow, &ev(K::Cow, 4)), None);
+        assert_eq!(
+            sound_name(K::Mooshroom, &ev(K::Mooshroom, 4)),
+            Some("mob.cow.say")
+        );
+        // Every mapped mooshroom name is a cow key (never mob.mooshroom.*).
+        for variant in 0..11u8 {
+            if let Some(name) = sound_name(K::Mooshroom, &ev(K::Mooshroom, variant)) {
+                assert!(
+                    name.starts_with("mob.cow."),
+                    "mooshroom variant {variant} sound {name} must be a cow key"
+                );
+            }
+        }
+        // Stew: the bowl interact queues Milked, mapped like cow Milked.
+        assert_eq!(
+            sound_name(K::Mooshroom, &AnimalEvent::Milked { id: 3 }),
+            Some("mob.cow.say")
+        );
+        // LayEgg / Bucked / Tamed stay silent, like cow.
+        for variant in [3u8, 6, 7] {
+            assert_eq!(
+                sound_name(K::Mooshroom, &ev(K::Mooshroom, variant)),
+                None,
+                "mooshroom variant {variant} must be silent"
+            );
+        }
+    }
+
+    #[test]
     fn squid_is_silent_for_every_event() {
         // Zero mob.squid.* keys in 1.8.9 sounds.json: every variant
         // is a deliberate None, however the event is constructed.
@@ -740,9 +835,9 @@ mod tests {
                 );
             }
         }
-        // Shear: sheep only.
+        // Shear: sheep and mooshroom only (spec §11.1 mooshroom row).
         for kind in K::all() {
-            if kind != K::Sheep {
+            if !matches!(kind, K::Sheep | K::Mooshroom) {
                 assert_eq!(
                     sound_name(kind, &ev(kind, 4)),
                     None,
@@ -750,9 +845,9 @@ mod tests {
                 );
             }
         }
-        // Milked: cows only.
+        // Milked: cows (bucket) and mooshrooms (bowl→stew) only.
         for kind in K::all() {
-            if kind != K::Cow {
+            if !matches!(kind, K::Cow | K::Mooshroom) {
                 assert_eq!(
                     sound_name(kind, &ev(kind, 9)),
                     None,
@@ -805,6 +900,8 @@ mod tests {
         for absent in [
             "\"mob.squid.",
             "\"mob.ocelot.",
+            "\"mob.mooshroom.",
+            "\"mob.mushroom.",
             "\"mob.mule.",
             "\"mob.horse.mule.",
             "\"mob.cat.death\"",
@@ -831,9 +928,11 @@ mod tests {
                 }
             }
         }
-        // 89 non-None cells in the 14×11 table (squid contributes 0);
-        // 36 distinct keys. If this count changes, the table above
-        // and the module doc must change with it.
-        assert_eq!(checked, 89, "non-None cell count of the full table");
+        // 97 non-None cells in the 15×11 table (squid contributes 0;
+        // mooshroom contributes 8, all cow keys, so the distinct-key
+        // count is unchanged); 36 distinct keys. If this count
+        // changes, the table above and the module doc must change
+        // with it.
+        assert_eq!(checked, 97, "non-None cell count of the full table");
     }
 }

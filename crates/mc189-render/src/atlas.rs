@@ -32,7 +32,8 @@
 //! and filters to the frozen allowlist
 //! ([`ENTITY_ATLAS_ALLOWLIST`]: the 5 Wave-4 sprites plus the 37
 //! Wave-5 sprites -- rabbit skins, horse family + markings/armor,
-//! wolf + collar, cat morphs, squid, bat, pig saddle -- 42 total),
+//! wolf + collar, cat morphs, squid, bat, pig saddle -- plus the
+//! Wave-6 mooshroom -- 43 total),
 //! naming sprites `"entity/<relative path without .png>"` exactly.
 //! Oversize sprites are `Skip`ped + recorded (never `Error` /
 //! `FirstFrame`); a missing allowlisted file -- including a wholly
@@ -40,8 +41,9 @@
 //! [`AtlasIndex::skipped`] and never errors, so partial prepared
 //! trees still boot (lookups fall back to the synthesized
 //! `missingno` via [`uv_rect`]). Production callers pass
-//! `tile_size = 128` (Wave 5): 42 sprites + `missingno` = 43 cells,
-//! a 7x7 grid, raw 896x896, pow2 canvas 1024x1024. Sprites smaller
+//! `tile_size = 128` (Wave 5): 43 sprites + `missingno` = 44 cells,
+//! `ceil_sqrt(44) = 7`, a 7x7 grid, raw 896x896, pow2 canvas
+//! 1024x1024 (unchanged by the Wave-6 mooshroom addition). Sprites smaller
 //! than the pitch keep their native rect dims (e.g. 64x32, bat
 //! 64x64); the 128x128 horse sprites fit the pitch exactly, and
 //! anything larger is `Skip`+recorded.
@@ -260,13 +262,16 @@ pub fn build_atlas(
 }
 
 /// Frozen entity sprite allowlist (spec wave-05 §1.3/§4: the 5
-/// Wave-4 sprites plus 37 Wave-5 sprites = 42), sorted. Sprite
+/// Wave-4 sprites plus 37 Wave-5 sprites, plus the Wave-6
+/// `entity/cow/mooshroom` = 43), sorted. Sprite
 /// names are `"entity/<relative path without .png>"` under the
 /// textures root; on disk they are e.g. `entity/pig/pig.png` (64x32,
 /// IHDR-verified), `entity/bat.png` (64x64) and
 /// `entity/horse/horse_brown.png` (128x128). `pig_saddle` is
-/// included in Wave 5; `cow/mooshroom` (Wave 6) and every other
-/// entity texture are deliberately excluded.
+/// included in Wave 5; `entity/cow/mooshroom` (64x32, IHDR-verified
+/// on disk) is included in Wave 6 (spec wave-06 §4, sorted after
+/// `entity/cow/cow`); every other entity texture is deliberately
+/// excluded.
 pub const ENTITY_ATLAS_ALLOWLIST: &[&str] = &[
     "entity/bat",
     "entity/cat/black",
@@ -275,6 +280,7 @@ pub const ENTITY_ATLAS_ALLOWLIST: &[&str] = &[
     "entity/cat/siamese",
     "entity/chicken",
     "entity/cow/cow",
+    "entity/cow/mooshroom",
     "entity/horse/armor/horse_armor_diamond",
     "entity/horse/armor/horse_armor_gold",
     "entity/horse/armor/horse_armor_iron",
@@ -316,7 +322,7 @@ pub const ENTITY_ATLAS_ALLOWLIST: &[&str] = &[
 /// tree (same accepted layouts as [`build_atlas`]; see module docs).
 ///
 /// Collects `entity/**/*.png` recursively under the textures root and
-/// filters to [`ENTITY_ATLAS_ALLOWLIST`] (42 sprites in the vanilla
+/// filters to [`ENTITY_ATLAS_ALLOWLIST`] (43 sprites in the vanilla
 /// 1.8.9 tree: 64x32, bat 64x64, horse family 128x128). Oversize
 /// policy is [`TooLargePolicy::Skip`] with recording --
 /// never `Error`/`FirstFrame`, since a clipped entity texture is
@@ -1461,7 +1467,7 @@ mod tests {
     #[test]
     fn entity_atlas_collects_allowlist_only_at_pitch_128() {
         let tree = TempTree::new("entity-allowlist");
-        // Exactly the frozen 42-sprite allowlist, on disk at native
+        // Exactly the frozen 43-sprite allowlist, on disk at native
         // dims as entity/<name>.png, each with a distinct colour.
         let colour = |i: usize| -> [u8; 4] {
             [
@@ -1477,8 +1483,8 @@ mod tests {
             write_entity_sprite(&tree, rel, w as u32, h as u32, colour(i));
         }
         // Non-allowlisted entity textures must be filtered out:
-        // mooshroom is Wave 6; creeper stands for any other texture.
-        write_entity_sprite(&tree, "cow/mooshroom", 64, 32, [1, 2, 3, 255]);
+        // creeper stands for any other texture. (Mooshroom is now
+        // allowlisted -- written by the loop above at native 64x32.)
         write_entity_sprite(&tree, "creeper/creeper", 64, 32, [4, 5, 6, 255]);
         // A block sprite proves the two atlases stay separate.
         tree.write_png(
@@ -1486,7 +1492,8 @@ mod tests {
             &solid_rgba_png(16, 16, [9, 9, 9, 255]),
         );
 
-        // Frozen Wave-5 list (spec section 1.3/4), sorted, 42 entries.
+        // Frozen Wave-5 list plus Wave-6 mooshroom (spec wave-06
+        // section 4), sorted, 43 entries.
         assert_eq!(
             ENTITY_ATLAS_ALLOWLIST,
             &[
@@ -1497,6 +1504,7 @@ mod tests {
                 "entity/cat/siamese",
                 "entity/chicken",
                 "entity/cow/cow",
+                "entity/cow/mooshroom",
                 "entity/horse/armor/horse_armor_diamond",
                 "entity/horse/armor/horse_armor_gold",
                 "entity/horse/armor/horse_armor_iron",
@@ -1534,13 +1542,17 @@ mod tests {
                 "entity/wolf/wolf_tame",
             ][..]
         );
-        assert_eq!(ENTITY_ATLAS_ALLOWLIST.len(), 42);
+        assert_eq!(ENTITY_ATLAS_ALLOWLIST.len(), 43);
         assert!(ENTITY_ATLAS_ALLOWLIST.windows(2).all(|w| w[0] < w[1]));
 
         let (atlas, index) = build_entity_atlas(&tree.base, 128).unwrap();
         assert!(index.skipped.is_empty(), "skipped={:?}", index.skipped);
-        assert_eq!(index.rects.len(), 43, "42 allowlisted + missingno");
-        // 43 cells at pitch 128: 7x7 grid, raw 896x896, pow2 1024x1024.
+        assert_eq!(index.rects.len(), 44, "43 allowlisted + missingno");
+        // 44 cells (43 + missingno) at pitch 128: ceil_sqrt(44) = 7,
+        // 7x7 grid, raw 896x896, pow2 1024x1024 -- unchanged canvas.
+        assert_eq!(ENTITY_ATLAS_ALLOWLIST.len() + 1, 44);
+        assert_eq!(ceil_sqrt(44), 7);
+        assert_eq!(next_pow2(7 * 128).unwrap(), 1024);
         assert_eq!((atlas.width, atlas.height), (1024, 1024));
         assert_eq!(atlas.pixels.len(), 1024 * 1024 * 4);
         for name in ENTITY_ATLAS_ALLOWLIST {
@@ -1554,18 +1566,20 @@ mod tests {
             );
         }
         // Exact rects: tiles pack in sorted order, 7 columns.
-        // entity/bat is first; entity/horse/horse_brown is index 12
-        // (col 5, row 1); missingno is last (index 42: col 0, row 6).
+        // entity/bat is first; entity/cow/mooshroom is index 7
+        // (col 0, row 1); entity/horse/horse_brown is index 13
+        // (col 6, row 1); missingno is last (index 43: col 1, row 6).
         assert_eq!(index.get("entity/bat"), Some([0, 0, 64, 64]));
+        assert_eq!(index.get("entity/cow/mooshroom"), Some([0, 128, 64, 32]));
         assert_eq!(
             index.get("entity/horse/horse_brown"),
-            Some([640, 128, 128, 128])
+            Some([768, 128, 128, 128])
         );
-        assert_eq!(index.get("missingno"), Some([0, 768, 16, 16]));
-        for absent in ["entity/cow/mooshroom", "entity/creeper/creeper", "blocks/a"] {
+        assert_eq!(index.get("missingno"), Some([128, 768, 16, 16]));
+        for absent in ["entity/creeper/creeper", "blocks/a"] {
             assert!(!index.rects.contains_key(absent), "{absent} leaked in");
         }
-        assert!(!ENTITY_ATLAS_ALLOWLIST.contains(&"entity/cow/mooshroom"));
+        assert!(ENTITY_ATLAS_ALLOWLIST.contains(&"entity/cow/mooshroom"));
         // No two rects overlap.
         let rects: Vec<[u16; 4]> = index.rects.values().copied().collect();
         for i in 0..rects.len() {
@@ -1587,8 +1601,8 @@ mod tests {
             .iter()
             .position(|n| *n == "entity/horse/horse_brown")
             .unwrap();
-        assert_eq!(px(640, 128), colour(horse_i));
-        assert_eq!(px(640 + 127, 128 + 127), colour(horse_i));
+        assert_eq!(px(768, 128), colour(horse_i));
+        assert_eq!(px(768 + 127, 128 + 127), colour(horse_i));
         // A 64x32 sprite keeps native dims; padding in its 128 cell
         // stays transparent.
         let pig_i = ENTITY_ATLAS_ALLOWLIST
@@ -1621,8 +1635,9 @@ mod tests {
             .map(|s| s.to_string())
             .collect();
         assert_eq!(index.skipped, expected_skipped);
-        assert_eq!(index.skipped.len(), 40);
+        assert_eq!(index.skipped.len(), 41);
         assert!(index.skipped.contains(&"entity/cow/cow".to_string()));
+        assert!(index.skipped.contains(&"entity/cow/mooshroom".to_string()));
         assert!(index.skipped.contains(&"entity/pig/pig_saddle".to_string()));
         assert!(index
             .skipped
@@ -1674,7 +1689,7 @@ mod tests {
             .map(|s| s.to_string())
             .collect();
         assert_eq!(index.skipped, expected_skipped);
-        assert_eq!(index.skipped.len(), 40);
+        assert_eq!(index.skipped.len(), 41);
         assert_eq!(
             index.get("entity/sheep/sheep").unwrap()[2..],
             [32u16, 16][..]
@@ -1704,8 +1719,8 @@ mod tests {
         assert!(index
             .skipped
             .contains(&"entity/horse/horse_black".to_string()));
-        // 42 allowlisted - 2 packed = 40 recorded (39 absent + 1 oversize).
-        assert_eq!(index.skipped.len(), 40);
+        // 43 allowlisted - 2 packed = 41 recorded (40 absent + 1 oversize).
+        assert_eq!(index.skipped.len(), 41);
         assert_eq!(
             uv_rect(&index, "entity/horse/horse_black"),
             uv_rect(&index, "missingno")
@@ -1747,17 +1762,20 @@ mod tests {
                     .map(|s| s.to_string())
                     .collect::<Vec<_>>()
             );
+            assert_eq!(index.skipped.len(), 43);
             return;
         }
         let (atlas, index) = build_entity_atlas(&root, 128).unwrap();
         assert!(
             index.skipped.is_empty(),
-            "real tree should carry all 42 allowlisted sprites, skipped={:?}",
+            "real tree should carry all 43 allowlisted sprites, skipped={:?}",
             index.skipped
         );
-        // 43 cells at pitch 128: pow2 canvas 1024x1024.
+        // 44 cells (43 + missingno) at pitch 128: ceil_sqrt(44) = 7,
+        // pow2 canvas 1024x1024 (unchanged).
+        assert_eq!(ceil_sqrt(44), 7);
         assert_eq!((atlas.width, atlas.height), (1024, 1024));
-        assert_eq!(index.rects.len(), 43, "42 allowlisted + missingno");
+        assert_eq!(index.rects.len(), 44, "43 allowlisted + missingno");
         for name in ENTITY_ATLAS_ALLOWLIST {
             let rect = index
                 .get(name)

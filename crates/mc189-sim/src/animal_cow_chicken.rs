@@ -41,9 +41,12 @@ pub const ITEM_PUMPKIN_SEEDS: u16 = 361;
 /// Chicken tempt food: melon seeds (362).
 pub const ITEM_MELON_SEEDS: u16 = 362;
 
-/// Cow/chicken params: single-home re-exports of the canonical consts
-/// in `crate::animals` (Wave-5 §3.1 fields live there; integrator dedupe).
-pub use crate::animals::{CHICKEN_PARAMS, COW_PARAMS};
+/// Cow/chicken/mooshroom params: single-home re-exports of the
+/// canonical consts in `crate::animals` (Wave-5 §3.1 / Wave-6
+/// §3.1 fields live there; integrator dedupe). `MOOSHROOM_PARAMS`
+/// re-export is Wave-6 §8.1 (I5; F8 canonical home is
+/// `animals.rs` only).
+pub use crate::animals::{CHICKEN_PARAMS, COW_PARAMS, MOOSHROOM_PARAMS};
 
 /// Cow AI scheduler via the shared I4 factory
 /// ([`species_scheduler`]): Swim, Panic, Tempt (wheat),
@@ -76,7 +79,7 @@ mod tests {
     use super::*;
     use crate::animals::{
         AnimalEvent, AnimalKind, AnimalWorld, CHICKEN_PARAMS as CANON_CHICKEN,
-        COW_PARAMS as CANON_COW,
+        COW_PARAMS as CANON_COW, MOOSHROOM_PARAMS as CANON_MOOSHROOM,
     };
     use crate::player::BlockWorld;
     use mc189_core::{BlockId, BlockState};
@@ -137,6 +140,21 @@ mod tests {
             CHICKEN_PARAMS.fall_clamp, 0.12,
             "spec §8 chicken fall clamp"
         );
+        // Wave-6 §8.1 (I5): the mooshroom re-export is value-equal
+        // to I3's canonical const in `animals.rs` (F8 single home).
+        assert_eq!(MOOSHROOM_PARAMS, CANON_MOOSHROOM);
+        assert_eq!(MOOSHROOM_PARAMS.kind, AnimalKind::Mooshroom);
+        assert_eq!(MOOSHROOM_PARAMS.spawn_type, 96);
+        assert_eq!(MOOSHROOM_PARAMS.health, 10.0);
+        assert_eq!(MOOSHROOM_PARAMS.tempt_foods, &[296]);
+        assert_eq!(MOOSHROOM_PARAMS.breed_foods, &[296]);
+        assert_eq!(
+            crate::entities::mob_size(MOOSHROOM_PARAMS.spawn_type),
+            Some((MOOSHROOM_PARAMS.width, MOOSHROOM_PARAMS.height)),
+            "mooshroom MOB_TABLE 0.9x1.3"
+        );
+        assert_eq!(MOOSHROOM_PARAMS.tex_w, 64);
+        assert_eq!(MOOSHROOM_PARAMS.tex_h, 32);
     }
 
     #[test]
