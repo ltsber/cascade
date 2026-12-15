@@ -9,7 +9,7 @@
 
 **Minecraft Java Edition 1.8.9, reimplemented from scratch in Rust — no Java at runtime.**
 
-![Gameplay](showcase/gameplay.gif)
+
 
 Cascade aims for exact compatibility with the original 1.8.9 client: identical
 world generation for a given seed, vanilla movement and block physics,
