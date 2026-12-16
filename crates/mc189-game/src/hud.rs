@@ -87,7 +87,10 @@ use eframe::egui::{
     pos2, vec2, Color32, ColorImage, Context, Id, LayerId, Order, Painter, Pos2, Rect, Rounding,
     Stroke, TextureHandle, TextureOptions, Vec2,
 };
+use mc189_core::{BlockId, BlockState, ItemId};
+use mc189_registry::VanillaRegistry;
 use mc189_render::atlas::decode_png;
+use mc189_render::mesher::{texture_name_for, FaceDir};
 
 use crate::screens_ui::BitmapText;
 
@@ -406,6 +409,25 @@ pub fn layout(screen: Rect, pixels_per_point: f32, selected_slot: usize) -> HudL
 // Textures (lazy, NEAREST)
 // ---------------------------------------------------------------------------
 
+/// File stem under `textures/items/` for registry items whose
+/// sprite file name differs from the registry short name.
+fn item_sprite_stem_override(item_id: u16) -> Option<&'static str> {
+    Some(match item_id {
+        325 => "bucket_empty",
+        326 => "bucket_water",
+        327 => "bucket_lava",
+        335 => "bucket_milk",
+        386 => "book_writable",
+        387 => "book_written",
+        403 => "book_enchanted",
+        395 => "map_empty",
+        358 => "map_filled",
+        340 => "book_normal",
+        297 => "bread",
+        _ => return None,
+    })
+}
+
 /// Legacy numeric item id -> texture path under `textures/`, for the
 /// block ids `play.rs` puts in the hotbar plus a few common items.
 /// Block icons use the side face texture (vanilla renders a small 3D
@@ -488,6 +510,7 @@ pub struct HudIcons {
     widgets: Option<TextureHandle>,
     widgets_tried: bool,
     items: HashMap<u16, Option<TextureHandle>>,
+    stacks: HashMap<(u16, u16), Option<TextureHandle>>,
 }
 
 impl HudIcons {
@@ -531,6 +554,70 @@ impl HudIcons {
         self.items.insert(item_id, loaded.clone());
         loaded
     }
+
+    /// Flat icon for a full stack identity (`id`, subtype/damage),
+    /// loaded on first ask (misses cached). Block items resolve
+    /// their side-face texture through the mesher's texture-name
+    /// table at the stack's meta (wool colours, planks species,
+    /// logs), items resolve through the legacy table first and
+    /// then the registry-name sprite stem (with the known
+    /// bucket/book/map renames). `None` draws count-only.
+    pub fn stack_texture(
+        &mut self,
+        ctx: &Context,
+        assets_root: &Path,
+        item_id: u16,
+        damage: u16,
+    ) -> Option<TextureHandle> {
+        let key = (item_id, damage);
+        if let Some(cached) = self.stacks.get(&key) {
+            return cached.clone();
+        }
+        let relpaths = stack_texture_relpaths(item_id, damage);
+        let mut loaded = None;
+        for rel in &relpaths {
+            loaded = load_texture_from(
+                ctx,
+                &format!("mc189-stack-{item_id}-{damage}"),
+                assets_root,
+                rel,
+            );
+            if loaded.is_some() {
+                break;
+            }
+        }
+        self.stacks.insert(key, loaded.clone());
+        loaded
+    }
+}
+
+/// Candidate texture relpaths for a stack icon, most specific
+/// first (see [`HudIcons::stack_texture`]).
+pub fn stack_texture_relpaths(item_id: u16, damage: u16) -> Vec<String> {
+    let mut out = Vec::new();
+    if item_id == 0 {
+        return out;
+    }
+    if let Ok(block_id) = u8::try_from(item_id) {
+        let name = texture_name_for(
+            BlockState::new(BlockId(block_id), (damage & 0xF) as u8),
+            FaceDir::East,
+        );
+        if name != "missingno" {
+            out.push(format!("{name}.png"));
+        }
+        return out;
+    }
+    if let Some(rel) = item_texture_relpath(item_id) {
+        out.push(rel.to_string());
+    }
+    if let Some(stem) = item_sprite_stem_override(item_id) {
+        out.push(format!("items/{stem}.png"));
+    }
+    if let Some(def) = VanillaRegistry::item(ItemId::new(item_id)) {
+        out.push(format!("items/{}.png", def.name));
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1000,6 +1087,31 @@ mod tests {
         assert_eq!(item_texture_relpath(364), Some("items/beef_cooked.png"));
         assert_eq!(item_texture_relpath(0), None);
         assert_eq!(item_texture_relpath(9999), None);
+    }
+
+    #[test]
+    fn stack_relpaths_blocks_items_and_misses() {
+        // Blocks resolve through the mesher table at the stack meta.
+        assert_eq!(stack_texture_relpaths(1, 0), vec!["blocks/stone.png"]);
+        assert_eq!(stack_texture_relpaths(2, 0), vec!["blocks/grass_side.png"]);
+        assert_eq!(
+            stack_texture_relpaths(35, 14),
+            vec!["blocks/wool_colored_red.png"]
+        );
+        assert_eq!(
+            stack_texture_relpaths(5, 1),
+            vec!["blocks/planks_spruce.png"]
+        );
+        // Barrier (166) has no block texture in the atlas table.
+        assert!(stack_texture_relpaths(166, 0).is_empty());
+        assert!(stack_texture_relpaths(0, 0).is_empty());
+        // Items: legacy table first, rename overrides, registry stem.
+        assert_eq!(stack_texture_relpaths(260, 0)[0], "items/apple.png");
+        assert!(stack_texture_relpaths(276, 0).contains(&"items/diamond_sword.png".to_string()));
+        assert!(stack_texture_relpaths(325, 0).contains(&"items/bucket_empty.png".to_string()));
+        assert!(stack_texture_relpaths(335, 0).contains(&"items/bucket_milk.png".to_string()));
+        assert!(stack_texture_relpaths(280, 0).contains(&"items/stick.png".to_string()));
+        assert!(stack_texture_relpaths(9999, 0).is_empty());
     }
 
     /// Repo vanilla assets, if prepared; tests using it skip gracefully.

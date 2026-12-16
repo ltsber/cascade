@@ -34,6 +34,14 @@
 //!   `CASCADE_FRUSTUM_CULL=0` disables the test.
 //!   [`GlowRenderer::draw_meshes`] batches same-layer immediate
 //!   meshes into one scratch-buffer draw with rebased indices.
+//! - Sky: when the frame environment enables fog (finite
+//!   `fog_end`), `begin_frame` derives the day fog colour/range
+//!   from that anchor (see `crate::day_fog_range_for_end`) for the
+//!   fog uniforms and the clear colour, and draws a camera-centred
+//!   vertex-colour sky dome (horizon-to-zenith gradient, no
+//!   texture, no fog) before any chunk. `fog_end = INFINITY`
+//!   keeps the caller's fog values and draws no dome. Sun, moon
+//!   and stars are not drawn.
 //! - No face culling, no MSAA control, no texture-array/atlas-shelf
 //!   handling (the atlas arrives as one `AtlasImage`).
 //! - [`Renderer::present`] is `gl.flush()` only: eframe owns the
@@ -50,8 +58,9 @@ use crate::atlas::AtlasIndex;
 use crate::block_models::BlockModelSet;
 use crate::mesher::{self, MeshedChunk};
 use crate::{
-    AtlasImage, Camera, Chunk, ChunkMeshHandle, ChunkPos, Environment, Lightmap16, Mesh,
-    RenderError, RenderLayer, RenderOpts, Renderer, Vertex, WorldAccess,
+    day_fog_range_for_end, day_sky_color, AtlasImage, Camera, Chunk, ChunkMeshHandle, ChunkPos,
+    Environment, Lightmap16, Mesh, RenderError, RenderLayer, RenderOpts, Renderer, Vertex,
+    WorldAccess, DAY_FOG_COLOR,
 };
 use eframe::glow::{self, HasContext};
 use std::cell::RefCell;
@@ -116,6 +125,134 @@ void main() {
     out_color = vec4(rgb, col.a);
 }
 "#;
+
+/// Sky dome vertex shader: positions are unit directions; the dome
+/// is centred on the camera at `u_radius`, so it follows the view
+/// and never scrolls. No fog, no texture, no lightmap.
+const SKY_VERT_SRC: &str = r#"#version 330 core
+in vec3 a_pos;
+in vec4 a_color;
+uniform mat4 u_view_proj;
+uniform vec3 u_cam_pos;
+uniform float u_radius;
+out vec4 v_color;
+void main() {
+    v_color = a_color;
+    gl_Position = u_view_proj * vec4(u_cam_pos + a_pos * u_radius, 1.0);
+}
+"#;
+
+const SKY_FRAG_SRC: &str = r#"#version 330 core
+in vec4 v_color;
+out vec4 out_color;
+void main() {
+    out_color = vec4(v_color.rgb, 1.0);
+}
+"#;
+
+/// Effective per-frame environment: a finite positive `fog_end`
+/// anchors the day fog colour/range (see `day_fog_range_for_end`);
+/// infinite/non-positive ends keep the caller's values untouched.
+fn effective_environment(env: &Environment) -> Environment {
+    let mut effective = *env;
+    if let Some((fog_start, fog_end)) = day_fog_range_for_end(env.fog_end) {
+        effective.fog_color = DAY_FOG_COLOR;
+        effective.fog_start = fog_start;
+        effective.fog_end = fog_end;
+    }
+    effective
+}
+
+/// Sky dome radius in world units: inside `Camera::FAR` (400) and
+/// beyond the farthest streamed terrain at the maximum stream
+/// radius (r6 diagonal ~147), so terrain always draws in front.
+const SKY_DOME_RADIUS: f32 = 200.0;
+
+/// One sky-dome vertex record: position (3 x f32) + colour
+/// (4 x u8), 16 bytes.
+const SKY_STRIDE: i32 = 16;
+
+/// CPU-side sky dome buffers (unit sphere, vertex colours from
+/// `day_sky_color` by ring elevation). Pure builder so the
+/// geometry/gradient are testable without a GL context.
+struct SkyDomeMesh {
+    vertex_bytes: Vec<u8>,
+    index_bytes: Vec<u8>,
+    index_count: u32,
+}
+
+fn build_sky_dome() -> SkyDomeMesh {
+    const SEGMENTS: usize = 32;
+    // Ring elevations in degrees, horizon (0) included; colours
+    // come from day_sky_color(sin(elevation)), so below-horizon
+    // rings take the horizon colour.
+    const ELEVATIONS_DEG: [f32; 9] = [-90.0, -45.0, 0.0, 15.0, 30.0, 45.0, 60.0, 75.0, 90.0];
+    let mut vertex_bytes = Vec::with_capacity(ELEVATIONS_DEG.len() * (SEGMENTS + 1) * 16);
+    for elev_deg in ELEVATIONS_DEG {
+        let (sin_el, cos_el) = elev_deg.to_radians().sin_cos();
+        let c = day_sky_color(sin_el);
+        let rgba = [
+            (c[0] * 255.0).round() as u8,
+            (c[1] * 255.0).round() as u8,
+            (c[2] * 255.0).round() as u8,
+            255,
+        ];
+        for i in 0..=SEGMENTS {
+            let az = i as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
+            let (sin_az, cos_az) = az.sin_cos();
+            let dir = [cos_el * cos_az, sin_el, cos_el * sin_az];
+            for component in dir {
+                vertex_bytes.extend_from_slice(&component.to_le_bytes());
+            }
+            vertex_bytes.extend_from_slice(&rgba);
+        }
+    }
+    let ring = (SEGMENTS + 1) as u32;
+    let mut index_bytes = Vec::new();
+    for r in 0..(ELEVATIONS_DEG.len() as u32 - 1) {
+        for s in 0..SEGMENTS as u32 {
+            let a = r * ring + s;
+            let (b, cc, d) = (a + 1, a + ring, a + ring + 1);
+            for idx in [a, b, cc, b, d, cc] {
+                index_bytes.extend_from_slice(&idx.to_le_bytes());
+            }
+        }
+    }
+    SkyDomeMesh {
+        index_count: index_bytes.len() as u32 / 4,
+        vertex_bytes,
+        index_bytes,
+    }
+}
+
+/// Compile + link a small two-shader program (sky dome). Failure
+/// surfaces exactly like the main program's in `GlowRenderer::new`.
+fn link_program(
+    gl: &glow::Context,
+    vert_src: &str,
+    frag_src: &str,
+) -> Result<glow::Program, RenderError> {
+    // Safety: `gl` is a live context owned by the caller.
+    unsafe {
+        let vs = compile_shader(gl, glow::VERTEX_SHADER, vert_src)?;
+        let fs = compile_shader(gl, glow::FRAGMENT_SHADER, frag_src)?;
+        let program = gl.create_program().map_err(RenderError::Gl)?;
+        gl.attach_shader(program, vs);
+        gl.attach_shader(program, fs);
+        gl.link_program(program);
+        let linked = gl.get_program_link_status(program);
+        let log = gl.get_program_info_log(program);
+        gl.detach_shader(program, vs);
+        gl.detach_shader(program, fs);
+        gl.delete_shader(vs);
+        gl.delete_shader(fs);
+        if !linked {
+            gl.delete_program(program);
+            return Err(RenderError::ShaderLink(log));
+        }
+        Ok(program)
+    }
+}
 
 /// Serialize vertices field-by-field into zero-filled 32-byte records.
 /// (Field-wise, not a raw struct copy: implicit tail padding in
@@ -526,6 +663,15 @@ pub struct GlowRenderer {
     u_fog_color: Option<glow::UniformLocation>,
     u_fog_start: Option<glow::UniformLocation>,
     u_fog_end: Option<glow::UniformLocation>,
+    // Sky dome program + static buffers (see `build_sky_dome`).
+    sky_program: Option<glow::Program>,
+    sky_vao: Option<glow::VertexArray>,
+    sky_vbo: Option<glow::Buffer>,
+    sky_ebo: Option<glow::Buffer>,
+    sky_index_count: u32,
+    u_sky_view_proj: Option<glow::UniformLocation>,
+    u_sky_cam_pos: Option<glow::UniformLocation>,
+    u_sky_radius: Option<glow::UniformLocation>,
     // Attribute locations resolved once in `new`; baked into the
     // scratch VAO and reused for every per-chunk VAO created in
     // `prepare_chunk` (a_normal is expected to be pruned by the
@@ -615,6 +761,13 @@ impl GlowRenderer {
             program
         };
 
+        // Sky dome program (own shaders: no fog/lightmap/texture).
+        let sky_program = link_program(&gl, SKY_VERT_SRC, SKY_FRAG_SRC)?;
+
+        let (u_sky_view_proj, u_sky_cam_pos, u_sky_radius);
+        let (a_sky_pos, a_sky_color);
+        let (sky_vao, sky_vbo, sky_ebo, sky_index_count);
+
         let (
             u_view_proj,
             u_cam_pos,
@@ -674,6 +827,41 @@ impl GlowRenderer {
             (vao, vbo, ebo)
         };
 
+        // Sky dome buffers: static unit-sphere mesh drawn centred
+        // on the camera (see SKY_VERT_SRC), so positions never
+        // change with the view.
+        let dome = build_sky_dome();
+        (sky_vao, sky_vbo, sky_ebo, sky_index_count) = unsafe {
+            // Safety: same live-context argument as above.
+            u_sky_view_proj = gl.get_uniform_location(sky_program, "u_view_proj");
+            u_sky_cam_pos = gl.get_uniform_location(sky_program, "u_cam_pos");
+            u_sky_radius = gl.get_uniform_location(sky_program, "u_radius");
+            a_sky_pos = gl.get_attrib_location(sky_program, "a_pos");
+            a_sky_color = gl.get_attrib_location(sky_program, "a_color");
+            let vao = gl.create_vertex_array().map_err(RenderError::Gl)?;
+            let vbo = gl.create_buffer().map_err(RenderError::Gl)?;
+            let ebo = gl.create_buffer().map_err(RenderError::Gl)?;
+            gl.bind_vertex_array(Some(vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &dome.vertex_bytes, glow::STATIC_DRAW);
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
+            gl.buffer_data_u8_slice(
+                glow::ELEMENT_ARRAY_BUFFER,
+                &dome.index_bytes,
+                glow::STATIC_DRAW,
+            );
+            if let Some(loc) = a_sky_pos {
+                gl.enable_vertex_attrib_array(loc);
+                gl.vertex_attrib_pointer_f32(loc, 3, glow::FLOAT, false, SKY_STRIDE, 0);
+            }
+            if let Some(loc) = a_sky_color {
+                gl.enable_vertex_attrib_array(loc);
+                gl.vertex_attrib_pointer_f32(loc, 4, glow::UNSIGNED_BYTE, true, SKY_STRIDE, 12);
+            }
+            gl.bind_vertex_array(None);
+            (Some(vao), Some(vbo), Some(ebo), dome.index_count)
+        };
+
         let mut renderer = Self {
             gl,
             program: Some(program),
@@ -691,6 +879,14 @@ impl GlowRenderer {
             u_fog_color,
             u_fog_start,
             u_fog_end,
+            sky_program: Some(sky_program),
+            sky_vao,
+            sky_vbo,
+            sky_ebo,
+            sky_index_count,
+            u_sky_view_proj,
+            u_sky_cam_pos,
+            u_sky_radius,
             a_pos,
             a_color,
             a_uv,
@@ -1198,7 +1394,8 @@ impl GlowRenderer {
         }
     }
 
-    /// Environment most recently passed to `begin_frame`.
+    /// Effective environment most recently applied by `begin_frame`
+    /// (day fog derived from a finite `fog_end` anchor).
     pub fn environment(&self) -> &Environment {
         &self.env
     }
@@ -1242,10 +1439,23 @@ impl GlowRenderer {
             if let Some(vao) = self.vao.take() {
                 self.gl.delete_vertex_array(vao);
             }
+            if let Some(buf) = self.sky_vbo.take() {
+                self.gl.delete_buffer(buf);
+            }
+            if let Some(buf) = self.sky_ebo.take() {
+                self.gl.delete_buffer(buf);
+            }
+            if let Some(vao) = self.sky_vao.take() {
+                self.gl.delete_vertex_array(vao);
+            }
+            if let Some(program) = self.sky_program.take() {
+                self.gl.delete_program(program);
+            }
             if let Some(program) = self.program.take() {
                 self.gl.delete_program(program);
             }
         }
+        self.sky_index_count = 0;
     }
 
     fn aspect(&self) -> f32 {
@@ -1607,7 +1817,8 @@ impl Renderer for GlowRenderer {
     }
 
     fn begin_frame(&mut self, cam: &Camera, env: &Environment) {
-        self.env = *env;
+        let env = effective_environment(env);
+        self.env = env;
         let Some(_program) = self.program else {
             return;
         };
@@ -1633,7 +1844,39 @@ impl Renderer for GlowRenderer {
             gl.depth_mask(true);
             gl.clear_color(env.fog_color[0], env.fog_color[1], env.fog_color[2], 1.0);
             gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+            // Camera-centred sky dome behind all terrain. Only drawn
+            // when the day fog anchor is active (`fog_end` finite);
+            // title/other infinite-fog callers keep the plain clear.
+            let draw_sky = day_fog_range_for_end(env.fog_end).is_some();
+            if draw_sky {
+                if let (Some(sky_program), Some(sky_vao)) = (self.sky_program, self.sky_vao) {
+                    if self.sky_index_count > 0 {
+                        gl.disable(glow::DEPTH_TEST);
+                        gl.depth_mask(false);
+                        gl.disable(glow::BLEND);
+                        gl.disable(glow::CULL_FACE);
+                        gl.use_program(Some(sky_program));
+                        gl.uniform_matrix_4_f32_slice(self.u_sky_view_proj.as_ref(), false, &vp);
+                        gl.uniform_3_f32(
+                            self.u_sky_cam_pos.as_ref(),
+                            cam_pos[0],
+                            cam_pos[1],
+                            cam_pos[2],
+                        );
+                        gl.uniform_1_f32(self.u_sky_radius.as_ref(), SKY_DOME_RADIUS);
+                        gl.bind_vertex_array(Some(sky_vao));
+                        gl.draw_elements(
+                            glow::TRIANGLES,
+                            self.sky_index_count as i32,
+                            glow::UNSIGNED_INT,
+                            0,
+                        );
+                        gl.bind_vertex_array(None);
+                    }
+                }
+            }
             gl.enable(glow::DEPTH_TEST);
+            gl.depth_mask(true);
             gl.depth_func(glow::LEQUAL);
             gl.disable(glow::BLEND);
             gl.disable(glow::CULL_FACE);
@@ -2129,5 +2372,88 @@ mod tests {
             vec![RenderLayer::Solid, RenderLayer::Cutout]
         );
         assert!(build_chunk_layer_plan(&prepared, &TRANSLUCENT_CHUNK_LAYERS).is_empty());
+    }
+    #[test]
+    fn effective_environment_derives_day_fog_only_for_finite_end() {
+        // Legacy hard-coded fog anchor (start 40, end 90) is re-derived
+        // as the RD6 day range (69, 89) with the day fog colour.
+        let legacy = Environment {
+            fog_color: [0.47, 0.65, 1.0],
+            fog_start: 40.0,
+            fog_end: 90.0,
+            sky_brightness: 1.0,
+        };
+        let eff = effective_environment(&legacy);
+        assert_eq!(eff.fog_color, DAY_FOG_COLOR);
+        assert_eq!(eff.fog_start, 69.0);
+        assert_eq!(eff.fog_end, 89.0);
+        assert_eq!(eff.sky_brightness, 1.0);
+        // An already-derived day environment passes through unchanged.
+        let day = Environment::day(12);
+        assert_eq!(effective_environment(&day), day);
+        // Title/other infinite or non-positive ends are untouched.
+        let title = Environment::default();
+        assert_eq!(effective_environment(&title), title);
+        let zero = Environment {
+            fog_end: 0.0,
+            ..title
+        };
+        assert_eq!(effective_environment(&zero), zero);
+    }
+
+    #[test]
+    fn sky_dome_mesh_has_unit_sphere_and_day_gradient() {
+        let dome = build_sky_dome();
+        const SEGMENTS: usize = 32;
+        const RINGS: usize = 9;
+        let verts = RINGS * (SEGMENTS + 1);
+        assert_eq!(dome.vertex_bytes.len(), verts * SKY_STRIDE as usize);
+        assert_eq!(dome.index_count as usize, (RINGS - 1) * SEGMENTS * 6);
+        assert_eq!(dome.index_bytes.len(), dome.index_count as usize * 4);
+        for i in 0..verts {
+            let base = i * SKY_STRIDE as usize;
+            let pos = [
+                f32::from_le_bytes(dome.vertex_bytes[base..base + 4].try_into().unwrap()),
+                f32::from_le_bytes(dome.vertex_bytes[base + 4..base + 8].try_into().unwrap()),
+                f32::from_le_bytes(dome.vertex_bytes[base + 8..base + 12].try_into().unwrap()),
+            ];
+            let color = &dome.vertex_bytes[base + 12..base + 16];
+            let len = (pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]).sqrt();
+            assert!((len - 1.0).abs() < 1e-5, "unit sphere vertex: {len}");
+            let expect = day_sky_color(pos[1]);
+            for c in 0..3 {
+                let got = color[c] as f32 / 255.0;
+                assert!(
+                    (got - expect[c]).abs() <= 1.0 / 255.0 + 1e-6,
+                    "vertex {i} channel {c}: {got} vs {}",
+                    expect[c]
+                );
+            }
+            assert_eq!(color[3], 255);
+        }
+        // Indices are in bounds and reference all rings.
+        let max_idx = dome
+            .index_bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .max()
+            .unwrap();
+        assert!(max_idx as usize >= verts - (SEGMENTS + 1));
+        // Below-horizon rings share the horizon colour; zenith differs.
+        let color_at = |ring: usize, seg: usize| -> [u8; 4] {
+            let base = (ring * (SEGMENTS + 1) + seg) * SKY_STRIDE as usize + 12;
+            dome.vertex_bytes[base..base + 4].try_into().unwrap()
+        };
+        assert_eq!(color_at(0, 0), color_at(2, 0));
+        assert_eq!(color_at(1, 5), color_at(2, 17));
+        assert_ne!(color_at(2, 0), color_at(8, 0));
+        for c in 0..3 {
+            let want = [
+                crate::DAY_SKY_ZENITH[0],
+                crate::DAY_SKY_ZENITH[1],
+                crate::DAY_SKY_ZENITH[2],
+            ][c];
+            assert_eq!(color_at(8, 0)[c], (want * 255.0).round() as u8);
+        }
     }
 }

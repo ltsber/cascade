@@ -19,8 +19,11 @@
 //! 4. trilinear interpolation of the lattice density to every block;
 //!    solid iff interpolated density `> 0`,
 //! 5. water fill below [`SEA_LEVEL`], bedrock at the bottom, and
-//!    surface replacement (biome top/filler blocks, beach sand near
-//!    sea level, underwater dirt/gravel/sand by surface noise).
+//!    surface replacement: the column biome's own top/filler blocks
+//!    with a noise-varying filler depth, underwater gravel/sand/clay/
+//!    dirt by surface noise, mesa clay banding deep in the column,
+//!    a snow layer over freezing-biome surfaces, and ice on freezing
+//!    open water.
 //!
 //! Scope: base terrain ONLY. No caves/ravines carving, no ores, no
 //! decoration/trees/lakes, no structures, no population pass, and no
@@ -52,28 +55,31 @@
 //! y=62, plus one), while in land columns it is the surface block
 //! y plus one. Blocks with zero light opacity above the surface
 //! (tall grass, reeds) do not raise the stored value in original
-//! chunks; base terrain places no such blocks, so here the stored
-//! value is simply the highest placed block (water included) + 1.
+//! chunks; here the stored value is the highest placed block
+//! (water and ice included, snow layers excluded) + 1.
 //!
-//! ## Bedrock RNG seeding (documented candidate)
+//! ## Per-chunk RNG seeding (documented candidate)
 //!
-//! Bedrock rolls use a fresh [`JavaRandom`] per chunk seeded with the
+//! One fresh [`JavaRandom`] per chunk, seeded with the
 //! population-style mixing documented here:
 //! `(chunkX*a + chunkZ*b) XOR worldSeed`, where `a`/`b` are the first
 //! two `nextLong()` draws of the chunk-provider constructor stream,
 //! forced odd as `(v/2)*2 + 1` (Java `long` division truncates toward
 //! zero). The same constructor stream then builds every terrain
 //! noise object, so the multipliers are drawn before any noise
-//! octave. Wrapping (Java `long`) arithmetic throughout. Roll
-//! consumption order is fixed and documented on
-//! [`TerrainGenerator::generate_chunk`]. Whether vanilla bedrock
-//! draws from this stream at this pipeline point is unverified.
+//! octave. Wrapping (Java `long`) arithmetic throughout. The chunk
+//! stream is consumed in one fixed order: bedrock rolls first
+//! (per column, y descending), then one filler-depth jitter draw per
+//! surface column (z outer, x inner). Roll consumption order is
+//! documented in detail on [`TerrainGenerator::generate_chunk`].
+//! Whether the interleaving point matches 1.8.9 exactly is
+//! unverified; the roll forms themselves are the documented ones.
 
 use mc189_core::{BiomeId, BlockId, BlockState, ChunkPos};
 use mc189_java_math::JavaRandom;
 use mc189_world::Chunk;
 
-use crate::biome::{biome_info, BiomeGrid, BiomeInfo};
+use crate::biome::{biome_info, BiomeCategory, BiomeGrid, BiomeInfo};
 use crate::noise::{ChunkProviderNoises, ShuffleVariant};
 
 // ---------------------------------------------------------------------------
@@ -182,22 +188,53 @@ const SELECTOR_SCALE: f64 = 1.0 / SELECTOR_XZ_DIVISOR;
 const SELECTOR_Y_SCALE_FACTOR: f64 = SELECTOR_XZ_DIVISOR / SELECTOR_Y_DIVISOR;
 const MAIN_SCALE: f64 = 1.0 / 200.0;
 const DEPTH_SCALE: f64 = 1.0 / 100.0;
-const SURFACE_SCALE: f64 = 1.0 / 256.0; // UNVERIFIED — surface-material noise scale (surface stage fitting)
+/// Surface-material noise sampling scale (0.03125, documented for
+/// the 1.8.9 surface stage; confidence MED-HIGH).
+const SURFACE_SCALE: f64 = 0.03125;
 const NOISE_AMP_DEFAULT: f64 = 1.0; // structural: NoiseOctaves unit amplitude
 
-// Surface replacement.
-const FILLER_DEPTH: i32 = 3; // UNVERIFIED — filler blocks below the top block (top+filler = 4 deep total), then stone
-const BEACH_MIN_OFFSET: i32 = -3; // UNVERIFIED — columns with top in [SEA_LEVEL+this, SEA_LEVEL+BEACH_MAX_OFFSET] are beach
-const BEACH_MAX_OFFSET: i32 = 1; // UNVERIFIED
-const UNDERWATER_GRAVEL_THRESHOLD: f64 = -0.35; // UNVERIFIED — surface noise below this ⇒ gravel floor
-const UNDERWATER_SAND_THRESHOLD: f64 = 0.15; // UNVERIFIED — surface noise below this (and not gravel) ⇒ sand floor; above ⇒ dirt floor
+// Surface replacement. Filler depth per column follows the
+// documented form `(int)(noise/3 + 3 + rand.nextDouble()*0.25)`
+// clamped at zero, so depth varies around 3 with the surface noise
+// and one jitter draw per column (confidence MED-HIGH for the form).
+const FILLER_DEPTH_DIVISOR: f64 = 3.0;
+const FILLER_DEPTH_BASE: f64 = 3.0;
+const FILLER_DEPTH_JITTER: f64 = 0.25;
+// Underwater floor material by surface noise (top and filler share
+// the material): gravel below the first threshold, sand below the
+// second, clay below the third, dirt above it. The gravel/sand
+// thresholds are the long-standing candidate values (confidence
+// MED); the clay band upper edge is a fitting knob (LOW).
+const UNDERWATER_GRAVEL_THRESHOLD: f64 = -0.35;
+const UNDERWATER_SAND_THRESHOLD: f64 = 0.15;
+const UNDERWATER_CLAY_THRESHOLD: f64 = 0.25;
+// Extreme-hills exposed-stone patches: surface noise below this
+// threshold replaces the biome top/filler with stone (LOW; fitting
+// knob in the gravel-threshold family).
+const HILLS_STONE_THRESHOLD: f64 = -0.35;
+// Freezing threshold on the biome table temperature: biomes at or
+// below it grow a snow layer over land surfaces and freeze the top
+// water cell to ice (LOW-MED; fitting knob).
+const FREEZING_TEMP_MAX: f32 = 0.25;
+// Mesa clay banding: a 64-entry repeating band table (one entry per
+// y level, indexed by (y + column offset) mod 64). Each table entry
+// run is 1..=MESA_BAND_RUN_BOUND stained-clay layers of one colour
+// meta (0..16). The column offset undulates the bands with the
+// surface noise (LOW; fitting knob).
+const MESA_BAND_COUNT: usize = 64;
+const MESA_BAND_RUN_BOUND: i32 = 5;
+const MESA_BAND_OFFSET_SCALE: f64 = 8.0;
+/// Xor salt separating the mesa-band stream from the world seed
+/// (candidate; the band stream is dedicated and consumes no
+/// provider-stream draws).
+const MESA_BAND_SEED_SALT: i64 = 0x4d45_5341;
 
-// Bedrock: y=0 unconditional; y=1..=4 by a decaying-chance formula.
-// The decreasing profile is the documented candidate shape; its exact
-// coefficients are unverified ("bedrock-roughness formula").
-const BEDROCK_MAX_Y: i32 = 4; // UNVERIFIED
-const BEDROCK_Y1_CHANCE: f64 = 0.5; // UNVERIFIED
-const BEDROCK_CHANCE_DECAY: f64 = 0.5; // UNVERIFIED — chance(y) = BEDROCK_Y1_CHANCE * DECAY^(y-1) for y in 1..=4
+// Bedrock: y=0 unconditional; each level y=1..=4 rolls one
+// `nextInt(BEDROCK_RANDOM_BOUND)` and is bedrock iff
+// `y <= roll`, giving per-level chances 4/5, 3/5, 2/5, 1/5
+// (documented 1.8.9 form; confidence MED-HIGH).
+const BEDROCK_MAX_Y: i32 = 4;
+const BEDROCK_RANDOM_BOUND: i32 = 5;
 
 // Population-style per-chunk seed mixing: the multipliers are the
 // first two nextLong() draws of the provider constructor stream,
@@ -214,7 +251,10 @@ const BLOCK_SAND: BlockId = BlockId::new(12);
 const BLOCK_GRAVEL: BlockId = BlockId::new(13);
 const BLOCK_WATER: BlockId = BlockId::new(9);
 const BLOCK_BEDROCK: BlockId = BlockId::new(7);
-const BLOCK_SANDSTONE: BlockId = BlockId::new(24);
+const BLOCK_CLAY: BlockId = BlockId::new(82);
+const BLOCK_SNOW_LAYER: BlockId = BlockId::new(78);
+const BLOCK_ICE: BlockId = BlockId::new(79);
+const BLOCK_STAINED_CLAY: BlockId = BlockId::new(159);
 
 const STONE_STATE: BlockState = BlockState::new(BLOCK_STONE, 0);
 const DIRT_STATE: BlockState = BlockState::new(BLOCK_DIRT, 0);
@@ -222,7 +262,9 @@ const SAND_STATE: BlockState = BlockState::new(BLOCK_SAND, 0);
 const GRAVEL_STATE: BlockState = BlockState::new(BLOCK_GRAVEL, 0);
 const WATER_STATE: BlockState = BlockState::new(BLOCK_WATER, 0);
 const BEDROCK_STATE: BlockState = BlockState::new(BLOCK_BEDROCK, 0);
-const SANDSTONE_STATE: BlockState = BlockState::new(BLOCK_SANDSTONE, 0);
+const CLAY_STATE: BlockState = BlockState::new(BLOCK_CLAY, 0);
+const SNOW_STATE: BlockState = BlockState::new(BLOCK_SNOW_LAYER, 0);
+const ICE_STATE: BlockState = BlockState::new(BLOCK_ICE, 0);
 /// Fallback surface blocks when `biome_info` has no entry for a biome id
 /// (should not happen for vanilla ids; keeps generation total).
 const FALLBACK_TOP_STATE: BlockState = BlockState::new(BLOCK_GRASS, 0);
@@ -240,6 +282,91 @@ fn cell_index(local_x: usize, y: usize, local_z: usize) -> usize {
     ((y * CHUNK_LEN) + local_z) * CHUNK_LEN + local_x
 }
 
+/// Filler depth below the top block for one column:
+/// `(int)(noise / 3 + 3 + draw * 0.25)` with Java cast truncation
+/// toward zero, clamped at zero. `draw` is the column's single
+/// `nextDouble()` jitter draw in `[0, 1)`.
+fn filler_depth_for(noise: f64, draw: f64) -> i32 {
+    let depth =
+        (noise / FILLER_DEPTH_DIVISOR + FILLER_DEPTH_BASE + draw * FILLER_DEPTH_JITTER) as i32;
+    depth.max(0)
+}
+
+/// Underwater floor material for a surface-noise value; used for
+/// both the top block and the filler blocks of an underwater
+/// column (see the threshold constants).
+fn underwater_material(noise: f64) -> BlockState {
+    if noise < UNDERWATER_GRAVEL_THRESHOLD {
+        GRAVEL_STATE
+    } else if noise < UNDERWATER_SAND_THRESHOLD {
+        SAND_STATE
+    } else if noise < UNDERWATER_CLAY_THRESHOLD {
+        CLAY_STATE
+    } else {
+        DIRT_STATE
+    }
+}
+
+/// Bedrock predicate for one level roll: bedrock iff
+/// `y <= roll` where `roll = rand.nextInt(BEDROCK_RANDOM_BOUND)`.
+fn bedrock_hit(y: i32, roll: i32) -> bool {
+    y <= roll
+}
+
+/// Whether a biome (from its table entry) freezes: snow layers and
+/// surface ice apply. Unknown biomes never freeze.
+fn biome_freezes(info: Option<BiomeInfo>) -> bool {
+    match info {
+        Some(info) => info.temperature <= FREEZING_TEMP_MAX,
+        None => false,
+    }
+}
+
+/// Y at which a snow layer sits over a column whose highest solid
+/// block is at `top`, if one is placed: freezing biome, the cell
+/// above the surface is air (no water above the floor, i.e. the
+/// floor is at or above the top water cell), and inside the world.
+fn snow_layer_y(top: i32, freezing: bool) -> Option<i32> {
+    if freezing && top >= SEA_LEVEL - 1 && top + 1 < WORLD_HEIGHT as i32 {
+        Some(top + 1)
+    } else {
+        None
+    }
+}
+
+/// Mesa clay band table: 64 stained-clay entries built from a
+/// dedicated stream seeded by the world seed (consumes no
+/// provider-stream draws). Each entry run reuses one colour meta
+/// for `1..=MESA_BAND_RUN_BOUND` consecutive y levels.
+fn generate_mesa_bands(seed: i64) -> [BlockState; MESA_BAND_COUNT] {
+    let mut rand = JavaRandom::new(seed ^ MESA_BAND_SEED_SALT);
+    let mut bands = [DIRT_STATE; MESA_BAND_COUNT];
+    let mut i = 0usize;
+    while i < MESA_BAND_COUNT {
+        let meta = rand.next_int_bound(16) as u8;
+        let run = (rand.next_int_bound(MESA_BAND_RUN_BOUND) + 1) as usize;
+        for _ in 0..run {
+            if i >= MESA_BAND_COUNT {
+                break;
+            }
+            bands[i] = BlockState::new(BLOCK_STAINED_CLAY, meta);
+            i += 1;
+        }
+    }
+    bands
+}
+
+/// Resolved surface plan for one column (see
+/// [`TerrainGenerator::surface_for`]).
+struct ColumnSurface {
+    top_block: BlockState,
+    filler_block: BlockState,
+    filler_depth: i32,
+    /// Mesa only: vertical offset into the band table.
+    mesa_band_offset: i32,
+    mesa: bool,
+}
+
 /// Base-terrain generator: owns the candidate noise objects and the
 /// biome grid for one world seed. Immutable after construction;
 /// [`generate_chunk`](Self::generate_chunk) may be called for any chunk
@@ -253,6 +380,7 @@ pub struct TerrainGenerator {
     noises: ChunkProviderNoises,
     pop_a: i64,
     pop_b: i64,
+    mesa_bands: [BlockState; MESA_BAND_COUNT],
 }
 
 impl TerrainGenerator {
@@ -290,6 +418,7 @@ impl TerrainGenerator {
             noises,
             pop_a,
             pop_b,
+            mesa_bands: generate_mesa_bands(seed),
         }
     }
 
@@ -316,9 +445,11 @@ impl TerrainGenerator {
 
     /// Population-style per-chunk seed:
     /// `(chunkX*a + chunkZ*b) XOR worldSeed` with wrapping `long`
-    /// arithmetic, `a`/`b` precomputed in the constructor. Used here
-    /// only to seed bedrock rolls (see module docs); a later population
-    /// stage must reseed its own stream rather than inherit this one.
+    /// arithmetic, `a`/`b` precomputed in the constructor. Seeds the
+    /// one per-chunk stream consumed by `generate_chunk` (bedrock
+    /// rolls, then filler-depth jitter; see module docs); a later
+    /// population stage reseeds its own stream rather than
+    /// inheriting this one.
     fn chunk_population_seed(&self, chunk_x: i32, chunk_z: i32) -> i64 {
         ((chunk_x as i64)
             .wrapping_mul(self.pop_a)
@@ -435,47 +566,89 @@ impl TerrainGenerator {
         }
     }
 
-    /// Surface (top, filler) block pair for a column whose highest
-    /// density-solid block is at `top`, given the column biome's table
-    /// entry. Rules (candidate, constants at top of file):
-    ///
-    /// * underwater (`top` well below sea level): dirt/gravel/sand by
-    ///   2D surface noise (4 octaves) thresholds — gravel below
-    ///   [`UNDERWATER_GRAVEL_THRESHOLD`], sand below
-    ///   [`UNDERWATER_SAND_THRESHOLD`], else dirt; top and filler use
-    ///   the same material;
-    /// * beach (top near sea level): sand over sandstone;
-    /// * land: the biome's own `top_block`/`filler_block` (fallback
-    ///   grass/dirt only when the biome has no table entry).
-    fn surface_blocks(
+    /// Mesa clay band block for a deep column cell at height `y`
+    /// with the column's band offset: the 64-entry table indexed by
+    /// `(y + offset) mod 64` (euclidean, so negative offsets wrap).
+    fn mesa_band_state(&self, y: i32, offset: i32) -> BlockState {
+        let band = (y + offset).rem_euclid(MESA_BAND_COUNT as i32) as usize;
+        self.mesa_bands[band]
+    }
+
+    /// Surface plan for a column whose highest density-solid block
+    /// is at `top`: samples the 2D surface noise (4 octaves at
+    /// [`SURFACE_SCALE`]) and draws the column's one jitter value
+    /// from the per-chunk stream, then applies [`surface_for_noise`].
+    fn surface_for(
         &self,
+        biome_id: BiomeId,
         info: Option<BiomeInfo>,
         top: i32,
         world_x: i32,
         world_z: i32,
-    ) -> (BlockState, BlockState) {
-        if top < SEA_LEVEL + BEACH_MIN_OFFSET {
-            let n = self.noises.surface.sample_scaled(
-                world_x as f64,
-                0.0,
-                world_z as f64,
-                SURFACE_SCALE,
-                NOISE_AMP_DEFAULT,
-            );
-            if n < UNDERWATER_GRAVEL_THRESHOLD {
-                (GRAVEL_STATE, GRAVEL_STATE)
-            } else if n < UNDERWATER_SAND_THRESHOLD {
-                (SAND_STATE, SAND_STATE)
-            } else {
-                (DIRT_STATE, DIRT_STATE)
-            }
-        } else if top <= SEA_LEVEL + BEACH_MAX_OFFSET {
-            (SAND_STATE, SANDSTONE_STATE)
-        } else {
-            match info {
-                Some(info) => (info.top_block, info.filler_block),
-                None => (FALLBACK_TOP_STATE, FALLBACK_FILLER_STATE),
-            }
+        rand: &mut JavaRandom,
+    ) -> ColumnSurface {
+        let noise = self.noises.surface.sample_scaled(
+            world_x as f64,
+            0.0,
+            world_z as f64,
+            SURFACE_SCALE,
+            NOISE_AMP_DEFAULT,
+        );
+        let draw = rand.next_double();
+        self.surface_for_noise(biome_id, info, top, noise, draw)
+    }
+
+    /// Surface rules for one column, given its surface-noise value
+    /// and jitter draw (factored out for direct testing):
+    ///
+    /// * land (floor at or above the top water cell,
+    ///   `top >= SEA_LEVEL - 1`): the biome's own
+    ///   `top_block`/`filler_block` from the table — beach-family
+    ///   biomes therefore keep their table surfaces (sand, stone,
+    ///   mycelium) at every height, with no shore-height override;
+    /// * underwater (`top < SEA_LEVEL - 1`, water stands over the
+    ///   floor): gravel/sand/clay/dirt by surface noise (see
+    ///   [`underwater_material`]) for both top and filler;
+    /// * extreme-hills biomes on land with low surface noise:
+    ///   exposed stone top/filler;
+    /// * Gravelly Mountains (131): gravel over dirt on land (the
+    ///   exposed-stone branch above still wins on very low noise);
+    /// * mesa biomes: table top/filler cap, flagged for clay
+    ///   banding below the filler run in `generate_chunk`;
+    /// * filler depth from [`filler_depth_for`].
+    fn surface_for_noise(
+        &self,
+        biome_id: BiomeId,
+        info: Option<BiomeInfo>,
+        top: i32,
+        noise: f64,
+        draw: f64,
+    ) -> ColumnSurface {
+        let (mut top_block, mut filler_block) = match info {
+            Some(info) => (info.top_block, info.filler_block),
+            None => (FALLBACK_TOP_STATE, FALLBACK_FILLER_STATE),
+        };
+        let mesa = matches!(info, Some(info) if info.category == BiomeCategory::Mesa);
+        if biome_id == BiomeId::from_raw_u8(131) {
+            top_block = GRAVEL_STATE;
+            filler_block = DIRT_STATE;
+        }
+        if top < SEA_LEVEL - 1 {
+            let material = underwater_material(noise);
+            top_block = material;
+            filler_block = material;
+        } else if matches!(info, Some(info) if info.category == BiomeCategory::ExtremeHills)
+            && noise < HILLS_STONE_THRESHOLD
+        {
+            top_block = STONE_STATE;
+            filler_block = STONE_STATE;
+        }
+        ColumnSurface {
+            top_block,
+            filler_block,
+            filler_depth: filler_depth_for(noise, draw),
+            mesa_band_offset: (noise * MESA_BAND_OFFSET_SCALE) as i32,
+            mesa,
         }
     }
 
@@ -494,23 +667,31 @@ impl TerrainGenerator {
     /// 2. Trilinearly interpolate density to every block; solid iff
     ///    density > 0. Interpolation order is x, then y, then z
     ///    (floating-point association is part of the candidate).
-    /// 3. Bedrock rolls from a per-chunk [`JavaRandom`] seeded by
-    ///    [`chunk_population_seed`](Self::chunk_population_seed):
-    ///    consumed in local x (0..16), then z (0..16), then y (1..=4)
-    ///    order, one `next_double()` per (column, y) cell; y=0 is
+    /// 3. Bedrock rolls from the one per-chunk [`JavaRandom`] seeded
+    ///    by [`chunk_population_seed`](Self::chunk_population_seed):
+    ///    consumed in local x (0..16), then z (0..16), then y
+    ///    descending (4..=1) order, one
+    ///    `nextInt(BEDROCK_RANDOM_BOUND)` per (column, y) cell with
+    ///    bedrock iff `y <= roll` (see [`bedrock_hit`]); y=0 is
     ///    bedrock unconditionally and consumes no draw. A successful
     ///    roll places bedrock regardless of density.
-    /// 4. Per column: record the biome byte, pick surface blocks, then
-    ///    fill — bedrock where rolled; solid blocks as top block,
-    ///    filler ([`FILLER_DEPTH`] deep), then stone; water where the
-    ///    cell is air above the surface and below [`SEA_LEVEL`]
-    ///    (enclosed air pockets below the surface stay air — cave
-    ///    carving is a later stage); air elsewhere. Sea level is an
-    ///    elevation: the highest water block is at `SEA_LEVEL - 1`.
-    /// 5. Heightmap: highest non-air block in the column + 1 (water
-    ///    counts, so an ocean column stores the sea-level elevation;
-    ///    bedrock counts, so a column is never below 1). See the
-    ///    module docs for the measured convention.
+    /// 4. Per column (z outer, x inner): record the biome byte,
+    ///    resolve the surface plan ([`surface_for`](Self::surface_for);
+    ///    one jitter draw from the same chunk stream per column with
+    ///    a surface), then fill — bedrock where rolled; solid blocks
+    ///    as top block, a noise-varying filler run, then stone (or a
+    ///    mesa clay band in mesa biomes); a snow layer over a
+    ///    freezing land surface; water where the cell is air above
+    ///    the surface and below [`SEA_LEVEL`], with the top water
+    ///    cell frozen to ice in freezing biomes (enclosed air pockets
+    ///    below the surface stay air — cave carving is a later
+    ///    stage); air elsewhere. Sea level is an elevation: the
+    ///    highest water block is at `SEA_LEVEL - 1`.
+    /// 5. Heightmap: highest placed block in the column + 1 (water
+    ///    and ice count, so an ocean column stores the sea-level
+    ///    elevation; bedrock counts, so a column is never below 1;
+    ///    a snow layer has zero light opacity and does not raise
+    ///    it). See the module docs for the measured convention.
     #[allow(clippy::needless_range_loop)] // loop vars are both lattice indices and world-coord inputs
     pub fn generate_chunk(&self, pos: ChunkPos) -> Chunk {
         // -- 1. Density lattice ------------------------------------------------
@@ -592,16 +773,19 @@ impl TerrainGenerator {
         }
 
         // -- 3. Bedrock rolls ----------------------------------------------------
-        // Roll order: local x outer, then z, then y ascending (1..=4);
-        // y=0 unconditional and draws nothing (see method docs).
+        // One per-chunk stream for the whole chunk: bedrock draws
+        // first (see step 3 in the method docs), then the column
+        // loop below continues the same stream for filler jitter.
+        // Roll order: local x outer, then z, then y descending
+        // (4..=1); y=0 unconditional and draws nothing.
         let mut bedrock = vec![false; CHUNK_VOLUME];
-        let mut bedrock_rand = JavaRandom::new(self.chunk_population_seed(pos.x, pos.z));
+        let mut chunk_rand = JavaRandom::new(self.chunk_population_seed(pos.x, pos.z));
         for local_x in 0..CHUNK_LEN {
             for local_z in 0..CHUNK_LEN {
                 bedrock[cell_index(local_x, 0, local_z)] = true;
-                for y in 1..=BEDROCK_MAX_Y {
-                    let chance = BEDROCK_Y1_CHANCE * BEDROCK_CHANCE_DECAY.powi(y - 1);
-                    if bedrock_rand.next_double() < chance {
+                for y in (1..=BEDROCK_MAX_Y).rev() {
+                    let roll = chunk_rand.next_int_bound(BEDROCK_RANDOM_BOUND);
+                    if bedrock_hit(y, roll) {
                         bedrock[cell_index(local_x, y as usize, local_z)] = true;
                     }
                 }
@@ -630,14 +814,23 @@ impl TerrainGenerator {
                     .find(|&y| solid[cell_index(local_x, y, local_z)]);
                 let top: i32 = top_solid.map(|y| y as i32).unwrap_or(-1);
 
-                let (top_block, filler_block) = if top >= 0 {
-                    self.surface_blocks(info, top, world_x, world_z)
+                let surface = if top >= 0 {
+                    self.surface_for(biome_id, info, top, world_x, world_z, &mut chunk_rand)
                 } else {
-                    (STONE_STATE, STONE_STATE)
+                    ColumnSurface {
+                        top_block: STONE_STATE,
+                        filler_block: STONE_STATE,
+                        filler_depth: 0,
+                        mesa_band_offset: 0,
+                        mesa: false,
+                    }
                 };
+                let freezing = biome_freezes(info);
+                let snow_y = snow_layer_y(top, freezing);
 
-                // Highest placed (non-air) block, for the heightmap.
-                // The fill loop ascends, so the last assignment wins.
+                // Highest placed block counting toward the heightmap
+                // (a snow layer does not count; see step 5). The fill
+                // loop ascends, so the last counted assignment wins.
                 let mut top_nonair: i32 = -1;
                 for y in 0..WORLD_HEIGHT {
                     let idx = cell_index(local_x, y, local_z);
@@ -646,19 +839,30 @@ impl TerrainGenerator {
                     } else if solid[idx] {
                         let depth_below_top = top - y as i32;
                         if depth_below_top == 0 {
-                            top_block
-                        } else if depth_below_top <= FILLER_DEPTH {
-                            filler_block
+                            surface.top_block
+                        } else if depth_below_top <= surface.filler_depth {
+                            surface.filler_block
+                        } else if surface.mesa {
+                            self.mesa_band_state(y as i32, surface.mesa_band_offset)
                         } else {
                             STONE_STATE
                         }
+                    } else if Some(y as i32) == snow_y {
+                        SNOW_STATE
                     } else if (y as i32) > top && (y as i32) < SEA_LEVEL {
-                        WATER_STATE
+                        // Freezing biomes freeze the top water cell.
+                        if freezing && y as i32 == SEA_LEVEL - 1 {
+                            ICE_STATE
+                        } else {
+                            WATER_STATE
+                        }
                     } else {
                         BlockState::AIR
                     };
                     if !state.is_air() {
-                        top_nonair = y as i32;
+                        if state != SNOW_STATE {
+                            top_nonair = y as i32;
+                        }
                         chunk
                             .set(local_x as u8, y as u16, local_z as u8, state)
                             .expect("y in 0..256 by construction");
@@ -705,11 +909,15 @@ mod tests {
         })
     }
 
-    /// Highest non-air block in a column of `chunk` (water counts).
+    /// Highest block counting toward the heightmap in a column of
+    /// `chunk`: non-air with snow layers skipped (water/ice count;
+    /// a snow layer has zero light opacity and does not raise the
+    /// stored heightmap).
     fn top_nonair(chunk: &Chunk, local_x: u8, local_z: u8) -> Option<u16> {
-        (0..WORLD_HEIGHT as u16)
-            .rev()
-            .find(|&y| !chunk.get(local_x, y, local_z).is_air())
+        (0..WORLD_HEIGHT as u16).rev().find(|&y| {
+            let state = chunk.get(local_x, y, local_z);
+            !state.is_air() && state != SNOW_STATE
+        })
     }
 
     #[test]
@@ -757,8 +965,9 @@ mod tests {
 
     #[test]
     fn heightmap_is_top_nonair_plus_one_per_column() {
-        // Pins the measured stored convention (see module docs):
-        // highest non-air block (water included) + 1 per column.
+        // Pins the stored convention (see module docs): highest
+        // heightmap-counting block (water included, snow excluded)
+        // + 1 per column.
         let chunk = TerrainGenerator::new(42, false).generate_chunk(ChunkPos::new(0, 0));
         for z in 0..CHUNK_LEN as u8 {
             for x in 0..CHUNK_LEN as u8 {
@@ -909,6 +1118,321 @@ mod tests {
                     (floor as i32) < SEA_LEVEL - 1,
                     "floor at ({x},{z}) must sit below the water surface, got {floor}"
                 );
+            }
+        }
+    }
+
+    // -- Surface-stage pins ----------------------------------------------------
+    // Expected block states are written as literal (id, meta) pairs
+    // so a biome-table edit cannot silently move these pins.
+
+    fn bs(id: u8, meta: u8) -> BlockState {
+        BlockState::new(BlockId::new(id), meta)
+    }
+
+    fn surf(gen: &TerrainGenerator, raw: u8, top: i32, noise: f64, draw: f64) -> ColumnSurface {
+        let id = BiomeId::from_raw_u8(raw);
+        gen.surface_for_noise(id, biome_info(id), top, noise, draw)
+    }
+
+    #[test]
+    fn filler_depth_formula_pins() {
+        // (int)(noise/3 + 3 + draw*0.25), truncated toward zero,
+        // clamped at zero.
+        assert_eq!(filler_depth_for(0.0, 0.0), 3);
+        assert_eq!(filler_depth_for(0.0, 0.99), 3);
+        assert_eq!(filler_depth_for(1.5, 0.0), 3);
+        assert_eq!(filler_depth_for(3.0, 0.96), 4);
+        assert_eq!(filler_depth_for(-3.0, 0.0), 2);
+        assert_eq!(filler_depth_for(-6.0, 0.0), 1);
+        assert_eq!(filler_depth_for(-9.0, 0.0), 0);
+        assert_eq!(
+            filler_depth_for(-12.0, 0.0),
+            0,
+            "negative depth clamps to zero"
+        );
+        // Realistic surface-noise range stays within 2..=3.
+        for noise in [-1.5, -0.5, 0.5, 1.5] {
+            let depth = filler_depth_for(noise, 0.5);
+            assert!((2..=3).contains(&depth), "noise={noise} depth={depth}");
+        }
+    }
+
+    #[test]
+    fn underwater_material_threshold_pins() {
+        assert_eq!(underwater_material(-1.0), bs(13, 0), "gravel band");
+        assert_eq!(
+            underwater_material(-0.35),
+            bs(12, 0),
+            "sand band starts at -0.35"
+        );
+        assert_eq!(underwater_material(0.0), bs(12, 0), "sand band");
+        assert_eq!(
+            underwater_material(0.15),
+            bs(82, 0),
+            "clay band starts at 0.15"
+        );
+        assert_eq!(underwater_material(0.24), bs(82, 0), "clay band");
+        assert_eq!(underwater_material(0.25), bs(3, 0), "dirt starts at 0.25");
+        assert_eq!(underwater_material(1.0), bs(3, 0), "dirt band");
+    }
+
+    #[test]
+    fn bedrock_hit_chances_by_level() {
+        // Enumerating every roll of nextInt(5): hits per level are
+        // exactly 4/5, 3/5, 2/5, 1/5 for y=1..4; y=0 always hits,
+        // y=5 never does.
+        for roll in 0..5 {
+            assert!(bedrock_hit(0, roll), "y=0 bedrock for roll={roll}");
+            assert!(!bedrock_hit(5, roll), "y=5 never bedrock for roll={roll}");
+        }
+        for y in 1..=4 {
+            let hits = (0..5).filter(|&roll| bedrock_hit(y, roll)).count();
+            assert_eq!(hits, (5 - y) as usize, "y={y}");
+        }
+    }
+
+    #[test]
+    fn bedrock_only_at_y0_to_y4_in_generated_chunk() {
+        let chunk = TerrainGenerator::new(42, false).generate_chunk(ChunkPos::new(0, 0));
+        let mut rolled = 0usize;
+        for z in 0..CHUNK_LEN as u8 {
+            for x in 0..CHUNK_LEN as u8 {
+                for y in 0..WORLD_HEIGHT as u16 {
+                    if chunk.get(x, y, z) == BEDROCK_STATE {
+                        assert!(y <= 4, "bedrock above y=4 at ({x},{y},{z})");
+                        if y >= 1 {
+                            rolled += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(rolled > 0, "y=1..4 bedrock rolls must be active");
+    }
+
+    #[test]
+    fn per_biome_land_surface_pins() {
+        // Land columns (floor at/above the top water cell) keep the
+        // biome table top/filler at every height — including the
+        // sea-level band heights 62/63 where a shore-height rule
+        // would have overwritten them.
+        let gen = TerrainGenerator::new(42, false);
+        // (raw biome id, top y, expected top, expected filler)
+        let cases: &[(u8, i32, BlockState, BlockState)] = &[
+            (2, 70, bs(12, 0), bs(24, 0)),  // Desert: sand over sandstone
+            (2, 63, bs(12, 0), bs(24, 0)),  // Desert at sea elevation
+            (16, 63, bs(12, 0), bs(12, 0)), // Beach: sand over sand
+            (16, 70, bs(12, 0), bs(12, 0)),
+            (26, 63, bs(12, 0), bs(12, 0)), // Cold Beach: sand over sand
+            (25, 62, bs(1, 0), bs(1, 0)),   // Stone Beach: stone at y=62
+            (25, 63, bs(1, 0), bs(1, 0)),   // Stone Beach at sea elevation
+            (25, 70, bs(1, 0), bs(1, 0)),
+            (15, 62, bs(110, 0), bs(3, 0)),   // Mushroom Shore at y=62
+            (15, 70, bs(110, 0), bs(3, 0)),   // Mushroom Shore
+            (14, 70, bs(110, 0), bs(3, 0)),   // Mushroom Island
+            (37, 70, bs(12, 1), bs(159, 1)),  // Mesa: red sand over orange stained clay
+            (38, 70, bs(2, 0), bs(159, 1)),   // Mesa Plateau F: grass over stained clay
+            (39, 70, bs(2, 0), bs(172, 0)),   // Mesa Plateau: grass over hardened clay
+            (165, 70, bs(12, 1), bs(159, 1)), // Mesa M
+            (12, 70, bs(2, 0), bs(3, 0)),     // Ice Plains (snow is a layer above)
+            (1, 70, bs(2, 0), bs(3, 0)),      // Plains
+            (0, 62, bs(13, 0), bs(3, 0)),     // Ocean floor at top water cell: table pair
+        ];
+        for &(raw, top, want_top, want_filler) in cases {
+            let s = surf(&gen, raw, top, 0.0, 0.0);
+            assert_eq!(s.top_block, want_top, "biome {raw} top at y={top}");
+            assert_eq!(s.filler_block, want_filler, "biome {raw} filler at y={top}");
+            assert_eq!(s.filler_depth, 3, "biome {raw} depth at noise 0, draw 0");
+        }
+        assert!(surf(&gen, 37, 70, 0.0, 0.0).mesa, "Mesa bands flag");
+        assert!(surf(&gen, 39, 70, 0.0, 0.0).mesa, "Mesa Plateau bands flag");
+        assert!(!surf(&gen, 2, 70, 0.0, 0.0).mesa, "Desert is not banded");
+    }
+
+    #[test]
+    fn underwater_surface_pins() {
+        let gen = TerrainGenerator::new(42, false);
+        // top=50: water stands over the floor, so the underwater
+        // material replaces the table pair for every biome.
+        let cases: &[(u8, f64, BlockState)] = &[
+            (0, -1.0, bs(13, 0)),
+            (0, -0.2, bs(12, 0)),
+            (0, 0.2, bs(82, 0)),
+            (0, 0.6, bs(3, 0)),
+            (2, -0.2, bs(12, 0)),
+            (2, 0.6, bs(3, 0)),
+            (37, -0.2, bs(12, 0)),
+        ];
+        for &(raw, noise, want) in cases {
+            let s = surf(&gen, raw, 50, noise, 0.0);
+            assert_eq!(
+                s.top_block, want,
+                "biome {raw} underwater top noise={noise}"
+            );
+            assert_eq!(
+                s.filler_block, want,
+                "biome {raw} underwater filler noise={noise}"
+            );
+        }
+        // Boundary: top=61 still has one water cell above (y=62);
+        // top=62 has none and keeps the table pair.
+        assert_eq!(surf(&gen, 0, 61, 0.6, 0.0).top_block, bs(3, 0));
+        assert_eq!(surf(&gen, 0, 62, 0.6, 0.0).top_block, bs(13, 0));
+        assert_eq!(surf(&gen, 0, 62, 0.6, 0.0).filler_block, bs(3, 0));
+    }
+
+    #[test]
+    fn hills_stone_and_gravelly_pins() {
+        let gen = TerrainGenerator::new(42, false);
+        // Extreme Hills (3): low surface noise exposes stone.
+        let exposed = surf(&gen, 3, 70, -1.0, 0.0);
+        assert_eq!(exposed.top_block, bs(1, 0));
+        assert_eq!(exposed.filler_block, bs(1, 0));
+        let grassy = surf(&gen, 3, 70, 0.0, 0.0);
+        assert_eq!(grassy.top_block, bs(2, 0));
+        assert_eq!(grassy.filler_block, bs(3, 0));
+        // Gravelly Mountains (131): gravel over dirt by default;
+        // the exposed-stone branch wins on very low noise.
+        let gravelly = surf(&gen, 131, 70, 0.0, 0.0);
+        assert_eq!(gravelly.top_block, bs(13, 0));
+        assert_eq!(gravelly.filler_block, bs(3, 0));
+        let gravelly_stone = surf(&gen, 131, 70, -1.0, 0.0);
+        assert_eq!(gravelly_stone.top_block, bs(1, 0));
+        assert_eq!(gravelly_stone.filler_block, bs(1, 0));
+    }
+
+    #[test]
+    fn freezing_threshold_and_snow_y_pins() {
+        let freezes = |raw: u8| biome_freezes(biome_info(BiomeId::from_raw_u8(raw)));
+        for raw in [10u8, 11, 12, 13, 26, 30, 5, 140] {
+            assert!(freezes(raw), "biome {raw} must freeze (temp <= 0.25)");
+        }
+        for raw in [0u8, 1, 2, 4, 25, 37] {
+            assert!(!freezes(raw), "biome {raw} must not freeze");
+        }
+        assert!(!biome_freezes(None), "unknown biome never freezes");
+
+        assert_eq!(snow_layer_y(62, true), Some(63));
+        assert_eq!(snow_layer_y(63, true), Some(64));
+        assert_eq!(
+            snow_layer_y(61, true),
+            None,
+            "water above the floor: no snow"
+        );
+        assert_eq!(snow_layer_y(70, false), None);
+        assert_eq!(snow_layer_y(255, true), None, "no cell above the world top");
+        assert_eq!(snow_layer_y(-1, true), None);
+    }
+
+    #[test]
+    fn mesa_band_table_pins() {
+        let gen = TerrainGenerator::new(42, false);
+        for entry in gen.mesa_bands {
+            assert_eq!(entry.id(), BLOCK_STAINED_CLAY, "bands are stained clay");
+            assert!(entry.meta() < 16, "band meta in 0..16");
+        }
+        // Deterministic per seed; a different seed re-rolls the table.
+        let again = TerrainGenerator::new(42, false);
+        assert_eq!(gen.mesa_bands, again.mesa_bands);
+        let other = TerrainGenerator::new(43, false);
+        assert_ne!(gen.mesa_bands, other.mesa_bands);
+        // The table uses several colours (run-length generation).
+        let mut metas: Vec<u8> = gen.mesa_bands.iter().map(|s| s.meta()).collect();
+        metas.sort_unstable();
+        metas.dedup();
+        assert!(metas.len() >= 4, "distinct band metas: {metas:?}");
+        // Indexing: 64-periodic, offset shifts the cycle, negative
+        // offsets wrap (euclidean modulo).
+        for y in [0, 1, 7, 63, 100, 255] {
+            assert_eq!(gen.mesa_band_state(y + 64, 3), gen.mesa_band_state(y, 3));
+            assert_eq!(
+                gen.mesa_band_state(y, 1),
+                gen.mesa_bands[((y + 1) % 64) as usize]
+            );
+        }
+        assert_eq!(gen.mesa_band_state(-1, 0), gen.mesa_bands[63]);
+        assert_eq!(gen.mesa_band_state(0, -1), gen.mesa_bands[63]);
+    }
+
+    #[test]
+    fn snow_and_ice_in_generated_freezing_chunks() {
+        // Uniform Ice Plains chunk (seed 42): snow layers over the
+        // land surface; every snow cell sits on a solid block in a
+        // freezing biome, and the stored heightmap at such a column
+        // is the snow cell's y (snow itself does not count).
+        let ice_plains = TerrainGenerator::new(42, false).generate_chunk(ChunkPos::new(-42, -21));
+        let mut snow_cells = 0usize;
+        for z in 0..CHUNK_LEN as u8 {
+            for x in 0..CHUNK_LEN as u8 {
+                let freezing = biome_freezes(biome_info(ice_plains.biome(x, z)));
+                for y in 0..WORLD_HEIGHT as u16 {
+                    let state = ice_plains.get(x, y, z);
+                    if state == SNOW_STATE {
+                        snow_cells += 1;
+                        assert!(freezing, "snow in non-freezing biome at ({x},{z})");
+                        assert!(y >= 1, "snow at y=0");
+                        let below = ice_plains.get(x, y - 1, z);
+                        assert!(
+                            !below.is_air() && below != WATER_STATE && below != ICE_STATE,
+                            "snow at ({x},{y},{z}) must rest on a solid block, got {below:?}"
+                        );
+                        assert_eq!(
+                            ice_plains.heightmap[(z as usize) * CHUNK_LEN + x as usize],
+                            y,
+                            "heightmap under snow at ({x},{z}) is the solid top + 1"
+                        );
+                    }
+                    assert!(
+                        state != ICE_STATE || freezing,
+                        "ice in non-freezing biome at ({x},{y},{z})"
+                    );
+                    if state == ICE_STATE {
+                        assert_eq!(y as i32, SEA_LEVEL - 1, "ice only at the water surface");
+                        assert!(
+                            !ice_plains.get(x, y - 1, z).is_air(),
+                            "ice rests on water/floor"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(snow_cells > 0, "Ice Plains chunk must carry snow layers");
+
+        // Cold Taiga chunk (seed 3364116392406593341): both snow
+        // layers and surface ice occur in the same chunk.
+        let cold_taiga = TerrainGenerator::new(3364116392406593341, false)
+            .generate_chunk(ChunkPos::new(-46, -3));
+        let (mut snow2, mut ice2) = (0usize, 0usize);
+        for z in 0..CHUNK_LEN as u8 {
+            for x in 0..CHUNK_LEN as u8 {
+                for y in 0..WORLD_HEIGHT as u16 {
+                    match cold_taiga.get(x, y, z) {
+                        s if s == SNOW_STATE => snow2 += 1,
+                        s if s == ICE_STATE => {
+                            ice2 += 1;
+                            assert_eq!(y as i32, SEA_LEVEL - 1);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert!(snow2 > 0, "Cold Taiga chunk must carry snow layers");
+        assert!(ice2 > 0, "Cold Taiga chunk must carry surface ice");
+
+        // The uniform Deep Ocean chunk keeps open water: no snow,
+        // no ice anywhere (temperature 0.5).
+        let ocean =
+            TerrainGenerator::new(3364116392406593341, false).generate_chunk(ChunkPos::new(0, 0));
+        for z in 0..CHUNK_LEN as u8 {
+            for x in 0..CHUNK_LEN as u8 {
+                assert_eq!(ocean.get(x, (SEA_LEVEL - 1) as u16, z), WATER_STATE);
+                for y in 0..WORLD_HEIGHT as u16 {
+                    let state = ocean.get(x, y, z);
+                    assert_ne!(state, SNOW_STATE, "snow in Deep Ocean at ({x},{y},{z})");
+                    assert_ne!(state, ICE_STATE, "ice in Deep Ocean at ({x},{y},{z})");
+                }
             }
         }
     }

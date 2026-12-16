@@ -2327,8 +2327,7 @@ fn count_parent_chain_zooms(graph: &LayerGraph, tip: usize) -> usize {
 /// zoom loop runs 6 times instead of 4; candidate scaling follows
 /// the vanilla chain construction). Public shape:
 /// `BiomeGrid::new(seed, large)` + `biome_at(x, z) -> BiomeId`.
-type BiomeBlockCache =
-    std::sync::Mutex<std::collections::HashMap<(i32, i32), Box<[u8; 256]>>>;
+type BiomeBlockCache = std::sync::Mutex<std::collections::HashMap<(i32, i32), Box<[u8; 256]>>>;
 
 pub struct BiomeGrid {
     pub seed: i64,

@@ -1442,6 +1442,10 @@ pub enum UiScreen {
     MusicSounds,
     Chat,
     Snooper,
+    /// Player inventory (E key). Drawn by
+    /// [`ScreensUi::draw_with_inventory`], which needs the live
+    /// inventory the unified [`ScreensUi::draw`] cannot see.
+    Inventory,
 }
 
 /// Intent returned to the integrator. Navigation variants are
@@ -1507,6 +1511,12 @@ pub struct ScreensUi {
     widgets_tried: bool,
     dirt: Option<TextureHandle>,
     dirt_tried: bool,
+    inventory_bg: Option<TextureHandle>,
+    inventory_bg_tried: bool,
+    creative_bg: Option<TextureHandle>,
+    creative_bg_tried: bool,
+    /// Creative-grid page (45 entries per page, wheel-scrolled).
+    inv_creative_page: usize,
     // Runtime-loaded locale.
     lang: LangMap,
     lang_loaded_locale: String,
@@ -1536,6 +1546,11 @@ impl ScreensUi {
             widgets_tried: false,
             dirt: None,
             dirt_tried: false,
+            inventory_bg: None,
+            inventory_bg_tried: false,
+            creative_bg: None,
+            creative_bg_tried: false,
+            inv_creative_page: 0,
             lang: LangMap::new("en_US"),
             lang_loaded_locale: String::new(),
             lang_tried: false,
@@ -1602,6 +1617,24 @@ impl ScreensUi {
             self.dirt_tried = true;
             self.dirt =
                 load_texture_from(ctx, "mc189-screens-dirt", assets_root, "blocks/dirt.png");
+        }
+        if !self.inventory_bg_tried {
+            self.inventory_bg_tried = true;
+            self.inventory_bg = load_texture_from(
+                ctx,
+                "mc189-screens-inventory",
+                assets_root,
+                "gui/container/inventory.png",
+            );
+        }
+        if !self.creative_bg_tried {
+            self.creative_bg_tried = true;
+            self.creative_bg = load_texture_from(
+                ctx,
+                "mc189-screens-creative",
+                assets_root,
+                "gui/container/creative_inventory/tab_items.png",
+            );
         }
         if !self.lang_tried || self.lang_loaded_locale != locale {
             self.lang_tried = true;
@@ -2146,6 +2179,10 @@ struct FrameInput {
     pointer: Option<Pos2>,
     primary_pressed: bool,
     primary_down: bool,
+    secondary_pressed: bool,
+    middle_pressed: bool,
+    shift: bool,
+    scroll_y: f32,
 }
 
 fn frame_input(ctx: &Context) -> FrameInput {
@@ -2153,6 +2190,12 @@ fn frame_input(ctx: &Context) -> FrameInput {
         pointer: i.pointer.latest_pos(),
         primary_pressed: i.pointer.primary_pressed(),
         primary_down: i.pointer.primary_down(),
+        secondary_pressed: i.pointer.secondary_pressed(),
+        middle_pressed: i
+            .pointer
+            .button_pressed(eframe::egui::PointerButton::Middle),
+        shift: i.modifiers.shift,
+        scroll_y: i.raw_scroll_delta.y,
     })
 }
 
@@ -2407,6 +2450,595 @@ fn toggle_label(lang: &LangMap, base_key: &str, on: bool) -> String {
 // Screens (each draw_* also performs its internal navigation)
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Player inventory screen (E key; survival + creative grids)
+// ---------------------------------------------------------------------------
+//
+// Geometry measured from the local-assets background textures
+// (`gui/container/inventory.png` 176x166 survival panel and
+// `gui/container/creative_inventory/tab_items.png` 195x136 creative
+// panel): slot cells are 18x18 on an 18px pitch, icons draw at
+// cell+(1,1) at 16x16. Survival cells: armor column x=8,
+// y=8/26/44/62 (window slots 5..8 top-to-bottom); 2x2 crafting
+// x=88/106, y=18/36 (window slots 1..4); crafting result x=144,
+// y=36 (window slot 0); main grid x=8.., y=84/102/120 (window
+// slots 9..35); hotbar y=142 (window slots 36..44). Creative
+// cells: grid x=9.., y=18/36/54/72/90 (9x5), hotbar y=112.
+
+/// Survival inventory panel size (GUI px).
+pub const INV_BG_W: f32 = 176.0;
+/// Survival inventory panel height (GUI px).
+pub const INV_BG_H: f32 = 166.0;
+/// Creative inventory panel size (GUI px).
+pub const CREATIVE_BG_W: f32 = 195.0;
+/// Creative inventory panel height (GUI px).
+pub const CREATIVE_BG_H: f32 = 136.0;
+/// Slot cell pitch (GUI px) in both inventory panels.
+pub const INV_PITCH: f32 = 18.0;
+
+/// One inventory slot cell: player-window slot index plus its rect
+/// in screen points (origin-relative to the panel helper below).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InventorySlotCell {
+    /// Player-window slot (0 = crafting result, 1..=4 crafting,
+    /// 5..=8 armor, 9..=35 main, 36..=44 hotbar).
+    pub window_slot: i32,
+    pub rect: Rect,
+}
+
+fn inv_cell(base: Pos2, x: f32, y: f32, window_slot: i32) -> InventorySlotCell {
+    InventorySlotCell {
+        window_slot,
+        rect: Rect::from_min_size(pos2(base.x + x, base.y + y), vec2(INV_PITCH, INV_PITCH)),
+    }
+}
+
+/// Survival inventory layout for a panel whose top-left is `bg_min`
+/// (pure geometry; tested). Cell origins are the texture slot
+/// pattern bounds (interior at +1), measured above.
+pub fn inventory_survival_cells(bg_min: Pos2) -> Vec<InventorySlotCell> {
+    let mut cells = Vec::with_capacity(41);
+    cells.push(inv_cell(bg_min, 143.0, 35.0, 0));
+    for i in 0..4 {
+        let (cx, cy) = (
+            87.0 + (i % 2) as f32 * INV_PITCH,
+            25.0 + (i / 2) as f32 * INV_PITCH,
+        );
+        cells.push(inv_cell(bg_min, cx, cy, 1 + i as i32));
+    }
+    for i in 0..4 {
+        cells.push(inv_cell(
+            bg_min,
+            7.0,
+            7.0 + i as f32 * INV_PITCH,
+            5 + i as i32,
+        ));
+    }
+    for i in 0..27 {
+        let (cx, cy) = (
+            7.0 + (i % 9) as f32 * INV_PITCH,
+            83.0 + (i / 9) as f32 * INV_PITCH,
+        );
+        cells.push(inv_cell(bg_min, cx, cy, 9 + i as i32));
+    }
+    for i in 0..9 {
+        cells.push(inv_cell(
+            bg_min,
+            7.0 + i as f32 * INV_PITCH,
+            141.0,
+            36 + i as i32,
+        ));
+    }
+    cells
+}
+
+/// Creative inventory cells: the 9x5 entry grid (indices 0..45,
+/// window_slot -45-index as a private-space marker the caller
+/// maps back to an entry index) plus the hotbar row (window
+/// slots 36..44).
+pub fn inventory_creative_cells(bg_min: Pos2) -> Vec<InventorySlotCell> {
+    let mut cells = Vec::with_capacity(54);
+    for i in 0..45 {
+        let (cx, cy) = (
+            8.0 + (i % 9) as f32 * INV_PITCH,
+            17.0 + (i / 9) as f32 * INV_PITCH,
+        );
+        cells.push(inv_cell(bg_min, cx, cy, -1000 - i as i32));
+    }
+    for i in 0..9 {
+        cells.push(inv_cell(
+            bg_min,
+            8.0 + i as f32 * INV_PITCH,
+            111.0,
+            36 + i as i32,
+        ));
+    }
+    cells
+}
+
+/// Window slot of the survival cell containing `pos`, if any.
+pub fn inventory_window_slot_at(cells: &[InventorySlotCell], pos: Pos2) -> Option<i32> {
+    cells
+        .iter()
+        .find(|c| c.window_slot >= 0 && c.rect.contains(pos))
+        .map(|c| c.window_slot)
+}
+
+/// Entry index of the creative-grid cell containing `pos`, if any.
+pub fn creative_entry_at(cells: &[InventorySlotCell], pos: Pos2) -> Option<usize> {
+    cells
+        .iter()
+        .find(|c| c.window_slot < -100 && c.rect.contains(pos))
+        .map(|c| (-1000 - c.window_slot) as usize)
+}
+
+/// Top-left of a `w`x`h` panel centred in `screen` (integer halves,
+/// vanilla-style centring).
+pub fn centered_panel_min(screen: Rect, w: f32, h: f32) -> Pos2 {
+    pos2(
+        screen.min.x + ((screen.width() as i32 - w as i32) / 2) as f32,
+        screen.min.y + ((screen.height() as i32 - h as i32) / 2) as f32,
+    )
+}
+
+/// Click intent returned by [`ScreensUi::draw_with_inventory`] for
+/// the integrator to apply to the live inventory (this module
+/// only hit-tests and draws).
+#[derive(Clone, Debug, PartialEq)]
+pub enum InventoryUiEvent {
+    /// Apply one sim click (pickup/quick-move/swap/clone/throw)
+    /// in player-window coordinates; window slot -999 = outside.
+    Click {
+        mode: mc189_sim::inventory::ClickMode,
+        button: u8,
+        window_slot: i32,
+        hotbar_key: u8,
+    },
+    /// Creative grid entry clicked: give this stack (to cursor).
+    CreativeGive(mc189_sim::inventory::ItemStack),
+    /// Crafting result slot clicked: take the result onto the
+    /// cursor if one exists (the sim crafting grid; no recipe
+    /// table is wired in this slice, so this is display-only).
+    TakeResult,
+}
+
+/// Pixel rect for one tab in the creative tab strips (26x24,
+/// pitch 28, six per strip; cosmetic in this slice).
+pub fn creative_tab_rect(bg_min: Pos2, top_strip: bool, index: usize) -> Rect {
+    let y = if top_strip {
+        bg_min.y - 24.0
+    } else {
+        bg_min.y + CREATIVE_BG_H
+    };
+    Rect::from_min_size(
+        pos2(bg_min.x + 8.0 + index as f32 * 28.0, y),
+        vec2(26.0, 24.0),
+    )
+}
+
+/// Pure per-frame pointer facts used by [`inventory_click_intent`]
+/// (kept independent of egui so click rules are directly testable).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct InventoryPointerFrame {
+    pub pointer: Option<Pos2>,
+    pub primary_pressed: bool,
+    pub secondary_pressed: bool,
+    pub middle_pressed: bool,
+    pub shift: bool,
+}
+
+/// Resolve one inventory-screen click into a [`InventoryUiEvent`]
+/// without touching egui state. Precedence: creative entry give ->
+/// number-key hotbar swap -> result/panel/outside click -> middle
+/// clone. Clicks on the panel background (not a cell, not outside)
+/// produce nothing.
+pub fn inventory_click_intent(
+    creative: bool,
+    cells: &[InventorySlotCell],
+    bg_rect: Rect,
+    page: usize,
+    creative_entries: &[mc189_sim::inventory::ItemStack],
+    hotbar_key: Option<u8>,
+    frame: &InventoryPointerFrame,
+) -> Option<InventoryUiEvent> {
+    use mc189_sim::inventory::ClickMode;
+    let p = frame.pointer?;
+    let entry_idx = if creative {
+        creative_entry_at(cells, p)
+    } else {
+        None
+    };
+    let window_slot = inventory_window_slot_at(cells, p);
+    if creative && frame.primary_pressed {
+        if let Some(idx) = entry_idx {
+            if let Some(stack) = creative_entries.get(page * 45 + idx) {
+                return Some(InventoryUiEvent::CreativeGive(stack.clone()));
+            }
+        }
+    }
+    if let Some(key) = hotbar_key {
+        if let Some(slot) = window_slot {
+            return Some(InventoryUiEvent::Click {
+                mode: ClickMode::SwapHotbar,
+                button: 0,
+                window_slot: slot,
+                hotbar_key: key,
+            });
+        }
+    }
+    let (pressed, button) = if frame.primary_pressed {
+        (true, 0u8)
+    } else if frame.secondary_pressed {
+        (true, 1u8)
+    } else {
+        (false, 0u8)
+    };
+    if pressed {
+        if window_slot == Some(0) && !creative {
+            Some(InventoryUiEvent::TakeResult)
+        } else if let Some(slot) = window_slot {
+            let mode = if frame.shift {
+                ClickMode::QuickMove
+            } else {
+                ClickMode::Pickup
+            };
+            Some(InventoryUiEvent::Click {
+                mode,
+                button,
+                window_slot: slot,
+                hotbar_key: 0,
+            })
+        } else if !bg_rect.contains(p) {
+            // Click outside the panel: drop the cursor stack.
+            Some(InventoryUiEvent::Click {
+                mode: ClickMode::Pickup,
+                button,
+                window_slot: -999,
+                hotbar_key: 0,
+            })
+        } else {
+            None
+        }
+    } else if frame.middle_pressed {
+        window_slot.map(|slot| InventoryUiEvent::Click {
+            mode: ClickMode::Clone,
+            button: 0,
+            window_slot: slot,
+            hotbar_key: 0,
+        })
+    } else {
+        None
+    }
+}
+
+impl ScreensUi {
+    /// Draw the E inventory screen over the live world (no
+    /// full-screen dim, matching vanilla) and return at most one
+    /// click intent for the integrator to apply. `creative`
+    /// selects the creative panel + entry grid; `creative_entries`
+    /// is the full registry entry list (paged 45 per page by
+    /// wheel over the grid); `hotbar_key` is the resolved 0..=8
+    /// hotbar-key press this frame (number-key swap).
+    /// Escape closes via the returned `Done` action (the
+    /// integrator stashes any cursor stack on close).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_with_inventory(
+        &mut self,
+        ctx: &Context,
+        settings: &mut GameSettings,
+        assets_root: &Path,
+        inv: &mc189_sim::inventory::Inventory,
+        crafting_result: Option<&mc189_sim::inventory::ItemStack>,
+        creative: bool,
+        creative_entries: &[mc189_sim::inventory::ItemStack],
+        icons: &mut crate::hud::HudIcons,
+        hotbar_key: Option<u8>,
+    ) -> (Option<InventoryUiEvent>, Option<UiAction>) {
+        self.ensure_assets(ctx, assets_root, &settings.language.clone());
+        self.bitmap.ensure(ctx, assets_root, "mc189-screens-font");
+        let input = frame_input(ctx);
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.done_target();
+            return (None, Some(UiAction::Done));
+        }
+        let screen_rect = ctx.screen_rect();
+        let painter = ctx.layer_painter(LayerId::new(
+            Order::Foreground,
+            Id::new("mc189-inventory-ui"),
+        ));
+        let (bg_w, bg_h) = if creative {
+            (CREATIVE_BG_W, CREATIVE_BG_H)
+        } else {
+            (INV_BG_W, INV_BG_H)
+        };
+        let bg_min = centered_panel_min(screen_rect, bg_w, bg_h);
+        let bg_rect = Rect::from_min_size(bg_min, vec2(bg_w, bg_h));
+        // Wheel paging over the creative grid.
+        if creative {
+            let pages = creative_entries.len().div_ceil(45).max(1);
+            if input.scroll_y != 0.0 {
+                if let Some(p) = input.pointer {
+                    if bg_rect.contains(p) {
+                        let delta = if input.scroll_y > 0.0 { -1i32 } else { 1i32 };
+                        let next = self.inv_creative_page as i32 + delta;
+                        self.inv_creative_page = next.clamp(0, pages as i32 - 1) as usize;
+                    }
+                }
+            }
+            if self.inv_creative_page >= pages {
+                self.inv_creative_page = pages - 1;
+            }
+        }
+        let cells_layout = if creative {
+            inventory_creative_cells(bg_min)
+        } else {
+            inventory_survival_cells(bg_min)
+        };
+        // --- click intent (hit-test before drawing so hover/drag
+        // state is consistent within the frame) -------------------
+        let pointer_frame = InventoryPointerFrame {
+            pointer: input.pointer,
+            primary_pressed: input.primary_pressed,
+            secondary_pressed: input.secondary_pressed,
+            middle_pressed: input.middle_pressed,
+            shift: input.shift,
+        };
+        let event = inventory_click_intent(
+            creative,
+            &cells_layout,
+            bg_rect,
+            self.inv_creative_page,
+            creative_entries,
+            hotbar_key,
+            &pointer_frame,
+        );
+        // --- panel background --------------------------------------
+        let bg_tex = if creative {
+            self.creative_bg.clone()
+        } else {
+            self.inventory_bg.clone()
+        };
+        match bg_tex {
+            Some(tex) => {
+                let uv = Rect::from_min_max(
+                    pos2(0.0, 0.0),
+                    pos2(
+                        bg_w / tex.size_vec2().x.max(1.0),
+                        bg_h / tex.size_vec2().y.max(1.0),
+                    ),
+                );
+                painter.image(tex.id(), bg_rect, uv, Color32::WHITE);
+            }
+            None => {
+                painter.rect_filled(bg_rect, Rounding::ZERO, Color32::from_rgb(198, 198, 198));
+                painter.rect_stroke(
+                    bg_rect,
+                    Rounding::ZERO,
+                    eframe::egui::Stroke::new(1.0_f32, Color32::BLACK),
+                );
+                for cell in &cells_layout {
+                    painter.rect_stroke(
+                        cell.rect,
+                        Rounding::ZERO,
+                        eframe::egui::Stroke::new(1.0_f32, Color32::from_rgb(85, 85, 85)),
+                    );
+                }
+            }
+        }
+        if creative {
+            // Tab strips (cosmetic in this slice: the first top
+            // tab is shown selected, matching the capture).
+            for i in 0..6 {
+                let top = creative_tab_rect(bg_min, true, i);
+                let bottom = creative_tab_rect(bg_min, false, i);
+                for (rect, selected) in [(top, i == 0), (bottom, false)] {
+                    painter.rect_filled(
+                        rect,
+                        Rounding::ZERO,
+                        if selected {
+                            Color32::WHITE
+                        } else {
+                            Color32::from_rgb(198, 198, 198)
+                        },
+                    );
+                    painter.rect_stroke(
+                        rect,
+                        Rounding::ZERO,
+                        eframe::egui::Stroke::new(1.0_f32, Color32::BLACK),
+                    );
+                }
+            }
+            self.bitmap.draw_left_top(
+                ctx,
+                &painter,
+                bg_min.x + 8.0,
+                bg_min.y + 6.0,
+                1.0,
+                "Building Blocks",
+                (63, 63, 63),
+                false,
+            );
+        } else {
+            self.bitmap.draw_left_top(
+                ctx,
+                &painter,
+                bg_min.x + 98.0,
+                bg_min.y + 6.0,
+                1.0,
+                &self.lang.get("container.crafting"),
+                (63, 63, 63),
+                false,
+            );
+        }
+        // --- stacks --------------------------------------------------
+        let stack_at = |window_slot: i32| -> Option<mc189_sim::inventory::ItemStack> {
+            use mc189_sim::inventory::window_slot_to_inventory;
+            match window_slot {
+                0 => crafting_result.cloned(),
+                _ => match window_slot_to_inventory(window_slot) {
+                    Ok(mc189_sim::inventory::InvRef::Crafting(i)) => inv.crafting[i].clone(),
+                    Ok(mc189_sim::inventory::InvRef::Armor(i)) => inv.armor[i].clone(),
+                    Ok(mc189_sim::inventory::InvRef::Slot(i)) => {
+                        inv.slots.get(i).cloned().flatten()
+                    }
+                    Err(_) => None,
+                },
+            }
+        };
+        let mut hovered_stack: Option<mc189_sim::inventory::ItemStack> = None;
+        for cell in &cells_layout {
+            let stack = if cell.window_slot < -100 {
+                if creative {
+                    let entry_no =
+                        self.inv_creative_page * 45 + (-1000 - cell.window_slot) as usize;
+                    creative_entries.get(entry_no).cloned()
+                } else {
+                    None
+                }
+            } else {
+                stack_at(cell.window_slot)
+            };
+            let Some(stack) = stack.filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if input.pointer.is_some_and(|p| cell.rect.contains(p)) {
+                hovered_stack = Some(stack.clone());
+            }
+            draw_inv_stack(
+                ctx,
+                &painter,
+                rect_icon(cell.rect),
+                &stack,
+                assets_root,
+                icons,
+                &mut self.bitmap,
+            );
+        }
+        // Hover highlight (vanilla lightens the hovered slot).
+        if let Some(p) = input.pointer {
+            if let Some(cell) = cells_layout.iter().find(|c| c.rect.contains(p)) {
+                painter.rect_filled(cell.rect, Rounding::ZERO, Color32::from_white_alpha(70));
+            }
+        }
+        // Cursor stack follows the pointer.
+        if let (Some(cursor), Some(p)) = (&inv.cursor, input.pointer) {
+            if !cursor.is_empty() {
+                let rect = Rect::from_min_size(pos2(p.x - 8.0, p.y - 8.0), vec2(16.0, 16.0));
+                draw_inv_stack(
+                    ctx,
+                    &painter,
+                    rect,
+                    cursor,
+                    assets_root,
+                    icons,
+                    &mut self.bitmap,
+                );
+            }
+        }
+        // Hover tooltip: stack display name.
+        if let (Some(stack), Some(p)) = (hovered_stack, input.pointer) {
+            let name = self.stack_display_name(&stack);
+            let w = self.bitmap.width(&name) + 8.0;
+            let tip = Rect::from_min_size(pos2(p.x + 12.0, p.y + 12.0), vec2(w, 18.0));
+            painter.rect_filled(
+                tip,
+                Rounding::ZERO,
+                Color32::from_rgba_unmultiplied(16, 0, 16, 220),
+            );
+            self.bitmap.draw_left_top(
+                ctx,
+                &painter,
+                tip.min.x + 4.0,
+                tip.min.y + 5.0,
+                1.0,
+                &name,
+                (255, 255, 255),
+                false,
+            );
+        }
+        (event, None)
+    }
+
+    /// Display name for a stack (lang key when the locale carries
+    /// it, else the registry name title-cased).
+    fn stack_display_name(&self, stack: &mc189_sim::inventory::ItemStack) -> String {
+        let title = |raw: &str| {
+            raw.split('_')
+                .map(|word| {
+                    let mut chars = word.chars();
+                    match chars.next() {
+                        Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+                        None => String::new(),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        if stack.id == 0 {
+            return String::new();
+        }
+        if stack.id <= 255 {
+            if let Ok(b) = u8::try_from(stack.id) {
+                if let Some(def) =
+                    mc189_registry::VanillaRegistry::block(mc189_core::BlockId::new(b))
+                {
+                    let localized = self.lang.get(def.lang_key);
+                    return if localized == def.lang_key {
+                        title(def.name)
+                    } else {
+                        localized.to_string()
+                    };
+                }
+            }
+            return format!("Block {}", stack.id);
+        }
+        match mc189_registry::VanillaRegistry::item(mc189_core::ItemId::new(stack.id)) {
+            Some(def) => {
+                let localized = self.lang.get(def.lang_key);
+                if localized == def.lang_key {
+                    title(def.name)
+                } else {
+                    localized.to_string()
+                }
+            }
+            None => format!("Item {}", stack.id),
+        }
+    }
+}
+
+/// Icon rect inside a slot cell (16x16 at +1,+1).
+fn rect_icon(cell: Rect) -> Rect {
+    Rect::from_min_size(pos2(cell.min.x + 1.0, cell.min.y + 1.0), vec2(16.0, 16.0))
+}
+
+/// Draw one stack icon + shadowed count (when > 1) into `rect`.
+#[allow(clippy::too_many_arguments)]
+fn draw_inv_stack(
+    ctx: &Context,
+    painter: &Painter,
+    rect: Rect,
+    stack: &mc189_sim::inventory::ItemStack,
+    assets_root: &Path,
+    icons: &mut crate::hud::HudIcons,
+    bitmap: &mut BitmapText,
+) {
+    if let Some(tex) = icons.stack_texture(ctx, assets_root, stack.id, stack.damage) {
+        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        painter.image(tex.id(), rect, uv, Color32::WHITE);
+    }
+    if stack.count > 1 {
+        bitmap.draw_right_bottom(
+            ctx,
+            painter,
+            pos2(rect.max.x - 1.0, rect.max.y - 1.0),
+            1.0,
+            &stack.count.to_string(),
+            (255, 255, 255),
+            true,
+        );
+    }
+}
+
 impl ScreensUi {
     /// Unified entry point: dispatch on [`ScreensUi::screen`], handle
     /// Escape (cancel capture / back / close-from-pause), and return
@@ -2482,6 +3114,10 @@ impl ScreensUi {
             UiScreen::Snooper => {
                 self.draw_snooper(&painter, tex.as_ref(), &input, ctx, settings, screen_rect)
             }
+            // Routed through draw_with_inventory by the integrator
+            // (it needs the live inventory); Escape/Done above still
+            // applies if draw() is called directly.
+            UiScreen::Inventory => None,
         }
     }
 
@@ -4263,6 +4899,207 @@ mod tests {
         let l2 = pause_layout(426.0, 241.0);
         assert_eq!(l2.back_to_game.min.x, 113.0);
         assert_eq!(l2.back_to_game.min.y, 68.0); // 241/4 = 60 (int), +8
+    }
+
+    #[test]
+    fn inventory_layout_survival_geometry() {
+        let base = pos2(100.0, 50.0);
+        let cells = inventory_survival_cells(base);
+        assert_eq!(cells.len(), 45);
+        let at = |slot: i32| cells.iter().find(|c| c.window_slot == slot).unwrap().rect;
+        // Result, crafting 2x2, armor column, main grid, hotbar.
+        assert_eq!((at(0).min.x, at(0).min.y), (243.0, 85.0));
+        assert_eq!((at(1).min.x, at(1).min.y), (187.0, 75.0));
+        assert_eq!((at(2).min.x, at(2).min.y), (205.0, 75.0));
+        assert_eq!((at(3).min.x, at(3).min.y), (187.0, 93.0));
+        assert_eq!((at(5).min.x, at(5).min.y), (107.0, 57.0));
+        assert_eq!((at(8).min.x, at(8).min.y), (107.0, 111.0));
+        assert_eq!((at(9).min.x, at(9).min.y), (107.0, 133.0));
+        assert_eq!((at(35).min.x, at(35).min.y), (251.0, 169.0));
+        assert_eq!((at(36).min.x, at(36).min.y), (107.0, 191.0));
+        assert_eq!((at(44).min.x, at(44).min.y), (251.0, 191.0));
+        assert!(cells
+            .iter()
+            .all(|c| c.rect.width() == 18.0 && c.rect.height() == 18.0));
+        // Hit-testing: centre of hotbar slot 3 is window 39.
+        let p = pos2(107.0 + 3.0 * 18.0 + 9.0, 191.0 + 9.0);
+        assert_eq!(inventory_window_slot_at(&cells, p), Some(39));
+        assert_eq!(inventory_window_slot_at(&cells, pos2(0.0, 0.0)), None);
+        // Centred panel: 176 wide in a 640 screen -> x=232.
+        let panel = centered_panel_min(
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 356.0)),
+            INV_BG_W,
+            INV_BG_H,
+        );
+        assert_eq!((panel.x, panel.y), (232.0, 95.0));
+    }
+
+    #[test]
+    fn inventory_layout_creative_geometry() {
+        let base = pos2(0.0, 0.0);
+        let cells = inventory_creative_cells(base);
+        assert_eq!(cells.len(), 54);
+        assert_eq!(
+            creative_entry_at(&cells, pos2(8.0 + 9.0, 17.0 + 9.0)),
+            Some(0)
+        );
+        assert_eq!(
+            creative_entry_at(
+                &cells,
+                pos2(8.0 + 8.0 * 18.0 + 9.0, 17.0 + 4.0 * 18.0 + 9.0)
+            ),
+            Some(44)
+        );
+        // Hotbar row maps to window slots, not entries.
+        assert_eq!(
+            inventory_window_slot_at(&cells, pos2(8.0 + 9.0, 111.0 + 9.0)),
+            Some(36)
+        );
+        assert_eq!(
+            creative_entry_at(&cells, pos2(8.0 + 9.0, 111.0 + 9.0)),
+            None
+        );
+        // Tab strips sit directly above/below the panel.
+        let top = creative_tab_rect(base, true, 0);
+        let bottom = creative_tab_rect(base, false, 5);
+        assert_eq!(top.max.y, 0.0);
+        assert_eq!(bottom.min.y, CREATIVE_BG_H);
+    }
+
+    #[test]
+    fn inventory_click_intent_seam() {
+        use mc189_sim::inventory::{ClickMode, ItemStack};
+        let base = pos2(100.0, 50.0);
+        let cells = inventory_survival_cells(base);
+        let bg = Rect::from_min_size(base, vec2(INV_BG_W, INV_BG_H));
+        let center = |cells: &[InventorySlotCell], slot: i32| {
+            let r = cells.iter().find(|c| c.window_slot == slot).unwrap().rect;
+            pos2(r.center().x, r.center().y)
+        };
+        let left = |p| InventoryPointerFrame {
+            pointer: Some(p),
+            primary_pressed: true,
+            ..Default::default()
+        };
+        // Left/right click pick up from the hit window slot.
+        assert_eq!(
+            inventory_click_intent(false, &cells, bg, 0, &[], None, &left(center(&cells, 39))),
+            Some(InventoryUiEvent::Click {
+                mode: ClickMode::Pickup,
+                button: 0,
+                window_slot: 39,
+                hotbar_key: 0,
+            })
+        );
+        let right = InventoryPointerFrame {
+            pointer: Some(center(&cells, 10)),
+            secondary_pressed: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            inventory_click_intent(false, &cells, bg, 0, &[], None, &right),
+            Some(InventoryUiEvent::Click {
+                mode: ClickMode::Pickup,
+                button: 1,
+                window_slot: 10,
+                hotbar_key: 0,
+            })
+        );
+        // Shift primary is QuickMove; middle is Clone; result is TakeResult.
+        let shift = InventoryPointerFrame {
+            shift: true,
+            ..left(center(&cells, 36))
+        };
+        assert_eq!(
+            inventory_click_intent(false, &cells, bg, 0, &[], None, &shift),
+            Some(InventoryUiEvent::Click {
+                mode: ClickMode::QuickMove,
+                button: 0,
+                window_slot: 36,
+                hotbar_key: 0,
+            })
+        );
+        let middle = InventoryPointerFrame {
+            pointer: Some(center(&cells, 9)),
+            middle_pressed: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            inventory_click_intent(false, &cells, bg, 0, &[], None, &middle),
+            Some(InventoryUiEvent::Click {
+                mode: ClickMode::Clone,
+                button: 0,
+                window_slot: 9,
+                hotbar_key: 0,
+            })
+        );
+        assert_eq!(
+            inventory_click_intent(false, &cells, bg, 0, &[], None, &left(center(&cells, 0))),
+            Some(InventoryUiEvent::TakeResult)
+        );
+        // Outside the panel drops onto -999; panel background inside
+        // (not a cell) is a no-op. Hotbar key wins over a click.
+        assert_eq!(
+            inventory_click_intent(false, &cells, bg, 0, &[], None, &left(pos2(5.0, 5.0))),
+            Some(InventoryUiEvent::Click {
+                mode: ClickMode::Pickup,
+                button: 0,
+                window_slot: -999,
+                hotbar_key: 0,
+            })
+        );
+        let bg_only = pos2(base.x + 3.0, base.y + 3.0);
+        assert_eq!(
+            inventory_click_intent(false, &cells, bg, 0, &[], None, &left(bg_only)),
+            None
+        );
+        assert_eq!(
+            inventory_click_intent(
+                false,
+                &cells,
+                bg,
+                0,
+                &[],
+                Some(4),
+                &left(center(&cells, 12))
+            ),
+            Some(InventoryUiEvent::Click {
+                mode: ClickMode::SwapHotbar,
+                button: 0,
+                window_slot: 12,
+                hotbar_key: 4,
+            })
+        );
+        // Creative entry click gives the entry on the current page;
+        // right click on an entry does nothing.
+        let cbase = pos2(0.0, 0.0);
+        let ccells = inventory_creative_cells(cbase);
+        let cbg = Rect::from_min_size(cbase, vec2(CREATIVE_BG_W, CREATIVE_BG_H));
+        let entries = vec![ItemStack::new(1, 64, 0), ItemStack::new(276, 1, 0)];
+        let entry0 = pos2(8.0 + 9.0, 17.0 + 9.0);
+        assert_eq!(
+            inventory_click_intent(true, &ccells, cbg, 0, &entries, None, &left(entry0)),
+            Some(InventoryUiEvent::CreativeGive(ItemStack::new(1, 64, 0)))
+        );
+        let centry = center(&ccells, 36);
+        assert_eq!(
+            inventory_click_intent(true, &ccells, cbg, 0, &entries, None, &left(centry)),
+            Some(InventoryUiEvent::Click {
+                mode: ClickMode::Pickup,
+                button: 0,
+                window_slot: 36,
+                hotbar_key: 0,
+            })
+        );
+        let c_right = InventoryPointerFrame {
+            pointer: Some(entry0),
+            secondary_pressed: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            inventory_click_intent(true, &ccells, cbg, 0, &entries, None, &c_right),
+            None
+        );
     }
 
     #[test]

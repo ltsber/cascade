@@ -16,7 +16,7 @@
 //!   `GlowRenderer::set_atlas_index`) because the frozen
 //!   `prepare_chunk` signature has no atlas parameter;
 //! - this file owns the trait + shared value types + camera math +
-//!   the parametric (stub) lightmap generator.
+//!   the parametric lightmap generator and the day sky/fog helpers.
 //!
 //! Coordinate conventions (v1, frozen for consumers of this crate):
 //! - World space is Minecraft space: X east, Y up, Z south, right-handed.
@@ -38,6 +38,7 @@ pub mod atlas;
 pub mod backend;
 pub mod block_models;
 pub mod glow_renderer;
+pub mod mesh_workers;
 pub mod mesher;
 pub mod model;
 pub mod model_cow_chicken;
@@ -56,6 +57,10 @@ pub use backend::{
 pub use glow_renderer::GlowRenderer;
 pub use mc189_core::ChunkPos;
 pub use mc189_world::{Chunk, WorldAccess};
+pub use mesh_workers::{
+    default_worker_count, optimal_worker_count, GenerationToken, JobId, MeshContext, MeshJobKey,
+    MeshWorkerPool, PoolStats,
+};
 #[cfg(feature = "vulkan")]
 pub use vulkan_renderer::VulkanRenderer;
 
@@ -209,24 +214,33 @@ impl Lightmap16 {
         ]
     }
 
-    /// Parametric lightmap generator — STUB formula, fit against vanilla
-    /// later ("fit later"). Monotonic in both light levels and
-    /// in both parameters, with exact endpoints:
+    /// Lightmap built from the vanilla per-level brightness curve,
+    /// a screen blend of the sky and block terms, and the display
+    /// gamma for the brightness setting. Monotonic in both light
+    /// levels and in both parameters, with exact endpoints:
     /// - texel(0,0) is always pure black (0,0,0,255);
-    /// - texel(15,15) at `sky_brightness=1, brightness_option=1` is
-    ///   pure white (255,255,255,255).
+    /// - texel(15,15) at `sky_brightness=1` is pure white
+    ///   (255,255,255,255) at any brightness setting.
     ///
     /// Formula (all terms in 0..=1):
-    /// - block curve: `(block/15)^1.4`
-    /// - sky curve:   `(sky/15)^1.2 * clamp01(sky_brightness)`
-    /// - combined:    screen blend `1-(1-block)(1-sky)`
-    /// - gamma:       `combined^(1/(0.55+0.9*clamp01(brightness_option)))`
-    ///   (brightness_option 0 darkens mid-tones, 1 brightens them;
-    ///   endpoints 0 and 1 are gamma-invariant.)
+    /// - per-level curve: [`light_brightness`]
+    ///   `(L/15) / ((1-L/15)*3 + 1)` (vanilla light table, ambient 0)
+    /// - sky term: `light_brightness(sky) * clamp01(sky_brightness)`
+    ///   (`sky_brightness` carries the sun factor: 1 at day)
+    /// - block term: `light_brightness(block)`
+    /// - combined: screen blend `1-(1-block)(1-sky)`
+    /// - gamma: vanilla 1.8.9 gamma lift
+    ///   `mix(combined, 1-(1-combined)^4, clamp01(brightness_option))`,
+    ///   where `brightness_option` is the settings brightness
+    ///   (0 = Moody … 1 = Bright; 0 passes the table through
+    ///   unchanged). Endpoints 0 and 1 are gamma-invariant.
     ///
     /// NaN inputs sanitize to 0.0; infinities clamp to the range.
-    /// Alpha is always 255. Tint (vanilla day/night colour shifts) is
-    /// intentionally absent in this stub.
+    /// Alpha is always 255. Simplifications vs vanilla
+    /// `EntityRenderer.updateLightmap`: the sky and block terms are
+    /// screen-blended instead of summed with the warm block-light
+    /// RGB curves, and torch flicker, sunset tint, night-vision and
+    /// dimension overrides are not modelled: texels are neutral grey.
     pub fn generate(sky_brightness: f32, brightness_option: f32) -> Self {
         fn clamp01(x: f32) -> f32 {
             if x.is_nan() {
@@ -237,14 +251,17 @@ impl Lightmap16 {
         }
         let sky_b = clamp01(sky_brightness);
         let bright = clamp01(brightness_option);
-        let gamma_exp = 1.0 / (0.55 + 0.9 * bright);
         let mut texels = [0u8; 16 * 16 * 4];
         for sky in 0..16u8 {
             for block in 0..16u8 {
-                let block_c = (block as f32 / 15.0).powf(1.4);
-                let sky_c = (sky as f32 / 15.0).powf(1.2) * sky_b;
+                let block_c = light_brightness(block);
+                let sky_c = light_brightness(sky) * sky_b;
                 let combined = 1.0 - (1.0 - block_c) * (1.0 - sky_c);
-                let lit = combined.powf(gamma_exp).clamp(0.0, 1.0);
+                // Vanilla gamma curve: 1-(1-x)^4, blended by the
+                // brightness slider value.
+                let inv = 1.0 - combined;
+                let lifted = 1.0 - inv * inv * inv * inv;
+                let lit = (combined * (1.0 - bright) + lifted * bright).clamp(0.0, 1.0);
                 let v = (lit * 255.0).round() as u8;
                 let i = (sky as usize * 16 + block as usize) * 4;
                 texels[i] = v;
@@ -255,6 +272,15 @@ impl Lightmap16 {
         }
         Self { texels }
     }
+}
+
+/// Vanilla per-level brightness curve (light table with ambient 0):
+/// `(L/15) / ((1 - L/15) * 3 + 1)` for a light level `L` in 0..=15
+/// (levels above 15 clamp). 0 at level 0, 1 at level 15, strictly
+/// increasing between (12 -> 0.5, 7 -> ~0.1795, 1 -> ~0.0175).
+fn light_brightness(level: u8) -> f32 {
+    let x = level.min(15) as f32 / 15.0;
+    x / ((1.0 - x) * 3.0 + 1.0)
 }
 
 /// Vanilla graphics mode toggle (affects mipmap use / transparency
@@ -528,6 +554,14 @@ impl Default for Camera {
 /// `sky_brightness` is informational for backends that regenerate the
 /// lightmap per frame (the glow backend does not; callers pass a fresh
 /// [`Lightmap16`] via `set_lightmap` when it changes).
+///
+/// Day scenes: callers that want the standard day fog/sky pass
+/// [`Environment::day`] with their render distance. The glow backend
+/// additionally derives the day fog range from any finite
+/// `fog_end` (see [`day_fog_range_for_end`]) and draws its sky dome
+/// whenever fog is enabled, so a legacy hard-coded `fog_end` still
+/// renders with the day range and colours; `fog_end = INFINITY`
+/// keeps the caller's values untouched and draws no dome.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Environment {
     pub fog_color: [f32; 3],
@@ -544,6 +578,77 @@ impl Default for Environment {
             fog_color: [0.0, 0.0, 0.0],
             fog_start: 0.0,
             fog_end: f32::INFINITY,
+            sky_brightness: 1.0,
+        }
+    }
+}
+
+/// Day fog colour (#B2CDFF), also the colour fully-fogged terrain
+/// melts into at the horizon.
+pub const DAY_FOG_COLOR: [f32; 3] = [178.0 / 255.0, 205.0 / 255.0, 1.0];
+
+/// Day sky colour at the horizon (#B1CEFF; one count off
+/// [`DAY_FOG_COLOR`] per channel, rounding-level).
+pub const DAY_SKY_HORIZON: [f32; 3] = [177.0 / 255.0, 206.0 / 255.0, 1.0];
+
+/// Day sky colour at the zenith (#78A6FF).
+pub const DAY_SKY_ZENITH: [f32; 3] = [120.0 / 255.0, 166.0 / 255.0, 1.0];
+
+/// Width (world units) of the day fog ramp.
+pub const DAY_FOG_WIDTH: f32 = 20.0;
+
+/// Day fog `(start, end)` in world units for a render distance in
+/// chunks: `end = (rd - 1) * 16 + 9`, `start = end - DAY_FOG_WIDTH`
+/// clamped at 0. Anchors: RD 6 -> (69, 89), RD 12 -> (165, 185),
+/// RD 2 -> (5, 25), RD 1 -> (0, 9). `rd = 0` clamps to 1.
+pub fn fog_range_for_render_distance(render_distance_chunks: u32) -> (f32, f32) {
+    let rd = render_distance_chunks.max(1);
+    let end = (rd - 1) as f32 * 16.0 + 9.0;
+    let start = (end - DAY_FOG_WIDTH).max(0.0);
+    (start, end)
+}
+
+/// Day fog range for a caller-supplied finite `fog_end` anchor: the
+/// render distance is recovered by inverting
+/// [`fog_range_for_render_distance`] (rounded), so the result passes
+/// through unchanged when the caller already used that formula
+/// (e.g. end 89 or 90 both give the RD 6 range (69, 89)). Returns
+/// `None` for non-finite or non-positive ends, signalling "fog
+/// disabled / caller range as-is".
+pub fn day_fog_range_for_end(fog_end: f32) -> Option<(f32, f32)> {
+    if !fog_end.is_finite() || fog_end <= 0.0 {
+        return None;
+    }
+    let rd = (((fog_end - 9.0) / 16.0).round().max(0.0) as u32).saturating_add(1);
+    Some(fog_range_for_render_distance(rd))
+}
+
+/// Day sky colour for a view ray with the given sine of elevation
+/// (`sin_elevation` in -1..=1; NaN reads as 0): horizon colour at or
+/// below the horizon, zenith at the top, linear in between. At
+/// +17 degrees (sin ~0.292) this gives ~(160, 194, 255).
+pub fn day_sky_color(sin_elevation: f32) -> [f32; 3] {
+    let t = if sin_elevation.is_nan() {
+        0.0
+    } else {
+        sin_elevation.clamp(0.0, 1.0)
+    };
+    [
+        DAY_SKY_HORIZON[0] + (DAY_SKY_ZENITH[0] - DAY_SKY_HORIZON[0]) * t,
+        DAY_SKY_HORIZON[1] + (DAY_SKY_ZENITH[1] - DAY_SKY_HORIZON[1]) * t,
+        DAY_SKY_HORIZON[2] + (DAY_SKY_ZENITH[2] - DAY_SKY_HORIZON[2]) * t,
+    ]
+}
+
+impl Environment {
+    /// Standard day environment for a render distance in chunks:
+    /// [`DAY_FOG_COLOR`] with [`fog_range_for_render_distance`].
+    pub fn day(render_distance_chunks: u32) -> Self {
+        let (fog_start, fog_end) = fog_range_for_render_distance(render_distance_chunks);
+        Self {
+            fog_color: DAY_FOG_COLOR,
+            fog_start,
+            fog_end,
             sky_brightness: 1.0,
         }
     }
@@ -662,7 +767,9 @@ pub trait Renderer {
     fn draw_mesh(&mut self, mesh: &Mesh, layer: RenderLayer);
 
     /// Start a frame: set viewport from the last `resize`, clear to
-    /// `env.fog_color`, compute `cam`'s view-projection for the
+    /// the effective fog colour (the glow backend derives the day
+    /// fog colour/range from a finite `env.fog_end`; see
+    /// [`Environment`]), compute `cam`'s view-projection for the
     /// current aspect, and upload fog/camera uniforms.
     fn begin_frame(&mut self, cam: &Camera, env: &Environment);
 
@@ -827,6 +934,104 @@ mod tests {
         let nan = Lightmap16::generate(f32::NAN, f32::NAN);
         assert_eq!(nan.texel(0, 0), [0, 0, 0, 255]);
         assert_eq!(nan, Lightmap16::generate(0.0, 0.0));
+    }
+
+    #[test]
+    fn lightmap_vanilla_table_values_and_gamma() {
+        // Brightness 0 (Moody) passes the table through unchanged,
+        // so a pure sky texel is exactly round(light_brightness(sky)
+        // * 255): table 1 -> ~0.0175 (4), 7 -> ~0.1795 (46),
+        // 12 -> 0.5 (128).
+        let lm = Lightmap16::generate(1.0, 0.0);
+        assert_eq!(lm.texel(0, 1)[0], 4, "sky 1");
+        assert_eq!(lm.texel(0, 7)[0], 46, "sky 7");
+        assert_eq!(lm.texel(0, 12)[0], 128, "sky 12");
+        assert_eq!(lm.texel(0, 15)[0], 255, "sky 15");
+        // Block axis reads the same table.
+        assert_eq!(lm.texel(7, 0)[0], 46, "block 7");
+        assert_eq!(lm.texel(12, 0)[0], 128, "block 12");
+        // Vanilla gamma lift 1-(1-x)^4 at brightness 1: 1 -> 0.0678
+        // (17), 7 -> ~0.546 (139), 12 -> 0.9375 (239); endpoints stay.
+        let bright = Lightmap16::generate(1.0, 1.0);
+        assert_eq!(bright.texel(0, 1)[0], 17, "sky 1 lifted");
+        assert_eq!(bright.texel(0, 7)[0], 139, "sky 7 lifted");
+        assert_eq!(bright.texel(0, 12)[0], 239, "sky 12 lifted");
+        assert_eq!(bright.texel(15, 15), [255, 255, 255, 255]);
+        // Brightness 0.5 blends table and lifted value.
+        let half = Lightmap16::generate(1.0, 0.5);
+        assert_eq!(half.texel(0, 7)[0], 93, "sky 7 mid gamma");
+        assert_eq!(light_brightness(0), 0.0);
+        assert_eq!(light_brightness(15), 1.0);
+        assert!((light_brightness(12) - 0.5).abs() < 1e-6);
+        assert!((light_brightness(7) - 0.1794872).abs() < 1e-6);
+        assert!(light_brightness(99) == 1.0, "levels clamp at 15");
+    }
+
+    #[test]
+    fn lightmap_monotonic_in_levels_and_brightness() {
+        for bright in [0.0f32, 0.5, 1.0] {
+            let lm = Lightmap16::generate(1.0, bright);
+            for sky in 0..15u8 {
+                assert!(
+                    lm.texel(3, sky)[0] <= lm.texel(3, sky + 1)[0],
+                    "sky monotonic at bright={bright}"
+                );
+                assert!(
+                    lm.texel(sky, 3)[0] <= lm.texel(sky + 1, 3)[0],
+                    "block monotonic at bright={bright}"
+                );
+            }
+        }
+        // Brightness lifts mid-tones (endpoints are invariant).
+        let moody = Lightmap16::generate(1.0, 0.0);
+        let mid = Lightmap16::generate(1.0, 0.5);
+        let bright = Lightmap16::generate(1.0, 1.0);
+        assert!(moody.texel(0, 7)[0] < mid.texel(0, 7)[0]);
+        assert!(mid.texel(0, 7)[0] < bright.texel(0, 7)[0]);
+        assert_eq!(moody.texel(15, 15), bright.texel(15, 15));
+        assert_eq!(moody.texel(0, 0), bright.texel(0, 0));
+    }
+
+    #[test]
+    fn day_fog_range_formula_anchors() {
+        assert_eq!(fog_range_for_render_distance(6), (69.0, 89.0));
+        assert_eq!(fog_range_for_render_distance(12), (165.0, 185.0));
+        assert_eq!(fog_range_for_render_distance(2), (5.0, 25.0));
+        assert_eq!(fog_range_for_render_distance(1), (0.0, 9.0));
+        assert_eq!(fog_range_for_render_distance(0), (0.0, 9.0));
+        // End-anchor inversion: measured-style anchors round-trip.
+        assert_eq!(day_fog_range_for_end(89.0), Some((69.0, 89.0)));
+        assert_eq!(day_fog_range_for_end(90.0), Some((69.0, 89.0)));
+        assert_eq!(day_fog_range_for_end(185.0), Some((165.0, 185.0)));
+        assert_eq!(day_fog_range_for_end(f32::INFINITY), None);
+        assert_eq!(day_fog_range_for_end(f32::NAN), None);
+        assert_eq!(day_fog_range_for_end(0.0), None);
+        assert_eq!(day_fog_range_for_end(-3.0), None);
+        let env = Environment::day(6);
+        assert_eq!(env.fog_color, DAY_FOG_COLOR);
+        assert_eq!((env.fog_start, env.fog_end), (69.0, 89.0));
+        assert_eq!(env.sky_brightness, 1.0);
+    }
+
+    #[test]
+    fn day_sky_color_gradient() {
+        assert_eq!(day_sky_color(0.0), DAY_SKY_HORIZON);
+        assert_eq!(day_sky_color(-0.5), DAY_SKY_HORIZON);
+        assert_eq!(day_sky_color(1.0), DAY_SKY_ZENITH);
+        assert_eq!(day_sky_color(f32::NAN), DAY_SKY_HORIZON);
+        // +17 degrees: sin = 0.2924 -> ~(160, 194, 255) in 0..255.
+        let c = day_sky_color(17.0f32.to_radians().sin());
+        let to8 = |v: f32| (v * 255.0).round() as i32;
+        assert!((to8(c[0]) - 160).abs() <= 2, "R at +17deg: {}", to8(c[0]));
+        assert!((to8(c[1]) - 194).abs() <= 2, "G at +17deg: {}", to8(c[1]));
+        assert_eq!(to8(c[2]), 255);
+        // Monotonic darkening of R/G with elevation.
+        let mut prev = day_sky_color(0.0);
+        for t in [0.25f32, 0.5, 0.75, 1.0] {
+            let c = day_sky_color(t);
+            assert!(c[0] <= prev[0] && c[1] <= prev[1], "t={t}");
+            prev = c;
+        }
     }
 
     #[test]

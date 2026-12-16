@@ -130,47 +130,8 @@ const HOTBAR_INITIAL_COUNTS: [u32; HOTBAR_DEFAULTS.len()] =
 /// [`HOTBAR_INITIAL_COUNTS`], meta/damage 0): entries 0..=8 are
 /// the hotbar, entries 9.. are main-inventory slots (storage
 /// index == window slot for the main section in `mc189-sim`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct HotbarSlot {
-    name: String,
-    id: u16,
-    meta: u8,
-}
-
-impl HotbarSlot {
-    fn new(name: &str, id: u16, meta: u8) -> Self {
-        Self {
-            name: name.to_string(),
-            id,
-            meta,
-        }
-    }
-}
-
-fn default_hotbar() -> Vec<HotbarSlot> {
-    HOTBAR_DEFAULTS
-        .iter()
-        .map(|&(name, id)| HotbarSlot::new(name, id, 0))
-        .collect()
-}
-
-fn default_hotbar_counts() -> Vec<u32> {
-    HOTBAR_INITIAL_COUNTS.to_vec()
-}
-
-fn hotbar_slot_for_block_id(id: u16, meta: u8) -> HotbarSlot {
-    HotbarSlot {
-        name: block_display_name(id, meta),
-        id,
-        meta: meta & 0xF,
-    }
-}
-
-/// Hotbar slot for a targeted world block state.
-fn hotbar_slot_for_block(state: BlockState) -> HotbarSlot {
-    hotbar_slot_for_block_id(u16::from(state.id().get()), state.meta())
-}
-
+/// This is the sole live item model: `PlayApp.inventory` is the
+/// source of truth and the HUD hotbar is a view of slots 0..9.
 fn default_inventory() -> Inventory {
     let mut inv = Inventory::new();
     for (i, &(_, id)) in HOTBAR_DEFAULTS.iter().enumerate() {
@@ -258,6 +219,124 @@ fn throw_selected_one(inv: &mut Inventory) -> Option<ItemStack> {
         ClickOutcome::Thrown(stack) => Some(stack),
         ClickOutcome::None => None,
     }
+}
+
+/// Stack in the selected hotbar slot, if any.
+fn selected_stack(inv: &Inventory) -> Option<&ItemStack> {
+    inv.selected_stack()
+}
+
+/// Credit `count` of (`item`, `damage`) into the live inventory:
+/// merge into matching stacks first, then empty slots, capped at
+/// the registry stack limit per stack (the sim insert). Returns
+/// the number of individual items inserted (0..=count); any
+/// remainder does not fit and is the caller's to log/drop.
+fn credit_dropped_item(inv: &mut Inventory, item: u16, damage: u16, count: u32) -> u32 {
+    let mut credited = 0u32;
+    let mut remaining = count;
+    while remaining > 0 {
+        let chunk = remaining.min(u32::from(u8::MAX)) as u8;
+        let stack = ItemStack::new(item, chunk, damage);
+        match inv.insert_stack_into_inventory(stack, max_stack_for_id) {
+            None => {
+                credited += u32::from(chunk);
+                remaining -= u32::from(chunk);
+            }
+            Some(rest) => {
+                credited += u32::from(chunk - rest.count);
+                // Remainder fits nowhere (full inventory): stop
+                // rather than spin on a stack that cannot move.
+                break;
+            }
+        }
+    }
+    credited
+}
+
+/// Credit every entry of a completed break's rolled drops into
+/// the live inventory (see [`credit_dropped_item`]). Returns the
+/// total number of individual items credited across all entries.
+fn credit_completion_drops(inv: &mut Inventory, drops: &[ItemStack]) -> u32 {
+    let mut credited = 0u32;
+    for drop in drops {
+        credited += credit_dropped_item(inv, drop.id, drop.damage, u32::from(drop.count));
+    }
+    credited
+}
+
+/// Close-time cursor rule (vanilla): a cursor stack carried when
+/// the inventory screen closes goes into the inventory (merge,
+/// then first empty slot). Returns the remainder that did not
+/// fit (to be dropped in the world by the caller), if any.
+fn stash_cursor_into_inventory(inv: &mut Inventory) -> Option<ItemStack> {
+    let cursor = inv.cursor.take()?;
+    if cursor.is_empty() {
+        return None;
+    }
+    inv.insert_stack_into_inventory(cursor, max_stack_for_id)
+}
+
+/// Crafting result for the player's 2x2 grid via the sim
+/// [`mc189_sim::inventory::CraftingGrid`]. No recipe table is
+/// wired in this slice yet (the recipe-data lane owns it), so
+/// the grid is built with an empty recipe list and the result
+/// slot is display-only (always empty at present).
+fn inventory_crafting_result(inv: &Inventory) -> Option<ItemStack> {
+    let mut grid = mc189_sim::inventory::CraftingGrid::new(2, &[]);
+    for i in 0..4 {
+        grid.set(i, inv.crafting[i].clone());
+    }
+    grid.result.clone()
+}
+
+/// Take the crafting result onto the cursor (sim
+/// `CraftingGrid::take_result` semantics, consumed ingredients
+/// written back). Display-only while no recipe table is wired:
+/// always `false` with an empty recipe list today.
+fn take_crafting_result(inv: &mut Inventory) -> bool {
+    let mut grid = mc189_sim::inventory::CraftingGrid::new(2, &[]);
+    for i in 0..4 {
+        grid.set(i, inv.crafting[i].clone());
+    }
+    let max_stack = grid.result.as_ref().map_or(64, |r| max_stack_for_id(r.id));
+    if grid.take_result(&mut inv.cursor, max_stack).is_none() {
+        return false;
+    }
+    for i in 0..4 {
+        inv.crafting[i] = grid.grid[i].clone();
+    }
+    true
+}
+
+/// Creative-grid entries: every registry item except air, as a
+/// full stack (registry stack limit, damage 0), in id order.
+fn creative_entries() -> Vec<ItemStack> {
+    mc189_registry::items::ITEMS
+        .iter()
+        .filter(|def| def.id.get() != 0)
+        .map(|def| ItemStack::new(def.id.get(), def.max_stack, 0))
+        .collect()
+}
+
+/// Give a creative entry stack: it goes on the cursor (a full
+/// stack, replacing any current cursor content in this slice).
+fn give_creative_stack(inv: &mut Inventory, stack: ItemStack) {
+    inv.cursor = Some(stack);
+}
+
+/// First 9 hotbar storage slots as HUD stacks (`hud.rs` draws 9
+/// slots). Empty slots read as `None`; counts pass through (the
+/// HUD hides counts <= 1 itself).
+fn hud_hotbar_rows(inv: &Inventory) -> [Option<(u16, u32)>; 9] {
+    let mut rows = [None; 9];
+    for (i, row) in rows.iter_mut().enumerate() {
+        if let Some(stack) = inv.slots.get(i).and_then(|s| s.as_ref()) {
+            if !stack.is_empty() {
+                *row = Some((stack.id, u32::from(stack.count)));
+            }
+        }
+    }
+    rows
 }
 
 /// Display name for a block id+meta: a default-slot display name
@@ -366,7 +445,7 @@ fn can_pick_block(mode: GameMode) -> bool {
 /// non-air block was targeted. Returns whether the slot changed;
 /// on `false` nothing is mutated (survival refusal, no target,
 /// air target, or an out-of-range `selected`).
-fn apply_pick_block_inv(
+fn apply_pick_block(
     inv: &mut Inventory,
     selected: usize,
     target: Option<BlockState>,
@@ -390,62 +469,12 @@ fn apply_pick_block_inv(
 /// portal 90, fire 51, ...) are testable in any mode. Returns
 /// whether the slot changed; non-block ids (0 = air, > 255) and
 /// out-of-range selections are refused without mutating.
-fn apply_give_block_inv(inv: &mut Inventory, selected: usize, id: u16, meta: u8) -> bool {
+fn apply_give_block(inv: &mut Inventory, selected: usize, id: u16, meta: u8) -> bool {
     if !(1..=255).contains(&id) || meta > 15 {
         return false;
     }
     let stack = stack_for_block_id(id, meta);
     set_inventory_slot_stack(inv, selected, stack)
-}
-
-/// Hotbar-vec pick wrapper (live hotbar fields + tests): delegates
-/// to the inventory form, then mirrors the picked stack back.
-fn apply_pick_block(
-    hotbar: &mut Vec<HotbarSlot>,
-    counts: &mut Vec<u32>,
-    selected: usize,
-    target: Option<BlockState>,
-    mode: GameMode,
-) -> bool {
-    if selected >= hotbar.len() {
-        return false;
-    }
-    let mut inv = default_inventory();
-    if !apply_pick_block_inv(&mut inv, selected, target, mode) {
-        return false;
-    }
-    let state = target.expect("successful pick has a target");
-    hotbar[selected] = HotbarSlot::new(
-        &block_display_name(u16::from(state.id().get()), state.meta()),
-        u16::from(state.id().get()),
-        state.meta(),
-    );
-    if let Some(c) = counts.get_mut(selected) {
-        *c = 1;
-    }
-    true
-}
-
-/// Hotbar-vec give wrapper (see [`apply_pick_block`]).
-fn apply_give_block(
-    hotbar: &mut Vec<HotbarSlot>,
-    counts: &mut Vec<u32>,
-    selected: usize,
-    id: u16,
-    meta: u8,
-) -> bool {
-    if selected >= hotbar.len() {
-        return false;
-    }
-    let mut inv = default_inventory();
-    if !apply_give_block_inv(&mut inv, selected, id, meta) {
-        return false;
-    }
-    hotbar[selected] = HotbarSlot::new(&block_display_name(id, meta), id, meta);
-    if let Some(c) = counts.get_mut(selected) {
-        *c = 1;
-    }
-    true
 }
 
 /// `CASCADE_GIVE_BLOCK=<id>[:<meta>]` parse: trimmed decimal block
@@ -1044,39 +1073,29 @@ fn bob_observe_pos(enabled: bool, pos: [f64; 3], anchor: [f64; 3]) -> ([f64; 3],
     }
 }
 
-/// One game tick of the eat action for `selected` (pure w.r.t. the
-/// app struct: `play.rs` owns the state fields and calls this from
-/// its 20 Hz accumulator). Starts eating when `use_held` (RMB held)
-/// and the selected slot is a food with count > 0 that
-/// `survival::can_eat` allows; cancels when `use_held` drops; ticks
-/// `survival::tick_eating` against a temporary stack built from the
-/// slot count and writes the remaining count back (a slot switch
-/// mid-eat therefore cancels via the held-stack mismatch, and
-/// completion decrements — reaching 0 clears the slot). Returns the
-/// completion report on the finishing (32nd) tick.
+/// One game tick of the eat action for the inventory's selected
+/// hotbar slot (pure w.r.t. the app struct: `play.rs` owns the
+/// state fields and calls this from its 20 Hz accumulator).
+/// Starts eating when `use_held` (RMB held) and the selected
+/// stack is a food that `survival::can_eat` allows; cancels when
+/// `use_held` drops; ticks `survival::tick_eating` against the
+/// live selected slot (a slot switch mid-eat therefore cancels
+/// via the held-stack mismatch, and completion decrements the
+/// slot — reaching 0 clears it). Returns the completion report
+/// on the finishing (32nd) tick.
 fn drive_eating_tick(
     eating: &mut Option<EatingState>,
-    hotbar: &[HotbarSlot],
-    hotbar_counts: &mut [u32],
-    selected: usize,
+    inv: &mut Inventory,
     food: &mut FoodState,
     rng: &mut JavaRandom,
     use_held: bool,
 ) -> Option<EatCompletion> {
-    let selected_id = hotbar.get(selected)?.id;
+    let selected = inv.selected;
     if eating.is_none() {
         if !use_held {
             return None;
         }
-        let count = hotbar_counts.get(selected).copied().unwrap_or(0);
-        if count == 0 {
-            return None;
-        }
-        let held = Some(ItemStack::new(
-            selected_id,
-            count.min(u32::from(u8::MAX)) as u8,
-            0,
-        ));
+        let held = inv.slots.get(selected).cloned().flatten();
         match mc189_sim::survival::start_eating(&held, food) {
             Ok(state) => *eating = Some(state),
             Err(_) => return None,
@@ -1085,13 +1104,9 @@ fn drive_eating_tick(
         mc189_sim::survival::cancel_eating(eating);
         return None;
     }
-    let count = hotbar_counts.get(selected).copied().unwrap_or(0);
-    let mut held =
-        (count > 0).then(|| ItemStack::new(selected_id, count.min(u32::from(u8::MAX)) as u8, 0));
-    let outcome = mc189_sim::survival::tick_eating(eating, &mut held, food, rng);
-    if let Some(count) = hotbar_counts.get_mut(selected) {
-        *count = held.map_or(0, |s| u32::from(s.count));
-    }
+    // tick_eating mutates the held slot stack directly (consume
+    // on completion; a slot switch cancels via id/damage mismatch).
+    let outcome = mc189_sim::survival::tick_eating(eating, &mut inv.slots[selected], food, rng);
     match outcome {
         mc189_sim::survival::EatOutcome::Completed(done) => Some(done),
         _ => None,
@@ -1103,30 +1118,9 @@ fn drive_eating_tick(
 /// not food. A picked/given block slot is never food (block ids
 /// have no `food_def`), so picking over a food slot correctly
 /// turns RMB back into placement.
-fn selected_is_food(hotbar: &[HotbarSlot], selected: usize) -> bool {
-    hotbar
-        .get(selected)
-        .is_some_and(|slot| mc189_sim::survival::food_def_for_id(slot.id).is_some())
-}
-
-/// First 9 hotbar entries as HUD stacks (`hud.rs` draws 9 slots);
-/// entries beyond slot 9 (bricks, foods, egg) are scroll-only and
-/// not drawn. Count 0 (or a missing count) = empty slot; the id comes
-/// from the dynamic slot, so a picked/given block shows its own
-/// icon in the HUD row. Counts pass through unchanged — the HUD
-/// itself hides counts <= 1, so picked blocks (count 1) show no
-/// number, like vanilla creative blocks.
-fn hud_hotbar_rows(hotbar: &[HotbarSlot], hotbar_counts: &[u32]) -> [Option<(u16, u32)>; 9] {
-    let mut rows = [None; 9];
-    for (i, row) in rows.iter_mut().enumerate() {
-        let count = hotbar_counts.get(i).copied().unwrap_or(0);
-        if count > 0 {
-            if let Some(slot) = hotbar.get(i) {
-                *row = Some((slot.id, count));
-            }
-        }
-    }
-    rows
+fn selected_is_food(inv: &Inventory) -> bool {
+    selected_stack(inv)
+        .is_some_and(|stack| mc189_sim::survival::food_def_for(stack.id, stack.damage).is_some())
 }
 
 // ---------------------------------------------------------------------------
@@ -1152,17 +1146,12 @@ fn parse_tempt_item(raw: Option<&str>) -> Option<u16> {
 /// `CASCADE_TEMPT_ITEM` override wins; otherwise the selected hotbar
 /// item when it is a food with a non-empty stack (the sim still
 /// applies the per-species tempt-food membership test).
-fn tempt_item_for(
-    override_item: Option<u16>,
-    selected: usize,
-    hotbar: &[HotbarSlot],
-    counts: &[u32],
-) -> Option<u16> {
+fn tempt_item_for(override_item: Option<u16>, inv: &Inventory) -> Option<u16> {
     if let Some(id) = override_item {
         return Some(id);
     }
-    if counts.get(selected).copied().unwrap_or(0) > 0 && selected_is_food(hotbar, selected) {
-        hotbar.get(selected).map(|slot| slot.id)
+    if selected_is_food(inv) {
+        selected_stack(inv).map(|stack| stack.id)
     } else {
         None
     }
@@ -1175,20 +1164,11 @@ fn tempt_item_for(
 /// unlike [`tempt_item_for`] which only reports foods. A depleted
 /// slot reads as the empty hand (`None`), which is what drives the
 /// wolf/ocelot sit toggle and the horse tame attempt.
-fn held_item_for_interact(
-    override_item: Option<u16>,
-    selected: usize,
-    hotbar: &[HotbarSlot],
-    counts: &[u32],
-) -> Option<u16> {
+fn held_item_for_interact(override_item: Option<u16>, inv: &Inventory) -> Option<u16> {
     if let Some(id) = override_item {
         return Some(id);
     }
-    if counts.get(selected).copied().unwrap_or(0) > 0 {
-        hotbar.get(selected).map(|slot| slot.id)
-    } else {
-        None
-    }
+    selected_stack(inv).map(|stack| stack.id)
 }
 
 /// Whether an [`InteractOutcome`] carries a `consume` flag (the
@@ -1217,34 +1197,27 @@ fn outcome_consumes(outcome: InteractOutcome) -> bool {
     }
 }
 
-/// Apply an interact outcome to the hotbar counts + give counters,
-/// returning a log note (empty when there is
-/// nothing to note).
+/// Apply an interact outcome to the live inventory + give
+/// counters, returning a log note (empty when there is nothing
+/// to note).
 ///
 /// - `consume`: decrement the selected stack iff there is no
 ///   `CASCADE_TEMPT_ITEM` override (debug items are not spent) and
-///   the slot id matches the item passed to `interact`.
-/// - `Milked`: the bucket (325) becomes a milk bucket — same id in
-///   1.8.9, meta distinguishes and stacks here are id-only, so the
-///   net count is unchanged; the give is counted + logged.
-/// - `Sheared`: wool (35) has no slot to land in (no item entities
-///   / inventory yet) — counted as dropped + logged.
-/// - `Stewed`: the generic consume rule above eats
-///   the bowl iff the selected slot actually holds it and there is
-///   no `CASCADE_TEMPT_ITEM` override; stew (282) has no slot to
-///   land in (id-only hotbar, no inventory yet), so the give is
-///   counted + logged as `gives=282(mushroom_stew)`.
-/// - `MooshroomSheared`: 5 × red mushroom (40) has
-///   no slot to land in either — counted as dropped (+5) + logged
-///   as `gives=40(red_mushroom)x5 dropped`.
+///   the selected stack id matches the item passed to `interact`.
+/// - `Milked`: one bucket (325) in the selected slot becomes a
+///   milk bucket (335, registry id) inserted into the inventory;
+///   the give is counted + logged. With an override (or no bucket
+///   selected) nothing is spent/transformed, only counted.
+/// - `Sheared` / `Stewed` / `MooshroomSheared`: the given stack
+///   (wool 35, stew 282, 5x red mushroom 40) is inserted into the
+///   inventory (merge then empty slots); any remainder that does
+///   not fit is noted as dropped. Counters track totals given.
 #[allow(clippy::too_many_arguments)]
 fn apply_interact_outcome(
     outcome: InteractOutcome,
     held_item: Option<u16>,
     override_item: Option<u16>,
-    selected: usize,
-    hotbar: &[HotbarSlot],
-    counts: &mut [u32],
+    inv: &mut Inventory,
     wool_dropped: &mut u32,
     milk_given: &mut u32,
     stew_given: &mut u32,
@@ -1252,75 +1225,65 @@ fn apply_interact_outcome(
 ) -> String {
     if outcome_consumes(outcome) && override_item.is_none() {
         if let Some(item) = held_item {
-            let slot_matches = hotbar.get(selected).is_some_and(|slot| slot.id == item);
+            let slot_matches = selected_stack(inv).is_some_and(|s| s.id == item);
             if slot_matches {
-                if let Some(count) = counts.get_mut(selected) {
-                    if *count > 0 {
-                        *count -= 1;
-                    }
-                }
+                let _ = inv.consume_selected();
             }
         }
     }
+    // Insert a give stack; returns the uninserted remainder count.
+    let give = |inv: &mut Inventory, id: u16, count: u8| -> u8 {
+        match inv.insert_stack_into_inventory(ItemStack::new(id, count, 0), max_stack_for_id) {
+            None => 0,
+            Some(rest) => rest.count,
+        }
+    };
     match outcome {
         InteractOutcome::Milked => {
             *milk_given = milk_given.saturating_add(1);
-            format!("gives=325(milk_bucket) milk_total={milk_given}")
+            let transformed = override_item.is_none()
+                && selected_stack(inv).is_some_and(|s| s.id == 325)
+                && inv.consume_selected().is_some();
+            let remainder = if transformed { give(inv, 335, 1) } else { 1 };
+            if transformed && remainder == 0 {
+                format!("gives=335(milk_bucket) milk_total={milk_given}")
+            } else if transformed {
+                format!("gives=335(milk_bucket) dropped milk_total={milk_given}")
+            } else {
+                format!("gives=335(milk_bucket) (no bucket transformed) milk_total={milk_given}")
+            }
         }
         InteractOutcome::Sheared { .. } => {
             *wool_dropped = wool_dropped.saturating_add(1);
-            format!("gives=35(wool) dropped wool_total={wool_dropped}")
+            let remainder = give(inv, 35, 1);
+            if remainder == 0 {
+                format!("gives=35(wool) wool_total={wool_dropped}")
+            } else {
+                format!("gives=35(wool) dropped wool_total={wool_dropped}")
+            }
         }
         InteractOutcome::Stewed { .. } => {
             *stew_given = stew_given.saturating_add(1);
-            format!("gives=282(mushroom_stew) stew_total={stew_given}")
+            let remainder = give(inv, 282, 1);
+            if remainder == 0 {
+                format!("gives=282(mushroom_stew) stew_total={stew_given}")
+            } else {
+                format!("gives=282(mushroom_stew) dropped stew_total={stew_given}")
+            }
         }
         InteractOutcome::MooshroomSheared { .. } => {
             *red_mushroom_dropped = red_mushroom_dropped.saturating_add(5);
-            format!("gives=40(red_mushroom)x5 dropped red_mushroom_total={red_mushroom_dropped}")
+            let remainder = give(inv, 40, 5);
+            if remainder == 0 {
+                format!("gives=40(red_mushroom)x5 red_mushroom_total={red_mushroom_dropped}")
+            } else {
+                format!(
+                    "gives=40(red_mushroom)x5 dropped remainder={remainder} red_mushroom_total={red_mushroom_dropped}"
+                )
+            }
         }
         _ => String::new(),
     }
-}
-
-/// Dropped-item credit (hotbar-only inventory): increment the
-/// first hotbar stack already holding `item` by `count`; `true`
-/// iff credited. Matching is by item id only. The default hotbar
-/// carries the stacks drops commonly land in — blocks, the finite
-/// foods, and eggs (item 344 in the appended egg slot) — so a laid
-/// egg credits that stack. No matching slot (or a zero count)
-/// mutates nothing.
-fn credit_dropped_item(hotbar: &[HotbarSlot], counts: &mut [u32], item: u16, count: u32) -> bool {
-    if count == 0 {
-        return false;
-    }
-    let Some(slot) = hotbar.iter().position(|s| s.id == item) else {
-        return false;
-    };
-    match counts.get_mut(slot) {
-        Some(c) => {
-            *c = c.saturating_add(count);
-            true
-        }
-        None => false,
-    }
-}
-
-/// Credit every entry of a completed break's rolled drops to the
-/// first matching hotbar stack (see [`credit_dropped_item`]).
-/// Returns the total number of individual items credited across
-/// all entries; entries with no matching stack contribute 0 and
-/// stay visible only in the caller's completion log line. The
-/// inventory is hotbar-only, so uncredited items go nowhere.
-fn credit_completion_drops(hotbar: &[HotbarSlot], counts: &mut [u32], drops: &[ItemStack]) -> u32 {
-    let mut credited = 0u32;
-    for drop in drops {
-        let count = u32::from(drop.count);
-        if credit_dropped_item(hotbar, counts, drop.id, count) {
-            credited = credited.saturating_add(count);
-        }
-    }
-    credited
 }
 
 /// `CASCADE_ANIMAL_VARIANT=<u8>` parse: trimmed decimal; absent,
@@ -2973,7 +2936,6 @@ struct PlayApp {
     /// Anchor position fed to the hand bob while view bobbing is
     /// off (see [`bob_observe_pos`]).
     hand_bob_anchor: [f64; 3],
-    selected: usize,
     /// First-person hand animation (bob/swing/eat; `hand.eating`
     /// mirrors `eating.is_some()` while RMB is held).
     hand: HandState,
@@ -3005,14 +2967,14 @@ struct PlayApp {
     /// first candidate tree that built); the default tree path
     /// when the procedural fallback atlas is in use.
     assets_root: PathBuf,
-    /// Dynamic hotbar slots (initialised from
-    /// [`HOTBAR_DEFAULTS`]; creative pick-block and the
-    /// `CASCADE_GIVE_BLOCK` debug give replace the selected
-    /// slot's entry at runtime).
-    hotbar: Vec<HotbarSlot>,
-    /// Stack counts parallel to `hotbar` (blocks stay 1; the
-    /// food test stacks decrement on eat completion).
-    hotbar_counts: Vec<u32>,
+    /// Live player inventory (source of truth; initialised from
+    /// [`default_inventory`]). The hotbar is slots 0..9 and the
+    /// selected index is `inventory.selected`; creative
+    /// pick-block and the debug give replace the selected slot.
+    inventory: Inventory,
+    /// Creative-grid entries for the E screen (registry stacks,
+    /// built once at startup; empty outside Creative use).
+    creative_entries: Vec<ItemStack>,
     /// Survival food stats (vanilla spawn 20/5.0, or the
     /// `CASCADE_START_FOOD` test override in [`starting_food`]).
     food: FoodState,
@@ -3218,14 +3180,15 @@ impl PlayApp {
         // so unobtainable blocks (barrier 166, portal 90, fire 51,
         // still liquids, ...) are testable. Invalid values are
         // logged and ignored; valid gives are not gamemode-gated.
-        let mut hotbar = default_hotbar();
-        let mut hotbar_counts = default_hotbar_counts();
+        let mut inventory = default_inventory();
         let give_raw = std::env::var("CASCADE_GIVE_BLOCK").ok();
         if let Some((give_id, give_meta)) = parse_give_block(give_raw.as_deref()) {
-            if apply_give_block(&mut hotbar, &mut hotbar_counts, 0, give_id, give_meta) {
+            if apply_give_block(&mut inventory, 0, give_id, give_meta) {
+                let given = inventory.slots[0].as_ref().expect("give wrote slot 0");
                 eprintln!(
                     "cascade-give: CASCADE_GIVE_BLOCK={give_id}:{give_meta} -> slot 1 name={} count={} (debug-give, not gamemode-gated)",
-                    hotbar[0].name, hotbar_counts[0]
+                    stack_display_name(given),
+                    given.count
                 );
             }
         } else if let Some(raw) = &give_raw {
@@ -3384,7 +3347,6 @@ impl PlayApp {
             g_down_prev: false,
             last_gui_zoom: 0.0,
             hand_bob_anchor: [8.5, spawn_y, 8.5],
-            selected: 0,
             hand: HandState::new(),
             particles: particles::ParticleSystem::new(seed ^ 0x000B_5B5B_5B5B),
             breaking_state: None,
@@ -3393,8 +3355,8 @@ impl PlayApp {
             breaking_progress: None,
             hud_icons: crate::hud::HudIcons::new(),
             assets_root: assets_root.unwrap_or_else(|| PathBuf::from("local-assets/vanilla-1.8.9")),
-            hotbar,
-            hotbar_counts,
+            inventory,
+            creative_entries: creative_entries(),
             food: starting_food(std::env::var("CASCADE_START_FOOD").ok().as_deref()),
             health: HealthState::new(20.0),
             eating: None,
@@ -3439,6 +3401,14 @@ impl PlayApp {
             let floor_pos = place_flow_demo(&mut app.world, gy);
             app.reprepare_block(floor_pos);
             eprintln!("cascade-flow-demo: basin placed");
+        }
+        // Capture affordance: open the E inventory screen at
+        // startup (exact "1" only) so window captures can frame it
+        // without synthesized keystrokes.
+        if env_is_one(std::env::var("CASCADE_OPEN_INVENTORY").ok()) {
+            app.screens.background = ScreenBackground::DimGradient;
+            app.screens.open(UiScreen::Inventory);
+            eprintln!("cascade-inventory: open at startup (CASCADE_OPEN_INVENTORY=1)");
         }
         Ok(app)
     }
@@ -3932,12 +3902,7 @@ impl PlayApp {
         if let Some(shot) = &mut self.pose_shot {
             shot.ticks += 1;
         }
-        let held = tempt_item_for(
-            self.tempt_item,
-            self.selected,
-            &self.hotbar,
-            &self.hotbar_counts,
-        );
+        let held = tempt_item_for(self.tempt_item, &self.inventory);
         let events = self.animals.tick_with_input(
             &self.world,
             AnimalTickInput {
@@ -4023,22 +3988,22 @@ impl PlayApp {
         }
         for dropped in self.animals.collect_dropped_items(self.player.pos) {
             let credited = credit_dropped_item(
-                &self.hotbar,
-                &mut self.hotbar_counts,
+                &mut self.inventory,
                 dropped.item,
+                0,
                 u32::from(dropped.count),
             );
-            if credited {
+            if credited == u32::from(dropped.count) {
                 if self.animals_log {
                     eprintln!(
-                        "cascade-animals: pickup item={} count={} credited to hotbar",
+                        "cascade-animals: pickup item={} count={} credited to inventory",
                         dropped.item, dropped.count
                     );
                 }
             } else {
                 eprintln!(
-                    "cascade-animals: pickup item={} count={} ignored (no matching hotbar slot; hotbar-only inventory)",
-                    dropped.item, dropped.count
+                    "cascade-animals: pickup item={} count={} credited={} (remainder did not fit; inventory full)",
+                    dropped.item, dropped.count, credited
                 );
             }
         }
@@ -4376,20 +4341,73 @@ impl eframe::App for PlayApp {
         }
         self.g_down_prev = g_down;
 
-        let prev_selected = self.selected;
-        if !screens_active {
-            if let Some(idx) = digit {
-                if idx < self.hotbar.len() {
-                    self.selected = idx;
+        // E inventory toggle (resolved keybind, edge-triggered):
+        // opens over the live world while captured; while open,
+        // E or Escape (screens draw) closes and stashes any
+        // cursor stack into the inventory (vanilla close rule).
+        let inv_pressed = bind_pressed(self.settings.keybinds.inventory, &snap);
+        let drop_pressed = bind_pressed(self.settings.keybinds.drop, &snap);
+        let inventory_open_now = self.screens.screen() == UiScreen::Inventory;
+        let any_other_screen = self.screens.is_open() && !inventory_open_now;
+        match inventory_toggle_action(
+            inventory_open_now,
+            inv_pressed,
+            self.captured,
+            any_other_screen,
+        ) {
+            InventoryToggle::Open => {
+                if mc189_sim::survival::cancel_eating(&mut self.eating) {
+                    self.hand.eating = false;
                 }
+                self.captured = false;
+                ctx.send_viewport_cmd(ViewportCommand::CursorGrab(CursorGrab::None));
+                ctx.send_viewport_cmd(ViewportCommand::CursorVisible(true));
+                self.screens.background = ScreenBackground::DimGradient;
+                self.screens.open(UiScreen::Inventory);
+                screens_active = true;
+                opened_this_frame = true;
             }
-            if scroll_y > 0.0 && !self.hotbar.is_empty() {
-                self.selected = (self.selected + 1) % self.hotbar.len();
-            } else if scroll_y < 0.0 && !self.hotbar.is_empty() {
-                self.selected = (self.selected + self.hotbar.len() - 1) % self.hotbar.len();
+            InventoryToggle::Close => {
+                if let Some(rest) = stash_cursor_into_inventory(&mut self.inventory) {
+                    eprintln!(
+                        "cascade-inventory: cursor stack {}x{} did not fit on close; dropped (no item entities in this slice)",
+                        rest.id, rest.count
+                    );
+                }
+                self.screens.close();
+                self.captured = true;
+                grab_cursor(ctx);
+                screens_active = true;
+            }
+            InventoryToggle::None => {}
+        }
+        // Q drop: throw one item from the selected hotbar slot
+        // (thrown stacks are logged; no item entities yet).
+        if drop_pressed && self.captured && !screens_active {
+            if let Some(thrown) = throw_selected_one(&mut self.inventory) {
+                eprintln!(
+                    "cascade-drop: threw {}x{} from slot {}",
+                    thrown.count,
+                    thrown.id,
+                    self.inventory.selected + 1
+                );
             }
         }
-        if self.selected != prev_selected {
+
+        let prev_selected = self.inventory.selected;
+        if !screens_active {
+            if let Some(idx) = digit {
+                self.inventory.try_select(idx);
+            }
+            if scroll_y > 0.0 {
+                let next = (self.inventory.selected + 1) % 9;
+                self.inventory.try_select(next);
+            } else if scroll_y < 0.0 {
+                let next = (self.inventory.selected + 8) % 9;
+                self.inventory.try_select(next);
+            }
+        }
+        if self.inventory.selected != prev_selected {
             // Vanilla cancels item use on a held-slot switch (wheel
             // or digit); nothing is consumed.
             if mc189_sim::survival::cancel_eating(&mut self.eating) {
@@ -4521,23 +4539,21 @@ impl eframe::App for PlayApp {
             if was_captured && self.gamemode.hunger_affects() && animal_pick_now.is_none() {
                 if let Some(done) = drive_eating_tick(
                     &mut self.eating,
-                    &self.hotbar,
-                    &mut self.hotbar_counts,
-                    self.selected,
+                    &mut self.inventory,
                     &mut self.food,
                     &mut self.eat_rng,
                     use_down,
                 ) {
                     eprintln!(
                         "cascade play: ate {} (id {}): +{} food, +{:.1} sat -> food {}/20 sat {:.1}, {} left in slot {}",
-                        self.hotbar[self.selected].name,
+                        stack_display_name(&ItemStack::new(done.eaten_item, 1, done.eaten_damage)),
                         done.eaten_item,
                         done.heal,
                         done.sat,
                         self.food.food,
                         self.food.saturation,
                         done.remaining_count,
-                        self.selected + 1,
+                        self.inventory.selected + 1,
                     );
                 }
                 self.hand.eating = self.eating.is_some();
@@ -4644,31 +4660,28 @@ impl eframe::App for PlayApp {
                 }
                 None => "none".to_string(),
             };
-            if apply_pick_block(
-                &mut self.hotbar,
-                &mut self.hotbar_counts,
-                self.selected,
-                target_state,
-                self.gamemode,
-            ) {
+            let selected = self.inventory.selected;
+            if apply_pick_block(&mut self.inventory, selected, target_state, self.gamemode) {
                 if mc189_sim::survival::cancel_eating(&mut self.eating) {
                     self.hand.eating = false;
                 }
-                let slot = &self.hotbar[self.selected];
+                let slot = self.inventory.slots[self.inventory.selected]
+                    .as_ref()
+                    .expect("successful pick wrote the selected slot");
                 eprintln!(
                     "cascade-pick: slot={} -> name={} id={} meta={} count={} mode={:?} target={}",
-                    self.selected + 1,
-                    slot.name,
+                    self.inventory.selected + 1,
+                    stack_display_name(slot),
                     slot.id,
-                    slot.meta,
-                    self.hotbar_counts[self.selected],
+                    slot.damage & 0xF,
+                    slot.count,
                     self.gamemode,
                     target_desc
                 );
             } else {
                 eprintln!(
                     "cascade-pick: refused slot={} mode={:?} target={} (pick-block is Creative-only, needs a non-air target)",
-                    self.selected + 1,
+                    self.inventory.selected + 1,
                     self.gamemode,
                     target_desc
                 );
@@ -4716,20 +4729,13 @@ impl eframe::App for PlayApp {
                 self.hand.eating = false;
             }
             let animal_id = animal_pick_press.expect("branch guarded by pick");
-            let held = held_item_for_interact(
-                self.tempt_item,
-                self.selected,
-                &self.hotbar,
-                &self.hotbar_counts,
-            );
+            let held = held_item_for_interact(self.tempt_item, &self.inventory);
             let outcome = self.animals.interact(animal_id, held, sneak);
             let note = apply_interact_outcome(
                 outcome,
                 held,
                 self.tempt_item,
-                self.selected,
-                &self.hotbar,
-                &mut self.hotbar_counts,
+                &mut self.inventory,
                 &mut self.animal_wool_dropped,
                 &mut self.animal_milk_given,
                 &mut self.animal_stew_given,
@@ -4742,7 +4748,7 @@ impl eframe::App for PlayApp {
             }
         } else if use_pressed
             && self.gamemode.can_place_blocks()
-            && !selected_is_food(&self.hotbar, self.selected)
+            && !selected_is_food(&self.inventory)
         {
             // Use bind with a food selected drives eating instead
             // (tick loop above) — no place, no swing. Block slots
@@ -4761,10 +4767,13 @@ impl eframe::App for PlayApp {
                     hit.pos.y + hit.normal[1],
                     hit.pos.z + hit.normal[2],
                 );
-                let slot = &self.hotbar[self.selected];
-                let (id, meta) = (slot.id, slot.meta);
+                let (id, meta) = match selected_stack(&self.inventory) {
+                    Some(stack) => (stack.id, (stack.damage & 0xF) as u8),
+                    None => (0, 0),
+                };
                 if let Ok(block_id) = u8::try_from(id) {
-                    if (0..256).contains(&target.y)
+                    if block_id != 0
+                        && (0..256).contains(&target.y)
                         && self.world.is_loaded(target.chunk_pos())
                         && self.world.block(target).is_air()
                         && !block_intersects_player(&self.player, target)
@@ -4825,7 +4834,9 @@ impl eframe::App for PlayApp {
                         // default stacks are blocks, foods and eggs,
                         // so this is the bare hand, and no Silk Touch
                         // or Fortune level is ever attached.
-                        tool: HeldTool::from_item_id(self.hotbar[self.selected].id),
+                        tool: HeldTool::from_item_id(
+                            selected_stack(&self.inventory).map_or(0, |s| s.id),
+                        ),
                         gamemode: self.gamemode,
                         // No CanDestroy NBT source exists yet (adventure
                         // stays deny-by-default inside the gate).
@@ -4862,11 +4873,8 @@ impl eframe::App for PlayApp {
                                     // remainder had no matching stack;
                                     // it exists only in this log line
                                     // (no item entities are rendered).
-                                    let credited = credit_completion_drops(
-                                        &self.hotbar,
-                                        &mut self.hotbar_counts,
-                                        &c.drops,
-                                    );
+                                    let credited =
+                                        credit_completion_drops(&mut self.inventory, &c.drops);
                                     if !c.drops.is_empty() {
                                         let summary = c
                                             .drops
@@ -5058,7 +5066,7 @@ impl eframe::App for PlayApp {
         // Barrier (166) has no texture/model in vanilla assets and
         // `texture_name_for(166)` falls back to `missingno`, so the
         // held barrier renders a missingno cube (acceptable edge).
-        let held_id = self.hotbar[self.selected].id;
+        let held_id = selected_stack(&self.inventory).map_or(0, |s| s.id);
         let held_uvs = if let Ok(block_id) = u8::try_from(held_id) {
             crate::hand::held_item_uvs(block_id, self.renderer.atlas_index())
         } else {
@@ -5089,8 +5097,15 @@ impl eframe::App for PlayApp {
         }
 
         let yaw_deg = ((self.player.yaw_degrees() % 360.0) + 360.0) % 360.0;
-        let sel_slot = &self.hotbar[self.selected];
-        let (sel_name, sel_id, sel_meta) = (&sel_slot.name, sel_slot.id, sel_slot.meta);
+        let (sel_name, sel_id, sel_meta, sel_count) = match selected_stack(&self.inventory) {
+            Some(stack) => (
+                stack_display_name(stack),
+                stack.id,
+                (stack.damage & 0xF) as u8,
+                u32::from(stack.count),
+            ),
+            None => ("<empty>".to_string(), 0, 0, 0),
+        };
         let status = format!(
             "Cascade (1.8.9 playable slice)\npos: {:.1} {:.1} {:.1}\nyaw {:.1} pitch {:.1} | fly: {} | mode: {:?}\nblock: {} (id {}, meta {}, slot {}, count {})\nfood: {}/20 sat: {:.1} health: {:.0} eating: {}\nchunks: {} (rd {} r{}) fov {:.0} | fps: {:.0}",
             self.player.pos[0],
@@ -5103,8 +5118,8 @@ impl eframe::App for PlayApp {
             sel_name,
             sel_id,
             sel_meta,
-            self.selected + 1,
-            self.hotbar_counts[self.selected],
+            self.inventory.selected + 1,
+            sel_count,
             self.food.food,
             self.food.saturation,
             self.health.health,
@@ -5144,7 +5159,7 @@ impl eframe::App for PlayApp {
                 "cascade-hud-help",
                 Align2::CENTER_BOTTOM,
                 vec2(0.0, -8.0 / ui_scale),
-                "WASD move | Space jump/fly-up | Shift sneak/fly-down | F fly (creative) | G gamemode | LMB break | RMB place/eat-hold | MMB pick-block (creative) | 1-9/scroll select | Esc pause menu",
+                "WASD move | Space jump/fly-up | Shift sneak/fly-down | F fly (creative) | G gamemode | LMB break | RMB place/eat-hold | MMB pick-block (creative) | 1-9/scroll select | E inventory | Q drop | Esc pause menu",
                 14.0 / ui_scale,
                 150,
                 6.0 / ui_scale,
@@ -5181,8 +5196,8 @@ impl eframe::App for PlayApp {
             hunger: self.food.food.clamp(0, 20) as u32,
             xp_level: 0,
             xp_progress: 0.0,
-            selected_slot: self.selected.min(8),
-            hotbar: hud_hotbar_rows(&self.hotbar, &self.hotbar_counts),
+            selected_slot: self.inventory.selected.min(8),
+            hotbar: hud_hotbar_rows(&self.inventory),
             poison: false,
             // Vanilla hides hearts/hunger in Creative/Spectator.
             show_vitals: self.gamemode.hunger_affects(),
@@ -5191,9 +5206,58 @@ impl eframe::App for PlayApp {
 
         // --- Pause/options screens (last, over everything) ----------
         if self.screens.is_open() && !opened_this_frame {
-            let action = self
-                .screens
-                .draw(ctx, &mut self.settings, &self.assets_root);
+            let was_inventory = self.screens.screen() == UiScreen::Inventory;
+            let action = if was_inventory {
+                let crafting_result = inventory_crafting_result(&self.inventory);
+                let creative = self.gamemode == GameMode::Creative;
+                let (event, ui_action) = self.screens.draw_with_inventory(
+                    ctx,
+                    &mut self.settings,
+                    &self.assets_root,
+                    &self.inventory,
+                    crafting_result.as_ref(),
+                    creative,
+                    &self.creative_entries,
+                    &mut self.hud_icons,
+                    digit.map(|d| d as u8),
+                );
+                match event {
+                    Some(crate::screens_ui::InventoryUiEvent::Click {
+                        mode,
+                        button,
+                        window_slot,
+                        hotbar_key,
+                    }) => {
+                        if mode != ClickMode::Clone || self.gamemode == GameMode::Creative {
+                            if let ClickOutcome::Thrown(stack) = apply_inventory_click(
+                                &mut self.inventory,
+                                mode,
+                                button,
+                                window_slot,
+                                hotbar_key,
+                            ) {
+                                eprintln!(
+                                    "cascade-drop: threw {}x{} (inventory click)",
+                                    stack.count, stack.id
+                                );
+                            }
+                        }
+                    }
+                    Some(crate::screens_ui::InventoryUiEvent::CreativeGive(stack)) => {
+                        give_creative_stack(&mut self.inventory, stack);
+                    }
+                    Some(crate::screens_ui::InventoryUiEvent::TakeResult) => {
+                        if take_crafting_result(&mut self.inventory) {
+                            eprintln!("cascade-crafting: took 2x2 result onto cursor");
+                        }
+                    }
+                    None => {}
+                }
+                ui_action
+            } else {
+                self.screens
+                    .draw(ctx, &mut self.settings, &self.assets_root)
+            };
             // Persist on any change (slider drags mutate settings
             // without returning an action); Done/BackToGame below
             // save explicitly too, covering close-without-change.
@@ -5208,6 +5272,17 @@ impl eframe::App for PlayApp {
                 }
                 Some(UiAction::Done) => {
                     self.save_settings_now();
+                    if was_inventory {
+                        // Esc-close with a carried stack: stash it
+                        // into the inventory (vanilla close rule);
+                        // any remainder is dropped (logged).
+                        if let Some(rest) = stash_cursor_into_inventory(&mut self.inventory) {
+                            eprintln!(
+                                "cascade-inventory: cursor stack {}x{} did not fit on close; dropped (no item entities in this slice)",
+                                rest.id, rest.count
+                            );
+                        }
+                    }
                     if !self.screens.is_open() {
                         self.captured = true;
                         grab_cursor(ctx);
@@ -6173,80 +6248,72 @@ mod tests {
     }
 
     #[test]
-    fn hotbar_cycle_appends_foods_with_test_counts() {
-        let hotbar = default_hotbar();
-        assert_eq!(hotbar.len(), 14);
+    fn default_inventory_shape_foods_in_main_slots() {
+        let mut inv = default_inventory();
         assert_eq!(HOTBAR_DEFAULTS.len(), 14);
-        // Blocks first (ids fit BlockId), foods appended in order,
-        // then the egg stack appended after them.
-        assert!(hotbar[..10].iter().all(|s| s.id <= u16::from(u8::MAX)));
-        assert!(hotbar.iter().all(|s| s.meta == 0));
-        assert_eq!(hotbar[10], HotbarSlot::new("Bread", 297, 0));
-        assert_eq!(hotbar[11], HotbarSlot::new("Apple", 260, 0));
-        assert_eq!(hotbar[12], HotbarSlot::new("Cooked Steak", 364, 0));
-        assert_eq!(hotbar[13], HotbarSlot::new("Egg", 344, 0));
-        for (i, entry) in hotbar.iter().enumerate().skip(10).take(3) {
-            assert!(selected_is_food(&hotbar, i), "slot {i} must be food");
-            assert!(mc189_sim::survival::food_def_for_id(entry.id).is_some());
+        // Hotbar slots 0..9 are blocks (ids fit BlockId), count 1.
+        assert!(inv.slots[..10].iter().all(|s| s
+            .as_ref()
+            .is_some_and(|st| st.id <= u16::from(u8::MAX) && st.damage == 0)));
+        // Foods live in main slots 10..12, egg stack at 13.
+        assert_eq!(inv.slots[10], Some(ItemStack::new(297, 3, 0)));
+        assert_eq!(inv.slots[11], Some(ItemStack::new(260, 1, 0)));
+        assert_eq!(inv.slots[12], Some(ItemStack::new(364, 2, 0)));
+        assert_eq!(inv.slots[13], Some(ItemStack::new(344, 1, 0)));
+        assert_eq!(inv.slots[14], None);
+        for idx in [10usize, 11, 12] {
+            inv.selected = idx;
+            assert!(selected_is_food(&inv), "slot {idx} must be food");
+            let stack = inv.slots[idx].as_ref().unwrap();
+            assert!(mc189_sim::survival::food_def_for(stack.id, stack.damage).is_some());
         }
-        for i in 0..10 {
-            assert!(!selected_is_food(&hotbar, i), "slot {i} must not be food");
+        for idx in 0..10 {
+            inv.selected = idx;
+            assert!(!selected_is_food(&inv), "slot {idx} must not be food");
         }
-        // The egg slot is not food: eating stays refused there.
-        assert!(!selected_is_food(&hotbar, 13), "egg slot must not be food");
-        assert!(!selected_is_food(&hotbar, 99), "out of range is not food");
-        // Documented finite test stacks: bread 3, apple 1, steak 2,
-        // egg 1.
-        let counts = default_hotbar_counts();
-        assert_eq!(counts, HOTBAR_INITIAL_COUNTS.to_vec());
-        assert_eq!(counts[10], 3);
-        assert_eq!(counts[11], 1);
-        assert_eq!(counts[12], 2);
-        assert_eq!(counts[13], 1);
-        assert!(counts[..10].iter().all(|&c| c == 1));
+        inv.selected = 13;
+        assert!(!selected_is_food(&inv), "egg slot must not be food");
+        inv.selected = 99;
+        assert!(!selected_is_food(&inv), "out of range is not food");
+        assert_eq!(selected_stack(&inv), None);
     }
 
     #[test]
     fn pick_block_creative_replaces_selected_slot_id_meta_and_count() {
-        // Grass block targeted while slot 1 (stone) is selected.
-        let mut hotbar = default_hotbar();
-        let mut counts = default_hotbar_counts();
+        let mut inv = default_inventory();
         let target = BlockState::new(BlockId(2), 0);
         assert!(can_pick_block(GameMode::Creative));
         assert!(apply_pick_block(
-            &mut hotbar,
-            &mut counts,
+            &mut inv,
             0,
             Some(target),
             GameMode::Creative
         ));
-        assert_eq!(hotbar[0], HotbarSlot::new("Grass Block", 2, 0));
-        // Picked-block count is 1: display-hidden by the HUD
-        // (count <= 1 draws no number), like every default block.
-        assert_eq!(counts[0], PICKED_BLOCK_COUNT);
-        assert_eq!(counts[0], 1);
-        // Neighbouring slots untouched.
-        assert_eq!(hotbar[1], HotbarSlot::new("Cobblestone", 4, 0));
-        assert_eq!(counts[1], 1);
-
-        // Meta is preserved, and picking over a food slot turns it
-        // into a (non-food) block slot with the picked count.
-        let mut hotbar = default_hotbar();
-        let mut counts = default_hotbar_counts();
+        assert_eq!(inv.slots[0], Some(ItemStack::new(2, 1, 0)));
+        assert_eq!(
+            inv.slots[1],
+            Some(ItemStack::new(4, 1, 0)),
+            "neighbour untouched"
+        );
+        // Meta preserved; picking over a food slot turns it into a
+        // non-food block slot.
+        let mut inv = default_inventory();
         let wool = BlockState::new(BlockId(35), 14);
         assert!(apply_pick_block(
-            &mut hotbar,
-            &mut counts,
+            &mut inv,
             12,
             Some(wool),
             GameMode::Creative
         ));
-        assert_eq!(hotbar[12], HotbarSlot::new("Wool", 35, 14));
-        assert_eq!(counts[12], 1);
-        assert!(!selected_is_food(&hotbar, 12));
+        assert_eq!(inv.slots[12], Some(ItemStack::new(35, 1, 14)));
+        inv.selected = 12;
+        assert!(!selected_is_food(&inv));
         // HUD row reads the dynamic slot id.
-        let rows = hud_hotbar_rows(&hotbar, &counts);
-        assert_eq!(rows[0], Some((1, 1)), "other slots unchanged");
+        assert_eq!(
+            hud_hotbar_rows(&inv)[0],
+            Some((1, 1)),
+            "other slots unchanged"
+        );
     }
 
     #[test]
@@ -6254,44 +6321,27 @@ mod tests {
         let target = BlockState::new(BlockId(2), 0);
         for mode in [GameMode::Survival, GameMode::Adventure, GameMode::Spectator] {
             assert!(!can_pick_block(mode), "{mode:?}");
-            let mut hotbar = default_hotbar();
-            let mut counts = default_hotbar_counts();
-            let before = (hotbar.clone(), counts.clone());
-            assert!(!apply_pick_block(
-                &mut hotbar,
-                &mut counts,
-                0,
-                Some(target),
-                mode
-            ));
-            assert_eq!((hotbar, counts), before, "{mode:?} must not mutate");
+            let mut inv = default_inventory();
+            let before = inv.clone();
+            assert!(!apply_pick_block(&mut inv, 0, Some(target), mode));
+            assert_eq!(inv, before, "{mode:?} must not mutate");
         }
-        // Creative with no target / air target / bad selection: no-op.
-        let mut hotbar = default_hotbar();
-        let mut counts = default_hotbar_counts();
-        let before = (hotbar.clone(), counts.clone());
+        let mut inv = default_inventory();
+        let before = inv.clone();
+        assert!(!apply_pick_block(&mut inv, 0, None, GameMode::Creative));
         assert!(!apply_pick_block(
-            &mut hotbar,
-            &mut counts,
-            0,
-            None,
-            GameMode::Creative
-        ));
-        assert!(!apply_pick_block(
-            &mut hotbar,
-            &mut counts,
+            &mut inv,
             0,
             Some(BlockState::AIR),
             GameMode::Creative
         ));
         assert!(!apply_pick_block(
-            &mut hotbar,
-            &mut counts,
+            &mut inv,
             99,
             Some(target),
             GameMode::Creative
         ));
-        assert_eq!((hotbar, counts), before);
+        assert_eq!(inv, before);
     }
 
     #[test]
@@ -6315,66 +6365,194 @@ mod tests {
             assert_eq!(parse_give_block(Some(bad)), None, "{bad:?}");
         }
         // Apply: barrier (166, registry-verified) into slot 1.
-        let mut hotbar = default_hotbar();
-        let mut counts = default_hotbar_counts();
-        assert!(apply_give_block(&mut hotbar, &mut counts, 0, 166, 0));
-        assert_eq!(hotbar[0], HotbarSlot::new("Barrier", 166, 0));
-        assert_eq!(counts[0], 1);
+        let mut inv = default_inventory();
+        assert!(apply_give_block(&mut inv, 0, 166, 0));
+        assert_eq!(inv.slots[0], Some(ItemStack::new(166, 1, 0)));
         // Refusals mutate nothing.
-        let before = (hotbar.clone(), counts.clone());
-        assert!(!apply_give_block(&mut hotbar, &mut counts, 0, 0, 0));
-        assert!(!apply_give_block(&mut hotbar, &mut counts, 0, 256, 0));
-        assert!(!apply_give_block(&mut hotbar, &mut counts, 0, 35, 16));
-        assert!(!apply_give_block(&mut hotbar, &mut counts, 99, 35, 0));
-        assert_eq!((hotbar, counts), before);
+        let before = inv.clone();
+        assert!(!apply_give_block(&mut inv, 0, 0, 0));
+        assert!(!apply_give_block(&mut inv, 0, 256, 0));
+        assert!(!apply_give_block(&mut inv, 0, 35, 16));
+        assert!(!apply_give_block(&mut inv, 99, 35, 0));
+        assert_eq!(inv, before);
     }
 
     #[test]
     fn credit_dropped_item_egg_slot_and_misses() {
-        // The default hotbar carries an egg (344) stack in the
-        // appended slot 14 (index 13) starting at count 1, so a
-        // dropped egg credits it.
-        let hotbar = default_hotbar();
-        let mut counts = default_hotbar_counts();
-        assert_eq!(hotbar[13], HotbarSlot::new("Egg", 344, 0));
-        assert_eq!(counts[13], 1);
-        assert!(credit_dropped_item(&hotbar, &mut counts, 344, 1));
-        assert_eq!(counts[13], 2);
-        // Crediting saturates instead of overflowing.
-        counts[13] = u32::MAX;
-        assert!(credit_dropped_item(&hotbar, &mut counts, 344, 1));
-        assert_eq!(counts[13], u32::MAX);
-        counts[13] = 2;
-        // Zero-count drops and items with no matching stack credit
-        // nothing and mutate no count.
-        assert!(!credit_dropped_item(&hotbar, &mut counts, 344, 0));
-        assert!(!credit_dropped_item(&hotbar, &mut counts, 9999, 4));
-        assert_eq!(counts[13], 2);
-        assert_eq!(counts[10], 3, "bread stack untouched");
+        // Default egg stack at storage slot 13 starts at 1; drops
+        // merge into it up to the registry cap (16), then spill
+        // into the first empty slot.
+        let mut inv = default_inventory();
+        assert_eq!(inv.slots[13], Some(ItemStack::new(344, 1, 0)));
+        assert_eq!(credit_dropped_item(&mut inv, 344, 0, 1), 1);
+        assert_eq!(inv.slots[13], Some(ItemStack::new(344, 2, 0)));
+        assert_eq!(credit_dropped_item(&mut inv, 344, 0, 20), 20);
+        assert_eq!(
+            inv.slots[13],
+            Some(ItemStack::new(344, 16, 0)),
+            "registry egg cap"
+        );
+        assert_eq!(
+            inv.slots[14],
+            Some(ItemStack::new(344, 6, 0)),
+            "spilled to empty slot"
+        );
+        // Zero-count drops credit nothing.
+        assert_eq!(credit_dropped_item(&mut inv, 344, 0, 0), 0);
+        assert_eq!(
+            inv.slots[10],
+            Some(ItemStack::new(297, 3, 0)),
+            "bread untouched"
+        );
+        // A full inventory credits nothing.
+        let mut full = Inventory::new();
+        full.slots = std::array::from_fn(|_| Some(ItemStack::new(1, 64, 0)));
+        assert_eq!(credit_dropped_item(&mut full, 344, 0, 4), 0);
     }
 
     #[test]
     fn credit_completion_drops_credits_matching_stacks() {
-        let hotbar = default_hotbar();
-        let mut counts = default_hotbar_counts();
-        // Dirt (slot index 3, count 1), an egg pair (index 13,
-        // count 1) and cobblestone (index 1, count 1) all have
-        // matching default stacks; diamond (264) has none.
+        let mut inv = default_inventory();
+        // Dirt merges into slot 3, eggs into slot 13, cobble into
+        // slot 1, and diamond (no matching stack) lands in the
+        // first empty slot: every item is credited.
         let drops = [
             ItemStack::new(3, 1, 0),
             ItemStack::new(344, 2, 0),
             ItemStack::new(4, 1, 0),
             ItemStack::new(264, 1, 0),
         ];
-        assert_eq!(credit_completion_drops(&hotbar, &mut counts, &drops), 4);
-        assert_eq!(counts[3], 2, "dirt credited");
-        assert_eq!(counts[13], 3, "eggs credited");
-        assert_eq!(counts[1], 2, "cobblestone credited");
-        assert_eq!(counts[0], 1, "stone stack untouched");
-        // Empty drops credit nothing and mutate nothing.
-        let before = counts.clone();
-        assert_eq!(credit_completion_drops(&hotbar, &mut counts, &[]), 0);
-        assert_eq!(counts, before);
+        assert_eq!(credit_completion_drops(&mut inv, &drops), 5);
+        assert_eq!(inv.slots[3], Some(ItemStack::new(3, 2, 0)), "dirt credited");
+        assert_eq!(
+            inv.slots[13],
+            Some(ItemStack::new(344, 3, 0)),
+            "eggs credited"
+        );
+        assert_eq!(
+            inv.slots[1],
+            Some(ItemStack::new(4, 2, 0)),
+            "cobblestone credited"
+        );
+        assert_eq!(
+            inv.slots[14],
+            Some(ItemStack::new(264, 1, 0)),
+            "diamond inserted"
+        );
+        assert_eq!(
+            inv.slots[0],
+            Some(ItemStack::new(1, 1, 0)),
+            "stone untouched"
+        );
+        let before = inv.clone();
+        assert_eq!(credit_completion_drops(&mut inv, &[]), 0);
+        assert_eq!(inv, before);
+    }
+
+    #[test]
+    fn inventory_toggle_action_table() {
+        use InventoryToggle::*;
+        // Closed + captured + E, no other screen -> open.
+        assert_eq!(inventory_toggle_action(false, true, true, false), Open);
+        // Open + E -> close (regardless of capture/other screens).
+        assert_eq!(inventory_toggle_action(true, true, false, false), Close);
+        assert_eq!(inventory_toggle_action(true, true, true, true), Close);
+        // No press -> nothing.
+        assert_eq!(inventory_toggle_action(false, false, true, false), None);
+        assert_eq!(inventory_toggle_action(true, false, false, false), None);
+        // Uncaptured (click-to-capture pending) E does not open.
+        assert_eq!(inventory_toggle_action(false, true, false, false), None);
+        // Another screen open blocks opening.
+        assert_eq!(inventory_toggle_action(false, true, true, true), None);
+    }
+
+    #[test]
+    fn inventory_click_carry_shift_and_number_swap() {
+        let mut inv = default_inventory();
+        // Left pickup from hotbar slot 0 (window 36) onto cursor.
+        apply_inventory_click(&mut inv, ClickMode::Pickup, 0, 36, 0);
+        assert_eq!(inv.cursor, Some(ItemStack::new(1, 1, 0)));
+        assert_eq!(inv.slots[0], None);
+        // Left place back into the same (now empty) slot.
+        apply_inventory_click(&mut inv, ClickMode::Pickup, 0, 36, 0);
+        assert_eq!(inv.cursor, None);
+        assert_eq!(inv.slots[0], Some(ItemStack::new(1, 1, 0)));
+        // Number-key swap: main slot 9 (window 9, bricks) with
+        // hotbar key 0 (stone).
+        apply_inventory_click(&mut inv, ClickMode::SwapHotbar, 0, 9, 0);
+        assert_eq!(inv.slots[9], Some(ItemStack::new(1, 1, 0)));
+        assert_eq!(inv.slots[0], Some(ItemStack::new(45, 1, 0)));
+        // Shift quick-move: hotbar bricks (window 36) move to the
+        // main section first empty slot (14).
+        apply_inventory_click(&mut inv, ClickMode::QuickMove, 0, 36, 0);
+        assert_eq!(inv.slots[0], None);
+        assert_eq!(inv.slots[14], Some(ItemStack::new(45, 1, 0)));
+        // Right-click take-half on bread (window 10, count 3):
+        // cursor gets 2, slot keeps 1.
+        let mut inv = default_inventory();
+        apply_inventory_click(&mut inv, ClickMode::Pickup, 1, 10, 0);
+        assert_eq!(inv.cursor, Some(ItemStack::new(297, 2, 0)));
+        assert_eq!(inv.slots[10], Some(ItemStack::new(297, 1, 0)));
+        // Throw one from the selected slot.
+        let mut inv = default_inventory();
+        assert_eq!(throw_selected_one(&mut inv), Some(ItemStack::new(1, 1, 0)));
+        assert_eq!(inv.slots[0], None);
+        assert_eq!(throw_selected_one(&mut inv), None);
+    }
+
+    #[test]
+    fn inventory_close_stashes_cursor_and_reports_remainder() {
+        let mut inv = default_inventory();
+        inv.cursor = Some(ItemStack::new(344, 5, 0));
+        assert_eq!(stash_cursor_into_inventory(&mut inv), None);
+        assert_eq!(inv.cursor, None);
+        assert_eq!(
+            inv.slots[13],
+            Some(ItemStack::new(344, 6, 0)),
+            "merged into egg stack"
+        );
+        // Full inventory: remainder returned, cursor cleared.
+        let mut full = Inventory::new();
+        full.slots = std::array::from_fn(|_| Some(ItemStack::new(1, 64, 0)));
+        full.cursor = Some(ItemStack::new(344, 3, 0));
+        assert_eq!(
+            stash_cursor_into_inventory(&mut full),
+            Some(ItemStack::new(344, 3, 0))
+        );
+        assert_eq!(full.cursor, None);
+    }
+
+    #[test]
+    fn creative_entries_give_and_crafting_result_display_only() {
+        let entries = creative_entries();
+        assert!(entries.len() > 300, "registry entries: {}", entries.len());
+        assert!(entries.iter().all(|s| s.id != 0 && s.count > 0));
+        let one = |id: u16| entries.iter().find(|s| s.id == id).cloned().unwrap();
+        assert_eq!(one(344), ItemStack::new(344, 16, 0), "egg full stack");
+        assert_eq!(one(276), ItemStack::new(276, 1, 0), "sword stack cap 1");
+        assert_eq!(one(1), ItemStack::new(1, 64, 0));
+        let mut inv = default_inventory();
+        give_creative_stack(&mut inv, one(276));
+        assert_eq!(inv.cursor, Some(ItemStack::new(276, 1, 0)));
+        // No recipe table is wired: the 2x2 result is display-only.
+        inv.crafting[0] = Some(ItemStack::new(17, 1, 0));
+        inv.crafting[1] = Some(ItemStack::new(17, 1, 0));
+        inv.crafting[2] = Some(ItemStack::new(17, 1, 0));
+        inv.crafting[3] = Some(ItemStack::new(17, 1, 0));
+        assert_eq!(inventory_crafting_result(&inv), None);
+        let before = inv.clone();
+        assert!(!take_crafting_result(&mut inv));
+        assert_eq!(inv, before);
+    }
+
+    #[test]
+    fn registry_stack_caps_apply_on_insert() {
+        // Diamond swords stack 1 (registry): two credits land as
+        // two single stacks in consecutive empty slots.
+        let mut inv = default_inventory();
+        assert_eq!(credit_dropped_item(&mut inv, 276, 0, 2), 2);
+        assert_eq!(inv.slots[14], Some(ItemStack::new(276, 1, 0)));
+        assert_eq!(inv.slots[15], Some(ItemStack::new(276, 1, 0)));
     }
 
     #[test]
@@ -6406,10 +6584,9 @@ mod tests {
         // Outside the registry table.
         assert_eq!(block_display_name(200, 0), "Block 200");
         assert_eq!(block_display_name(9999, 0), "Block 9999");
-        assert_eq!(
-            hotbar_slot_for_block(BlockState::new(BlockId(166), 0)),
-            HotbarSlot::new("Barrier", 166, 0)
-        );
+        let stack = stack_for_block(BlockState::new(BlockId(166), 0));
+        assert_eq!(stack, ItemStack::new(166, 1, 0));
+        assert_eq!(stack_display_name(&stack), "Barrier");
     }
 
     #[test]
@@ -6432,40 +6609,23 @@ mod tests {
 
     #[test]
     fn eat_completes_after_32_held_ticks_and_decrements() {
-        let steak = 12usize;
-        let hotbar = default_hotbar();
-        let mut counts = default_hotbar_counts();
+        let mut inv = default_inventory();
+        inv.selected = 12; // cooked steak
         let mut food = FoodState::new(12, 0.0);
         let mut eating = None;
         let mut rng = JavaRandom::new(42);
         // 31 held ticks: still eating, nothing consumed/applied.
         for t in 0..31 {
-            let done = drive_eating_tick(
-                &mut eating,
-                &hotbar,
-                &mut counts,
-                steak,
-                &mut food,
-                &mut rng,
-                true,
-            );
+            let done = drive_eating_tick(&mut eating, &mut inv, &mut food, &mut rng, true);
             assert!(done.is_none(), "completed early at tick {}", t + 1);
             assert!(eating.is_some(), "eat dropped at tick {}", t + 1);
-            assert_eq!(counts[steak], 2);
+            assert_eq!(inv.slots[12], Some(ItemStack::new(364, 2, 0)));
             assert_eq!(food.food, 12);
         }
         // 32nd tick: completes, stats applied by tick_eating,
         // stack decremented 2 -> 1.
-        let done = drive_eating_tick(
-            &mut eating,
-            &hotbar,
-            &mut counts,
-            steak,
-            &mut food,
-            &mut rng,
-            true,
-        )
-        .expect("32nd held tick must complete");
+        let done = drive_eating_tick(&mut eating, &mut inv, &mut food, &mut rng, true)
+            .expect("32nd held tick must complete");
         assert_eq!(done.eaten_item, 364);
         assert_eq!(done.heal, 8);
         assert!((done.sat - 12.8).abs() < 1e-4);
@@ -6473,187 +6633,114 @@ mod tests {
         assert!(done.effects.is_empty());
         assert_eq!(done.remaining_count, 1);
         assert!(eating.is_none());
-        assert_eq!(counts[steak], 1);
+        assert_eq!(inv.slots[12], Some(ItemStack::new(364, 1, 0)));
         assert_eq!(food.food, 20);
         assert!((food.saturation - 12.8).abs() < 1e-4);
     }
 
     #[test]
     fn eat_refusals_and_cancels() {
-        let steak = 12usize;
-        let hotbar = default_hotbar();
         let mut rng = JavaRandom::new(7);
 
         // Too full (20): refused, nothing changes.
-        let mut counts = HOTBAR_INITIAL_COUNTS;
+        let mut inv = default_inventory();
+        inv.selected = 12;
         let mut food = FoodState::default();
         let mut eating = None;
-        assert!(drive_eating_tick(
-            &mut eating,
-            &hotbar,
-            &mut counts,
-            steak,
-            &mut food,
-            &mut rng,
-            true
-        )
-        .is_none());
+        assert!(drive_eating_tick(&mut eating, &mut inv, &mut food, &mut rng, true).is_none());
         assert!(eating.is_none());
-        assert_eq!(counts[steak], 2);
+        assert_eq!(inv.slots[12], Some(ItemStack::new(364, 2, 0)));
 
-        // Empty slot (count 0): refused.
-        let mut counts = HOTBAR_INITIAL_COUNTS;
-        counts[steak] = 0;
+        // Empty slot: refused.
+        let mut inv = default_inventory();
+        inv.selected = 12;
+        inv.slots[12] = None;
         let mut food = FoodState::new(10, 0.0);
         let mut eating = None;
-        assert!(drive_eating_tick(
-            &mut eating,
-            &hotbar,
-            &mut counts,
-            steak,
-            &mut food,
-            &mut rng,
-            true
-        )
-        .is_none());
+        assert!(drive_eating_tick(&mut eating, &mut inv, &mut food, &mut rng, true).is_none());
         assert!(eating.is_none());
 
         // Non-food slot (stone): refused.
-        let mut counts = HOTBAR_INITIAL_COUNTS;
+        let mut inv = default_inventory();
+        inv.selected = 0;
         let mut eating = None;
-        assert!(drive_eating_tick(
-            &mut eating,
-            &hotbar,
-            &mut counts,
-            0,
-            &mut food,
-            &mut rng,
-            true
-        )
-        .is_none());
+        assert!(drive_eating_tick(&mut eating, &mut inv, &mut food, &mut rng, true).is_none());
         assert!(eating.is_none());
 
         // Release mid-eat cancels: no consumption, no stats.
-        let mut counts = HOTBAR_INITIAL_COUNTS;
+        let mut inv = default_inventory();
+        inv.selected = 12;
         let mut food = FoodState::new(10, 0.0);
         let mut eating = None;
         for _ in 0..10 {
-            drive_eating_tick(
-                &mut eating,
-                &hotbar,
-                &mut counts,
-                steak,
-                &mut food,
-                &mut rng,
-                true,
-            );
+            drive_eating_tick(&mut eating, &mut inv, &mut food, &mut rng, true);
         }
         assert!(eating.is_some());
-        assert!(drive_eating_tick(
-            &mut eating,
-            &hotbar,
-            &mut counts,
-            steak,
-            &mut food,
-            &mut rng,
-            false
-        )
-        .is_none());
+        assert!(drive_eating_tick(&mut eating, &mut inv, &mut food, &mut rng, false).is_none());
         assert!(eating.is_none());
-        assert_eq!(counts[steak], 2);
+        assert_eq!(inv.slots[12], Some(ItemStack::new(364, 2, 0)));
         assert_eq!(food.food, 10);
 
         // Slot switch mid-eat cancels (held-stack mismatch):
-        // steak count untouched, no stats applied.
-        let mut counts = HOTBAR_INITIAL_COUNTS;
+        // steak stack untouched, no stats applied.
+        let mut inv = default_inventory();
+        inv.selected = 12;
         let mut food = FoodState::new(10, 0.0);
         let mut eating = None;
         for _ in 0..10 {
-            drive_eating_tick(
-                &mut eating,
-                &hotbar,
-                &mut counts,
-                steak,
-                &mut food,
-                &mut rng,
-                true,
-            );
+            drive_eating_tick(&mut eating, &mut inv, &mut food, &mut rng, true);
         }
         assert!(eating.is_some());
-        assert!(drive_eating_tick(
-            &mut eating,
-            &hotbar,
-            &mut counts,
-            0,
-            &mut food,
-            &mut rng,
-            true
-        )
-        .is_none());
+        inv.selected = 0;
+        assert!(drive_eating_tick(&mut eating, &mut inv, &mut food, &mut rng, true).is_none());
         assert!(eating.is_none());
-        assert_eq!(counts[steak], 2);
-        assert_eq!(counts[0], 1);
+        assert_eq!(inv.slots[12], Some(ItemStack::new(364, 2, 0)));
+        assert_eq!(inv.slots[0], Some(ItemStack::new(1, 1, 0)));
         assert_eq!(food.food, 10);
 
-        // Depleting the last item clears the slot to 0 and then
+        // Depleting the last item clears the slot and then
         // refuses further eats (apple stack starts at 1).
-        let apple = 11usize;
-        let mut counts = HOTBAR_INITIAL_COUNTS;
+        let mut inv = default_inventory();
+        inv.selected = 11;
         let mut food = FoodState::new(10, 0.0);
         let mut eating = None;
         let mut done = None;
         for _ in 0..32 {
-            done = drive_eating_tick(
-                &mut eating,
-                &hotbar,
-                &mut counts,
-                apple,
-                &mut food,
-                &mut rng,
-                true,
-            );
+            done = drive_eating_tick(&mut eating, &mut inv, &mut food, &mut rng, true);
         }
         let done = done.expect("apple eat must complete");
         assert_eq!(done.remaining_count, 0);
-        assert_eq!(counts[apple], 0);
+        assert_eq!(inv.slots[11], None);
         assert_eq!(food.food, 14); // apple heal 4
-        assert!(drive_eating_tick(
-            &mut eating,
-            &hotbar,
-            &mut counts,
-            apple,
-            &mut food,
-            &mut rng,
-            true
-        )
-        .is_none());
+        assert!(drive_eating_tick(&mut eating, &mut inv, &mut food, &mut rng, true).is_none());
         assert!(eating.is_none());
     }
 
     #[test]
     fn hud_rows_map_first_nine_slots_with_counts() {
-        let hotbar = default_hotbar();
-        let rows = hud_hotbar_rows(&hotbar, &HOTBAR_INITIAL_COUNTS);
+        let mut inv = default_inventory();
+        let rows = hud_hotbar_rows(&inv);
         assert_eq!(rows[0], Some((1, 1))); // stone
         assert_eq!(rows[8], Some((20, 1))); // glass
-                                            // Depleted slot renders empty; counts pass through.
-        let mut counts = HOTBAR_INITIAL_COUNTS;
-        counts[0] = 0;
-        counts[4] = 7;
-        let rows = hud_hotbar_rows(&hotbar, &counts);
+                                            // Empty slot renders blank; count passes through.
+        inv.slots[0] = None;
+        inv.slots[4] = Some(ItemStack::new(2, 7, 0));
+        let rows = hud_hotbar_rows(&inv);
         assert_eq!(rows[0], None);
         assert_eq!(rows[4], Some((2, 7)));
+        // Main-inventory slots beyond the hotbar do not appear.
+        let mut inv = default_inventory();
+        inv.slots[12] = Some(ItemStack::new(364, 9, 0));
+        assert_eq!(hud_hotbar_rows(&inv)[8], Some((20, 1)));
         // A picked block in a HUD slot reads its dynamic id.
-        let mut picked = default_hotbar();
-        let mut picked_counts = default_hotbar_counts();
+        let mut picked = default_inventory();
         assert!(apply_pick_block(
             &mut picked,
-            &mut picked_counts,
             0,
             Some(BlockState::new(BlockId(2), 0)),
             GameMode::Creative
         ));
-        let rows = hud_hotbar_rows(&picked, &picked_counts);
+        let rows = hud_hotbar_rows(&picked);
         assert_eq!(rows[0], Some((2, 1))); // grass, was stone
     }
 
@@ -6678,20 +6765,24 @@ mod tests {
 
     #[test]
     fn tempt_item_for_override_then_selected_food() {
-        let hotbar = default_hotbar();
-        let counts = HOTBAR_INITIAL_COUNTS;
+        let mut inv = default_inventory();
         // Override wins regardless of selection.
-        assert_eq!(tempt_item_for(Some(296), 0, &hotbar, &counts), Some(296));
-        assert_eq!(tempt_item_for(Some(295), 12, &hotbar, &counts), Some(295));
+        inv.selected = 0;
+        assert_eq!(tempt_item_for(Some(296), &inv), Some(296));
+        inv.selected = 12;
+        assert_eq!(tempt_item_for(Some(295), &inv), Some(295));
         // No override: selected food slot with a stack ⇒ its id.
-        assert_eq!(tempt_item_for(None, 10, &hotbar, &counts), Some(297)); // bread
-        assert_eq!(tempt_item_for(None, 12, &hotbar, &counts), Some(364)); // steak
-                                                                           // Block slot ⇒ None even with a stack.
-        assert_eq!(tempt_item_for(None, 0, &hotbar, &counts), None);
+        inv.selected = 10;
+        assert_eq!(tempt_item_for(None, &inv), Some(297)); // bread
+        inv.selected = 12;
+        assert_eq!(tempt_item_for(None, &inv), Some(364)); // steak
+                                                           // Block slot ⇒ None even with a stack.
+        inv.selected = 0;
+        assert_eq!(tempt_item_for(None, &inv), None);
         // Depleted food slot ⇒ None.
-        let mut empty = HOTBAR_INITIAL_COUNTS;
-        empty[10] = 0;
-        assert_eq!(tempt_item_for(None, 10, &hotbar, &empty), None);
+        inv.selected = 10;
+        inv.slots[10] = None;
+        assert_eq!(tempt_item_for(None, &inv), None);
     }
 
     /// Hand-built world: chunk (0,0) stone for y < 64, air above
@@ -7080,48 +7171,42 @@ mod tests {
 
     #[test]
     fn held_item_for_interact_table() {
-        let hotbar = default_hotbar();
-        let counts = HOTBAR_INITIAL_COUNTS;
-        // Override wins even on a depleted slot.
-        assert_eq!(
-            held_item_for_interact(Some(352), 11, &hotbar, &counts),
-            Some(352)
-        );
+        let mut inv = default_inventory();
+        // Override wins even on an empty slot.
+        inv.selected = 11;
+        assert_eq!(held_item_for_interact(Some(352), &inv), Some(352));
         // Block slot reports its block id.
-        assert_eq!(held_item_for_interact(None, 0, &hotbar, &counts), Some(1));
+        inv.selected = 0;
+        assert_eq!(held_item_for_interact(None, &inv), Some(1));
         // Food slot reports its food id.
-        assert_eq!(
-            held_item_for_interact(None, 11, &hotbar, &counts),
-            Some(260)
-        );
-        // Depleted slot = empty hand.
-        let mut empty = HOTBAR_INITIAL_COUNTS;
-        empty[11] = 0;
-        assert_eq!(held_item_for_interact(None, 11, &hotbar, &empty), None);
+        inv.selected = 11;
+        assert_eq!(held_item_for_interact(None, &inv), Some(260));
+        // Empty slot = empty hand.
+        inv.slots[11] = None;
+        assert_eq!(held_item_for_interact(None, &inv), None);
     }
 
     #[test]
     fn apply_interact_outcome_consume_milk_shear_rules() {
-        let hotbar = default_hotbar();
-        let mut counts = HOTBAR_INITIAL_COUNTS;
         let (mut wool, mut milk, mut stew, mut red_mushroom) = (0u32, 0u32, 0u32, 0u32);
-        // Consume decrements the matching slot (apple slot 11).
+        // Consume decrements the matching selected stack (apple slot 11).
+        let mut inv = default_inventory();
+        inv.selected = 11;
         let note = apply_interact_outcome(
             InteractOutcome::FedLove { consume: true },
             Some(260),
             None,
-            11,
-            &hotbar,
-            &mut counts,
+            &mut inv,
             &mut wool,
             &mut milk,
             &mut stew,
             &mut red_mushroom,
         );
-        assert_eq!(counts[11], 0);
+        assert_eq!(inv.slots[11], None);
         assert!(note.is_empty());
         // Override mode never decrements (debug item is infinite).
-        let mut counts = HOTBAR_INITIAL_COUNTS;
+        let mut inv = default_inventory();
+        inv.selected = 11;
         apply_interact_outcome(
             InteractOutcome::TameRoll {
                 success: false,
@@ -7129,84 +7214,79 @@ mod tests {
             },
             Some(352),
             Some(352),
-            11,
-            &hotbar,
-            &mut counts,
+            &mut inv,
             &mut wool,
             &mut milk,
             &mut stew,
             &mut red_mushroom,
         );
-        assert_eq!(counts[11], HOTBAR_INITIAL_COUNTS[11]);
+        assert_eq!(inv.slots[11], Some(ItemStack::new(260, 1, 0)));
         // Slot-id mismatch never decrements.
         apply_interact_outcome(
             InteractOutcome::FedLove { consume: true },
             Some(296),
             None,
-            11,
-            &hotbar,
-            &mut counts,
+            &mut inv,
             &mut wool,
             &mut milk,
             &mut stew,
             &mut red_mushroom,
         );
-        assert_eq!(counts[11], HOTBAR_INITIAL_COUNTS[11]);
-        // Milked: net count unchanged (325 -> milk bucket 325),
-        // give counted + logged.
+        assert_eq!(inv.slots[11], Some(ItemStack::new(260, 1, 0)));
+        // Milked: selected bucket (325) consumes and a milk bucket
+        // (335) is inserted, counted + logged.
+        let mut inv = default_inventory();
+        inv.selected = 0;
+        inv.slots[0] = Some(ItemStack::new(325, 1, 0));
         let note = apply_interact_outcome(
             InteractOutcome::Milked,
             Some(325),
             None,
-            0,
-            &hotbar,
-            &mut counts,
+            &mut inv,
             &mut wool,
             &mut milk,
             &mut stew,
             &mut red_mushroom,
         );
-        assert_eq!(counts[0], HOTBAR_INITIAL_COUNTS[0]);
+        assert_eq!(inv.slots[0], Some(ItemStack::new(335, 1, 0)));
         assert_eq!(milk, 1);
-        assert!(note.contains("gives=325(milk_bucket)"), "{note}");
-        // Sheared: wool counted as dropped + logged, no consume.
+        assert!(note.contains("gives=335(milk_bucket)"), "{note}");
+        // Sheared: wool inserted into the first empty slot, no consume.
         let note = apply_interact_outcome(
             InteractOutcome::Sheared { consume: false },
             Some(359),
             None,
-            0,
-            &hotbar,
-            &mut counts,
+            &mut inv,
             &mut wool,
             &mut milk,
             &mut stew,
             &mut red_mushroom,
         );
         assert_eq!(wool, 1);
+        assert_eq!(inv.slots[14], Some(ItemStack::new(35, 1, 0)));
         assert!(note.contains("gives=35(wool)"), "{note}");
-        assert!(note.contains("dropped"), "{note}");
-        // Stewed: bowl (320) is not any HOTBAR slot id, so
-        // the consume rule cannot decrement here (slot mismatch);
-        // the stew give is counted + logged regardless.
+        assert!(!note.contains("dropped"), "{note}");
+        // Stewed: the bowl id is not the selected slot id, so the
+        // consume rule cannot decrement here (slot mismatch);
+        // the stew give is inserted + logged regardless.
         // With the tempt override the debug bowl is never spent.
         assert!(outcome_consumes(InteractOutcome::Stewed { consume: true }));
         let note = apply_interact_outcome(
             InteractOutcome::Stewed { consume: true },
             Some(320),
             Some(320),
-            0,
-            &hotbar,
-            &mut counts,
+            &mut inv,
             &mut wool,
             &mut milk,
             &mut stew,
             &mut red_mushroom,
         );
         assert_eq!(stew, 1);
-        assert_eq!(counts[0], HOTBAR_INITIAL_COUNTS[0]);
+        assert_eq!(inv.slots[0], Some(ItemStack::new(335, 1, 0)));
+        assert_eq!(inv.slots[15], Some(ItemStack::new(282, 1, 0)));
         assert!(note.contains("gives=282(mushroom_stew)"), "{note}");
-        // MooshroomSheared: 5 red mushrooms dropped per
-        // shear, repeatable (sim keeps it a mooshroom).
+        // MooshroomSheared: 5 red mushrooms per shear, repeatable
+        // (sim keeps it a mooshroom). Stacks merge up to the cap.
         assert!(!outcome_consumes(InteractOutcome::MooshroomSheared {
             consume: false
         }));
@@ -7215,30 +7295,30 @@ mod tests {
                 InteractOutcome::MooshroomSheared { consume: false },
                 Some(359),
                 None,
-                0,
-                &hotbar,
-                &mut counts,
+                &mut inv,
                 &mut wool,
                 &mut milk,
                 &mut stew,
                 &mut red_mushroom,
             );
-            assert!(note.contains("gives=40(red_mushroom)x5 dropped"), "{note}");
+            assert!(note.contains("gives=40(red_mushroom)x5"), "{note}");
+            assert!(!note.contains("dropped"), "{note}");
         }
+        assert_eq!(inv.slots[16], Some(ItemStack::new(40, 10, 0)));
         assert_eq!(red_mushroom, 10);
-        // Sit toggle: no count/counter change.
+        // Sit toggle: no stack/counter change.
+        let before = inv.clone();
         apply_interact_outcome(
             InteractOutcome::SitToggled { sitting: true },
             None,
             None,
-            0,
-            &hotbar,
-            &mut counts,
+            &mut inv,
             &mut wool,
             &mut milk,
             &mut stew,
             &mut red_mushroom,
         );
+        assert_eq!(inv, before);
         assert_eq!((wool, milk), (1, 1));
     }
 

@@ -281,6 +281,12 @@ pub struct MesherSnapshot {
     pub block_light: Vec<u8>,
     /// Raw biome bytes (`BiomeId::get()`), `size[0] * size[2]` entries.
     pub biomes: Vec<i8>,
+    /// Chunk columns covered by the padded range that were loaded in
+    /// the live world at capture time (includes the meshed chunk).
+    /// Mirrors `WorldAccess::is_chunk_loaded` so snapshot fluid-side
+    /// emission matches the live path: a stored air cell in an
+    /// unloaded neighbour is an unverified default, not known-dry.
+    pub known_chunks: Vec<ChunkPos>,
 }
 
 /// A [`MesherSnapshot`] of one 16^3 section (see
@@ -341,6 +347,17 @@ impl MesherSnapshot {
                 biomes.push(b.get());
             }
         }
+        let mut known_chunks = Vec::new();
+        let (min_cx, max_cx) = (origin[0] >> 4, (origin[0] + size[0] as i32 - 1) >> 4);
+        let (min_cz, max_cz) = (origin[2] >> 4, (origin[2] + size[2] as i32 - 1) >> 4);
+        for cz in min_cz..=max_cz {
+            for cx in min_cx..=max_cx {
+                let cp = ChunkPos::new(cx, cz);
+                if cp == chunk.pos || nbrs.is_chunk_loaded(cp) {
+                    known_chunks.push(cp);
+                }
+            }
+        }
         Self {
             origin,
             size,
@@ -350,6 +367,7 @@ impl MesherSnapshot {
             sky_light,
             block_light,
             biomes,
+            known_chunks,
         }
     }
 
@@ -421,6 +439,29 @@ impl MesherSnapshot {
         } else {
             BiomeId(0)
         }
+    }
+
+    /// Chunk position of the meshed range, derived from
+    /// `mesh_origin` (floor division by 16 per axis).
+    pub fn chunk_pos(&self) -> ChunkPos {
+        ChunkPos::new(self.mesh_origin[0] >> 4, self.mesh_origin[2] >> 4)
+    }
+
+    /// Whether the chunk column was loaded at capture time (see
+    /// [`Self::known_chunks`]).
+    pub fn is_chunk_known(&self, pos: ChunkPos) -> bool {
+        self.known_chunks.contains(&pos)
+    }
+
+    /// Stored payload bytes: block states (`BlockState` is a packed
+    /// `u16`) plus the sky-light, block-light and biome byte arrays.
+    /// A column snapshot is 18x258x18 cells (334,692 bytes); a single
+    /// section snapshot is 18^3 cells (23,652 bytes).
+    pub fn byte_len(&self) -> usize {
+        self.blocks.len() * core::mem::size_of::<BlockState>()
+            + self.sky_light.len()
+            + self.block_light.len()
+            + self.biomes.len()
     }
 }
 
@@ -1679,6 +1720,21 @@ impl<'a> Mesher<'a> {
                 }
             }
             MesherSource::Snapshot(snap) => snap.block_at(pos),
+        }
+    }
+
+    /// Whether the cell at `pos` is verified data rather than a
+    /// default read. Live path: the chunk holding `pos` is loaded
+    /// (an unloaded chunk reads as air by default, which says
+    /// nothing about the real neighbour). Snapshot path: `pos` lies
+    /// inside the padded captured range and its chunk column was
+    /// loaded when the snapshot was captured.
+    fn neighbour_known(&self, pos: BlockPos) -> bool {
+        match &self.source {
+            MesherSource::Live { nbrs, .. } => nbrs.is_chunk_loaded(pos.chunk_pos()),
+            MesherSource::Snapshot(snap) => {
+                snap.cell_index(pos).is_some() && snap.is_chunk_known(pos.chunk_pos())
+            }
         }
     }
 
@@ -3213,6 +3269,16 @@ impl<'a> Mesher<'a> {
             if fluid_family(nstate.id().get()) == Some(family) {
                 continue;
             }
+            // Same-family neighbour already handled above. A
+            // neighbour in an unloaded chunk (or outside the
+            // snapshot range) is unverified, not known-dry: it
+            // reads as air, so emitting here would paint a side
+            // facing territory that may load as the same fluid.
+            // Skip it; sides toward known-dry neighbours (loaded
+            // air/other blocks) still emit below.
+            if !self.neighbour_known(npos) {
+                continue;
+            }
             let shade = dir.shade();
             let normal = dir.normal_i8();
             let edge = |c: (i32, i32)| -> [f32; 3] {
@@ -3693,6 +3759,154 @@ mod tests {
         // 1 top + 1 bottom + 4 sides x 1 (single-sided;
         // the reversed back quads double-blended under no-cull) = 6.
         assert_eq!(quads(&out.translucent), 6);
+    }
+
+    /// World backed by two chunks side by side (x = 0..32), so
+    /// cross-chunk neighbour reads are real.
+    struct TwoChunkWorld {
+        chunks: Vec<Chunk>,
+    }
+
+    impl WorldAccess for TwoChunkWorld {
+        fn block(&self, pos: BlockPos) -> BlockState {
+            if !(0..256).contains(&pos.y) {
+                return BlockState::AIR;
+            }
+            match self.chunks.iter().find(|c| c.pos == pos.chunk_pos()) {
+                Some(c) => c.get((pos.x & 15) as u8, pos.y as u16, (pos.z & 15) as u8),
+                None => BlockState::AIR,
+            }
+        }
+        fn biome(&self, _x: i32, _z: i32) -> BiomeId {
+            BiomeId(1)
+        }
+        fn sky_light(&self, _pos: BlockPos) -> u8 {
+            15
+        }
+        fn block_light(&self, _pos: BlockPos) -> u8 {
+            0
+        }
+        fn is_chunk_loaded(&self, pos: ChunkPos) -> bool {
+            self.chunks.iter().any(|c| c.pos == pos)
+        }
+        fn chunk_if_loaded(&self, pos: ChunkPos) -> Option<&Chunk> {
+            self.chunks.iter().find(|c| c.pos == pos)
+        }
+        fn height_at(&self, _x: i32, _z: i32) -> u16 {
+            0
+        }
+    }
+
+    /// `(border, other)` side-quad counts for a translucent mesh:
+    /// side quads carry a horizontal normal; border quads lie in
+    /// the world plane x=16 (the (0,0)|(1,0) chunk seam).
+    fn border_side_counts(mesh: &Mesh) -> (usize, usize) {
+        let (mut border, mut other) = (0usize, 0usize);
+        for quad in mesh.vertices.chunks_exact(4) {
+            if quad[0].normal[1] != 0 {
+                continue;
+            }
+            if quad.iter().all(|v| (v.pos[0] - 16.0).abs() < 0.01) {
+                border += 1;
+            } else {
+                other += 1;
+            }
+        }
+        (border, other)
+    }
+
+    fn water_plane_chunk(cx: i32) -> Chunk {
+        let mut c = Chunk::new(ChunkPos::new(cx, 0));
+        let water = BlockState::new(BlockId::new(8), 0);
+        for x in 0..16u8 {
+            for z in 0..16u8 {
+                c.set(x, 10, z, water).unwrap();
+            }
+        }
+        c
+    }
+
+    #[test]
+    fn two_chunk_water_plane_no_border_side_quads() {
+        // Flat source-water plane at y=10 spanning chunks (0,0) and
+        // (1,0): the shared border is the world plane x=16. Same-level
+        // fluids across the border must not emit side quads there
+        // (they render as dark bands on the chunk grid); only the
+        // outer perimeter toward loaded air chunks may have sides.
+        let mut chunks = vec![water_plane_chunk(0), water_plane_chunk(1)];
+        for (cx, cz) in [(-1, 0), (0, -1), (0, 1), (2, 0), (1, -1), (1, 1)] {
+            chunks.push(Chunk::new(ChunkPos::new(cx, cz)));
+        }
+        let world = TwoChunkWorld { chunks };
+        let atlas = test_atlas();
+        let opts = RenderOpts::default();
+        let (mut border_sides, mut outer_sides, mut total_quads) = (0, 0, 0);
+        for chunk in &world.chunks[..2] {
+            let out = mesh_chunk(chunk, &world, &opts, &atlas);
+            assert_indices_in_bounds(&out.translucent);
+            total_quads += quads(&out.translucent);
+            let (b, o) = border_side_counts(&out.translucent);
+            border_sides += b;
+            outer_sides += o;
+            // Snapshot path (section y=0 carries the y=10 plane) must
+            // match live mesh quads and side culling exactly.
+            let snap = MesherSnapshot::capture_section(chunk, &world, 0);
+            let snap_out = mesh_section_snapshot(&snap, &opts, &atlas, None);
+            assert_eq!(snap_out, out);
+        }
+        // 32x16 surface cells: top + bottom each, no internal sides.
+        assert_eq!(total_quads, 2 * 32 * 16 + outer_sides);
+        assert_eq!(outer_sides, 96, "perimeter sides toward loaded air emit");
+        assert_eq!(border_sides, 0, "no side quads on the x=16 border");
+    }
+
+    #[test]
+    fn water_border_sides_unloaded_vs_loaded_air_neighbour() {
+        let atlas = test_atlas();
+        let opts = RenderOpts::default();
+        // Neighbour chunk (1,0) not loaded at all, while the west,
+        // north and south neighbours are loaded air: the east border
+        // faces unverified territory, so no sides there (the 48
+        // known-air perimeter sides still emit).
+        let lone = TwoChunkWorld {
+            chunks: vec![
+                water_plane_chunk(0),
+                Chunk::new(ChunkPos::new(-1, 0)),
+                Chunk::new(ChunkPos::new(0, -1)),
+                Chunk::new(ChunkPos::new(0, 1)),
+            ],
+        };
+        let out0 = mesh_chunk(&lone.chunks[0], &lone, &opts, &atlas);
+        let (border, other) = border_side_counts(&out0.translucent);
+        assert_eq!(border, 0, "no sides into an unloaded neighbour");
+        assert_eq!(other, 48, "known perimeter sides still emit");
+        assert_eq!(quads(&out0.translucent), 2 * 16 * 16 + 48);
+        // Snapshot parity: the padded snapshot stores default air
+        // for the unloaded east chunk, but `known_chunks` records it
+        // as unloaded, so the east sides stay suppressed.
+        let snap0 = MesherSnapshot::capture_section(&lone.chunks[0], &lone, 0);
+        assert!(!snap0.is_chunk_known(ChunkPos::new(1, 0)));
+        assert!(snap0.is_chunk_known(ChunkPos::new(0, 0)));
+        assert_eq!(mesh_section_snapshot(&snap0, &opts, &atlas, None), out0);
+        // Neighbour chunk loaded but air at the border: known-dry,
+        // so the east sides emit again (16, one per z), both live
+        // and through a snapshot captured against that world.
+        let loaded_air = TwoChunkWorld {
+            chunks: vec![
+                water_plane_chunk(0),
+                Chunk::new(ChunkPos::new(1, 0)),
+                Chunk::new(ChunkPos::new(-1, 0)),
+                Chunk::new(ChunkPos::new(0, -1)),
+                Chunk::new(ChunkPos::new(0, 1)),
+            ],
+        };
+        let out1 = mesh_chunk(&loaded_air.chunks[0], &loaded_air, &opts, &atlas);
+        let (border, other) = border_side_counts(&out1.translucent);
+        assert_eq!(border, 16, "sides toward loaded-air neighbour emit");
+        assert_eq!(other, 48);
+        let snap1 = MesherSnapshot::capture_section(&loaded_air.chunks[0], &loaded_air, 0);
+        assert!(snap1.is_chunk_known(ChunkPos::new(1, 0)));
+        assert_eq!(mesh_section_snapshot(&snap1, &opts, &atlas, None), out1);
     }
 
     #[test]
