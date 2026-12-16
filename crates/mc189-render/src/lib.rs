@@ -35,6 +35,7 @@
 //!   `sky*16 + block`; texel row 0 (sky=0) is uploaded first (GL v=0).
 
 pub mod atlas;
+pub mod backend;
 pub mod block_models;
 pub mod glow_renderer;
 pub mod mesher;
@@ -45,9 +46,18 @@ pub mod model_mooshroom;
 pub mod model_pig_sheep;
 pub mod model_rabbit_squid_bat;
 
+#[cfg(feature = "vulkan")]
+pub mod vulkan_renderer;
+
+pub use backend::{
+    plan_create, select_renderer, select_renderer_from_env, BackendRenderer, CreatePlan,
+    RendererKind, RendererSelection, SelectionSource,
+};
 pub use glow_renderer::GlowRenderer;
 pub use mc189_core::ChunkPos;
 pub use mc189_world::{Chunk, WorldAccess};
+#[cfg(feature = "vulkan")]
+pub use vulkan_renderer::VulkanRenderer;
 
 use std::fmt;
 
@@ -105,6 +115,15 @@ pub enum RenderError {
         expected: usize,
         actual: usize,
     },
+    /// Vulkan was requested but no usable Vulkan adapter exists on
+    /// this machine (no Vulkan ICD/driver, or none compatible with
+    /// the target surface). Hosts should fall back to the glow
+    /// backend instead of treating this as fatal.
+    NoVulkanAdapter,
+    /// A wgpu/Vulkan construction step failed (instance, adapter
+    /// probe, device request, surface configuration); payload is a
+    /// human-readable description of the failing step.
+    Vulkan(String),
 }
 
 impl fmt::Display for RenderError {
@@ -125,6 +144,10 @@ impl fmt::Display for RenderError {
                 f,
                 "invalid atlas {width}x{height}: expected {expected} RGBA bytes, got {actual}"
             ),
+            RenderError::NoVulkanAdapter => {
+                write!(f, "no usable vulkan adapter on this machine")
+            }
+            RenderError::Vulkan(msg) => write!(f, "vulkan backend error: {msg}"),
         }
     }
 }

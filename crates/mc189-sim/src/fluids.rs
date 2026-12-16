@@ -192,6 +192,14 @@ pub fn tick_fluids(
     cells: &[(i32, i32, i32)],
     tick: u64,
 ) -> Vec<FluidWrite> {
+    // Idle-period fast exit: water acts only on `tick % 5 == 0` and
+    // lava only on `tick % 30 == 0` (a multiple of 30 is a multiple
+    // of 5), so on every other tick each cell would be gated out
+    // individually. Return before copying/sorting the cell list or
+    // touching the world; the result is identical.
+    if tick % WATER_TICK_PERIOD != 0 {
+        return Vec::new();
+    }
     let mut sorted: Vec<(i32, i32, i32)> = cells.to_vec();
     sorted.sort_by(|a, b| {
         a.0.cmp(&b.0)

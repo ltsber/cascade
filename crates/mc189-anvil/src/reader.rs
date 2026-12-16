@@ -597,13 +597,17 @@ fn parse_section(item: &Tag, pos_context: &str) -> Result<Section, AnvilError> {
 
     let blocks_tag = entry(entries, "Blocks")
         .ok_or_else(|| corrupt(format!("{context}: section is missing \"Blocks\"")))?;
-    Ok(Section {
-        y: y_raw as u8,
-        blocks: byte_array_box(blocks_tag, &context, "Blocks")?,
-        data: optional_nibbles(entries, "Data", &context)?,
-        block_light: optional_nibbles(entries, "BlockLight", &context)?,
-        sky_light: optional_nibbles(entries, "SkyLight", &context)?,
-    })
+    let blocks = byte_array_box(blocks_tag, &context, "Blocks")?;
+    let data = optional_nibbles(entries, "Data", &context)?;
+    let block_light = optional_nibbles(entries, "BlockLight", &context)?;
+    let sky_light = optional_nibbles(entries, "SkyLight", &context)?;
+    Ok(Section::from_anvil_arrays(
+        y_raw as u8,
+        &blocks,
+        &data,
+        &block_light,
+        &sky_light,
+    ))
 }
 
 // ---------------------------------------------------------------------

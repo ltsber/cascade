@@ -1,7 +1,6 @@
 //! GL adapter for `super::panorama`: pack the six faces into the
 //! renderer's single atlas and build `mc189_render::Mesh` quads for
-//! `draw_mesh`. Standalone until the integrator declares
-//! `mod panorama_gl;` beside `mod panorama;` in `main.rs`.
+//! `draw_mesh` at the title screen.
 //!
 //! Grid (pixel space): 3 cols x 2 rows, canvas `3*size` x `2*size`
 //! (768x512 at 256px). Face `i` (`FACE_ORDER` order) is at column
@@ -18,7 +17,7 @@
 //! row 0 occupies GL v `[0.5,1]`, row 1 `[0,0.5]`; quad `(0,1)` ->
 //! tile `(u0,v1)`. Tiles are exact cells (no half-texel inset).
 
-use super::panorama::{panorama_quads, yaw_at, PanoramaFaces, Quad};
+use super::panorama::{panorama_quads, pitch_at, yaw_at, PanoramaFaces, Quad};
 use mc189_render::{AtlasImage, Mesh, Vertex};
 
 /// Faces packed into one [`AtlasImage`] + per-face GL uv rects
@@ -60,11 +59,6 @@ pub fn pack(faces: &PanoramaFaces) -> PackedPanorama {
     }
 }
 
-/// Alias for [`pack`] under the name RP5 suggested.
-pub fn pack_faces(faces: &PanoramaFaces) -> PackedPanorama {
-    pack(faces)
-}
-
 fn norm_u16(x: f32) -> u16 {
     let x = if x.is_finite() { x } else { 0.0 };
     (x.clamp(0.0, 1.0) * 65535.0).round() as u16
@@ -82,9 +76,13 @@ fn inward_normal(quad: &Quad) -> [i8; 3] {
     [c(n[0]), c(n[1]), c(n[2])]
 }
 
-/// One quad -> mesh: corners as-is, indices `[0,1,2,0,2,3]`, white
-/// opaque, light `[15,15]`, inward i8 normal, uv = tile-remap of
-/// `quad.uv` (`*65535` rounded). `face > 5` clamps to tile 5.
+/// One quad -> mesh: corners as-is, indices `[0,1,2,0,2,3]`, light
+/// `[15,15]`, inward i8 normal, uv = tile-remap of `quad.uv`
+/// (`*65535` rounded). Vertex colour carries the vanilla vertical
+/// shading by cube height: corners below the equator (cube y < 0)
+/// at 64, corners above at white (side faces get the gradient;
+/// the top face stays white, the bottom face stays 64).
+/// `face > 5` clamps to tile 5.
 pub fn quad_to_mesh(quad: &Quad, packed: &PackedPanorama) -> Mesh {
     let [u0, v0, u1, v1] = packed.tiles[quad.face.min(5)];
     let normal = inward_normal(quad);
@@ -97,7 +95,8 @@ pub fn quad_to_mesh(quad: &Quad, packed: &PackedPanorama) -> Mesh {
                 norm_u16(u0 + uv[0] * (u1 - u0)),
                 norm_u16(v0 + uv[1] * (v1 - v0)),
             ];
-            Vertex::new(*pos, [255, 255, 255, 255], uv, [15, 15], normal)
+            let shade = if pos[1] < 0.0 { 64 } else { 255 };
+            Vertex::new(*pos, [shade, shade, shade, 255], uv, [15, 15], normal)
         })
         .collect();
     Mesh::new(vertices, vec![0, 1, 2, 0, 2, 3])
@@ -118,10 +117,39 @@ pub fn camera_yaw_degrees(elapsed_secs: f64) -> f32 {
     yaw_at(elapsed_secs).to_degrees()
 }
 
+/// `Camera` pitch (degrees) matching `panorama::pitch_at`:
+/// the vanilla tilt `sin(ticks/400)*25 + 20` (tick = 1/20 s),
+/// positive looking down in this crate's convention.
+pub fn camera_pitch_degrees(elapsed_secs: f64) -> f32 {
+    pitch_at(elapsed_secs)
+}
+
+/// Vertical FOV (degrees) reproducing vanilla's 256x256 panorama
+/// viewport crop. Vanilla renders the cube at 120 degrees FOV
+/// (square aspect) into a 256x256 texture, then stretches the
+/// centred crop `f = 120 / max(scaled_w, scaled_h)` (texture
+/// half-span `120 * min(scaled_w, scaled_h) / (256 * max(...))`
+/// on the short axis) over the screen. The short-axis half-span
+/// fraction `h` of the square frustum becomes the screen's
+/// short-axis half-angle: vertical when landscape
+/// (`120 * scaled_h / (256 * scaled_w)`), giving
+/// `2*atan(2*h*tan(60deg))`; portrait is the constant
+/// `2*atan(2*(120/256)*tan(60deg))` (~116.7 degrees), and square
+/// uses the same formula.
+pub fn panorama_fov_degrees(scaled_w: u32, scaled_h: u32) -> f32 {
+    let (w, h) = (scaled_w.max(1) as f64, scaled_h.max(1) as f64);
+    let half_span = if w >= h {
+        120.0 * h / (256.0 * w)
+    } else {
+        120.0 / 256.0
+    };
+    (2.0 * (2.0 * half_span * 60f64.to_radians().tan()).atan()).to_degrees() as f32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::panorama::{yaw_at, FACE_ORDER, PANORAMA_TURN_PERIOD_SECS};
+    use crate::panorama::{pitch_at, yaw_at, FACE_ORDER, PANORAMA_TURN_PERIOD_SECS};
     use mc189_render::Camera;
 
     fn synthetic_faces(size: u32) -> PanoramaFaces {
@@ -148,7 +176,6 @@ mod tests {
         assert_eq!((big.image.width, big.image.height), (768, 512));
         assert_eq!(big.image.pixels.len(), 768 * 512 * 4);
         assert!(big.image.validate().is_ok());
-        assert_eq!(pack_faces(&synthetic_faces(2)), pack(&synthetic_faces(2)));
         let faces = synthetic_faces(2);
         let packed = pack(&faces);
         assert_eq!((packed.image.width, packed.image.height), (6, 4));
@@ -186,11 +213,11 @@ mod tests {
         for (i, (quad, mesh)) in panorama_quads(3.0).iter().zip(meshes.iter()).enumerate() {
             assert_eq!(mesh, &quad_to_mesh(quad, &packed), "face {i}");
             assert_eq!(mesh.indices, [0, 1, 2, 0, 2, 3]);
-            let attrs_ok = mesh
-                .vertices
-                .iter()
-                .zip(quad.corners.iter())
-                .all(|(v, p)| &v.pos == p && v.color == [255; 4] && v.light == [15, 15]);
+            let attrs_ok = mesh.vertices.iter().zip(quad.corners.iter()).all(|(v, p)| {
+                // Vanilla vertical shading by cube height.
+                let shade = if p[1] < 0.0 { 64 } else { 255 };
+                &v.pos == p && v.color == [shade, shade, shade, 255] && v.light == [15, 15]
+            });
             assert!(attrs_ok, "face {i} attrs");
             let t = packed.tiles[i];
             near_u16(mesh.vertices[0].uv[0], t[0]); // quad (0,1) -> (u0,v1)
@@ -210,31 +237,59 @@ mod tests {
     }
 
     #[test]
+    fn camera_pitch_matches_vanilla_tilt() {
+        assert_eq!(camera_pitch_degrees(0.0), 20.0);
+        let quarter = 10.0 * std::f64::consts::PI;
+        assert!((camera_pitch_degrees(quarter) - 45.0).abs() < 1e-3);
+        assert!((camera_pitch_degrees(3.0 * quarter) + 5.0).abs() < 1e-3);
+        assert_eq!(camera_pitch_degrees(f64::NAN), 0.0);
+        for t in [0.0, 1.0, 33.0, 100.0] {
+            assert_eq!(camera_pitch_degrees(t), pitch_at(t), "t={t}");
+        }
+    }
+
+    #[test]
+    fn panorama_fov_matches_vanilla_crop() {
+        // 427x240 (1280x720 at GUI scale 3): half-span 120*240/(256*427).
+        let fov = panorama_fov_degrees(427, 240);
+        assert!((fov - 84.8).abs() < 0.2, "fov {fov}");
+        // Square and portrait take the constant branch: 116.7 degrees.
+        for (w, h) in [(320, 320), (240, 427), (1, 1)] {
+            let fov = panorama_fov_degrees(w, h);
+            assert!((fov - 116.7).abs() < 0.2, "{w}x{h} fov {fov}");
+        }
+        // Wider window -> narrower vertical FOV (crop heuristic).
+        assert!(panorama_fov_degrees(854, 240) < panorama_fov_degrees(427, 240));
+    }
+
+    #[test]
     fn camera_yaw_matches_yaw_at_monotonic_wraps() {
         let period = PANORAMA_TURN_PERIOD_SECS;
         assert_eq!(camera_yaw_degrees(0.0), 0.0);
-        for t in [0.0, 1.0, 60.0, 150.0, 599.0, -1.0, 12345.0] {
+        for t in [0.0, 1.0, 60.0, 150.0, 179.0, -1.0, 12345.0] {
             assert_eq!(camera_yaw_degrees(t), yaw_at(t).to_degrees(), "t={t}");
             assert!((0.0..360.0).contains(&camera_yaw_degrees(t)), "range t={t}");
         }
         let mut prev = 0.0;
-        for t in [1.0, 60.0, 150.0, 300.0, 450.0, 599.0] {
+        for t in [1.0, 15.0, 30.0, period / 4.0 - 1.0] {
             let y = camera_yaw_degrees(t);
             assert!(y > prev, "monotonic t={t}");
             prev = y;
         }
-        assert!((camera_yaw_degrees(150.0) - 90.0).abs() < 1e-3);
+        assert!((camera_yaw_degrees(period / 4.0) - 90.0).abs() < 1e-3);
         assert!(camera_yaw_degrees(period).abs() < 1e-3, "wraps");
-        assert!((camera_yaw_degrees(period + 150.0) - 90.0).abs() < 1e-3);
+        assert!((camera_yaw_degrees(period + period / 4.0) - 90.0).abs() < 1e-3);
         assert_eq!(camera_yaw_degrees(f64::NAN), 0.0);
         // Sign: quarter turns face FACE_ORDER[0..4] in order.
-        for q in 0..4 {
-            let mut cam = Camera::default();
-            cam.yaw = camera_yaw_degrees(period * q as f64 / 4.0);
+        for (q, face) in FACE_ORDER[..4].iter().enumerate() {
+            let cam = Camera {
+                yaw: camera_yaw_degrees(period * q as f64 / 4.0),
+                ..Default::default()
+            };
             let fwd = cam.forward();
             assert!(
                 fwd.iter()
-                    .zip(FACE_ORDER[q].normal())
+                    .zip(face.normal())
                     .all(|(a, b)| (a - b).abs() < 1e-4),
                 "q{q}"
             );

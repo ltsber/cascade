@@ -4,11 +4,26 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Renderer trait plus a minimal glow backend for the Minecraft 1.8.9 reimplementation. The trait itself is glow-free; glow context creation lives in glow_renderer as a helper."
+description = "Renderer trait plus glow and wgpu/Vulkan backends for the Minecraft 1.8.9 reimplementation. The trait itself is backend-free; backend construction lives in glow_renderer and vulkan_renderer."
+
+[features]
+default = ["vulkan"]
+# wgpu/Vulkan backend (src/vulkan_renderer.rs). Version pinned to the
+# 22.1 line eframe 0.29.1's wgpu integration uses, so the workspace
+# resolves a single wgpu. `wgsl` enables WGSL shader modules;
+# `vulkan-portability` asks wgpu-core for its Vulkan backend on
+# platforms where it is not already a target default.
+vulkan = ["dep:wgpu"]
 
 [dependencies]
 mc189-core = { path = "../mc189-core" }
 mc189-world = { path = "../mc189-world" }
 eframe = { version = "0.29.1", default-features = false, features = ["glow", "wayland", "x11", "default_fonts"] }
+wgpu = { version = "22.1.0", optional = true, default-features = false, features = ["wgsl", "vulkan-portability"] }
 # PNG/zlib decode for atlas.rs sprite stitching (same pin as mc189-protocol47).
 flate2 = "1.1"
+
+[[example]]
+name = "vulkan_probe"
+path = "examples/vulkan_probe.rs"
+required-features = ["vulkan"]

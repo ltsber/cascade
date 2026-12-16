@@ -65,6 +65,22 @@ pub fn load_splashes(path: &Path) -> Result<Vec<String>, String> {
         .collect())
 }
 
+/// Java `String.hashCode` of the one splash vanilla redraws past:
+/// `"This message will never appear on the splash screen, isn't
+/// that weird?"` (the 1.8.9 constructor re-picks while the drawn
+/// splash hashes to this value).
+pub const NEVER_APPEAR_HASH: i32 = 125_780_783;
+
+/// Java `String.hashCode`: `h = 31*h + c` over UTF-16 code units,
+/// wrapping in `i32`.
+fn java_hash(text: &str) -> i32 {
+    let mut h: i32 = 0;
+    for unit in text.encode_utf16() {
+        h = h.wrapping_mul(31).wrapping_add(i32::from(unit));
+    }
+    h
+}
+
 /// Stateless splash picker (vanilla keeps no picker state between menu
 /// creations; each visit draws from a fresh `Random`).
 pub struct SplashPicker;
@@ -88,7 +104,18 @@ impl SplashPicker {
         if bound <= 0 {
             return None;
         }
-        Some(random.next_int_bound(bound) as usize)
+        // Vanilla redraws with the same `Random` while the drawn
+        // splash is the never-appear line. If every line is that
+        // line, vanilla would loop forever; return the draw instead.
+        let any_pickable = splashes
+            .iter()
+            .any(|s| java_hash(s.trim()) != NEVER_APPEAR_HASH);
+        loop {
+            let idx = random.next_int_bound(bound) as usize;
+            if !any_pickable || java_hash(splashes[idx].trim()) != NEVER_APPEAR_HASH {
+                return Some(idx);
+            }
+        }
     }
 
     /// One splash drawn with `random` (see [`Self::pick_index`]), or `None` if empty.
@@ -161,6 +188,22 @@ mod tests {
             .map(|_| SplashPicker::pick_index(&mut rng, &list).unwrap())
             .collect();
         assert_eq!(seq, [305, 122, 147]);
+    }
+
+    #[test]
+    fn never_appear_splash_is_redrawn_past() {
+        // Java hash of the never-appear line is the redraw trigger.
+        let never = "This message will never appear on the splash screen, isn't that weird?";
+        assert_eq!(java_hash(never), NEVER_APPEAR_HASH);
+        // A list containing it must never yield it (many seeds), and
+        // an all-never list still returns a draw instead of hanging.
+        let list = vec![never.to_string(), "other".to_string()];
+        for seed in 0..64 {
+            let picked = SplashPicker::pick_seeded(&list, seed).expect("pick");
+            assert_eq!(picked, "other", "seed {seed}");
+        }
+        let only_never = vec![never.to_string()];
+        assert_eq!(SplashPicker::pick_seeded(&only_never, 42), Some(never));
     }
 
     #[test]

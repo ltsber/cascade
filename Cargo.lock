@@ -1395,9 +1395,12 @@ name = "mc189-game"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "image",
  "mc189-core",
+ "mc189-gui",
  "mc189-java-math",
  "mc189-protocol47",
+ "mc189-registry",
  "mc189-render",
  "mc189-sim",
  "mc189-world",
@@ -1448,6 +1451,7 @@ dependencies = [
  "flate2",
  "mc189-core",
  "mc189-world",
+ "wgpu",
 ]
 
 [[package]]
@@ -1478,6 +1482,7 @@ dependencies = [
 name = "mc189-worldgen"
 version = "0.1.0"
 dependencies = [
+ "mc189-anvil",
  "mc189-core",
  "mc189-java-math",
  "mc189-nbt",

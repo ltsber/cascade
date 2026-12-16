@@ -1263,6 +1263,14 @@ pub struct GameSettings {
     pub sounds: SoundVolumes,
     pub chat: ChatSettings,
     pub keybinds: Keybinds,
+    /// Persisted renderer backend name (`"opengl"` or `"vulkan"`;
+    /// see `mc189_render::backend::select_renderer`). Raw string as
+    /// loaded/saved — selection (with its env override and
+    /// invalid-value fallback) happens once at startup, so an
+    /// unrecognized persisted value round-trips unchanged and is
+    /// re-reported on every launch instead of being silently
+    /// rewritten here.
+    pub renderer: String,
 }
 
 impl Default for GameSettings {
@@ -1299,6 +1307,7 @@ impl Default for GameSettings {
             sounds: SoundVolumes::default(),
             chat: ChatSettings::default(),
             keybinds: Keybinds::default(),
+            renderer: "opengl".to_string(),
         }
     }
 }

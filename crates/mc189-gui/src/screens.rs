@@ -54,7 +54,6 @@ pub mod lang {
     pub const ADD_SERVER_ADD: &str = "addServer.add";
     pub const ADD_SERVER_ENTER_NAME: &str = "addServer.enterName";
     pub const ADD_SERVER_ENTER_IP: &str = "addServer.enterIp";
-    pub const SELECT_SERVER_CANCEL: &str = "selectServer.cancel";
 
     pub const GUI_DONE: &str = "gui.done";
     pub const GUI_CANCEL: &str = "gui.cancel";
@@ -91,6 +90,7 @@ pub enum GuiAction {
     OpenSingleplayer,
     OpenMultiplayer,
     OpenRealms,
+    OpenLanguage,
     OpenOptions,
     Quit,
     Back,
@@ -331,8 +331,9 @@ pub fn gui_scale(framebuffer_w: u32, framebuffer_h: u32, setting: u8, unicode: b
 // ---------------------------------------------------------------------
 
 /// Title screen state. Geometry (vanilla 1.8.9):
-/// five rows anchored at `j = height / 4 + 48` with pitch 24 —
-/// three 200x20 rows, then Options... / Quit Game as a 98-wide pair.
+/// column anchored at `j = height / 4 + 48` — three 200x20 rows
+/// at pitch 24, then Options... / Quit Game (98-wide pair) and
+/// the 20x20 language button 12 px lower still, at `j + 84`.
 #[derive(Clone, Debug, Default)]
 pub struct MainMenu {
     /// Splash text shown by the renderer (may be empty).
@@ -350,18 +351,23 @@ impl MainMenu {
     /// `height` (already divided by the GUI scale).
     ///
     /// Vanilla uses integer scaled coordinates: column top
-    /// `j = height / 4 + 48`, pitch `BUTTON_H + BUTTON_GAP` (24),
-    /// full rows at `x = width / 2 - 100` (200 wide), and the last
-    /// row as Options... at `width / 2 - 100` and Quit Game at
-    /// `width / 2 + 2`, each 98 wide (98 + 4 gap + 98 = 200). The
-    /// divisions below truncate like Java `int` division on the
+    /// `j = height / 4 + 48`, pitch `BUTTON_H + BUTTON_GAP` (24)
+    /// for the three full rows at `x = width / 2 - 100` (200 wide).
+    /// The bottom row sits 12 px below the pitch grid
+    /// (`j + 72 + 12` in vanilla `initGui`): Options... at
+    /// `width / 2 - 100` and Quit Game at `width / 2 + 2`, each
+    /// 98 wide (98 + 4 gap + 98 = 200), plus the language button
+    /// at `width / 2 - 124` (20x20, empty label). The divisions
+    /// below truncate like Java `int` division on the
     /// non-negative scaled sizes this API receives.
     pub fn layout(&self, width: f32, height: f32) -> Vec<GuiWidget> {
         let half_w = 98.0;
         let x = ((width as i32) / 2 - 100) as f32;
         let quit_x = ((width as i32) / 2 + 2) as f32;
+        let lang_x = ((width as i32) / 2 - 124) as f32;
         let j = ((height as i32) / 4 + 48) as f32;
         let pitch = BUTTON_H + BUTTON_GAP;
+        let bottom_y = j + 3.0 * pitch + 12.0;
         vec![
             widget(
                 "singleplayer",
@@ -394,7 +400,7 @@ impl MainMenu {
                 "options",
                 lang::MENU_OPTIONS,
                 x,
-                j + 3.0 * pitch,
+                bottom_y,
                 half_w,
                 BUTTON_H,
                 true,
@@ -403,11 +409,12 @@ impl MainMenu {
                 "quit",
                 lang::MENU_QUIT,
                 quit_x,
-                j + 3.0 * pitch,
+                bottom_y,
                 half_w,
                 BUTTON_H,
                 true,
             ),
+            widget("language", "", lang_x, bottom_y, BUTTON_H, BUTTON_H, true),
         ]
     }
 
@@ -416,6 +423,7 @@ impl MainMenu {
             "singleplayer" => GuiAction::OpenSingleplayer,
             "multiplayer" => GuiAction::OpenMultiplayer,
             "online" => GuiAction::OpenRealms,
+            "language" => GuiAction::OpenLanguage,
             "options" => GuiAction::OpenOptions,
             "quit" => GuiAction::Quit,
             _ => GuiAction::None,
@@ -825,7 +833,7 @@ impl Multiplayer {
                         lang::MULTIPLAYER_CONNECT,
                         !self.address_text.trim().is_empty(),
                     ),
-                    ("cancel", lang::SELECT_SERVER_CANCEL, true),
+                    ("cancel", lang::GUI_CANCEL, true),
                 ],
             ),
             MultiplayerMode::AddServer => centered_column(
@@ -839,7 +847,7 @@ impl Multiplayer {
                         lang::ADD_SERVER_ADD,
                         !self.add_address_text.trim().is_empty(),
                     ),
-                    ("cancel", lang::SELECT_SERVER_CANCEL, true),
+                    ("cancel", lang::GUI_CANCEL, true),
                 ],
             ),
             MultiplayerMode::List => {
@@ -877,7 +885,7 @@ impl Multiplayer {
                     ("join", lang::MULTIPLAYER_JOIN, has_selection),
                     ("direct_connect", lang::MULTIPLAYER_DIRECT_CONNECT, true),
                     ("add", lang::MULTIPLAYER_ADD_SERVER, true),
-                    ("cancel", lang::SELECT_SERVER_CANCEL, true),
+                    ("cancel", lang::GUI_CANCEL, true),
                 ]
                 .into_iter()
                 .enumerate()
@@ -1392,11 +1400,18 @@ mod tests {
     fn main_menu_layout_within_320x240() {
         let menu = MainMenu::new("splash-stub");
         let widgets = menu.layout(320.0, 240.0);
-        assert_eq!(widgets.len(), 5);
+        assert_eq!(widgets.len(), 6);
         let ids: Vec<&str> = widgets.iter().map(|w| w.id).collect();
         assert_eq!(
             ids,
-            ["singleplayer", "multiplayer", "online", "options", "quit"]
+            [
+                "singleplayer",
+                "multiplayer",
+                "online",
+                "options",
+                "quit",
+                "language"
+            ]
         );
         let labels: Vec<&str> = widgets.iter().map(|w| w.label.as_str()).collect();
         assert_eq!(
@@ -1407,11 +1422,13 @@ mod tests {
                 lang::MENU_ONLINE,
                 lang::MENU_OPTIONS,
                 lang::MENU_QUIT,
+                "",
             ]
         );
-        // Vanilla origin j = 240 / 4 + 48 = 108, pitch 24.
+        // Vanilla origin j = 240 / 4 + 48 = 108, pitch 24; the
+        // bottom row is 12 px below the pitch grid (j + 84 = 192).
         let ys: Vec<f32> = widgets.iter().map(|w| w.y).collect();
-        assert_eq!(ys, [108.0, 132.0, 156.0, 180.0, 180.0]);
+        assert_eq!(ys, [108.0, 132.0, 156.0, 192.0, 192.0, 192.0]);
         // Full rows are 200x20 at x = 320 / 2 - 100 = 60.
         for w in &widgets[..3] {
             assert_eq!(w.x, 60.0);
@@ -1424,14 +1441,21 @@ mod tests {
         assert_eq!(widgets[4].x, 162.0);
         assert_eq!(widgets[4].w, 98.0);
         assert_eq!(widgets[4].x - (widgets[3].x + widgets[3].w), 4.0);
+        // Language button: 20x20 icon at x = 320 / 2 - 124 = 36.
+        assert_eq!(widgets[5].x, 36.0);
+        assert_eq!(widgets[5].w, 20.0);
         for w in &widgets {
             assert_eq!(w.h, 20.0);
             assert!(w.enabled);
             assert!(w.x >= 0.0 && w.y >= 0.0, "negative origin: {w:?}");
             assert!(w.x + w.w <= 320.0, "overflows width: {w:?}");
             assert!(w.y + w.h <= 240.0, "overflows height: {w:?}");
-            // Labels are lang keys, not display text.
-            assert!(w.label.contains('.'), "label is not a key: {w:?}");
+            // Labels are lang keys, not display text (the language
+            // button's label is empty: it draws an icon).
+            assert!(
+                w.label.contains('.') || w.label.is_empty(),
+                "label is not a key: {w:?}"
+            );
         }
         assert_eq!(menu.splash_text, "splash-stub");
     }
@@ -1439,10 +1463,11 @@ mod tests {
     #[test]
     fn main_menu_layout_854x480() {
         let widgets = MainMenu::default().layout(854.0, 480.0);
-        assert_eq!(widgets.len(), 5);
-        // Vanilla origin j = 480 / 4 + 48 = 168, pitch 24.
+        assert_eq!(widgets.len(), 6);
+        // Vanilla origin j = 480 / 4 + 48 = 168, pitch 24; the
+        // bottom row is at j + 84 = 252.
         let ys: Vec<f32> = widgets.iter().map(|w| w.y).collect();
-        assert_eq!(ys, [168.0, 192.0, 216.0, 240.0, 240.0]);
+        assert_eq!(ys, [168.0, 192.0, 216.0, 252.0, 252.0, 252.0]);
         // Full rows are 200x20 at x = 854 / 2 - 100 = 327.
         for w in &widgets[..3] {
             assert_eq!(w.x, 327.0);
@@ -1458,6 +1483,9 @@ mod tests {
         assert_eq!(widgets[4].w, 98.0);
         assert_eq!(widgets[4].x + widgets[4].w, 527.0);
         assert_eq!(widgets[4].x - (widgets[3].x + widgets[3].w), 4.0);
+        // Language button at x = 854 / 2 - 124 = 303.
+        assert_eq!(widgets[5].x, 303.0);
+        assert_eq!(widgets[5].w, 20.0);
         for w in &widgets {
             assert!(w.enabled);
             assert!(w.x + w.w <= 854.0, "overflows width: {w:?}");
@@ -1471,6 +1499,7 @@ mod tests {
         assert_eq!(menu.activate("singleplayer"), GuiAction::OpenSingleplayer);
         assert_eq!(menu.activate("multiplayer"), GuiAction::OpenMultiplayer);
         assert_eq!(menu.activate("online"), GuiAction::OpenRealms);
+        assert_eq!(menu.activate("language"), GuiAction::OpenLanguage);
         assert_eq!(menu.activate("options"), GuiAction::OpenOptions);
         assert_eq!(menu.activate("quit"), GuiAction::Quit);
         assert_eq!(menu.activate("bogus"), GuiAction::None);

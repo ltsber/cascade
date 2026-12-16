@@ -122,10 +122,13 @@ pub fn chunk_to_nbt_tag(chunk: &Chunk) -> Tag {
         let Some(s) = slot else { continue };
         sections.push(Tag::Compound(vec![
             ("Y".into(), Tag::Byte(y as i8)),
-            ("Blocks".into(), byte_array(&s.blocks[..])),
-            ("Data".into(), byte_array(&s.data[..])),
-            ("BlockLight".into(), byte_array(&s.block_light[..])),
-            ("SkyLight".into(), byte_array(&s.sky_light[..])),
+            ("Blocks".into(), byte_array(&s.block_id_bytes()[..])),
+            ("Data".into(), byte_array(&s.data_nibbles()[..])),
+            (
+                "BlockLight".into(),
+                byte_array(&s.block_light_nibbles()[..]),
+            ),
+            ("SkyLight".into(), byte_array(&s.sky_light_nibbles()[..])),
         ]));
     }
     level.push((
@@ -407,9 +410,14 @@ mod tests {
         for sy in 0..16u8 {
             let s = c.ensure_section(sy);
             let mut state = 0x1234_5678u32 ^ (sy as u32).wrapping_mul(0x9E37_79B9);
-            for b in s.blocks.iter_mut() {
+            for i in 0..4096usize {
                 state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                *b = (state >> 24) as u8;
+                let id = (state >> 24) as u8;
+                // Cell index decomposition: idx = y*256 + z*16 + x.
+                let x = (i & 15) as u8;
+                let z = ((i >> 4) & 15) as u8;
+                let y = ((i >> 8) & 15) as u8;
+                s.set_block(x, y, z, BlockState::from_raw((id as u16) << 4));
             }
         }
         c

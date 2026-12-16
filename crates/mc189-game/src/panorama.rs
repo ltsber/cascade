@@ -1,7 +1,6 @@
-//! Prototype 1.8.9 main-menu panorama: pure math (cube + slow yaw)
-//! plus loading the six face PNGs. No glow/eframe deps. Not yet
-//! declared in `main.rs` — the integrator wires it in and uploads
-//! [`PanoramaFaces::textures`] with its own GL setup.
+//! 1.8.9 main-menu panorama: pure math (cube + slow yaw) plus
+//! loading the six face PNGs. No glow/eframe deps; the GL upload
+//! lives in `panorama_gl`, driven by the title screen.
 //!
 //! # Verified on-disk layout
 //!
@@ -27,7 +26,8 @@
 //! pixel (171,176,196) shared by faces 1/2/4 at (-X,+Y,-Z). The
 //! in-plane rotations of faces 4/5 in [`panorama_quads`] follow from
 //! those adjacencies. Face 0 = +Z is a yaw convention (invisible);
-//! vanilla's base tilt/mouse parallax are not reproduced.
+//! vanilla's tilt is reproduced as camera pitch ([`pitch_at`]),
+//! its mouse parallax and per-tile ghost offsets are not.
 //!
 //! # Conventions
 //!
@@ -82,10 +82,25 @@ pub fn face_order() -> [Face; 6] {
     FACE_ORDER
 }
 
-/// Seconds per full turn. Fit-later: vanilla 1.8.9 advances its
-/// panorama angle ~0.1°/frame (effective period is FPS-dependent);
-/// prototype default is a slow 600 s. Tune when wiring the menu.
-pub const PANORAMA_TURN_PERIOD_SECS: f64 = 600.0;
+/// Seconds per full turn. Vanilla 1.8.9 rotates the panorama by
+/// `-(panoramaTimer + partialTicks) * 0.1` degrees about Y, with
+/// the timer advancing 1 per client tick (20 ticks/s): 0.1° per
+/// tick is 2°/s, a 180 s period. The wall-clock form below
+/// matches that rate.
+pub const PANORAMA_TURN_PERIOD_SECS: f64 = 180.0;
+
+/// Vanilla 1.8.9 panorama tilt about X, in degrees:
+/// `sin(ticks / 400) * 25 + 20`, oscillating over -5..45 degrees
+/// with a period of `400 * 2pi` ticks (~125.7 s). The returned
+/// value is the camera pitch in this crate's convention
+/// (positive looks down): at tick 0 it is 20 degrees.
+pub fn pitch_at(elapsed_secs: f64) -> f32 {
+    if !elapsed_secs.is_finite() {
+        return 0.0;
+    }
+    let ticks = elapsed_secs * 20.0;
+    (ticks / 400.0).sin() as f32 * 25.0 + 20.0
+}
 
 /// Yaw (radians in `[0, 2π)`) at `elapsed_secs`:
 /// `elapsed * 2π / PANORAMA_TURN_PERIOD_SECS`. Negative input wraps
@@ -340,7 +355,7 @@ mod tests {
             (yaw_at(PANORAMA_TURN_PERIOD_SECS / 4.0) - std::f32::consts::FRAC_PI_2).abs() < 1e-5
         );
         let mut prev = 0.0;
-        for s in [1.0, 60.0, 200.0, 599.0] {
+        for s in [1.0, 60.0, 120.0, 179.0] {
             let y = yaw_at(s);
             assert!(y > prev && y < tau, "not monotonic at {s}s");
             prev = y;
@@ -355,6 +370,21 @@ mod tests {
         );
         assert_eq!(yaw_at(f64::NAN), 0.0);
         assert_eq!(yaw_at(f64::INFINITY), 0.0);
+    }
+
+    #[test]
+    fn pitch_tilt_vanilla_formula() {
+        // Tick 0: sin(0)*25 + 20 = 20 degrees.
+        assert!((pitch_at(0.0) - 20.0).abs() < 1e-5);
+        // Quarter period: ticks = 400 * pi/2 -> 200*pi ticks = 10*pi s.
+        let quarter = 10.0 * std::f64::consts::PI;
+        assert!((pitch_at(quarter) - 45.0).abs() < 1e-4);
+        // Half period: sin(pi) ~ 0 -> back to 20.
+        assert!((pitch_at(2.0 * quarter) - 20.0).abs() < 1e-4);
+        // Three-quarter period: sin(3pi/2) = -1 -> -5 degrees.
+        assert!((pitch_at(3.0 * quarter) - (-5.0)).abs() < 1e-4);
+        assert_eq!(pitch_at(f64::NAN), 0.0);
+        assert_eq!(pitch_at(f64::INFINITY), 0.0);
     }
 
     fn temp_root(label: &str) -> PathBuf {

@@ -51,6 +51,18 @@
 //!   is the sprite-name -> rect type (`atlas.rs`).
 //! * Requires `pub mod atlas;` in `lib.rs` (not yet declared when
 //!   this file was written; `atlas.rs` exists but is orphaned).
+//! * Section and snapshot entry points: [`mesh_section`] meshes one
+//!   16^3 section, [`mesh_sections`] a range of sections, and
+//!   [`mesh_section_snapshot`] the range recorded in an owned
+//!   [`MesherSnapshot`] with no `WorldAccess` at all. Section
+//!   concatenation reproduces the column mesh exactly (see those
+//!   functions). All paths share one core: a flat 18^3 light cache
+//!   per section (reset, not reallocated, between sections),
+//!   per-run sprite-UV interning behind a per-block texture cache
+//!   (one atlas lookup per distinct texture per face/quad/block,
+//!   never per corner), and AO/light neighbourhoods gathered once
+//!   per face/quad and shared by its four corners. All-air
+//!   sections return empty without iterating their blocks.
 //!
 //! # Frozen-type conventions honoured (from `lib.rs`)
 //!
@@ -220,6 +232,196 @@ fn push_quad(mesh: &mut Mesh, verts: [Vertex; 4]) {
     mesh.vertices.extend_from_slice(&verts);
     mesh.indices
         .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+}
+
+// ---------------------------------------------------------------------------
+// Owned world snapshot (worker-ready input)
+// ---------------------------------------------------------------------------
+
+/// Owned, copied copy of the block/light/biome data the mesher reads
+/// for one meshed range, padded by one cell on every side.
+///
+/// The meshed range is `mesh_origin .. mesh_origin + mesh_size`
+/// (world coordinates); the stored arrays cover
+/// `origin = mesh_origin - 1` with `size = mesh_size + 2` on every
+/// axis. Every neighbour sample the mesher makes (face neighbour,
+/// AO side/corner cells, fluid corners, fence connections, biome
+/// 3x3) stays within Chebyshev distance 1 of the meshed block, so
+/// the padded arrays contain every value the live path would read
+/// for those blocks. Reads outside the padded range return the
+/// air/0/Ocean defaults instead of consulting a live world.
+///
+/// Indexing (row-major, x fastest):
+/// `((ly * size[2]) + lz) * size[0] + lx` where
+/// `l = world - origin`; biomes are indexed `lz * size[0] + lx`
+/// (one raw byte per column, y-independent). `blocks`, `sky_light`
+/// and `block_light` have `size[0] * size[1] * size[2]` entries;
+/// light bytes are stored raw as read and clamped to 15 on use,
+/// exactly as on the live path. Build one with
+/// [`MesherSnapshot::capture_section`] /
+/// [`MesherSnapshot::capture_column`] on the thread that owns the
+/// live world, then hand it to [`mesh_section_snapshot`] from any
+/// thread — the struct is owned plain data (`Vec`s of `Copy`
+/// scalars) and needs no `WorldAccess`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MesherSnapshot {
+    /// World coordinate of stored cell `[0, 0, 0]` (mesh origin - 1).
+    pub origin: [i32; 3],
+    /// Stored array dimensions (mesh size + 2 per axis).
+    pub size: [usize; 3],
+    /// World coordinate of the first meshed block.
+    pub mesh_origin: [i32; 3],
+    /// Number of meshed blocks per axis (16^3 for a section,
+    /// 16x256x16 for a column).
+    pub mesh_size: [usize; 3],
+    pub blocks: Vec<BlockState>,
+    /// Raw stored sky-light bytes (clamped to 15 on use).
+    pub sky_light: Vec<u8>,
+    /// Raw stored block-light bytes (clamped to 15 on use).
+    pub block_light: Vec<u8>,
+    /// Raw biome bytes (`BiomeId::get()`), `size[0] * size[2]` entries.
+    pub biomes: Vec<i8>,
+}
+
+/// A [`MesherSnapshot`] of one 16^3 section (see
+/// [`MesherSnapshot::capture_section`]).
+pub type SectionSnapshot = MesherSnapshot;
+/// A [`MesherSnapshot`] of a whole 16x256x16 column (see
+/// [`MesherSnapshot::capture_column`]).
+pub type ColumnSnapshot = MesherSnapshot;
+
+impl MesherSnapshot {
+    /// Copy the padded neighbourhood of `mesh_origin .. + mesh_size`
+    /// from the live world, using the same read rules as the live
+    /// mesher: inside `chunk` (y in 0..256) blocks/biomes come from
+    /// `chunk`, lights always from `nbrs`, everything else from
+    /// `nbrs`. Capturing through these rules is what makes
+    /// snapshot meshing bit-identical to live meshing.
+    pub fn capture_range(
+        chunk: &Chunk,
+        nbrs: &dyn WorldAccess,
+        mesh_origin: [i32; 3],
+        mesh_size: [usize; 3],
+    ) -> Self {
+        let origin = [mesh_origin[0] - 1, mesh_origin[1] - 1, mesh_origin[2] - 1];
+        let size = [mesh_size[0] + 2, mesh_size[1] + 2, mesh_size[2] + 2];
+        let cells = size[0] * size[1] * size[2];
+        let mut blocks = Vec::with_capacity(cells);
+        let mut sky_light = Vec::with_capacity(cells);
+        let mut block_light = Vec::with_capacity(cells);
+        for ly in 0..size[1] {
+            let wy = origin[1] + ly as i32;
+            for lz in 0..size[2] {
+                let wz = origin[2] + lz as i32;
+                for lx in 0..size[0] {
+                    let pos = BlockPos::new(origin[0] + lx as i32, wy, wz);
+                    blocks.push(
+                        if pos.chunk_pos() == chunk.pos && (0..256).contains(&pos.y) {
+                            chunk.get((pos.x & 15) as u8, pos.y as u16, (pos.z & 15) as u8)
+                        } else {
+                            nbrs.block(pos)
+                        },
+                    );
+                    sky_light.push(nbrs.sky_light(pos));
+                    block_light.push(nbrs.block_light(pos));
+                }
+            }
+        }
+        let mut biomes = Vec::with_capacity(size[0] * size[2]);
+        for lz in 0..size[2] {
+            let wz = origin[2] + lz as i32;
+            for lx in 0..size[0] {
+                let wx = origin[0] + lx as i32;
+                let cp = ChunkPos::new(wx >> 4, wz >> 4);
+                let b = if cp == chunk.pos {
+                    chunk.biome((wx & 15) as u8, (wz & 15) as u8)
+                } else {
+                    nbrs.biome(wx, wz)
+                };
+                biomes.push(b.get());
+            }
+        }
+        Self {
+            origin,
+            size,
+            mesh_origin,
+            mesh_size,
+            blocks,
+            sky_light,
+            block_light,
+            biomes,
+        }
+    }
+
+    /// Snapshot of the single 16^3 section `section_y` (0..16) of
+    /// `chunk`'s column.
+    pub fn capture_section(chunk: &Chunk, nbrs: &dyn WorldAccess, section_y: u8) -> Self {
+        Self::capture_range(
+            chunk,
+            nbrs,
+            [chunk.pos.x * 16, section_y as i32 * 16, chunk.pos.z * 16],
+            [16, 16, 16],
+        )
+    }
+
+    /// Snapshot of the whole 16x256x16 column of `chunk`.
+    pub fn capture_column(chunk: &Chunk, nbrs: &dyn WorldAccess) -> Self {
+        Self::capture_range(
+            chunk,
+            nbrs,
+            [chunk.pos.x * 16, 0, chunk.pos.z * 16],
+            [16, 256, 16],
+        )
+    }
+
+    fn cell_index(&self, pos: BlockPos) -> Option<usize> {
+        let lx = pos.x - self.origin[0];
+        let ly = pos.y - self.origin[1];
+        let lz = pos.z - self.origin[2];
+        if (0..self.size[0] as i32).contains(&lx)
+            && (0..self.size[1] as i32).contains(&ly)
+            && (0..self.size[2] as i32).contains(&lz)
+        {
+            Some(((ly as usize * self.size[2]) + lz as usize) * self.size[0] + lx as usize)
+        } else {
+            None
+        }
+    }
+
+    /// Block at a world position; `AIR` outside the padded range.
+    pub fn block_at(&self, pos: BlockPos) -> BlockState {
+        match self.cell_index(pos) {
+            Some(i) => self.blocks[i],
+            None => BlockState::AIR,
+        }
+    }
+
+    /// Raw stored sky light at a world position; 0 outside.
+    pub fn sky_light_at(&self, pos: BlockPos) -> u8 {
+        match self.cell_index(pos) {
+            Some(i) => self.sky_light[i],
+            None => 0,
+        }
+    }
+
+    /// Raw stored block light at a world position; 0 outside.
+    pub fn block_light_at(&self, pos: BlockPos) -> u8 {
+        match self.cell_index(pos) {
+            Some(i) => self.block_light[i],
+            None => 0,
+        }
+    }
+
+    /// Biome at a world column; Ocean (0) outside the padded range.
+    pub fn biome_at(&self, x: i32, z: i32) -> BiomeId {
+        let lx = x - self.origin[0];
+        let lz = z - self.origin[2];
+        if (0..self.size[0] as i32).contains(&lx) && (0..self.size[2] as i32).contains(&lz) {
+            BiomeId(self.biomes[lz as usize * self.size[0] + lx as usize])
+        } else {
+            BiomeId(0)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -647,8 +849,15 @@ fn norm_u16(x: f32) -> u16 {
 /// v0 at the sprite's top edge (image y grows downward); the glow
 /// backend flips the image on upload, so GL v=1 is the sprite top:
 /// `v_gl = 1 - v_pixel`.
-fn sprite_uv(atlas: &AtlasIndex, name: &str, cu: f32, cv: f32) -> [u16; 2] {
-    let [u0, v0, u1, v1] = atlas.uv_rect(name);
+///
+/// The rect is resolved once per face/quad/block (see the per-block
+/// texture cache in the mesher core) and reused for all four corners
+/// via [`sprite_uv_rect`] below; the rect depends only on the
+/// texture name, never on the corner, so resolving it once per
+/// face/quad/block and reusing the float arithmetic per corner
+/// is identical to resolving it per corner.
+fn sprite_uv_rect(rect: [f32; 4], cu: f32, cv: f32) -> [u16; 2] {
+    let [u0, v0, u1, v1] = rect;
     let u = u0 + cu * (u1 - u0);
     let v_pixel = v1 - cv * (v1 - v0);
     let v_gl = 1.0 - v_pixel;
@@ -946,48 +1155,248 @@ fn fluid_cell_weight(state: BlockState) -> f32 {
 // Mesher core
 // ---------------------------------------------------------------------------
 
+/// Where block/light/biome reads come from: the live world, or an
+/// owned [`MesherSnapshot`]. Reads and their precedence (chunk
+/// snapshot inside the meshed chunk, live world outside; lights
+/// always from the world) are identical on both paths — the
+/// snapshot is filled through exactly those rules by
+/// [`MesherSnapshot::capture_range`].
+enum MesherSource<'a> {
+    Live {
+        chunk: &'a Chunk,
+        nbrs: &'a dyn WorldAccess,
+    },
+    Snapshot(&'a MesherSnapshot),
+}
+
+/// Per-block texture -> UV-rect cache: at most 8 distinct textures
+/// (a cube block needs <= 6, model blocks a handful). Linear
+/// search beats hashing for this size and allocates nothing.
+struct BlockTextureCache<'n> {
+    entries: [Option<(&'n str, [f32; 4])>; 8],
+    len: usize,
+}
+
+impl<'n> BlockTextureCache<'n> {
+    fn new() -> Self {
+        Self {
+            entries: [None; 8],
+            len: 0,
+        }
+    }
+
+    fn get(&self, name: &str) -> Option<[f32; 4]> {
+        self.entries[..self.len]
+            .iter()
+            .filter_map(|e| *e)
+            .find(|(n, _)| *n == name)
+            .map(|(_, r)| r)
+    }
+
+    fn put(&mut self, name: &'n str, rect: [f32; 4]) {
+        if self.len < self.entries.len() {
+            self.entries[self.len] = Some((name, rect));
+            self.len += 1;
+        }
+    }
+}
+
+/// Flat light-cache geometry for the live path: one section plus a
+/// one-cell border per axis, `[x][y][z]` linearized as
+/// `((ly * 18) + lz) * 18 + lx` with two bytes (sky, block) per
+/// cell. Every sample for a block in the section lies within the
+/// padded 18^3 neighbourhood (see [`MesherSnapshot`] docs); a
+/// sample outside it falls back to a direct uncached read, which
+/// keeps results identical regardless.
+const LIGHT_CACHE_DIM: usize = 18;
+const LIGHT_CACHE_CELLS: usize = LIGHT_CACHE_DIM * LIGHT_CACHE_DIM * LIGHT_CACHE_DIM;
+const LIGHT_CACHE_MISS: u8 = 255;
+
 struct Mesher<'a> {
-    chunk: &'a Chunk,
-    nbrs: &'a dyn WorldAccess,
+    source: MesherSource<'a>,
     opts: &'a RenderOpts,
     atlas: &'a AtlasIndex,
     /// Real block models; `None` = placeholder-only path.
     models: Option<&'a BlockModelSet>,
-    /// Mixed-brightness cache: world pos -> (sky, block), clamped 0..15.
-    light_cache: HashMap<BlockPos, (f32, f32)>,
+    /// Sprite-name -> resolved UV rect interning table for this
+    /// mesh run. A miss resolves through `AtlasIndex::uv_rect`
+    /// (missingno fallback included) exactly once per distinct
+    /// texture; hits are plain copies. Values are pure functions
+    /// of the atlas, so sharing the table across sections of a
+    /// column cannot change output.
+    uv_intern: HashMap<String, [f32; 4]>,
+    /// Flat `(sky, block)` light cache for the live path, two
+    /// clamped bytes per cell (`LIGHT_CACHE_MISS` = empty; clamped
+    /// values are <= 15 so the sentinel is unambiguous). Empty on
+    /// the snapshot path, which reads its arrays directly.
+    light_cells: Vec<u8>,
+    /// World coordinate of light-cache cell `[0, 0, 0]`; reset per
+    /// section by `reset_light_cache`.
+    light_origin: [i32; 3],
+    base_x: i32,
+    base_z: i32,
 }
 
 impl<'a> Mesher<'a> {
+    fn new_live(
+        chunk: &'a Chunk,
+        nbrs: &'a dyn WorldAccess,
+        opts: &'a RenderOpts,
+        atlas: &'a AtlasIndex,
+        models: Option<&'a BlockModelSet>,
+    ) -> Self {
+        Self {
+            source: MesherSource::Live { chunk, nbrs },
+            opts,
+            atlas,
+            models,
+            uv_intern: HashMap::new(),
+            light_cells: vec![LIGHT_CACHE_MISS; LIGHT_CACHE_CELLS * 2],
+            light_origin: [chunk.pos.x * 16 - 1, -1, chunk.pos.z * 16 - 1],
+            base_x: chunk.pos.x * 16,
+            base_z: chunk.pos.z * 16,
+        }
+    }
+
+    fn new_snapshot(
+        snap: &'a MesherSnapshot,
+        opts: &'a RenderOpts,
+        atlas: &'a AtlasIndex,
+        models: Option<&'a BlockModelSet>,
+    ) -> Self {
+        Self {
+            source: MesherSource::Snapshot(snap),
+            opts,
+            atlas,
+            models,
+            uv_intern: HashMap::new(),
+            light_cells: Vec::new(),
+            light_origin: snap.origin,
+            base_x: snap.mesh_origin[0],
+            base_z: snap.mesh_origin[2],
+        }
+    }
+
     /// Block at a world position. Inside the meshed chunk the snapshot
-    /// `chunk` is authoritative; outside, `nbrs` is.
+    /// `chunk` is authoritative; outside, `nbrs` is. On the snapshot
+    /// path the copied arrays are authoritative inside the padded
+    /// range and air outside it.
     fn block_at(&self, pos: BlockPos) -> BlockState {
-        if pos.chunk_pos() == self.chunk.pos && (0..256).contains(&pos.y) {
-            self.chunk
-                .get((pos.x & 15) as u8, pos.y as u16, (pos.z & 15) as u8)
-        } else {
-            self.nbrs.block(pos)
+        match &self.source {
+            MesherSource::Live { chunk, nbrs } => {
+                if pos.chunk_pos() == chunk.pos && (0..256).contains(&pos.y) {
+                    chunk.get((pos.x & 15) as u8, pos.y as u16, (pos.z & 15) as u8)
+                } else {
+                    nbrs.block(pos)
+                }
+            }
+            MesherSource::Snapshot(snap) => snap.block_at(pos),
         }
     }
 
     fn biome_at(&self, x: i32, z: i32) -> BiomeId {
-        let cp = ChunkPos::new(x >> 4, z >> 4);
-        if cp == self.chunk.pos {
-            self.chunk.biome((x & 15) as u8, (z & 15) as u8)
-        } else {
-            self.nbrs.biome(x, z)
+        match &self.source {
+            MesherSource::Live { chunk, nbrs } => {
+                let cp = ChunkPos::new(x >> 4, z >> 4);
+                if cp == chunk.pos {
+                    chunk.biome((x & 15) as u8, (z & 15) as u8)
+                } else {
+                    nbrs.biome(x, z)
+                }
+            }
+            MesherSource::Snapshot(snap) => snap.biome_at(x, z),
         }
     }
 
-    /// Cached clamped `(sky, block)` light at a world position.
-    fn light_at(&mut self, pos: BlockPos) -> (f32, f32) {
-        if let Some(v) = self.light_cache.get(&pos) {
-            return *v;
+    /// Uncached clamped `(sky, block)` light bytes at a world
+    /// position, from the live world or the snapshot arrays.
+    fn raw_light(&self, pos: BlockPos) -> (u8, u8) {
+        match &self.source {
+            MesherSource::Live { nbrs, .. } => {
+                (nbrs.sky_light(pos).min(15), nbrs.block_light(pos).min(15))
+            }
+            MesherSource::Snapshot(snap) => (
+                snap.sky_light_at(pos).min(15),
+                snap.block_light_at(pos).min(15),
+            ),
         }
-        let sky = self.nbrs.sky_light(pos).min(15) as f32;
-        let block = self.nbrs.block_light(pos).min(15) as f32;
-        let v = (sky, block);
-        self.light_cache.insert(pos, v);
-        v
+    }
+
+    /// Raw (unclamped) block light at `pos` for the AO gate,
+    /// mirroring the direct world read on the live path.
+    fn own_block_light(&self, pos: BlockPos) -> u8 {
+        match &self.source {
+            MesherSource::Live { nbrs, .. } => nbrs.block_light(pos),
+            MesherSource::Snapshot(snap) => snap.block_light_at(pos),
+        }
+    }
+
+    /// Cached clamped `(sky, block)` light at a world position, as
+    /// f32s. The flat section cache stores the same clamped bytes
+    /// the old map stored as f32s (integers 0..=15 are exact in
+    /// f32), so hits return identical values.
+    fn light_at(&mut self, pos: BlockPos) -> (f32, f32) {
+        if matches!(self.source, MesherSource::Snapshot(_)) {
+            let (sky, block) = self.raw_light(pos);
+            return (sky as f32, block as f32);
+        }
+        let lx = pos.x - self.light_origin[0];
+        let ly = pos.y - self.light_origin[1];
+        let lz = pos.z - self.light_origin[2];
+        let dim = LIGHT_CACHE_DIM as i32;
+        if (0..dim).contains(&lx) && (0..dim).contains(&ly) && (0..dim).contains(&lz) {
+            let i = (((ly as usize * LIGHT_CACHE_DIM) + lz as usize) * LIGHT_CACHE_DIM
+                + lx as usize)
+                * 2;
+            if self.light_cells[i] != LIGHT_CACHE_MISS {
+                return (self.light_cells[i] as f32, self.light_cells[i + 1] as f32);
+            }
+            let (sky, block) = self.raw_light(pos);
+            self.light_cells[i] = sky;
+            self.light_cells[i + 1] = block;
+            (sky as f32, block as f32)
+        } else {
+            let (sky, block) = self.raw_light(pos);
+            (sky as f32, block as f32)
+        }
+    }
+
+    /// Point the flat light cache at the padded neighbourhood of
+    /// the section starting at world `section_y0` and clear it
+    /// (allocation reused). No-op on the snapshot path.
+    fn reset_light_cache(&mut self, section_y0: i32) {
+        if matches!(self.source, MesherSource::Live { .. }) {
+            self.light_cells.fill(LIGHT_CACHE_MISS);
+            self.light_origin = [self.base_x - 1, section_y0 - 1, self.base_z - 1];
+        }
+    }
+
+    /// Resolved UV rect for `name`: interned per mesh run, so the
+    /// atlas lookup (with its missingno fallback) happens once per
+    /// distinct texture instead of once per corner.
+    fn intern_rect(&mut self, name: &str) -> [f32; 4] {
+        if let Some(r) = self.uv_intern.get(name).copied() {
+            return r;
+        }
+        let atlas = self.atlas;
+        let r = atlas.uv_rect(name);
+        self.uv_intern.insert(name.to_string(), r);
+        r
+    }
+
+    /// Rect for `name` through a per-block cache first, then the
+    /// run-wide interning table.
+    fn cached_block_rect<'n>(
+        &mut self,
+        cache: &mut BlockTextureCache<'n>,
+        name: &'n str,
+    ) -> [f32; 4] {
+        if let Some(r) = cache.get(name) {
+            return r;
+        }
+        let r = self.intern_rect(name);
+        cache.put(name, r);
+        r
     }
 
     /// 3x3 XZ-averaged biome temp/rain around world (x, z),
@@ -1034,32 +1443,40 @@ impl<'a> Mesher<'a> {
         }
     }
 
-    /// Per-vertex AO factor and averaged light nibbles for one
-    /// cube-face corner, returned as `(ao, sky, block)` f32s.
+    /// Per-corner AO factor and averaged light nibbles for the
+    /// four corners of one geometric face, as `(ao, sky, block)`
+    /// f32s in corner order.
     ///
     /// AO path (caller guarantees smooth && blocklight == 0): four
-    /// samples — the face-neighbour cell, the two tangent-side cells
-    /// and the diagonal corner cell — each contributing 0.2 if
-    /// opaque-cube else 1.0; vertex AO is their mean (practical
-    /// values 1.0 / 0.8 / 0.6 / 0.4 for 0..3 occluders). Light
-    /// channels are the mean of the same four samples with zero
-    /// channels replaced by the centre (face-neighbour) cell's
-    /// channel first.
+    /// samples per corner — the face-neighbour cell, the two
+    /// tangent-side cells and the diagonal corner cell — each
+    /// contributing 0.2 if opaque-cube else 1.0; vertex AO is their
+    /// mean (practical values 1.0 / 0.8 / 0.6 / 0.4 for 0..3
+    /// occluders). Light channels are the mean of the same four
+    /// samples with zero channels replaced by the centre
+    /// (face-neighbour) cell's channel first.
     ///
     /// Flat path: single sample at the face-neighbour cell (bucket
     /// direction); AO factor 1.0.
-    fn ao_and_light(
+    ///
+    /// The 3x3 neighbourhood of the face-neighbour cell (centre +
+    /// the 8 tangent offsets the four corners can reach) is read
+    /// once per face and shared by all four corners; each corner
+    /// then sums its four samples in the original
+    /// `[centre, side1, side2, corner]` order, so the f32 sums are
+    /// identical to recomputing them per corner.
+    fn gather_face_ao(
         &mut self,
         pos: BlockPos,
         dir: FaceDir,
-        corner: [f32; 3],
+        corners: [[f32; 3]; 4],
         ao_path: bool,
-    ) -> (f32, f32, f32) {
+    ) -> [(f32, f32, f32); 4] {
         let o = dir.offset();
         let centre = BlockPos::new(pos.x + o[0], pos.y + o[1], pos.z + o[2]);
         let centre_light = self.light_at(centre);
         if !ao_path {
-            return (1.0, centre_light.0, centre_light.1);
+            return [(1.0, centre_light.0, centre_light.1); 4];
         }
 
         let axis = dir.axis();
@@ -1071,55 +1488,57 @@ impl<'a> Mesher<'a> {
                 ti += 1;
             }
         }
-        let sign = |a: usize| -> i32 {
-            if corner[a] > 0.5 {
-                1
-            } else {
-                -1
-            }
-        };
-        let step = |base: BlockPos, a: usize, s: i32| -> BlockPos {
-            let mut c = [base.x, base.y, base.z];
-            c[a] += s;
-            BlockPos::new(c[0], c[1], c[2])
-        };
         let (t1, t2) = (tangents[0], tangents[1]);
-        let side1 = step(centre, t1, sign(t1));
-        let side2 = step(centre, t2, sign(t2));
-        let corner_pos = step(side1, t2, sign(t2));
 
-        self.ao_light_from_samples([centre, side1, side2, corner_pos], centre_light, true)
-    }
-
-    /// Shared AO/light averaging core (extracted from
-    /// [`Self::ao_and_light`]; cube-path arithmetic unchanged).
-    /// `samples` are `[centre, side1, side2, corner]` cells;
-    /// `ao_path == false` yields the flat centre sample, factor 1.
-    fn ao_light_from_samples(
-        &mut self,
-        samples: [BlockPos; 4],
-        centre_light: (f32, f32),
-        ao_path: bool,
-    ) -> (f32, f32, f32) {
-        if !ao_path {
-            return (1.0, centre_light.0, centre_light.1);
+        // Grid over tangent offsets -1..=1 from the centre cell,
+        // indexed [t1 + 1][t2 + 1].
+        let mut occ = [[0.0f32; 3]; 3];
+        let mut sky = [[0.0f32; 3]; 3];
+        let mut block = [[0.0f32; 3]; 3];
+        for d1 in -1i32..=1 {
+            for d2 in -1i32..=1 {
+                let mut c = [centre.x, centre.y, centre.z];
+                c[t1] += d1;
+                c[t2] += d2;
+                let p = BlockPos::new(c[0], c[1], c[2]);
+                let s = self.block_at(p);
+                occ[(d1 + 1) as usize][(d2 + 1) as usize] = if is_opaque_cube_opts(s, self.opts) {
+                    0.2
+                } else {
+                    1.0
+                };
+                let (sk, bl) = self.light_at(p);
+                sky[(d1 + 1) as usize][(d2 + 1) as usize] = sk;
+                block[(d1 + 1) as usize][(d2 + 1) as usize] = bl;
+            }
         }
-        let mut occ_sum = 0.0f32;
-        let mut sky_sum = 0.0f32;
-        let mut block_sum = 0.0f32;
-        for p in samples {
-            let s = self.block_at(p);
-            occ_sum += if is_opaque_cube_opts(s, self.opts) {
-                0.2
-            } else {
-                1.0
+
+        let mut out = [(0.0f32, 0.0f32, 0.0f32); 4];
+        for (i, corner) in corners.iter().enumerate() {
+            let sign = |a: usize| -> usize {
+                if corner[a] > 0.5 {
+                    2
+                } else {
+                    0
+                }
             };
-            let (sky, block) = self.light_at(p);
-            // Zero samples replaced by the centre cell FIRST.
-            sky_sum += if sky == 0.0 { centre_light.0 } else { sky };
-            block_sum += if block == 0.0 { centre_light.1 } else { block };
+            let (s1, s2) = (sign(t1), sign(t2));
+            // [centre, side1, side2, corner] in grid indices.
+            let pts = [(1, 1), (s1, 1), (1, s2), (s1, s2)];
+            let mut occ_sum = 0.0f32;
+            let mut sky_sum = 0.0f32;
+            let mut block_sum = 0.0f32;
+            for (a, b) in pts {
+                occ_sum += occ[a][b];
+                // Zero samples replaced by the centre cell FIRST.
+                let sk = sky[a][b];
+                let bl = block[a][b];
+                sky_sum += if sk == 0.0 { centre_light.0 } else { sk };
+                block_sum += if bl == 0.0 { centre_light.1 } else { bl };
+            }
+            out[i] = (occ_sum / 4.0, sky_sum / 4.0, block_sum / 4.0);
         }
-        (occ_sum / 4.0, sky_sum / 4.0, block_sum / 4.0)
+        out
     }
 
     fn light_nibbles(sky: f32, block: f32) -> [u8; 2] {
@@ -1150,8 +1569,12 @@ impl<'a> Mesher<'a> {
 
         // AO path iff smooth lighting && the block's own block light
         // is 0 (RenderOpts has no AO toggle field).
-        let own_block_light = self.nbrs.block_light(pos);
+        let own_block_light = self.own_block_light(pos);
         let ao_path = self.opts.smooth_lighting && own_block_light == 0;
+
+        // Per-blockstate texture -> UV-rect table for this block;
+        // the grass overlay rect joins it on first side face.
+        let mut tex_cache: BlockTextureCache<'static> = BlockTextureCache::new();
 
         for face in CUBE_FACES {
             let dir = face.dir;
@@ -1164,16 +1587,20 @@ impl<'a> Mesher<'a> {
 
             let tint = tint_for(state, dir, centre_raw, temp, rain);
             let tex = texture_name_for(state, dir);
+            let rect = self.cached_block_rect(&mut tex_cache, tex);
             let shade = dir.shade();
             let normal = dir.normal_i8();
+            // AO/light neighbourhood gathered once per face and
+            // shared by the four corners.
+            let ao_results = self.gather_face_ao(pos, dir, face.corners, ao_path);
 
             let mut verts = [Vertex::new([0.0; 3], [0; 4], [0; 2], [0; 2], normal); 4];
             for (i, corner) in face.corners.iter().enumerate() {
-                let (ao, sky, block) = self.ao_and_light(pos, dir, *corner, ao_path);
+                let (ao, sky, block) = ao_results[i];
                 verts[i] = Vertex::new(
                     [wx + corner[0], wy + corner[1], wz + corner[2]],
                     color8(tint, shade * ao),
-                    sprite_uv(self.atlas, tex, face.uvs[i][0], face.uvs[i][1]),
+                    sprite_uv_rect(rect, face.uvs[i][0], face.uvs[i][1]),
                     Self::light_nibbles(sky, block),
                     normal,
                 );
@@ -1190,6 +1617,7 @@ impl<'a> Mesher<'a> {
             if is_grass && dir.is_horizontal() {
                 let gtint = grass_tint_color(centre_raw, temp, rain);
                 let orect_name = "blocks/grass_side_overlay";
+                let orect = self.cached_block_rect(&mut tex_cache, orect_name);
                 let n = dir.normal();
                 let mut overts = verts;
                 for (i, v) in overts.iter_mut().enumerate() {
@@ -1201,7 +1629,7 @@ impl<'a> Mesher<'a> {
                         base.pos[1] + n[1] * 0.005,
                         base.pos[2] + n[2] * 0.005,
                     ];
-                    v.uv = sprite_uv(self.atlas, orect_name, face.uvs[i][0], face.uvs[i][1]);
+                    v.uv = sprite_uv_rect(orect, face.uvs[i][0], face.uvs[i][1]);
                     // Base side tint is white, so base.color already
                     // equals shade*AO per channel; multiply by gtint.
                     v.color = [
@@ -1250,30 +1678,87 @@ impl<'a> Mesher<'a> {
             .unwrap_or_else(|| Self::dominant_face_dir(quad.normal))
     }
 
-    /// Per-vertex AO/light for one model quad corner. Axis-aligned
-    /// quads use the shared `ao_sample_offsets` (centre/side/corner cells)
-    /// through the shared averaging core; diagonal quads fall back
-    /// to the dominant-axis `ao_and_light` approximation.
-    fn quad_ao_and_light(
+    /// Per-corner AO/light for one model quad, gathered once.
+    /// Axis-aligned quads use the shared `ao_sample_offsets`
+    /// (centre/side/corner cells): the distinct sample cells
+    /// across the four corners (centre shared by all, sides and
+    /// corners shared pairwise) are read once each, then every
+    /// corner sums its four samples in the original order with
+    /// its own centre cell's light as the zero-replacement, so
+    /// the f32 arithmetic matches per-corner recomputation.
+    /// Diagonal quads fall back to the dominant-axis
+    /// [`Self::gather_face_ao`] approximation.
+    fn gather_quad_ao(
         &mut self,
         pos: BlockPos,
         quad: &BuiltQuad,
-        idx: usize,
         ao_enabled: bool,
-    ) -> (f32, f32, f32) {
+    ) -> [(f32, f32, f32); 4] {
         if let Some(offsets) = quad.ao_sample_offsets() {
-            let cell = |o: [i32; 3]| BlockPos::new(pos.x + o[0], pos.y + o[1], pos.z + o[2]);
-            let samples = [
-                cell(offsets[idx][0]),
-                cell(offsets[idx][1]),
-                cell(offsets[idx][2]),
-                cell(offsets[idx][3]),
-            ];
-            let centre_light = self.light_at(samples[0]);
-            return self.ao_light_from_samples(samples, centre_light, ao_enabled);
+            // Distinct cells to read: all four samples per corner
+            // on the AO path; centre cells only on the flat path
+            // (the averaging core reads nothing else there).
+            let mut uniq = [[0i32; 3]; 16];
+            let mut occ = [0.0f32; 16];
+            let mut sky = [0.0f32; 16];
+            let mut block = [0.0f32; 16];
+            let mut n = 0usize;
+            let take = |uniq: &[[i32; 3]; 16], n: usize, off: [i32; 3]| -> Option<usize> {
+                uniq[..n].iter().position(|u| *u == off)
+            };
+            for corner_offsets in &offsets {
+                for (j, off) in corner_offsets.iter().enumerate() {
+                    if !ao_enabled && j > 0 {
+                        continue;
+                    }
+                    if take(&uniq, n, *off).is_none() {
+                        let p = BlockPos::new(pos.x + off[0], pos.y + off[1], pos.z + off[2]);
+                        let s = self.block_at(p);
+                        occ[n] = if is_opaque_cube_opts(s, self.opts) {
+                            0.2
+                        } else {
+                            1.0
+                        };
+                        let (sk, bl) = self.light_at(p);
+                        sky[n] = sk;
+                        block[n] = bl;
+                        uniq[n] = *off;
+                        n += 1;
+                    }
+                }
+            }
+            let mut out = [(0.0f32, 0.0f32, 0.0f32); 4];
+            for (i, corner_offsets) in offsets.iter().enumerate() {
+                let ci = take(&uniq, n, corner_offsets[0]).expect("centre cell gathered above");
+                let centre_light = (sky[ci], block[ci]);
+                if !ao_enabled {
+                    out[i] = (1.0, centre_light.0, centre_light.1);
+                    continue;
+                }
+                let mut occ_sum = 0.0f32;
+                let mut sky_sum = 0.0f32;
+                let mut block_sum = 0.0f32;
+                for off in corner_offsets {
+                    let k = take(&uniq, n, *off).expect("sample cell gathered above");
+                    occ_sum += occ[k];
+                    // Zero samples replaced by the centre cell FIRST.
+                    sky_sum += if sky[k] == 0.0 {
+                        centre_light.0
+                    } else {
+                        sky[k]
+                    };
+                    block_sum += if block[k] == 0.0 {
+                        centre_light.1
+                    } else {
+                        block[k]
+                    };
+                }
+                out[i] = (occ_sum / 4.0, sky_sum / 4.0, block_sum / 4.0);
+            }
+            return out;
         }
         let dir = Self::quad_light_dir(quad);
-        self.ao_and_light(pos, dir, quad.positions[idx], ao_enabled)
+        self.gather_face_ao(pos, dir, quad.positions, ao_enabled)
     }
 
     /// Biome tint for one built quad: `tintindex` present dispatches
@@ -1704,8 +2189,11 @@ impl<'a> Mesher<'a> {
         } else {
             (0, 0.8, 0.4)
         };
-        let own_block_light = self.nbrs.block_light(pos);
+        let own_block_light = self.own_block_light(pos);
         let ao_path = self.opts.smooth_lighting && own_block_light == 0;
+        // Per-blockstate texture -> UV-rect table for this block's
+        // quads (cube models reuse one texture across faces).
+        let mut tex_cache: BlockTextureCache<'_> = BlockTextureCache::new();
 
         for quad in quads {
             // Declared-cullface culling (first version): cull iff
@@ -1728,9 +2216,13 @@ impl<'a> Mesher<'a> {
             let ao_enabled = ao_path && quad.ambient_occlusion;
             let is_overlay = state.id().get() == 2 && quad.texture == "blocks/grass_side_overlay";
             let n = quad.normal;
+            // AO/light gathered once per quad; UV rect resolved
+            // once per distinct texture of this block.
+            let ao_results = self.gather_quad_ao(pos, quad, ao_enabled);
+            let rect = self.cached_block_rect(&mut tex_cache, quad.texture.as_str());
             let mut verts = [Vertex::new([0.0; 3], [0; 4], [0; 2], [0; 2], normal); 4];
             for (i, vert) in verts.iter_mut().enumerate() {
-                let (ao, sky, block) = self.quad_ao_and_light(pos, quad, i, ao_enabled);
+                let (ao, sky, block) = ao_results[i];
                 let mut p = [
                     wx + quad.positions[i][0],
                     wy + quad.positions[i][1],
@@ -1744,7 +2236,7 @@ impl<'a> Mesher<'a> {
                 *vert = Vertex::new(
                     p,
                     color8(tint, shade * ao),
-                    sprite_uv(self.atlas, &quad.texture, quad.uvs[i][0], quad.uvs[i][1]),
+                    sprite_uv_rect(rect, quad.uvs[i][0], quad.uvs[i][1]),
                     Self::light_nibbles(sky, block),
                     normal,
                 );
@@ -1781,12 +2273,13 @@ impl<'a> Mesher<'a> {
         let above_fluid = fluid_family(self.block_at(above).id().get()) == Some(family);
         let below_fluid = fluid_family(self.block_at(below).id().get()) == Some(family);
 
-        let atlas = self.atlas;
+        // One UV rect for every fluid vertex of this block.
+        let rect = self.intern_rect(tex);
         let mk = |p: [f32; 3], uv: [f32; 2], normal: [i8; 3], shade: f32, light: (f32, f32)| {
             Vertex::new(
                 p,
                 color8(tint, shade),
-                sprite_uv(atlas, tex, uv[0], uv[1]),
+                sprite_uv_rect(rect, uv[0], uv[1]),
                 Self::light_nibbles(light.0, light.1),
                 normal,
             )
@@ -1923,33 +2416,95 @@ impl<'a> Mesher<'a> {
         }
     }
 
-    fn run(&mut self) -> MeshedChunk {
-        let mut out = MeshedChunk::empty();
-        let base_x = self.chunk.pos.x * 16;
-        let base_z = self.chunk.pos.z * 16;
-        for ly in 0..256u16 {
+    /// Whether the 16-aligned chunk of `height` blocks starting at
+    /// world `y0` contains only air. On the live path a full
+    /// section reads the section's block-id bytes directly
+    /// (absent section = all air); other ranges fall back to
+    /// per-cell reads. An all-air range emits no quads — blocks in
+    /// neighbouring ranges still emit their faces toward it — so
+    /// skipping it cannot change output.
+    fn range_is_all_air(&self, y0: i32, height: i32) -> bool {
+        match &self.source {
+            MesherSource::Live { chunk, .. } => {
+                if height == 16 && y0 % 16 == 0 && (0..256).contains(&y0) {
+                    match chunk.section((y0 >> 4) as u8) {
+                        Some(s) => s.is_all_air(),
+                        None => true,
+                    }
+                } else {
+                    (y0..y0 + height).all(|ly| {
+                        (0..16u8)
+                            .all(|lz| (0..16u8).all(|lx| chunk.get(lx, ly as u16, lz).is_air()))
+                    })
+                }
+            }
+            MesherSource::Snapshot(snap) => (y0..y0 + height).all(|ly| {
+                (0..16i32).all(|lz| {
+                    (0..16i32).all(|lx| {
+                        snap.block_at(BlockPos::new(
+                            snap.mesh_origin[0] + lx,
+                            ly,
+                            snap.mesh_origin[2] + lz,
+                        ))
+                        .is_air()
+                    })
+                })
+            }),
+        }
+    }
+
+    /// Mesh blocks with world y in `y0..y1` (a range of at most 16
+    /// in y, so the flat light cache covers every sample), in the
+    /// original `y -> z -> x` order.
+    fn run_blocks_into(&mut self, out: &mut MeshedChunk, y0: i32, y1: i32) {
+        for ly in y0..y1 {
             for lz in 0..16u8 {
                 for lx in 0..16u8 {
-                    let state = self.chunk.get(lx, ly, lz);
+                    let state = match &self.source {
+                        MesherSource::Live { chunk, .. } => chunk.get(lx, ly as u16, lz),
+                        MesherSource::Snapshot(snap) => snap.block_at(BlockPos::new(
+                            self.base_x + lx as i32,
+                            ly,
+                            self.base_z + lz as i32,
+                        )),
+                    };
                     if state.is_air() {
                         continue;
                     }
-                    let pos = BlockPos::new(base_x + lx as i32, ly as i32, base_z + lz as i32);
+                    let pos = BlockPos::new(self.base_x + lx as i32, ly, self.base_z + lz as i32);
                     if is_fluid(state) {
                         // Fluids always use the corner-height path,
                         // never block models (module docs).
-                        self.mesh_fluid_block(&mut out, pos, state);
+                        self.mesh_fluid_block(out, pos, state);
                     } else if let Some(quads) = self.resolve_model_quads(pos, state) {
-                        self.mesh_model_block(&mut out, pos, state, &quads);
+                        self.mesh_model_block(out, pos, state, &quads);
                     } else if !cube_model(state).is_empty() {
-                        self.mesh_cube_block(&mut out, pos, state);
+                        self.mesh_cube_block(out, pos, state);
                     }
                     // else: known non-cube placeholder, emits nothing
                     // (no model resolved; see module docs).
                 }
             }
         }
-        out
+    }
+
+    /// Mesh world y in `y0..y1` in successive <=16-tall chunks
+    /// (sections when the range is section-aligned), resetting
+    /// the flat light cache per chunk and skipping all-air chunks.
+    /// Chunk order is ascending y and block order inside a chunk
+    /// is the original `y -> z -> x`, so a full column processed
+    /// this way emits vertices/indices in exactly the order the
+    /// flat loop did.
+    fn run_into(&mut self, out: &mut MeshedChunk, y0: i32, y1: i32) {
+        let mut cy = y0;
+        while cy < y1 {
+            let end = (cy + 16).min(y1);
+            if !self.range_is_all_air(cy, end - cy) {
+                self.reset_light_cache(cy);
+                self.run_blocks_into(out, cy, end);
+            }
+            cy = end;
+        }
     }
 }
 
@@ -1986,15 +2541,90 @@ pub fn mesh_chunk_with_models(
     atlas: &AtlasIndex,
     models: Option<&BlockModelSet>,
 ) -> MeshedChunk {
-    let mut m = Mesher {
-        chunk,
-        nbrs,
-        opts,
-        atlas,
-        models,
-        light_cache: HashMap::new(),
-    };
-    m.run()
+    let mut m = Mesher::new_live(chunk, nbrs, opts, atlas, models);
+    let mut out = MeshedChunk::empty();
+    m.run_into(&mut out, 0, 256);
+    out
+}
+
+/// Mesh one 16x16x16 section (`section_y` in 0..16) of a column.
+///
+/// Same emission, culling and AO rules as
+/// [`mesh_chunk_with_models`], restricted to blocks with world y in
+/// `section_y * 16 .. section_y * 16 + 16`; neighbour, light and
+/// biome reads still come from the full live world, so faces and
+/// AO at the section border match the column mesh exactly. An
+/// all-air section returns an empty [`MeshedChunk`] without
+/// iterating its blocks. Concatenating the 16 sections in
+/// ascending order reproduces the column mesh per layer (vertices
+/// in the same order; indices rebased per section).
+pub fn mesh_section(
+    chunk: &Chunk,
+    nbrs: &dyn WorldAccess,
+    section_y: u8,
+    opts: &RenderOpts,
+    atlas: &AtlasIndex,
+    models: Option<&BlockModelSet>,
+) -> MeshedChunk {
+    let mut m = Mesher::new_live(chunk, nbrs, opts, atlas, models);
+    let mut out = MeshedChunk::empty();
+    let y0 = section_y as i32 * 16;
+    m.run_into(&mut out, y0, y0 + 16);
+    out
+}
+
+/// Mesh a range of sections (`sections` in 0..16, ascending) into
+/// one [`MeshedChunk`]: the concatenation of [`mesh_section`] over
+/// the range, sharing the run's UV interning table. `0..16` is
+/// exactly [`mesh_chunk_with_models`]' output per layer.
+pub fn mesh_sections(
+    chunk: &Chunk,
+    nbrs: &dyn WorldAccess,
+    sections: std::ops::Range<u8>,
+    opts: &RenderOpts,
+    atlas: &AtlasIndex,
+    models: Option<&BlockModelSet>,
+) -> MeshedChunk {
+    let mut m = Mesher::new_live(chunk, nbrs, opts, atlas, models);
+    let mut out = MeshedChunk::empty();
+    for section_y in sections {
+        let y0 = section_y as i32 * 16;
+        m.run_into(&mut out, y0, y0 + 16);
+    }
+    out
+}
+
+/// Mesh the range recorded in an owned [`MesherSnapshot`] (see
+/// [`MesherSnapshot::capture_section`] /
+/// [`MesherSnapshot::capture_column`]) without consulting any live
+/// world. For a snapshot built from the same chunk/world through
+/// `capture_*`, the output is bit-identical to the corresponding
+/// live mesh ([`mesh_section`], [`mesh_sections`] or
+/// [`mesh_chunk_with_models`]), because the snapshot was copied
+/// through the live read rules and covers every neighbour sample
+/// with its one-cell padding.
+pub fn mesh_section_snapshot(
+    snap: &MesherSnapshot,
+    opts: &RenderOpts,
+    atlas: &AtlasIndex,
+    models: Option<&BlockModelSet>,
+) -> MeshedChunk {
+    let mut m = Mesher::new_snapshot(snap, opts, atlas, models);
+    let mut out = MeshedChunk::empty();
+    let y0 = snap.mesh_origin[1];
+    m.run_into(&mut out, y0, y0 + snap.mesh_size[1] as i32);
+    out
+}
+
+/// Alias for [`mesh_section_snapshot`] for snapshots whose meshed
+/// range is a whole column rather than a single section.
+pub fn mesh_snapshot(
+    snap: &MesherSnapshot,
+    opts: &RenderOpts,
+    atlas: &AtlasIndex,
+    models: Option<&BlockModelSet>,
+) -> MeshedChunk {
+    mesh_section_snapshot(snap, opts, atlas, models)
 }
 
 /// Compatibility entry point: [`mesh_chunk`] buckets merged in
@@ -3320,5 +3950,244 @@ mod tests {
             .all(|v| v.pos[1] >= 64.0 && v.pos[1] <= 64.5));
         assert_indices_in_bounds(&out.solid);
         assert_indices_in_bounds(&out.cutout);
+    }
+
+    // -- section / snapshot parity ------------------------------------
+    //
+    // A column cut into 16-high sections, and the same column read
+    // through an owned snapshot, must reproduce the column mesh
+    // exactly (vertex order included; section indices rebased).
+
+    /// Stub world with position-varying light/biome/neighbour
+    /// fill, so light-cache and border reads are exercised
+    /// beyond the uniform `TestWorld`.
+    struct VarWorld {
+        chunk: Chunk,
+    }
+
+    impl WorldAccess for VarWorld {
+        fn block(&self, pos: BlockPos) -> BlockState {
+            if pos.chunk_pos() == self.chunk.pos && (0..256).contains(&pos.y) {
+                self.chunk
+                    .get((pos.x & 15) as u8, pos.y as u16, (pos.z & 15) as u8)
+            } else if (0..12).contains(&pos.y) {
+                BlockState::new(BlockId::new(1), 0)
+            } else {
+                BlockState::AIR
+            }
+        }
+        fn biome(&self, x: i32, z: i32) -> BiomeId {
+            BiomeId([1, 4, 6, 5, 21][(x * 31 + z * 17).rem_euclid(5) as usize])
+        }
+        fn sky_light(&self, pos: BlockPos) -> u8 {
+            (pos.x * 3 + pos.y * 5 + pos.z * 7).rem_euclid(16) as u8
+        }
+        fn block_light(&self, pos: BlockPos) -> u8 {
+            if pos.x.rem_euclid(8) == 0 && pos.y.rem_euclid(16) == 0 {
+                5
+            } else {
+                0
+            }
+        }
+        fn is_chunk_loaded(&self, pos: ChunkPos) -> bool {
+            pos == self.chunk.pos
+        }
+        fn chunk_if_loaded(&self, pos: ChunkPos) -> Option<&Chunk> {
+            if pos == self.chunk.pos {
+                Some(&self.chunk)
+            } else {
+                None
+            }
+        }
+        fn height_at(&self, _x: i32, _z: i32) -> u16 {
+            64
+        }
+    }
+
+    /// Chunk exercising section borders (y 15/16 and 31/32), chunk
+    /// borders (x/z 0 and 15), fluids, glass, leaves, grass and
+    /// AO occluders across the borders.
+    fn rich_chunk() -> Chunk {
+        let mut c = Chunk::new(ChunkPos::new(0, 0));
+        let stone = BlockState::new(BlockId::new(1), 0);
+        let dirt = BlockState::new(BlockId::new(3), 0);
+        let grass = BlockState::new(BlockId::new(2), 0);
+        let glass = BlockState::new(BlockId::new(20), 0);
+        let sand = BlockState::new(BlockId::new(12), 0);
+        for x in 0..16u8 {
+            for z in 0..16u8 {
+                c.set(x, 12, z, stone).unwrap();
+                c.set(x, 13, z, dirt).unwrap();
+                if (x + z) % 3 == 0 {
+                    c.set(x, 14, z, grass).unwrap();
+                }
+            }
+        }
+        // Border column at the chunk corner, crossing y=15/16.
+        c.set(0, 15, 8, glass).unwrap();
+        c.set(0, 16, 8, sand).unwrap();
+        c.set(0, 17, 8, stone).unwrap();
+        c.set(15, 31, 15, stone).unwrap();
+        c.set(15, 32, 15, grass).unwrap();
+        c.set(15, 20, 15, glass).unwrap();
+        // AO occluder pair across the 15/16 border.
+        c.set(8, 14, 8, stone).unwrap();
+        c.set(9, 15, 9, stone).unwrap();
+        c.set(9, 16, 9, stone).unwrap();
+        c.set(8, 16, 8, dirt).unwrap();
+        // Water body crossing the border, with a falling neighbour.
+        c.set(5, 15, 5, BlockState::new(BlockId::new(8), 0))
+            .unwrap();
+        c.set(5, 16, 5, BlockState::new(BlockId::new(8), 3))
+            .unwrap();
+        c.set(6, 16, 5, BlockState::new(BlockId::new(9), 8))
+            .unwrap();
+        // Leaves cluster and a lone border block.
+        c.set(3, 17, 3, BlockState::new(BlockId::new(18), 0))
+            .unwrap();
+        c.set(3, 18, 3, BlockState::new(BlockId::new(18), 1))
+            .unwrap();
+        c.set(0, 33, 0, stone).unwrap();
+        c
+    }
+
+    /// Concatenate per-section meshes layer by layer, rebasing
+    /// indices — the exact-order composition a column mesh must
+    /// equal.
+    fn concat_meshed(parts: &[MeshedChunk]) -> MeshedChunk {
+        let mut out = MeshedChunk::empty();
+        for part in parts {
+            for layer in [
+                RenderLayer::Solid,
+                RenderLayer::CutoutMipped,
+                RenderLayer::Cutout,
+                RenderLayer::Translucent,
+            ] {
+                let m = part.layer(layer);
+                let base = out.layer_mut(layer).vertices.len() as u32;
+                out.layer_mut(layer).vertices.extend_from_slice(&m.vertices);
+                out.layer_mut(layer)
+                    .indices
+                    .extend(m.indices.iter().map(|i| base + i));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn section_concat_equals_column_exact_placeholder() {
+        let c = rich_chunk();
+        let world = VarWorld { chunk: c.clone() };
+        let atlas = model_atlas();
+        let opts = RenderOpts::default();
+        let column = mesh_chunk(&c, &world, &opts, &atlas);
+        assert!(column.total_quads() > 100, "rich chunk must mesh");
+        let parts: Vec<MeshedChunk> = (0..16u8)
+            .map(|sy| mesh_section(&c, &world, sy, &opts, &atlas, None))
+            .collect();
+        assert_eq!(concat_meshed(&parts), column);
+        // Range entry point: 0..16 is the column; sub-ranges are
+        // the matching section concatenations.
+        assert_eq!(
+            mesh_sections(&c, &world, 0..16, &opts, &atlas, None),
+            column
+        );
+        assert_eq!(
+            mesh_sections(&c, &world, 1..3, &opts, &atlas, None),
+            concat_meshed(&parts[1..3])
+        );
+        assert_eq!(
+            mesh_sections(&c, &world, 2..2, &opts, &atlas, None),
+            MeshedChunk::empty()
+        );
+    }
+
+    #[test]
+    fn section_concat_equals_column_exact_with_models() {
+        let set = synthetic_model_set();
+        let mut c = Chunk::new(ChunkPos::new(0, 0));
+        // Model blocks straddling the y=15/16 section border.
+        c.set(8, 15, 8, BlockState::new(BlockId::new(44), 0))
+            .unwrap(); // bottom slab
+        c.set(9, 16, 8, BlockState::new(BlockId::new(44), 8))
+            .unwrap(); // top slab
+        c.set(8, 16, 9, BlockState::new(BlockId::new(53), 3))
+            .unwrap(); // stairs east
+        c.set(10, 15, 8, BlockState::new(BlockId::new(2), 0))
+            .unwrap(); // grass
+        c.set(11, 16, 8, BlockState::new(BlockId::new(85), 0))
+            .unwrap(); // fence
+        c.set(12, 16, 8, BlockState::new(BlockId::new(50), 5))
+            .unwrap(); // torch
+        c.set(8, 14, 8, BlockState::new(BlockId::new(1), 0))
+            .unwrap(); // stone support below slab
+        c.set(7, 15, 8, BlockState::new(BlockId::new(1), 0))
+            .unwrap();
+        let world = VarWorld { chunk: c.clone() };
+        let atlas = model_atlas();
+        let opts = RenderOpts::default();
+        let column = mesh_chunk_with_models(&c, &world, &opts, &atlas, Some(&set));
+        assert!(column.total_quads() >= 30, "model blocks must mesh");
+        let parts: Vec<MeshedChunk> = (0..16u8)
+            .map(|sy| mesh_section(&c, &world, sy, &opts, &atlas, Some(&set)))
+            .collect();
+        assert_eq!(concat_meshed(&parts), column);
+    }
+
+    #[test]
+    fn snapshot_equals_live_column_and_sections() {
+        let c = rich_chunk();
+        let world = VarWorld { chunk: c.clone() };
+        let atlas = model_atlas();
+        let opts = RenderOpts::default();
+        let live = mesh_chunk(&c, &world, &opts, &atlas);
+        let snap = MesherSnapshot::capture_column(&c, &world);
+        assert_eq!(mesh_section_snapshot(&snap, &opts, &atlas, None), live);
+        assert_eq!(mesh_snapshot(&snap, &opts, &atlas, None), live);
+        for sy in [0u8, 1, 2, 4, 15] {
+            let s = MesherSnapshot::capture_section(&c, &world, sy);
+            assert_eq!(
+                mesh_section_snapshot(&s, &opts, &atlas, None),
+                mesh_section(&c, &world, sy, &opts, &atlas, None),
+                "section {sy}"
+            );
+        }
+        // Snapshot of a model-path chunk: capture reads go through
+        // the same rules with a model set attached at mesh time.
+        let set = synthetic_model_set();
+        let mut mc = Chunk::new(ChunkPos::new(0, 0));
+        mc.set(8, 15, 8, BlockState::new(BlockId::new(44), 0))
+            .unwrap();
+        mc.set(8, 16, 8, BlockState::new(BlockId::new(2), 0))
+            .unwrap();
+        let mworld = VarWorld { chunk: mc.clone() };
+        let msnap = MesherSnapshot::capture_column(&mc, &mworld);
+        assert_eq!(
+            mesh_section_snapshot(&msnap, &opts, &atlas, Some(&set)),
+            mesh_chunk_with_models(&mc, &mworld, &opts, &atlas, Some(&set))
+        );
+    }
+
+    #[test]
+    fn empty_section_and_snapshot_defaults() {
+        let mut c = Chunk::new(ChunkPos::new(0, 0));
+        c.set(8, 10, 8, BlockState::new(BlockId::new(1), 0))
+            .unwrap();
+        let world = TestWorld::new(c.clone());
+        let atlas = test_atlas();
+        let opts = RenderOpts::default();
+        assert_eq!(
+            quads(&mesh_section(&c, &world, 0, &opts, &atlas, None).solid),
+            6
+        );
+        assert!(mesh_section(&c, &world, 7, &opts, &atlas, None).is_empty());
+        let snap = MesherSnapshot::capture_section(&c, &world, 7);
+        assert!(mesh_section_snapshot(&snap, &opts, &atlas, None).is_empty());
+        // Outside the padded range: air / 0 / Ocean defaults.
+        let far = BlockPos::new(999, 999, 999);
+        assert_eq!(snap.block_at(far), BlockState::AIR);
+        assert_eq!(snap.sky_light_at(far), 0);
+        assert_eq!(snap.block_light_at(far), 0);
+        assert_eq!(snap.biome_at(999, 999), BiomeId(0));
     }
 }

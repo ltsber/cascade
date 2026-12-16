@@ -2,9 +2,10 @@
 //!
 //! [`VoxelWorld`] wraps the HashMap-backed
 //! [`mc189_world::ChunkStore`](mc189_world::ChunkStore). On
-//! [`VoxelWorld::load_chunk`] the generated chunk gets a heightmap sky-light
-//! fill (full brightness above the surface, attenuated by 2 per water
-//! cell, matching the recompute flood's cost)
+//! [`VoxelWorld::load_chunk`] the generated chunk is first decorated
+//! (lakes/ores/trees/flora, per-chunk seeded; see `load_chunk`), then gets a
+//! heightmap sky-light fill (full brightness above the surface,
+//! attenuated by 2 per water cell, matching the recompute flood's cost)
 //! so the world is visible before real lighting lands. That fill is
 //! generation-time only: after a block
 //! edit, [`VoxelWorld::recompute_sky_light`] rebuilds the edited chunk's
@@ -40,8 +41,21 @@ impl VoxelWorld {
         }
     }
 
-    /// Generate chunk `pos` with `gen` and insert it (with sky-light fill).
-    /// Returns `false` without generating if the chunk is already loaded.
+    /// Generate chunk `pos` with `gen`, decorate it, and insert it
+    /// (with sky-light fill). Returns `false` without generating if the
+    /// chunk is already loaded.
+    ///
+    /// Stage order: base terrain ([`mc189_worldgen::terrain`]) →
+    /// populate decoration ([`mc189_worldgen::decorate`]: lakes, ores,
+    /// trees, flora; per-chunk populate stream from `gen.seed()` via
+    /// [`mc189_worldgen::decorate::populate_seed`]) → sky-light fill.
+    /// Decoration runs before the fill so the fill's heightmap sees the
+    /// final blocks: the decorate pass refreshes the heightmap to the
+    /// canopy top, so cells inside/below a canopy stay dark instead of
+    /// being flood-lit through the leaves. Decoration writes are
+    /// clipped to this chunk (canopy/lake spill into neighbours is
+    /// dropped; see the decorate module docs). Carving is not part of
+    /// this path.
     pub fn load_chunk(
         &mut self,
         gen: &mc189_worldgen::terrain::TerrainGenerator,
@@ -51,6 +65,7 @@ impl VoxelWorld {
             return false;
         }
         let mut chunk = gen.generate_chunk(pos);
+        mc189_worldgen::decorate::decorate_populated_chunk(&mut chunk, gen.seed());
         fill_sky_light_from_heightmap(&mut chunk);
         // Not previously loaded (checked above), so no chunk is replaced.
         let _ = self.store.insert_chunk(chunk);
@@ -792,54 +807,142 @@ mod tests {
         assert!(!world.load_chunk(&gen, ChunkPos::new(0, 0)));
 
         // Sky-light fill: full brightness at the top, block light
-        // still zero. The heightmap cell is
-        // the BOTTOM water cell of its column, at saturating
-        // 15 - 2*depth (was flat 15 before the fix); the floor cell
-        // below mirrors that level. The depth is derived from the
-        // generated column itself (not a pinned constant): seed-42
-        // terrain premises moved with the worldgen fitting
-        // (18-deep column originally, shallow after biome/noise
-        // fixes), and density fitting will move it again.
-        // Hand-derived underwater tables are pinned in the light
-        // tests.
+        // still zero. Expectations are derived from the generated
+        // column itself (not pinned constants): seed-42 terrain
+        // premises moved with worldgen fitting (deep water column
+        // originally, shallow later, beach land currently), and
+        // density fitting will move them again. Hand-derived
+        // underwater tables are pinned in the light tests below.
         let height = world.store.height_at(0, 0);
         assert!((1..256).contains(&height), "height {height}");
-        assert_eq!(
-            world.store.block(BlockPos::new(0, height as i32, 0)),
-            WATER,
-            "seed-42 premise: heightmap cell is water"
-        );
-        let mut depth: i32 = 0;
-        while world
-            .store
-            .block(BlockPos::new(0, height as i32 + depth, 0))
-            == WATER
-        {
-            depth += 1;
-        }
-        assert!(
-            depth >= 1,
-            "water column at seed-42 (0,0) has depth {depth}"
-        );
-        let expected = 15u8.saturating_sub(2 * depth as u8);
         assert_eq!(world.store.sky_light(BlockPos::new(0, 255, 0)), 15);
-        assert_eq!(
-            world.store.sky_light(BlockPos::new(0, height as i32, 0)),
-            expected,
-            "bottom water cell: 15 - 2*depth (depth={depth})"
-        );
-        // Below the heightmap the fill does not reach past the
-        // underwater floor mirror: the floor cell mirrors the bottom
-        // water cell's level (raw-64 hand-made pin is in the
-        // sky-fill parity test below).
-        assert_eq!(
-            world
-                .store
-                .sky_light(BlockPos::new(0, height as i32 - 1, 0)),
-            expected
-        );
         assert_eq!(world.store.sky_light(BlockPos::new(15, 255, 15)), 15);
         assert_eq!(world.store.block_light(BlockPos::new(0, 255, 0)), 0);
+        // Column-derived fill expectation: the seed-42 (0,0) premise
+        // moved with terrain fitting (currently a beach-land column:
+        // heightmap = top sand + 1, the cell above it air). Derive
+        // the expectation from the column itself so either terrain
+        // convention keeps this smoke honest: a water heightmap cell
+        // attenuates 15 - 2*depth with the floor mirrored (the
+        // hand-made pins below cover that path exactly); an air
+        // heightmap cell is lit full from the heightmap up.
+        let cell = world.store.block(BlockPos::new(0, height as i32, 0));
+        if cell == WATER {
+            let mut depth: i32 = 0;
+            while world
+                .store
+                .block(BlockPos::new(0, height as i32 + depth, 0))
+                == WATER
+            {
+                depth += 1;
+            }
+            assert!(
+                depth >= 1,
+                "water column at seed-42 (0,0) has depth {depth}"
+            );
+            let expected = 15u8.saturating_sub(2 * depth as u8);
+            assert_eq!(
+                world.store.sky_light(BlockPos::new(0, height as i32, 0)),
+                expected,
+                "bottom water cell: 15 - 2*depth (depth={depth})"
+            );
+            assert_eq!(
+                world
+                    .store
+                    .sky_light(BlockPos::new(0, height as i32 - 1, 0)),
+                expected
+            );
+        } else {
+            assert!(
+                cell.is_air(),
+                "land heightmap cell must be air, got {cell:?}"
+            );
+            assert_eq!(
+                world.store.sky_light(BlockPos::new(0, height as i32, 0)),
+                15
+            );
+        }
+    }
+
+    /// `load_chunk` wiring: a generated+decorated chunk carries tree
+    /// logs/leaves and underground ores. Deterministic bounded search
+    /// over (seed, chunk) candidates (centre-biome filtered); the
+    /// first match is asserted on directly, so the case is pinned by
+    /// the search order, not chosen by hand.
+    #[test]
+    fn load_chunk_decorates_trees_and_underground_ores() {
+        const LOGS: [u8; 3] = [17, 162, 163];
+        const LEAVES: [u8; 2] = [18, 161];
+        const ORES: [u8; 7] = [16, 15, 14, 73, 56, 21, 129];
+        let mut found: Option<(i64, i32, i32, VoxelWorld)> = None;
+        'search: for seed in [42i64, 1, 7, 12345, 2024, 555, 999, 31337] {
+            let gen = mc189_worldgen::terrain::TerrainGenerator::new(seed, false);
+            for cz in -6i32..6 {
+                for cx in -6i32..6 {
+                    let raw = gen
+                        .biome_grid()
+                        .biome_at(cx * 16 + 8, cz * 16 + 8)
+                        .to_raw_u8();
+                    if !matches!(raw, 1 | 4 | 5 | 18 | 21 | 27 | 29 | 32 | 35) {
+                        continue;
+                    }
+                    let mut world = VoxelWorld::new();
+                    assert!(world.load_chunk(&gen, ChunkPos::new(cx, cz)));
+                    let (bx, bz) = (cx * 16, cz * 16);
+                    let count = |world: &VoxelWorld, ids: &[u8], y_max: i32| {
+                        let mut n = 0usize;
+                        for y in 0..y_max {
+                            for z in 0..16 {
+                                for x in 0..16 {
+                                    if ids.contains(
+                                        &world.block(BlockPos::new(bx + x, y, bz + z)).id().get(),
+                                    ) {
+                                        n += 1;
+                                    }
+                                }
+                            }
+                        }
+                        n
+                    };
+                    if count(&world, &LOGS, 256) > 0 && count(&world, &LEAVES, 256) > 0 {
+                        found = Some((seed, cx, cz, world));
+                        break 'search;
+                    }
+                }
+            }
+        }
+        let (seed, cx, cz, mut world) = found.expect("a tree-bearing chunk in the search window");
+        let (bx, bz) = (cx * 16, cz * 16);
+        let count = |world: &VoxelWorld, ids: &[u8], y_max: i32| {
+            let mut n = 0usize;
+            for y in 0..y_max {
+                for z in 0..16 {
+                    for x in 0..16 {
+                        if ids.contains(&world.block(BlockPos::new(bx + x, y, bz + z)).id().get()) {
+                            n += 1;
+                        }
+                    }
+                }
+            }
+            n
+        };
+        assert!(
+            count(&world, &LOGS, 256) > 0,
+            "seed {seed} chunk ({cx},{cz}) logs"
+        );
+        assert!(
+            count(&world, &LEAVES, 256) > 0,
+            "seed {seed} chunk ({cx},{cz}) leaves"
+        );
+        assert!(
+            count(&world, &ORES, 64) > 0,
+            "seed {seed} chunk ({cx},{cz}) must carry underground ores (y<64)"
+        );
+        // Idempotence with decoration live: second load is a no-op and
+        // the tree blocks are untouched.
+        let gen = mc189_worldgen::terrain::TerrainGenerator::new(seed, false);
+        assert!(!world.load_chunk(&gen, ChunkPos::new(cx, cz)));
+        assert!(count(&world, &LOGS, 256) > 0);
     }
 
     #[test]

@@ -56,13 +56,21 @@
 //! ## Validity
 //!
 //! - Land (pig/sheep/cow/mooshroom/chicken/rabbit/horse/donkey/
-//!   wolf/ocelot): chunk loaded; top-down ground = first non-air
-//!   cell; a snow layer (78) is transparent for the ground-id check
-//!   (the cell below it is the effective ground — creatures stand on
-//!   snow-covered grass in vanilla); effective ground ∈ `{2}` by
+//!   wolf/ocelot): chunk loaded; top-down ground = first
+//!   non-air, non-decoration cell (plant decoration — tall
+//!   grass/fern, flowers, small mushrooms, dead bush, crops,
+//!   reeds, lily pads, double plants — is transparent to the
+//!   scan and may occupy the feet/head cells, matching the
+//!   surface definition under which such blocks never raise
+//!   the stored heightmap); a snow layer (78) is transparent
+//!   for the ground-id check (the cell below it is the
+//!   effective ground — creatures stand on snow-covered grass
+//!   in vanilla); every other block (stone, leaves, logs,
+//!   water, ...) stops the scan. Effective ground ∈ `{2}` by
 //!   default, `{2, 12}` for rabbit/horse/donkey (grass/sand),
-//!   `{110, 2}` for mooshroom (mycelium/grass); feet (ground+1) and
-//!   head (ground+2) cells are air; `spawn_light(feet) ≥ 9` and
+//!   `{110, 2}` for mooshroom (mycelium/grass); feet (ground+1)
+//!   and head (ground+2) cells are air-or-decoration;
+//!   `spawn_light(feet) ≥ 9` and
 //!   `spawn_position_valid(true, dist3D)` with the spawn position at
 //!   the feet-cell centre `(x+0.5, feet_y, z+0.5)`.
 //! - Squid: highest water cell (8/9) `y ∈ [46, 62]`; the cell above
@@ -317,6 +325,26 @@ const BLOCK_FLOWING_WATER: u16 = 9;
 const BLOCK_SAND: u16 = 12;
 const BLOCK_SNOW_LAYER: u16 = 78;
 const BLOCK_MYCELIUM: u16 = 110;
+
+/// Non-blocking plant decoration ids (1.8.9): tall grass/fern
+/// (31), dead bush (32), yellow/red flowers (37, 38), small
+/// mushrooms (39, 40), wheat crops (59), sugar cane/reeds (83),
+/// lily pad (111), carrots/potatoes (141, 142), double plants
+/// (175). These have no movement-blocking collision and never
+/// raise the surface heightmap, so the land scan passes through
+/// them and a spawn may overlap them in the feet/head cells.
+fn is_plant_decoration(id: u16) -> bool {
+    matches!(
+        id,
+        31 | 32 | 37 | 38 | 39 | 40 | 59 | 83 | 111 | 141 | 142 | 175
+    )
+}
+
+/// Whether a feet/head cell may hold this block id at spawn:
+/// air, or plant decoration (see [`is_plant_decoration`]).
+fn spawn_cell_open(id: u16) -> bool {
+    id == BLOCK_AIR || is_plant_decoration(id)
+}
 /// Inclusive world-height scan bounds for top-down searches (1.8.9
 /// build height 256: cells 0..=255).
 const SCAN_TOP_Y: i32 = 255;
@@ -336,16 +364,17 @@ fn ground_allows(kind: AnimalKind, ground_id: u16) -> bool {
 }
 
 /// Top-down land placement: returns the feet y (ground+1) iff the
-/// first non-air cell from the top is an allowed ground for `kind`
-/// (snow layer 78 ⇒ cell below) and feet+head cells are air.
-/// Light and ring checks are the caller's (lists them jointly;
-/// keeping this helper to pure block geometry lets tests pin the
-/// ground table independently of light fixtures).
+/// first non-air, non-decoration cell from the top is an allowed
+/// ground for `kind` (snow layer 78 ⇒ cell below) and the
+/// feet+head cells are air or plant decoration. Light and ring
+/// checks are the caller's (lists them jointly; keeping this
+/// helper to pure block geometry lets tests pin the ground table
+/// independently of light fixtures).
 fn land_feet_y(w: &dyn SpawnWorld, kind: AnimalKind, x: i32, z: i32) -> Option<i32> {
     let mut y = SCAN_TOP_Y;
     while y >= SCAN_BOTTOM_Y {
         let id = w.spawn_block_id(x, y, z);
-        if id != BLOCK_AIR {
+        if id != BLOCK_AIR && !is_plant_decoration(id) {
             // Snow layer: the cell below is the effective ground;
             // the animal stands on top of the snow layer itself, so
             // feet_y is the topmost non-air cell + 1 either way.
@@ -361,10 +390,10 @@ fn land_feet_y(w: &dyn SpawnWorld, kind: AnimalKind, x: i32, z: i32) -> Option<i
                 return None;
             }
             let feet_y = y + 1;
-            if w.spawn_block_id(x, feet_y, z) != BLOCK_AIR {
+            if !spawn_cell_open(w.spawn_block_id(x, feet_y, z)) {
                 return None;
             }
-            if w.spawn_block_id(x, feet_y + 1, z) != BLOCK_AIR {
+            if !spawn_cell_open(w.spawn_block_id(x, feet_y + 1, z)) {
                 return None;
             }
             return Some(feet_y);
@@ -669,6 +698,14 @@ mod tests {
         Flat(u16),
         /// Grass at y=62, snow layer (78) at y=63, air above.
         SnowOver(u16),
+        /// Ground `id` at y=63, decoration at y=64 (the feet cell).
+        Decorated { ground: u16, decor: u16 },
+        /// Ground `g` at y=63, decoration at y=64, stone at y=65
+        /// (the head cell).
+        DecoratedHead { ground: u16, decor: u16 },
+        /// Ground `ground` at y=63, air at y=64..=65, block `above`
+        /// at y=66 (canopy/log over the column).
+        Canopy { ground: u16, above: u16 },
         /// All air (bat cave with no ceiling — there is no ceiling rule).
         Air,
         /// Stone bed up to `bed`, water `bed+1..=top`, air above.
@@ -710,6 +747,41 @@ mod tests {
                         below
                     } else if y == 63 {
                         BLOCK_SNOW_LAYER
+                    } else {
+                        0
+                    }
+                }
+                Terrain::Decorated { ground, decor } => {
+                    if y < 63 {
+                        1
+                    } else if y == 63 {
+                        ground
+                    } else if y == 64 {
+                        decor
+                    } else {
+                        0
+                    }
+                }
+                Terrain::DecoratedHead { ground, decor } => {
+                    if y < 63 {
+                        1
+                    } else if y == 63 {
+                        ground
+                    } else if y == 64 {
+                        decor
+                    } else if y == 65 {
+                        1
+                    } else {
+                        0
+                    }
+                }
+                Terrain::Canopy { ground, above } => {
+                    if y < 63 {
+                        1
+                    } else if y == 63 {
+                        ground
+                    } else if y == 66 {
+                        above
                     } else {
                         0
                     }
@@ -1372,6 +1444,184 @@ mod tests {
                     .is_empty(),
                 "plains kinds reject mycelium ground"
             );
+        }
+    }
+
+    #[test]
+    fn decoration_transparent_scan_and_blocking_tops() {
+        // Plant decoration is transparent to the land scan and may
+        // occupy the feet cell; every non-decoration block stops
+        // the scan (leaves/log/water/stone/cactus/pumpkin tops and
+        // canopy over grass all reject for a grass kind).
+        for decor in [31u16, 32, 37, 38, 39, 40, 59, 83, 111, 141, 142, 175] {
+            assert!(is_plant_decoration(decor), "decor {decor}");
+            let w = FakeWorld::new(1, 15, Terrain::Decorated { ground: 2, decor });
+            assert_eq!(
+                land_feet_y(&w, AnimalKind::Pig, 40, 8),
+                Some(64),
+                "pig on grass under decor {decor}"
+            );
+        }
+        // Blocking ids are never decoration (cactus 81 included:
+        // it stops the scan like any solid top).
+        for id in [1u16, 2, 8, 9, 12, 17, 18, 78, 81, 86, 110, 161, 162] {
+            assert!(!is_plant_decoration(id), "blocking {id}");
+            assert!(!spawn_cell_open(id), "closed cell {id}");
+        }
+        assert!(spawn_cell_open(0), "air is open");
+        assert!(spawn_cell_open(31), "decoration cell is open");
+        let cases: &[(Terrain, AnimalKind, bool)] = &[
+            // Decoration over a non-allowed ground still rejects.
+            (
+                Terrain::Decorated {
+                    ground: 1,
+                    decor: 31,
+                },
+                AnimalKind::Pig,
+                false,
+            ),
+            (
+                Terrain::Decorated {
+                    ground: 12,
+                    decor: 31,
+                },
+                AnimalKind::Pig,
+                false,
+            ),
+            (
+                Terrain::Decorated {
+                    ground: 12,
+                    decor: 37,
+                },
+                AnimalKind::Rabbit,
+                true,
+            ),
+            (
+                Terrain::Decorated {
+                    ground: 110,
+                    decor: 31,
+                },
+                AnimalKind::Mooshroom,
+                true,
+            ),
+            // Stone in the head cell rejects even under decoration.
+            (
+                Terrain::DecoratedHead {
+                    ground: 2,
+                    decor: 31,
+                },
+                AnimalKind::Pig,
+                false,
+            ),
+            // Blocking tops reject for a grass kind.
+            (Terrain::Flat(18), AnimalKind::Pig, false), // oak leaves top
+            (Terrain::Flat(161), AnimalKind::Pig, false), // acacia leaves top
+            (Terrain::Flat(8), AnimalKind::Pig, false),  // still water top
+            (Terrain::Flat(9), AnimalKind::Cow, false),  // flowing water top
+            (Terrain::Flat(86), AnimalKind::Sheep, false), // pumpkin top
+            (Terrain::Flat(81), AnimalKind::Rabbit, false), // cactus top
+            // Canopy/log over grass stops the scan before the grass.
+            (
+                Terrain::Canopy {
+                    ground: 2,
+                    above: 18,
+                },
+                AnimalKind::Pig,
+                false,
+            ),
+            (
+                Terrain::Canopy {
+                    ground: 2,
+                    above: 161,
+                },
+                AnimalKind::Sheep,
+                false,
+            ),
+            (
+                Terrain::Canopy {
+                    ground: 2,
+                    above: 17,
+                },
+                AnimalKind::Pig,
+                false,
+            ),
+        ];
+        for (terrain, kind, ok) in cases {
+            let w = FakeWorld::new(1, 15, terrain.clone());
+            let got = land_feet_y(&w, *kind, 40, 8);
+            assert_eq!(got.is_some(), *ok, "{kind:?} on {terrain:?} => {got:?}");
+            if *ok {
+                assert_eq!(got, Some(64), "{kind:?} feet on {terrain:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn decoration_tick_level_deterministic_and_rejections() {
+        // Deterministic: plains/grass with tall grass in every
+        // feet cell, seed 42, 57 eligible ring chunks — the draw
+        // order is the bare-grass one, so tick 1 is the pinned
+        // sheep group at the pinned positions, feet y=64 on
+        // grass y=63 (decorated cell).
+        let w = FakeWorld::new(
+            1,
+            15,
+            Terrain::Decorated {
+                ground: 2,
+                decor: 31,
+            },
+        );
+        let chunks = ring_chunks(57);
+        let mut a = AnimalWorld::new(42);
+        let mut d = SpawnDirector::new(42);
+        let ids = d.tick(&mut a, &w, PLAYER, &chunks);
+        assert_eq!(ids, vec![1, 2, 3, 4]);
+        assert_eq!(
+            kinds_of(&a, &ids),
+            vec![AnimalKind::Sheep; 4],
+            "decorated grass tick-1 kinds pinned"
+        );
+        for &id in &ids {
+            let s = a.get(id).expect("spawned");
+            let bx = s.entity.pos[0].floor() as i32;
+            let bz = s.entity.pos[2].floor() as i32;
+            assert_eq!(s.entity.pos[1], 64.0, "feet y on decorated grass");
+            assert_eq!(
+                w.spawn_block_id(bx, 63, bz),
+                2,
+                "ground below feet is grass"
+            );
+            assert_eq!(
+                w.spawn_block_id(bx, 64, bz),
+                31,
+                "feet cell holds the decoration"
+            );
+        }
+        // Rejections at tick level (20 ticks each, plains biome):
+        // decoration over stone, leaves tops, leaves canopy over
+        // grass — nothing spawns (bat fails light 15; water list
+        // is empty in plains).
+        for terrain in [
+            Terrain::Decorated {
+                ground: 1,
+                decor: 31,
+            },
+            Terrain::Flat(18),
+            Terrain::Canopy {
+                ground: 2,
+                above: 18,
+            },
+        ] {
+            let w = FakeWorld::new(1, 15, terrain.clone());
+            let mut a = AnimalWorld::new(22);
+            let mut d = SpawnDirector::new(22);
+            for _ in 0..20 {
+                assert!(
+                    d.tick(&mut a, &w, PLAYER, &chunks).is_empty(),
+                    "no spawn on {terrain:?}"
+                );
+            }
+            assert_eq!(a.len(), 0, "no spawn on {terrain:?}");
         }
     }
 

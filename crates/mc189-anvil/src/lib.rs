@@ -6,10 +6,11 @@
 //!   timestamp header tables, per-chunk `length | compression | payload`
 //!   records; compression 1 = gzip, 2 = zlib, 0/3 rejected as corrupt)
 //!   into `BTreeMap<ChunkPos, Chunk>` ([`mc189_world::Chunk`]). Section
-//!   `Blocks`/`Data`/`BlockLight`/`SkyLight` byte arrays are copied
-//!   verbatim into the world [`mc189_world::Section`] arrays — nibble
-//!   packing is NOT flipped: even index = low nibble here and in Anvil
-//!   storage (candidate; see `mc189-world` crate docs).
+//!   `Blocks`/`Data`/`BlockLight`/`SkyLight` byte arrays become the
+//!   world [`mc189_world::Section`] via `Section::from_anvil_arrays`
+//!   (the writer expands back through the matching accessors) —
+//!   nibble packing is NOT flipped: even index = low nibble here and
+//!   in Anvil storage (candidate; see `mc189-world` crate docs).
 //!   Unknown `Level` keys ride in `Chunk::extra_nbt` verbatim.
 //! - [`read_level_dat`] parses a (gzip or raw) `level.dat` root
 //!   `{FML, Forge, Data}` into [`LevelData`]: typed `Data` fields

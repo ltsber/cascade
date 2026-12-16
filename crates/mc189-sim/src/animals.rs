@@ -109,7 +109,7 @@
 //!   [`InteractOutcome`]; `Mover::Flight` adds no velocity damping
 //!   (the goal owns all velocity).
 
-use crate::collision::move_entity;
+use crate::collision::{has_collision, move_entity_with_cursor, SectionCursor};
 use crate::entities::{can_despawn, dist, AiContext, AiScheduler, Entity, MUTEX_MOVE};
 use crate::player::{
     BlockWorld, PlayerBody, GRAVITY_DRAG, GRAVITY_PER_TICK, JUMP_VELOCITY, LIQUID_GRAVITY_PER_TICK,
@@ -117,6 +117,7 @@ use crate::player::{
 };
 use mc189_core::{BlockId, BlockState};
 use mc189_java_math::JavaRandom;
+use std::collections::HashMap;
 
 /// Ticks the panic (flee) window stays armed after a hurt (candidate,
 /// frozen after step 6).
@@ -153,6 +154,108 @@ pub const MATE_RANGE: f64 = 8.0;
 pub const BREED_RANGE: f64 = 2.0;
 /// Ceiling probe cap in blocks.
 pub const CEILING_PROBE_CAP: f32 = 16.0;
+/// Probe bit for the ceiling scan (bat row only: `ceiling_dist` is
+/// read solely by the bat flight goal, and the hanging snap keys off
+/// the flight mover; every other species ships goals that never read
+/// either, so their ceiling inputs stay at the no-hit defaults).
+pub const PROBE_CEILING: u8 = 1;
+/// Species probe mask: which step-1 world probes a species needs.
+pub const fn species_probe_mask(kind: AnimalKind) -> u8 {
+    match kind {
+        AnimalKind::Bat => PROBE_CEILING,
+        _ => 0,
+    }
+}
+/// Radius (blocks, 3D inclusive) of the section-index neighbour
+/// list handed to goals as `nearby_entities`. Every shipped
+/// consumer of that list gates on a range well inside it
+/// (`WatchClosest` 6.0, legacy `Mate` 8.0), and the bridge's own
+/// mate/prey searches use their explicit ranges (≤16.0) against the
+/// same index.
+pub const NEARBY_QUERY_RADIUS: f64 = 16.0;
+
+/// 16×16×16 section coordinates of a position (floor per axis).
+pub type SectionKey = (i32, i32, i32);
+
+fn section_key_of(pos: [f64; 3]) -> SectionKey {
+    (
+        (pos[0].floor() as i32) >> 4,
+        (pos[1].floor() as i32) >> 4,
+        (pos[2].floor() as i32) >> 4,
+    )
+}
+
+/// Fast deterministic hasher for the spatial-index maps (FxHash
+/// algorithm): integer keys hash in a few ALU ops instead of SipHash.
+/// Safe here because no map iteration order ever reaches sim output
+/// — queries reduce candidates by `(dist, spawn index)` explicitly.
+#[derive(Default)]
+struct FxHasher {
+    hash: u64,
+}
+
+const FX_SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+
+impl FxHasher {
+    #[inline]
+    fn add(&mut self, w: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ w).wrapping_mul(FX_SEED);
+    }
+}
+
+impl std::hash::Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            self.add(u64::from_le_bytes(bytes[..8].try_into().unwrap()));
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            self.add(u64::from(u32::from_le_bytes(
+                bytes[..4].try_into().unwrap(),
+            )));
+            bytes = &bytes[4..];
+        }
+        for &b in bytes {
+            self.add(u64::from(b));
+        }
+    }
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add(u64::from(i));
+    }
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.add(u64::from(i));
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add(u64::from(i));
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+    #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.add(u64::from(i as u32));
+    }
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        self.add(i as u64);
+    }
+}
+
+/// Index map with the fast deterministic hasher above.
+type FastMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FxHasher>>;
 
 /// Raw 1.8.9 item ids used by [`AnimalWorld::interact`].
 pub const ITEM_BUCKET: u16 = 325;
@@ -1087,6 +1190,29 @@ pub struct AnimalWorld {
     /// `tick_with_input`; removed on pickup-collection or expiry.
     dropped_items: Vec<DroppedItem>,
     next_dropped_item_id: u32,
+    /// Section spatial index: section → entity ids (insertion order
+    /// within a section is an implementation detail; every query
+    /// reduces by `(dist, spawn index)` explicitly). Rebuilt from
+    /// current positions at each tick start (external `get_mut`
+    /// position edits between ticks therefore take effect), then
+    /// maintained incrementally as animals move, teleport, spawn
+    /// inside the breeding sweep, or are removed mid-tick. The
+    /// `animals` Vec order itself never changes here — it stays the
+    /// RNG draw backbone.
+    section_index: FastMap<SectionKey, Vec<u32>>,
+    /// Entity id → its current index section.
+    section_of: FastMap<u32, SectionKey>,
+    /// Entity id → index into `animals`, one slot per id ever
+    /// issued (ids are monotonic from 1; `u32::MAX` = not live).
+    /// Maintained on spawn and on every removal (suffix fixup);
+    /// verified against the Vec on lookup, with a linear fallback,
+    /// so a stale entry can never change a result.
+    id_to_idx: Vec<u32>,
+    /// Reused neighbour scratch (positions for `AiContext`), and
+    /// reused candidate-index scratch for section queries. Both
+    /// keep capacity across animals and ticks.
+    nearby_scratch: Vec<[f64; 3]>,
+    candidate_scratch: Vec<u32>,
 }
 
 impl AnimalWorld {
@@ -1101,6 +1227,11 @@ impl AnimalWorld {
             pending_block_changes: Vec::new(),
             dropped_items: Vec::new(),
             next_dropped_item_id: 1,
+            section_index: FastMap::default(),
+            section_of: FastMap::default(),
+            id_to_idx: vec![u32::MAX],
+            nearby_scratch: Vec::new(),
+            candidate_scratch: Vec::new(),
         }
     }
 
@@ -1178,7 +1309,28 @@ impl AnimalWorld {
             wool_regrow_ticks: 0,
             hanging: false,
         });
+        let idx = (self.animals.len() - 1) as u32;
+        while self.id_to_idx.len() <= id as usize {
+            self.id_to_idx.push(u32::MAX);
+        }
+        self.id_to_idx[id as usize] = idx;
+        let key = section_key_of(pos);
+        self.section_of.insert(id, key);
+        self.section_index.entry(key).or_default().push(id);
         id
+    }
+
+    /// Verified id → Vec index: map hit confirmed against the Vec,
+    /// linear scan otherwise (same result either way).
+    fn idx_of_id(&self, id: u32) -> Option<usize> {
+        if let Some(&idx) = self.id_to_idx.get(id as usize) {
+            if let Some(a) = self.animals.get(idx as usize) {
+                if a.entity.id == id {
+                    return Some(idx as usize);
+                }
+            }
+        }
+        self.animals.iter().position(|a| a.entity.id == id)
     }
 
     /// Apply `amount` damage to animal `id`. Returns false (no event, no
@@ -1189,9 +1341,10 @@ impl AnimalWorld {
     /// [`AnimalEvent::Hurt`] is queued for the next [`AnimalWorld::tick`].
     /// Death itself is processed by the next tick (step 7).
     pub fn hurt(&mut self, id: u32, amount: f32, attacker: Option<[f64; 3]>) -> bool {
-        let Some(state) = self.animals.iter_mut().find(|a| a.entity.id == id) else {
+        let Some(idx) = self.idx_of_id(id) else {
             return false;
         };
+        let state = &mut self.animals[idx];
         if state.entity.health <= 0.0 {
             return false;
         }
@@ -1268,12 +1421,36 @@ impl AnimalWorld {
         let pending_block_changes = &mut self.pending_block_changes;
         let dropped_items = &mut self.dropped_items;
         let next_dropped_item_id = &mut self.next_dropped_item_id;
+        let section_index = &mut self.section_index;
+        let section_of = &mut self.section_of;
+        let id_to_idx = &mut self.id_to_idx;
+        let nearby_scratch = &mut self.nearby_scratch;
+        let candidate_scratch = &mut self.candidate_scratch;
+        // Rebuild the spatial index from current positions at tick
+        // start (positions may have been edited between ticks), then
+        // maintain it incrementally below as animals move or leave.
+        section_index.clear();
+        section_of.clear();
+        for (idx, a) in animals.iter().enumerate() {
+            while id_to_idx.len() <= a.entity.id as usize {
+                id_to_idx.push(u32::MAX);
+            }
+            id_to_idx[a.entity.id as usize] = idx as u32;
+            let key = section_key_of(a.entity.pos);
+            section_of.insert(a.entity.id, key);
+            section_index.entry(key).or_default().push(a.entity.id);
+        }
+        // One section cursor for the whole tick: reset per animal so
+        // probes and the bridge move share cached sections within an
+        // animal, never across animals.
+        let mut cursor = SectionCursor::new(world);
         let mut i = 0usize;
         while i < animals.len() {
+            cursor.reset();
             // Dead pending removal (killed by `hurt` between ticks):
             // emit Died, remove, consume no despawn draw.
             if animals[i].entity.health <= 0.0 {
-                let dead = animals.remove(i);
+                let dead = remove_animal_at(animals, section_index, section_of, id_to_idx, i);
                 events.push(AnimalEvent::Died {
                     id: dead.entity.id,
                     kind: dead.params.kind,
@@ -1298,10 +1475,19 @@ impl AnimalWorld {
             let yaw_deg = animals[i].entity.yaw;
 
             // -- Step 1: world probes + AiContext -------------------------
-            let in_water = overlapped_liquid(world, pos_before, eff_w, eff_h);
-            let standing_on_grass = block_below_is_grass(world, pos_before);
-            let ahead_blocked = ahead_is_blocked(world, pos_before, yaw_deg);
-            let ceiling_bottom = ceiling_bottom_above(world, pos_before, eff_h);
+            let in_water = overlapped_liquid(&mut cursor, pos_before, eff_w, eff_h);
+            let standing_on_grass = block_below_is_grass(&mut cursor, pos_before);
+            let ahead_blocked = ahead_is_blocked(&mut cursor, pos_before, yaw_deg);
+            // Ceiling scan gated by species probe mask (plus the
+            // flight mover, whose hanging snap consumes the bottom):
+            // non-bat ctx keeps the 16.0 no-hit default below.
+            let ceiling_bottom = if species_probe_mask(params.kind) & PROBE_CEILING != 0
+                || params.mover == Mover::Flight
+            {
+                ceiling_bottom_above(&mut cursor, pos_before, eff_h)
+            } else {
+                None
+            };
             let ceiling_dist = match ceiling_bottom {
                 Some(bottom) => ((bottom - (pos_before[1] + f64::from(eff_h))) as f32)
                     .clamp(0.0, CEILING_PROBE_CAP),
@@ -1312,29 +1498,59 @@ impl AnimalWorld {
             // Computed pre-scheduler from the pre-move position/yaw.
             let ahead_out_of_bounds =
                 walk_bounds.is_some_and(|b| ahead_point_out_of_bounds(pos_before, yaw_deg, &b));
-            let nearby: Vec<[f64; 3]> = animals
-                .iter()
-                .enumerate()
-                .filter(|(j, _)| *j != i)
-                .map(|(_, a)| a.entity.pos)
-                .collect();
+            // Neighbour list for the ctx (only consumed when the
+            // scheduler runs; sitting animals skip it), in spawn
+            // order within [`NEARBY_QUERY_RADIUS`] via the section
+            // index. Indices in the list are spawn-order positions,
+            // so `nearest_nearby` tie-breaking is unchanged.
+            if !sitting {
+                fill_nearby_indexed(
+                    animals,
+                    section_index,
+                    id_to_idx,
+                    i,
+                    candidate_scratch,
+                    nearby_scratch,
+                );
+            }
             // Bridge-computed neighbour queries: positions-only
             // ctx cannot carry kinds/ids, so these resolve here.
-            let mate_pos = nearest_where(animals, i, MATE_RANGE, |a| {
-                !a.is_baby && a.params.kind == params.kind && a.love_ticks > 0
-            });
+            let mate_pos = nearest_where_indexed(
+                animals,
+                section_index,
+                id_to_idx,
+                i,
+                MATE_RANGE,
+                candidate_scratch,
+                |a| !a.is_baby && a.params.kind == params.kind && a.love_ticks > 0,
+            );
             let prey_pos = if params.aggro_range > 0.0 {
-                nearest_where(animals, i, f64::from(params.aggro_range), |a| {
-                    params.prey_kinds.contains(&a.params.kind)
-                })
+                nearest_where_indexed(
+                    animals,
+                    section_index,
+                    id_to_idx,
+                    i,
+                    f64::from(params.aggro_range),
+                    candidate_scratch,
+                    |a| params.prey_kinds.contains(&a.params.kind),
+                )
             } else {
                 None
             };
             let parent_pos = parent_id.and_then(|pid| {
-                animals
-                    .iter()
-                    .find(|a| a.entity.id == pid)
+                id_to_idx
+                    .get(pid as usize)
+                    .copied()
+                    .filter(|&pidx| pidx != u32::MAX)
+                    .and_then(|pidx| animals.get(pidx as usize))
+                    .filter(|a| a.entity.id == pid)
                     .map(|a| a.entity.pos)
+                    .or_else(|| {
+                        animals
+                            .iter()
+                            .find(|a| a.entity.id == pid)
+                            .map(|a| a.entity.pos)
+                    })
             });
             animals[i].standing_on_grass = standing_on_grass;
             animals[i].ahead_blocked = ahead_blocked;
@@ -1401,7 +1617,7 @@ impl AnimalWorld {
                 ctx.head_pitch = pose_pitch;
                 ctx.target = target_pos;
                 ctx.held_item = player_held_item;
-                ctx.nearby_entities = nearby;
+                ctx.nearby_entities = std::mem::take(nearby_scratch);
                 ctx.tick_count = tick_count;
                 ctx.in_water = in_water;
                 ctx.hurt_recently = panic_ticks > 0;
@@ -1425,6 +1641,11 @@ impl AnimalWorld {
                 ctx.killer_bunny = killer_bunny;
                 ctx.ahead_out_of_bounds = ahead_out_of_bounds;
                 let ran = scheduler.tick(&mut ctx);
+                // Return the neighbour buffer to the scratch pool
+                // (capacity retained across animals and ticks).
+                let mut returned = std::mem::take(&mut ctx.nearby_entities);
+                returned.clear();
+                *nearby_scratch = returned;
                 let pose_out = (ctx.head_yaw_add, ctx.head_pitch, ctx.hanging);
                 let damage = ctx.damage_dealt;
                 // Graze side-channel (see `Graze` docs in
@@ -1454,7 +1675,15 @@ impl AnimalWorld {
                     });
                 } else if damage > 0.0 {
                     if let Some(tp) = target_pos {
-                        if let Some(victim_idx) = nearest_index_within(animals, i, tp, 1.0) {
+                        if let Some(victim_idx) = nearest_index_within_indexed(
+                            animals,
+                            section_index,
+                            id_to_idx,
+                            i,
+                            tp,
+                            1.0,
+                            candidate_scratch,
+                        ) {
                             let victim_pos = animals[i].entity.pos;
                             let victim_id = animals[victim_idx].entity.id;
                             apply_bridge_damage(&mut animals[victim_idx], damage, victim_pos);
@@ -1502,7 +1731,7 @@ impl AnimalWorld {
                 body.eye_height = eff_h * 0.85;
                 body.on_ground = state.entity.on_ground;
                 body.in_water = in_water;
-                move_entity(&mut body, world);
+                move_entity_with_cursor(&mut body, &mut cursor);
 
                 state.entity.pos = body.pos;
                 state.entity.on_ground = body.on_ground;
@@ -1553,8 +1782,12 @@ impl AnimalWorld {
             //    through unloaded edges, which would otherwise fall
             //    forever when no play-side sweep runs. Persistence
             //    does not exempt: no ground exists below y=0.
+            // The bridge move (and any hanging snap) changed this
+            // animal's position; publish it to the index before any
+            // later animal queries the neighbourhood.
+            refresh_section_membership(section_index, section_of, id, animals[i].entity.pos);
             if animals[i].entity.pos[1] < VOID_DESPAWN_Y && !animals[i].entity.on_ground {
-                animals.remove(i);
+                remove_animal_at(animals, section_index, section_of, id_to_idx, i);
                 continue;
             }
 
@@ -1588,7 +1821,7 @@ impl AnimalWorld {
                 // block actually under the sheep). Deduped against
                 // changes already queued this tick.
                 if graze_completed && params.kind == AnimalKind::Sheep {
-                    let (bpos, below) = block_below_state(world, state.entity.pos);
+                    let (bpos, below) = block_below_state(&mut cursor, state.entity.pos);
                     if u16::from(below.id().get()) == BLOCK_GRASS_ID && below.meta() == 0 {
                         let change = PendingBlockChange {
                             pos: bpos,
@@ -1636,7 +1869,7 @@ impl AnimalWorld {
                 }
             }
             if remove {
-                animals.remove(i);
+                remove_animal_at(animals, section_index, section_of, id_to_idx, i);
                 continue;
             }
 
@@ -1687,6 +1920,11 @@ impl AnimalWorld {
                 }
             }
 
+            // Teleport (step 6.5) may have moved this animal across
+            // sections; publish before the despawn step and the next
+            // animal's queries.
+            refresh_section_membership(section_index, section_of, id, animals[i].entity.pos);
+
             // -- Step 7: despawn (contract in `entities::can_despawn`) --
             // Tamed animals never despawn: folding `tamed`
             // into `persistent` skips the draw entirely — the one
@@ -1695,7 +1933,7 @@ impl AnimalWorld {
             let d = dist(animals[i].entity.pos, player_pos);
             let persistent = animals[i].entity.is_persistent() || animals[i].tamed;
             if can_despawn(d, persistent, rng) {
-                animals.remove(i);
+                remove_animal_at(animals, section_index, section_of, id_to_idx, i);
                 continue;
             }
             i += 1;
@@ -1710,10 +1948,31 @@ impl AnimalWorld {
         // timer inside spawn, after any variant draws — kinds with
         // variant draws never draw egg timers, so order is moot).
         let sweep_len = self.animals.len();
+        let mut breed_scratch: Vec<u32> = Vec::new();
         let mut i = 0usize;
         while i < sweep_len {
-            let mut j = i + 1;
-            while j < sweep_len {
+            // Pair partners come from the section index (positions
+            // are final for this tick; babies born below append past
+            // `sweep_len` and stay out, exactly as the scan bound
+            // excluded them). Ascending `j` preserves the (i, j)
+            // pair order, and the full predicate is rechecked per
+            // pair below, so parent consumption by an earlier pair
+            // is observed identically.
+            let center = self.animals[i].entity.pos;
+            collect_candidates(
+                &self.section_index,
+                &self.id_to_idx,
+                center,
+                BREED_RANGE,
+                &mut breed_scratch,
+            );
+            let mut candidates: Vec<usize> = breed_scratch
+                .iter()
+                .map(|&x| x as usize)
+                .filter(|&j| j > i && j < sweep_len)
+                .collect();
+            candidates.sort_unstable();
+            for j in candidates {
                 // Copy everything the pair check needs, then spawn
                 // through &mut self (borrows released between pairs).
                 let pair = {
@@ -1777,7 +2036,6 @@ impl AnimalWorld {
                     }
                     events.push(AnimalEvent::Born { id: baby_id, kind });
                 }
-                j += 1;
             }
             i += 1;
         }
@@ -1851,14 +2109,17 @@ impl AnimalWorld {
     }
 
     pub fn get(&self, id: u32) -> Option<&AnimalState> {
-        self.animals.iter().find(|a| a.entity.id == id)
+        self.idx_of_id(id).map(|idx| &self.animals[idx])
     }
 
     /// Mutable access (scheduler installation, `persistence_required`
     /// for debug spawns, test hooks). Additive beyond the frozen
     /// list; callers need it to mark showcase animals persistent.
     pub fn get_mut(&mut self, id: u32) -> Option<&mut AnimalState> {
-        self.animals.iter_mut().find(|a| a.entity.id == id)
+        match self.idx_of_id(id) {
+            Some(idx) => self.animals.get_mut(idx),
+            None => None,
+        }
     }
 
     /// Number of completed [`AnimalWorld::tick`] calls.
@@ -1924,7 +2185,7 @@ impl AnimalWorld {
     /// and squid/bat return `NotApplicable` with no draws and no
     /// state change.
     pub fn interact(&mut self, id: u32, item: Option<u16>, sneaking: bool) -> InteractOutcome {
-        let Some(idx) = self.animals.iter().position(|a| a.entity.id == id) else {
+        let Some(idx) = self.idx_of_id(id) else {
             return InteractOutcome::NotApplicable;
         };
         let state0 = &self.animals[idx];
@@ -2221,48 +2482,183 @@ pub fn debug_set_variant(state: &mut AnimalState, v: u8, m: u8) {
     state.markings = m;
 }
 
+/// Move `id` between section lists if its position now lies in a
+/// different section than `section_of` records.
+fn refresh_section_membership(
+    section_index: &mut FastMap<SectionKey, Vec<u32>>,
+    section_of: &mut FastMap<u32, SectionKey>,
+    id: u32,
+    pos: [f64; 3],
+) {
+    let key = section_key_of(pos);
+    if section_of.get(&id) == Some(&key) {
+        return;
+    }
+    if let Some(old) = section_of.insert(id, key) {
+        if let Some(ids) = section_index.get_mut(&old) {
+            ids.retain(|&x| x != id);
+            if ids.is_empty() {
+                section_index.remove(&old);
+            }
+        }
+    }
+    section_index.entry(key).or_default().push(id);
+}
+
+/// Remove the animal at `idx` from the Vec and from every index
+/// structure, fixing up id→index entries for the shifted suffix.
+/// Vec order of the survivors is unchanged.
+fn remove_animal_at(
+    animals: &mut Vec<AnimalState>,
+    section_index: &mut FastMap<SectionKey, Vec<u32>>,
+    section_of: &mut FastMap<u32, SectionKey>,
+    id_to_idx: &mut [u32],
+    idx: usize,
+) -> AnimalState {
+    let removed = animals.remove(idx);
+    let id = removed.entity.id;
+    if let Some(old) = section_of.remove(&id) {
+        if let Some(ids) = section_index.get_mut(&old) {
+            ids.retain(|&x| x != id);
+            if ids.is_empty() {
+                section_index.remove(&old);
+            }
+        }
+    }
+    if (id as usize) < id_to_idx.len() {
+        id_to_idx[id as usize] = u32::MAX;
+    }
+    for (j, a) in animals.iter().enumerate().skip(idx) {
+        if (a.entity.id as usize) < id_to_idx.len() {
+            id_to_idx[a.entity.id as usize] = j as u32;
+        }
+    }
+    removed
+}
+
+/// Collect indices of animals whose section overlaps the cube
+/// `center ± radius` into `scratch` (cleared first, capacity kept).
+/// Section iteration order is arbitrary; callers reduce/filter and
+/// tie-break explicitly, so results match a full scan.
+fn collect_candidates(
+    section_index: &FastMap<SectionKey, Vec<u32>>,
+    id_to_idx: &[u32],
+    center: [f64; 3],
+    radius: f64,
+    scratch: &mut Vec<u32>,
+) {
+    scratch.clear();
+    if radius.is_nan() || radius < 0.0 {
+        return;
+    }
+    let range = |c: f64| ((c - radius).floor() as i32) >> 4..=((c + radius).floor() as i32) >> 4;
+    for sx in range(center[0]) {
+        for sy in range(center[1]) {
+            for sz in range(center[2]) {
+                if let Some(ids) = section_index.get(&(sx, sy, sz)) {
+                    for &id in ids {
+                        let slot = id as usize;
+                        if slot < id_to_idx.len() {
+                            let idx = id_to_idx[slot];
+                            if idx != u32::MAX {
+                                scratch.push(idx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Nearest other animal (index != `self_idx`) matching `pred` within
 /// `range` (inclusive, 3D distance from animal `self_idx`); returns
-/// its position. Ties resolve to the earlier spawn (scan order).
-fn nearest_where(
+/// its position. Ties resolve to the earlier spawn index — the same
+/// winner the spawn-order scan produced.
+fn nearest_where_indexed(
     animals: &[AnimalState],
+    section_index: &FastMap<SectionKey, Vec<u32>>,
+    id_to_idx: &[u32],
     self_idx: usize,
     range: f64,
+    scratch: &mut Vec<u32>,
     pred: impl Fn(&AnimalState) -> bool,
 ) -> Option<[f64; 3]> {
     let from = animals[self_idx].entity.pos;
-    let mut best: Option<([f64; 3], f64)> = None;
-    for (j, a) in animals.iter().enumerate() {
-        if j == self_idx || !pred(a) {
-            continue;
-        }
-        let d = dist(from, a.entity.pos);
-        if d <= range && best.map_or(true, |(_, bd)| d < bd) {
-            best = Some((a.entity.pos, d));
-        }
-    }
-    best.map(|(p, _)| p)
-}
-
-/// Index of the nearest other animal within `range` of `target`
-/// (the damage-resolution query). Never returns `self_idx`.
-fn nearest_index_within(
-    animals: &[AnimalState],
-    self_idx: usize,
-    target: [f64; 3],
-    range: f64,
-) -> Option<usize> {
-    let mut best: Option<(usize, f64)> = None;
-    for (j, a) in animals.iter().enumerate() {
+    collect_candidates(section_index, id_to_idx, from, range, scratch);
+    let mut best: Option<(usize, f64, [f64; 3])> = None;
+    for &jraw in scratch.iter() {
+        let j = jraw as usize;
         if j == self_idx {
             continue;
         }
-        let d = dist(a.entity.pos, target);
-        if d <= range && best.map_or(true, |(_, bd)| d < bd) {
+        let a = &animals[j];
+        if !pred(a) {
+            continue;
+        }
+        let d = dist(from, a.entity.pos);
+        let better = match best {
+            None => true,
+            Some((bj, bd, _)) => d < bd || (d == bd && j < bj),
+        };
+        if d <= range && better {
+            best = Some((j, d, a.entity.pos));
+        }
+    }
+    best.map(|(_, _, p)| p)
+}
+
+/// Index of the nearest other animal within `range` of `target`
+/// (the damage-resolution query). Never returns `self_idx`; ties
+/// resolve to the earlier spawn index.
+fn nearest_index_within_indexed(
+    animals: &[AnimalState],
+    section_index: &FastMap<SectionKey, Vec<u32>>,
+    id_to_idx: &[u32],
+    self_idx: usize,
+    target: [f64; 3],
+    range: f64,
+    scratch: &mut Vec<u32>,
+) -> Option<usize> {
+    collect_candidates(section_index, id_to_idx, target, range, scratch);
+    let mut best: Option<(usize, f64)> = None;
+    for &jraw in scratch.iter() {
+        let j = jraw as usize;
+        if j == self_idx {
+            continue;
+        }
+        let d = dist(animals[j].entity.pos, target);
+        let better = match best {
+            None => true,
+            Some((bj, bd)) => d < bd || (d == bd && j < bj),
+        };
+        if d <= range && better {
             best = Some((j, d));
         }
     }
     best.map(|(j, _)| j)
+}
+
+/// Fill `out` with positions of other animals within
+/// [`NEARBY_QUERY_RADIUS`] of animal `self_idx` (3D inclusive), in
+/// spawn order. `scratch` holds candidate indices transiently.
+fn fill_nearby_indexed(
+    animals: &[AnimalState],
+    section_index: &FastMap<SectionKey, Vec<u32>>,
+    id_to_idx: &[u32],
+    self_idx: usize,
+    scratch: &mut Vec<u32>,
+    out: &mut Vec<[f64; 3]>,
+) {
+    let from = animals[self_idx].entity.pos;
+    collect_candidates(section_index, id_to_idx, from, NEARBY_QUERY_RADIUS, scratch);
+    scratch.retain(|&jraw| {
+        let j = jraw as usize;
+        j != self_idx && dist(from, animals[j].entity.pos) <= NEARBY_QUERY_RADIUS
+    });
+    scratch.sort_unstable();
+    out.clear();
+    out.extend(scratch.iter().map(|&j| animals[j as usize].entity.pos));
 }
 
 /// Apply one bridge melee hit to a victim (the in-tick twin of
@@ -2288,7 +2684,7 @@ fn apply_bridge_damage(victim: &mut AnimalState, amount: f32, attacker_pos: [f64
 /// starts at the first block row whose bottom is at/above the head
 /// top; a solid intersects the head row only if the animal is
 /// already embedded, which collision prevents.
-fn ceiling_bottom_above(world: &dyn BlockWorld, pos: [f64; 3], eff_h: f32) -> Option<f64> {
+fn ceiling_bottom_above(cursor: &mut SectionCursor<'_>, pos: [f64; 3], eff_h: f32) -> Option<f64> {
     let head_top = pos[1] + f64::from(eff_h);
     let bx = pos[0].floor() as i32;
     let bz = pos[2].floor() as i32;
@@ -2298,7 +2694,7 @@ fn ceiling_bottom_above(world: &dyn BlockWorld, pos: [f64; 3], eff_h: f32) -> Op
         if bottom - head_top > f64::from(CEILING_PROBE_CAP) {
             return None;
         }
-        if !crate::collision::collision_boxes(world.block_at(bx, by, bz), bx, by, bz).is_empty() {
+        if has_collision(cursor.block_at(bx, by, bz)) {
             return Some(bottom);
         }
         by += 1;
@@ -2316,7 +2712,12 @@ fn clamp_fall(state: &mut AnimalState, fall_clamp: f32) {
 
 /// Any block overlapped by the AABB (feet-centre `pos`, `width`×`height`)
 /// reports `is_liquid` — the step-1 probe.
-fn overlapped_liquid(world: &dyn BlockWorld, pos: [f64; 3], width: f32, height: f32) -> bool {
+fn overlapped_liquid(
+    cursor: &mut SectionCursor<'_>,
+    pos: [f64; 3],
+    width: f32,
+    height: f32,
+) -> bool {
     const EPS: f64 = 1e-7;
     let half = f64::from(width) * 0.5;
     let min = [pos[0] - half, pos[1], pos[2] - half];
@@ -2327,7 +2728,7 @@ fn overlapped_liquid(world: &dyn BlockWorld, pos: [f64; 3], width: f32, height: 
     for bx in x0..=x1 {
         for by in y0..=y1 {
             for bz in z0..=z1 {
-                if world.is_liquid(bx, by, bz) {
+                if cursor.is_liquid(bx, by, bz) {
                     return true;
                 }
             }
@@ -2339,16 +2740,19 @@ fn overlapped_liquid(world: &dyn BlockWorld, pos: [f64; 3], width: f32, height: 
 /// Block coordinate and state directly below the feet centre. The
 /// `-0.01` follows `player::support_slipperiness`: feet exactly on a
 /// boundary resolve to the supporting block below.
-fn block_below_state(world: &dyn BlockWorld, pos: [f64; 3]) -> ((i32, i32, i32), BlockState) {
+fn block_below_state(
+    cursor: &mut SectionCursor<'_>,
+    pos: [f64; 3],
+) -> ((i32, i32, i32), BlockState) {
     let bx = pos[0].floor() as i32;
     let by = (pos[1] - 0.01).floor() as i32;
     let bz = pos[2].floor() as i32;
-    ((bx, by, bz), world.block_at(bx, by, bz))
+    ((bx, by, bz), cursor.block_at(bx, by, bz))
 }
 
 /// Block directly below the feet centre is grass (id 2).
-fn block_below_is_grass(world: &dyn BlockWorld, pos: [f64; 3]) -> bool {
-    block_below_state(world, pos).1.id().get() == 2
+fn block_below_is_grass(cursor: &mut SectionCursor<'_>, pos: [f64; 3]) -> bool {
+    block_below_state(cursor, pos).1.id().get() == 2
 }
 
 /// Bounds probe: true when the point 2.0 blocks ahead
@@ -2372,17 +2776,17 @@ fn inset_non_empty(bounds: &WalkBounds) -> bool {
 
 /// Solid-or-liquid block at feet level, [`AHEAD_PROBE_DIST`] ahead of the
 /// feet centre along yaw (0° = +z, forward = `(-sin, cos)`).
-fn ahead_is_blocked(world: &dyn BlockWorld, pos: [f64; 3], yaw_deg: f32) -> bool {
+fn ahead_is_blocked(cursor: &mut SectionCursor<'_>, pos: [f64; 3], yaw_deg: f32) -> bool {
     let yaw = f64::from(yaw_deg).to_radians();
     let px = pos[0] - yaw.sin() * AHEAD_PROBE_DIST;
     let pz = pos[2] + yaw.cos() * AHEAD_PROBE_DIST;
     let bx = px.floor() as i32;
     let by = pos[1].floor() as i32;
     let bz = pz.floor() as i32;
-    if world.is_liquid(bx, by, bz) {
+    if cursor.is_liquid(bx, by, bz) {
         return true;
     }
-    !crate::collision::collision_boxes(world.block_at(bx, by, bz), bx, by, bz).is_empty()
+    has_collision(cursor.block_at(bx, by, bz))
 }
 
 #[cfg(test)]
@@ -4373,5 +4777,196 @@ mod tests {
                 .health_frac,
             0.0
         );
+    }
+
+    #[test]
+    #[ignore = "timing harness; run with --ignored --nocapture"]
+    fn bench_500_animals_tick_timing() {
+        let world = FlatWorld;
+        let mut w = AnimalWorld::new(4242);
+        let kinds = [
+            AnimalKind::Pig,
+            AnimalKind::Sheep,
+            AnimalKind::Cow,
+            AnimalKind::Chicken,
+            AnimalKind::Wolf,
+        ];
+        for n in 0..500u32 {
+            let gx = (n % 25) as f64 * 4.0;
+            let gz = (n / 25) as f64 * 4.0;
+            let kind = kinds[(n as usize) % kinds.len()];
+            let id = w.spawn(kind.params(), [gx + 0.5, 64.0, gz + 0.5], false);
+            let state = w.get_mut(id).unwrap();
+            state.scheduler = crate::animal_goals::species_scheduler(kind.params());
+            state.entity.persistence_required = true;
+        }
+        let player = [50.5, 64.0, 40.5];
+        let start = std::time::Instant::now();
+        let mut event_count = 0usize;
+        for _ in 0..200 {
+            event_count += w.tick(&world, player, Some(296)).len();
+        }
+        let elapsed = start.elapsed();
+        let mut checksum: u64 = 0xcbf2_9ce4_8422_2325;
+        for a in w.animals.iter() {
+            for v in a.entity.pos {
+                checksum ^= v.to_bits();
+                checksum = checksum.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            checksum ^= u64::from(a.entity.health.to_bits());
+            checksum = checksum.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        eprintln!(
+            "BENCH500 ticks=200 animals={} events={} elapsed_ms={} checksum={checksum:#018x}",
+            w.len(),
+            event_count,
+            elapsed.as_millis()
+        );
+    }
+    #[test]
+    fn section_index_queries_match_brute_force_with_ties() {
+        let mut w = AnimalWorld::new(99);
+        // Symmetric pairs create exact distance ties; the grid and
+        // negative coordinates exercise section-boundary floors.
+        let spots: Vec<[f64; 3]> = vec![
+            [0.5, 64.0, 0.5],
+            [3.5, 64.0, 0.5],  // +3 x from 0 (tie pair)
+            [-2.5, 64.0, 0.5], // -3 x from 0 (tie pair)
+            [0.5, 67.0, 0.5],  // +3 y from 0 (tie triple)
+            [0.5, 64.0, 3.5],  // +3 z from 0 (tie quad)
+            [-17.5, 60.0, -33.25],
+            [16.0, 64.0, 16.0], // exactly on section corners
+            [15.9, 63.9, 15.9],
+            [100.5, 64.0, -100.5],
+            [-0.5, 64.0, -0.5],
+        ];
+        let kinds = [
+            AnimalKind::Pig,
+            AnimalKind::Sheep,
+            AnimalKind::Cow,
+            AnimalKind::Wolf,
+            AnimalKind::Chicken,
+        ];
+        let mut ids = Vec::new();
+        for (n, pos) in spots.iter().enumerate() {
+            for rep in 0..4 {
+                let kind = kinds[(n + rep) % kinds.len()];
+                let id = w.spawn(kind.params(), *pos, false);
+                w.get_mut(id).unwrap().love_ticks = 100;
+                ids.push(id);
+            }
+        }
+        assert_eq!(w.len(), 40);
+
+        // Build index maps exactly as the tick-start rebuild does.
+        let mut section_index: FastMap<SectionKey, Vec<u32>> = FastMap::default();
+        let mut section_of: FastMap<u32, SectionKey> = FastMap::default();
+        let mut id_to_idx: Vec<u32> = vec![u32::MAX];
+        for (idx, a) in w.animals.iter().enumerate() {
+            while id_to_idx.len() <= a.entity.id as usize {
+                id_to_idx.push(u32::MAX);
+            }
+            id_to_idx[a.entity.id as usize] = idx as u32;
+            let key = section_key_of(a.entity.pos);
+            section_of.insert(a.entity.id, key);
+            section_index.entry(key).or_default().push(a.entity.id);
+        }
+
+        let brute_nearest = |animals: &[AnimalState],
+                             self_idx: usize,
+                             range: f64,
+                             pred: &dyn Fn(&AnimalState) -> bool|
+         -> Option<[f64; 3]> {
+            let from = animals[self_idx].entity.pos;
+            let mut best: Option<([f64; 3], f64)> = None;
+            for (j, a) in animals.iter().enumerate() {
+                if j == self_idx || !pred(a) {
+                    continue;
+                }
+                let d = dist(from, a.entity.pos);
+                if d <= range && best.map_or(true, |(_, bd)| d < bd) {
+                    best = Some((a.entity.pos, d));
+                }
+            }
+            best.map(|(p, _)| p)
+        };
+
+        let mut scratch: Vec<u32> = Vec::new();
+        let mut nearby: Vec<[f64; 3]> = Vec::new();
+        for self_idx in 0..w.animals.len() {
+            for range in [1.0, 2.0, 3.0, 8.0, 16.0, 40.0] {
+                let got = nearest_where_indexed(
+                    &w.animals,
+                    &section_index,
+                    &id_to_idx,
+                    self_idx,
+                    range,
+                    &mut scratch,
+                    |a| !a.is_baby && a.params.kind == AnimalKind::Pig && a.love_ticks > 0,
+                );
+                let want = brute_nearest(&w.animals, self_idx, range, &|a| {
+                    !a.is_baby && a.params.kind == AnimalKind::Pig && a.love_ticks > 0
+                });
+                assert_eq!(got, want, "mate query self={self_idx} range={range}");
+
+                let got = nearest_where_indexed(
+                    &w.animals,
+                    &section_index,
+                    &id_to_idx,
+                    self_idx,
+                    range,
+                    &mut scratch,
+                    |a| a.params.kind == AnimalKind::Sheep,
+                );
+                let want = brute_nearest(&w.animals, self_idx, range, &|a| {
+                    a.params.kind == AnimalKind::Sheep
+                });
+                assert_eq!(got, want, "kind query self={self_idx} range={range}");
+            }
+            // Nearby list equals the brute-force filtered spawn-order list.
+            fill_nearby_indexed(
+                &w.animals,
+                &section_index,
+                &id_to_idx,
+                self_idx,
+                &mut scratch,
+                &mut nearby,
+            );
+            let from = w.animals[self_idx].entity.pos;
+            let want: Vec<[f64; 3]> = w
+                .animals
+                .iter()
+                .enumerate()
+                .filter(|(j, a)| *j != self_idx && dist(from, a.entity.pos) <= NEARBY_QUERY_RADIUS)
+                .map(|(_, a)| a.entity.pos)
+                .collect();
+            assert_eq!(nearby, want, "nearby list self={self_idx}");
+
+            // Damage-style query against a few targets.
+            for target in [[0.5, 64.0, 0.5], [3.5, 64.0, 0.5], [-17.5, 60.0, -33.25]] {
+                let got = nearest_index_within_indexed(
+                    &w.animals,
+                    &section_index,
+                    &id_to_idx,
+                    self_idx,
+                    target,
+                    3.0,
+                    &mut scratch,
+                );
+                let mut best: Option<(usize, f64)> = None;
+                for (j, a) in w.animals.iter().enumerate() {
+                    if j == self_idx {
+                        continue;
+                    }
+                    let d = dist(a.entity.pos, target);
+                    if d <= 3.0 && best.map_or(true, |(_, bd)| d < bd) {
+                        best = Some((j, d));
+                    }
+                }
+                assert_eq!(got, best.map(|(j, _)| j), "damage query self={self_idx}");
+            }
+        }
+        let _ = &section_of;
+        let _ = ids;
     }
 }

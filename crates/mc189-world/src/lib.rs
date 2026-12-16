@@ -1,11 +1,17 @@
 //! 1.8.9 chunk model + world-access traits.
 //!
-//! Storage layout (candidate — MUST be
-//! self-tested against a known asymmetric chunk before any golden claim):
+//! Logical storage layout (self-tested against a known asymmetric
+//! chunk before any golden claim):
 //!   section-local index `idx = (y&15)*256 + (z&15)*16 + (x&15)`;
 //!   nibble arrays: byte `idx>>1`, even idx = LOW nibble, odd = HIGH nibble
 //!   (Anvil storage spec; Protocol-47 wire packing may differ:
 //!   even=HIGH there. Keep contexts separate.)
+//! In memory, section cells use palette/direct block storage and
+//! light planes use a zero/uniform/nibbles encoding; the logical
+//! layout above is unchanged and is what the expansion accessors
+//! (`Section::block_id_bytes`, `Section::data_nibbles`,
+//! `Section::block_light_nibbles`, `Section::sky_light_nibbles`)
+//! and `Section::iter_blocks` expose.
 //!
 //! Sections are sparse (`None` = absent). Absent section reads as all-air;
 //! light queries on absent sections return 0 in v1 (provisional — the
@@ -36,16 +42,338 @@ impl std::fmt::Display for WorldError {
 }
 impl std::error::Error for WorldError {}
 
-/// One 16×16×16 section: block IDs (bytes, vanilla <256), meta nibbles,
-/// block/sky light nibbles. 10 KiB of arrays.
+/// Number of cells in one section (16³).
+const SECTION_CELLS: usize = 4096;
+
+/// Distinct-state count above which block storage switches from a
+/// packed palette to direct `u16` cells. A palette for ≤2048 states
+/// needs ≤11 bits/cell (≤5.6 KiB); beyond that the per-cell unpack
+/// cost stops paying for its size, and near-random sections (the
+/// only realistic occupants of this range) read faster direct.
+const DIRECT_THRESHOLD: usize = 2048;
+
+/// Bits needed to index `len` palette entries (`len >= 2`): the bit
+/// length of the largest index, `len - 1`.
+fn bits_for_palette(len: usize) -> u8 {
+    debug_assert!(len >= 2);
+    32 - (len as u32 - 1).leading_zeros() as u8
+}
+
+#[inline]
+fn packed_words(bits: u8) -> usize {
+    (SECTION_CELLS * bits as usize).div_ceil(64)
+}
+
+#[inline]
+fn packed_mask(bits: u8) -> u32 {
+    debug_assert!((1..=12).contains(&bits));
+    (1u32 << bits) - 1
+}
+
+/// Read the `i`-th packed palette index, LSB-first across `u64`
+/// words; values straddle the word boundary when `off + bits > 64`.
+#[inline]
+fn get_packed(data: &[u64], bits: u8, i: usize) -> u32 {
+    let bit = i * bits as usize;
+    let word = bit / 64;
+    let off = (bit % 64) as u32;
+    let mut v = data[word] >> off;
+    if off + bits as u32 > 64 {
+        v |= data[word + 1] << (64 - off);
+    }
+    (v as u32) & packed_mask(bits)
+}
+
+#[inline]
+fn set_packed(data: &mut [u64], bits: u8, i: usize, v: u32) {
+    debug_assert!(v <= packed_mask(bits));
+    let bit = i * bits as usize;
+    let word = bit / 64;
+    let off = (bit % 64) as u32;
+    let mask = packed_mask(bits) as u64;
+    data[word] = (data[word] & !(mask << off)) | ((v as u64 & mask) << off);
+    if off + bits as u32 > 64 {
+        let hi_bits = off + bits as u32 - 64;
+        let hi_mask = (1u64 << hi_bits) - 1;
+        data[word + 1] = (data[word + 1] & !hi_mask) | ((v as u64 >> (64 - off)) & hi_mask);
+    }
+}
+
+/// The enumerable cell encoding of a block state as stored in a
+/// section: id truncated to `u8`, meta to the low nibble. This is
+/// exactly what the dense id+meta arrays preserved, so palette and
+/// direct entries both hold this normalized form.
+#[inline]
+fn normalize_state(s: BlockState) -> BlockState {
+    BlockState::new(s.id(), s.meta())
+}
+
+/// Block cells of one section, encoded at the width the contents
+/// need: a single repeated state, a palette of packed indices, or
+/// direct `u16` raws. All variants decode to the same logical
+/// 4096-cell array; equality and iteration are logical, never
+/// representation-based.
 #[derive(Debug, Clone, PartialEq, Eq)]
+enum BlockStorage {
+    Single(BlockState),
+    Paletted {
+        palette: Vec<BlockState>,
+        bits: u8,
+        data: Vec<u64>,
+    },
+    Direct(Box<[u16; SECTION_CELLS]>),
+}
+
+impl BlockStorage {
+    #[inline]
+    fn get_idx(&self, i: usize) -> BlockState {
+        match self {
+            BlockStorage::Single(s) => *s,
+            BlockStorage::Paletted {
+                palette,
+                bits,
+                data,
+            } => palette[get_packed(data, *bits, i) as usize],
+            BlockStorage::Direct(cells) => BlockState::from_raw(cells[i]),
+        }
+    }
+
+    fn set_idx(&mut self, i: usize, state: BlockState) {
+        match self {
+            BlockStorage::Single(s) => {
+                if *s != state {
+                    let old = *s;
+                    let mut data = vec![0u64; packed_words(1)];
+                    set_packed(&mut data, 1, i, 1);
+                    *self = BlockStorage::Paletted {
+                        palette: vec![old, state],
+                        bits: 1,
+                        data,
+                    };
+                }
+            }
+            BlockStorage::Paletted {
+                palette,
+                bits,
+                data,
+            } => {
+                if let Some(pos) = palette.iter().position(|&p| p == state) {
+                    set_packed(data, *bits, i, pos as u32);
+                    return;
+                }
+                if palette.len() >= DIRECT_THRESHOLD {
+                    // Promote: materialize direct cells, then write.
+                    let mut cells = Box::new([0u16; SECTION_CELLS]);
+                    for (cell, slot) in cells.iter_mut().enumerate() {
+                        *slot = palette[get_packed(data, *bits, cell) as usize].raw();
+                    }
+                    cells[i] = state.raw();
+                    *self = BlockStorage::Direct(cells);
+                    return;
+                }
+                palette.push(state);
+                if palette.len() > (1usize << *bits) {
+                    // Index space grew: repack every cell one bit wider.
+                    let new_bits = *bits + 1;
+                    let mut new_data = vec![0u64; packed_words(new_bits)];
+                    for cell in 0..SECTION_CELLS {
+                        let v = get_packed(data, *bits, cell);
+                        set_packed(&mut new_data, new_bits, cell, v);
+                    }
+                    *bits = new_bits;
+                    *data = new_data;
+                }
+                let pos = palette.len() - 1;
+                set_packed(data, *bits, i, pos as u32);
+            }
+            BlockStorage::Direct(cells) => cells[i] = state.raw(),
+        }
+    }
+
+    /// Build the narrowest encoding of a normalized cell array.
+    fn from_cells(cells: &[u16; SECTION_CELLS]) -> Self {
+        // Raw -> palette index table (raws are 12-bit by construction).
+        let mut table = [-1i32; 4096];
+        let mut palette: Vec<BlockState> = Vec::new();
+        for &raw in cells.iter() {
+            if table[raw as usize] < 0 {
+                table[raw as usize] = palette.len() as i32;
+                palette.push(BlockState::from_raw(raw));
+            }
+        }
+        if palette.len() == 1 {
+            return BlockStorage::Single(palette[0]);
+        }
+        if palette.len() > DIRECT_THRESHOLD {
+            return BlockStorage::Direct(Box::new(*cells));
+        }
+        let bits = bits_for_palette(palette.len());
+        let mut data = vec![0u64; packed_words(bits)];
+        for (i, &raw) in cells.iter().enumerate() {
+            set_packed(&mut data, bits, i, table[raw as usize] as u32);
+        }
+        BlockStorage::Paletted {
+            palette,
+            bits,
+            data,
+        }
+    }
+
+    /// Logical equality: same 4096 cells, regardless of encoding.
+    /// Derived equality is the fast path for identical encodings.
+    fn logical_eq(&self, other: &Self) -> bool {
+        if self == other {
+            return true;
+        }
+        (0..SECTION_CELLS).all(|i| self.get_idx(i) == other.get_idx(i))
+    }
+
+    /// Heap bytes held by this storage (palette capacity included).
+    fn stored_bytes(&self) -> usize {
+        match self {
+            BlockStorage::Single(_) => 0,
+            BlockStorage::Paletted { palette, data, .. } => {
+                palette.capacity() * size_of::<BlockState>() + data.capacity() * size_of::<u64>()
+            }
+            BlockStorage::Direct(_) => SECTION_CELLS * size_of::<u16>(),
+        }
+    }
+}
+
+/// One light plane of a section (block or sky), holding 4096
+/// nibble values. Uniform planes — including the all-zero plane
+/// that dominates block light — carry no array at all; the first
+/// write of a different value materializes the nibble array filled
+/// with the uniform value. Reads are representation-independent.
+#[derive(Debug, Clone)]
+pub enum LightPlane {
+    Zero,
+    Uniform(u8),
+    Nibbles(Box<[u8; 2048]>),
+}
+
+impl LightPlane {
+    #[inline]
+    pub(crate) fn get_idx(&self, i: usize) -> u8 {
+        match self {
+            LightPlane::Zero => 0,
+            LightPlane::Uniform(v) => *v,
+            LightPlane::Nibbles(a) => get_nibble(a, i),
+        }
+    }
+
+    pub(crate) fn set_idx(&mut self, i: usize, v: u8) {
+        debug_assert!(v <= 15);
+        let needs_promote = match self {
+            LightPlane::Zero => v != 0,
+            LightPlane::Uniform(u) => *u != v,
+            LightPlane::Nibbles(_) => false,
+        };
+        if needs_promote {
+            let mut arr = self.to_nibbles();
+            set_nibble(&mut arr, i, v);
+            *self = LightPlane::Nibbles(arr);
+        } else if let LightPlane::Nibbles(a) = self {
+            set_nibble(a, i, v);
+        }
+    }
+
+    fn from_nibbles(arr: [u8; 2048]) -> Self {
+        let v0 = get_nibble(&arr, 0);
+        if (1..SECTION_CELLS).all(|i| get_nibble(&arr, i) == v0) {
+            if v0 == 0 {
+                LightPlane::Zero
+            } else {
+                LightPlane::Uniform(v0)
+            }
+        } else {
+            LightPlane::Nibbles(Box::new(arr))
+        }
+    }
+
+    /// Expand to the packed nibble array (even idx = LOW nibble).
+    pub(crate) fn to_nibbles(&self) -> Box<[u8; 2048]> {
+        match self {
+            LightPlane::Zero => Box::new([0; 2048]),
+            LightPlane::Uniform(v) => Box::new([v | (v << 4); 2048]),
+            LightPlane::Nibbles(a) => a.clone(),
+        }
+    }
+
+    fn stored_bytes(&self) -> usize {
+        match self {
+            LightPlane::Zero | LightPlane::Uniform(_) => 0,
+            LightPlane::Nibbles(_) => 2048,
+        }
+    }
+}
+
+impl PartialEq for LightPlane {
+    /// Logical equality: same 4096 values, regardless of encoding
+    /// (`Zero` ≡ `Uniform(0)` ≡ all-zero nibbles).
+    fn eq(&self, other: &Self) -> bool {
+        let uniform = |p: &LightPlane| match p {
+            LightPlane::Zero => Some(0),
+            LightPlane::Uniform(v) => Some(*v),
+            LightPlane::Nibbles(_) => None,
+        };
+        match (uniform(self), uniform(other)) {
+            (Some(a), Some(b)) => a == b,
+            (Some(v), None) => (0..SECTION_CELLS).all(|i| other.get_idx(i) == v),
+            (None, Some(v)) => (0..SECTION_CELLS).all(|i| self.get_idx(i) == v),
+            (None, None) => self.eq_nibbles(other),
+        }
+    }
+}
+
+impl LightPlane {
+    fn eq_nibbles(&self, other: &Self) -> bool {
+        match (self, other) {
+            (LightPlane::Nibbles(a), LightPlane::Nibbles(b)) => a == b,
+            // Unreachable: called only when neither side is uniform-free
+            // is false; kept total by falling back to per-cell compare.
+            _ => (0..SECTION_CELLS).all(|i| self.get_idx(i) == other.get_idx(i)),
+        }
+    }
+}
+
+impl Eq for LightPlane {}
+
+/// One 16×16×16 section: block states in palette/direct storage,
+/// block/sky light in singleton-aware planes. Logical contents are
+/// identical to the dense id+meta+nibble arrays this replaces;
+/// [`Section::stored_bytes`] reports the heap actually held.
+#[derive(Debug, Clone)]
 pub struct Section {
     pub y: u8,
-    pub blocks: Box<[u8; 4096]>,
-    pub data: Box<[u8; 2048]>,
-    pub block_light: Box<[u8; 2048]>,
-    pub sky_light: Box<[u8; 2048]>,
+    blocks: BlockStorage,
+    block_light: LightPlane,
+    sky_light: LightPlane,
+    /// Derived counter: cells whose block id is a fluid (8..=11).
+    /// Maintained in [`Section::set_block`] (the single write funnel)
+    /// and computed in [`Section::from_anvil_arrays`]; never
+    /// serialized. Lets rebuilds skip fluid-free sections without
+    /// scanning their cells.
+    fluid_count: u16,
 }
+
+#[inline]
+fn is_fluid_id(id: u8) -> bool {
+    matches!(id, 8..=11)
+}
+
+impl PartialEq for Section {
+    /// Logical equality: same `y`, same 4096 block cells, same
+    /// light values — encodings may differ freely.
+    fn eq(&self, other: &Self) -> bool {
+        self.y == other.y
+            && self.blocks.logical_eq(&other.blocks)
+            && self.block_light == other.block_light
+            && self.sky_light == other.sky_light
+    }
+}
+
+impl Eq for Section {}
 
 #[inline(always)]
 fn idx(x: u8, y: u8, z: u8) -> usize {
@@ -77,44 +405,149 @@ impl Section {
     pub fn new(y: u8) -> Self {
         Self {
             y,
-            blocks: Box::new([0; 4096]),
-            data: Box::new([0; 2048]),
-            block_light: Box::new([0; 2048]),
-            sky_light: Box::new([0; 2048]),
+            blocks: BlockStorage::Single(BlockState::AIR),
+            block_light: LightPlane::Zero,
+            sky_light: LightPlane::Zero,
+            fluid_count: 0,
+        }
+    }
+
+    /// Build from the dense on-disk arrays (Anvil `Blocks`/`Data`/
+    /// `BlockLight`/`SkyLight`, even idx = LOW nibble). The
+    /// narrowest encoding of the same logical contents is chosen.
+    pub fn from_anvil_arrays(
+        y: u8,
+        blocks: &[u8; 4096],
+        data: &[u8; 2048],
+        block_light: &[u8; 2048],
+        sky_light: &[u8; 2048],
+    ) -> Self {
+        let mut cells = [0u16; SECTION_CELLS];
+        let mut fluid_count = 0u16;
+        for (i, cell) in cells.iter_mut().enumerate() {
+            *cell = ((blocks[i] as u16) << 4) | get_nibble(data, i) as u16;
+            if is_fluid_id(blocks[i]) {
+                fluid_count += 1;
+            }
+        }
+        Self {
+            y,
+            blocks: BlockStorage::from_cells(&cells),
+            block_light: LightPlane::from_nibbles(*block_light),
+            sky_light: LightPlane::from_nibbles(*sky_light),
+            fluid_count,
         }
     }
 
     #[inline]
     pub fn get_block(&self, x: u8, y: u8, z: u8) -> BlockState {
-        let i = idx(x, y, z);
-        BlockState::from_raw(((self.blocks[i] as u16) << 4) | get_nibble(&self.data, i) as u16)
+        self.blocks.get_idx(idx(x, y, z))
     }
 
     #[inline]
     pub fn set_block(&mut self, x: u8, y: u8, z: u8, s: BlockState) {
+        // Normalizing here preserves the dense arrays' truncation
+        // of raw bits above the 12-bit id+meta form.
+        let s = normalize_state(s);
         let i = idx(x, y, z);
-        self.blocks[i] = s.id().get();
-        set_nibble(&mut self.data, i, s.meta());
+        let old_fluid = is_fluid_id(self.blocks.get_idx(i).id().get());
+        let new_fluid = is_fluid_id(s.id().get());
+        match (old_fluid, new_fluid) {
+            (false, true) => self.fluid_count += 1,
+            (true, false) => {
+                debug_assert!(self.fluid_count > 0);
+                self.fluid_count -= 1;
+            }
+            _ => {}
+        }
+        self.blocks.set_idx(i, s);
     }
 
+    /// Derived fluid-cell count (block ids 8..=11) for this section,
+    /// maintained on every [`Section::set_block`].
+    #[inline]
+    pub fn fluid_count(&self) -> u16 {
+        self.fluid_count
+    }
+
+    /// Whether this section contains any fluid cell. Rebuild scans
+    /// (fluid-cell enumeration, spawn probes) skip sections for
+    /// which this is false.
+    #[inline]
+    pub fn has_fluid(&self) -> bool {
+        self.fluid_count > 0
+    }
+
+    /// Legacy predicate: every cell's block *id* is air (meta
+    /// ignored), matching the dense-array check it replaces.
     pub fn is_all_air(&self) -> bool {
-        self.blocks.iter().all(|&b| b == 0)
+        match &self.blocks {
+            BlockStorage::Single(s) => s.id().get() == 0,
+            BlockStorage::Paletted {
+                palette,
+                bits,
+                data,
+            } => (0..SECTION_CELLS)
+                .all(|i| palette[get_packed(data, *bits, i) as usize].id().get() == 0),
+            BlockStorage::Direct(cells) => cells.iter().all(|&c| c >> 4 == 0),
+        }
+    }
+
+    /// All 4096 block states in section index order
+    /// (`(y&15)*256 + (z&15)*16 + (x&15)`).
+    pub fn iter_blocks(&self) -> impl Iterator<Item = BlockState> + '_ {
+        (0..SECTION_CELLS).map(|i| self.blocks.get_idx(i))
+    }
+
+    /// Expand to the dense block-id array (Anvil `Blocks` bytes).
+    pub fn block_id_bytes(&self) -> Box<[u8; 4096]> {
+        let mut out = Box::new([0u8; 4096]);
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = self.blocks.get_idx(i).id().get();
+        }
+        out
+    }
+
+    /// Expand to the dense meta nibble array (Anvil `Data` bytes,
+    /// even idx = LOW nibble).
+    pub fn data_nibbles(&self) -> Box<[u8; 2048]> {
+        let mut out = Box::new([0u8; 2048]);
+        for i in 0..SECTION_CELLS {
+            set_nibble(&mut out, i, self.blocks.get_idx(i).meta());
+        }
+        out
+    }
+
+    /// Expand the block-light plane to its nibble array.
+    pub fn block_light_nibbles(&self) -> Box<[u8; 2048]> {
+        self.block_light.to_nibbles()
+    }
+
+    /// Expand the sky-light plane to its nibble array.
+    pub fn sky_light_nibbles(&self) -> Box<[u8; 2048]> {
+        self.sky_light.to_nibbles()
+    }
+
+    /// Heap bytes held by this section's block and light storage
+    /// (inline `Section` size excluded). A fresh section holds 0.
+    pub fn stored_bytes(&self) -> usize {
+        self.blocks.stored_bytes() + self.block_light.stored_bytes() + self.sky_light.stored_bytes()
     }
 
     #[inline]
     pub fn get_block_light(&self, x: u8, y: u8, z: u8) -> u8 {
-        get_nibble(&self.block_light, idx(x, y, z))
+        self.block_light.get_idx(idx(x, y, z))
     }
     #[inline]
     pub fn get_sky_light(&self, x: u8, y: u8, z: u8) -> u8 {
-        get_nibble(&self.sky_light, idx(x, y, z))
+        self.sky_light.get_idx(idx(x, y, z))
     }
     #[inline]
     pub fn set_block_light(&mut self, x: u8, y: u8, z: u8, v: u8) -> Result<(), WorldError> {
         if v > 15 {
             return Err(WorldError::InvalidLight(v));
         }
-        set_nibble(&mut self.block_light, idx(x, y, z), v);
+        self.block_light.set_idx(idx(x, y, z), v);
         Ok(())
     }
     #[inline]
@@ -122,7 +555,7 @@ impl Section {
         if v > 15 {
             return Err(WorldError::InvalidLight(v));
         }
-        set_nibble(&mut self.sky_light, idx(x, y, z), v);
+        self.sky_light.set_idx(idx(x, y, z), v);
         Ok(())
     }
 }
@@ -296,6 +729,42 @@ impl ChunkStore {
         positions.sort_unstable();
         positions
     }
+    /// Every fluid cell (block ids 8..=11) in every loaded chunk, as
+    /// world `(x, y, z)`. Order matches a full scan: chunks in
+    /// [`ChunkStore::loaded_positions`] order, then y, z, x ascending
+    /// within the chunk. Sections with no fluid (per the maintained
+    /// [`Section::fluid_count`]) are skipped without scanning their
+    /// cells, so the cost is proportional to fluid-bearing sections
+    /// plus one counter check per allocated section.
+    pub fn fluid_cells(&self) -> Vec<(i32, i32, i32)> {
+        let mut cells = Vec::new();
+        for pos in self.loaded_positions() {
+            let Some(chunk) = self.chunks.get(&pos) else {
+                continue;
+            };
+            let base_x = pos.x * 16;
+            let base_z = pos.z * 16;
+            for sy in 0..16u8 {
+                let Some(section) = chunk.section(sy) else {
+                    continue;
+                };
+                if !section.has_fluid() {
+                    continue;
+                }
+                for ly in 0..16u8 {
+                    let wy = i32::from(sy) * 16 + i32::from(ly);
+                    for lz in 0..16u8 {
+                        for lx in 0..16u8 {
+                            if is_fluid_id(section.get_block(lx, ly, lz).id().get()) {
+                                cells.push((base_x + i32::from(lx), wy, base_z + i32::from(lz)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cells
+    }
 }
 
 impl WorldAccess for ChunkStore {
@@ -400,9 +869,9 @@ impl ChunkStore {
         // set_{sky,block}_light could never fail here; write directly.
         let i = idx(x, y, z);
         if sky {
-            set_nibble(&mut s.sky_light, i, v);
+            s.sky_light.set_idx(i, v);
         } else {
-            set_nibble(&mut s.block_light, i, v);
+            s.block_light.set_idx(i, v);
         }
         Ok(())
     }
@@ -431,11 +900,12 @@ mod tests {
         // idx = 2*256+3*16+1 = 561 (odd) -> HIGH nibble of byte 280.
         let i = idx(1, 2, 3);
         assert_eq!(i, 561);
-        assert_eq!(s.data[i >> 1] >> 4, 14);
-        assert_eq!(s.blocks[i], 35);
+        // Dense expansion carries the same bytes the arrays held.
+        assert_eq!(s.data_nibbles()[i >> 1] >> 4, 14);
+        assert_eq!(s.block_id_bytes()[i], 35);
         // Neighbour even index shares the byte's low nibble.
         s.set_block(0, 2, 3, BlockState::new(BlockId(1), 5));
-        assert_eq!(s.data[280] & 0xF, 5);
+        assert_eq!(s.data_nibbles()[280] & 0xF, 5);
         assert_eq!(s.get_block(1, 2, 3).meta(), 14);
     }
 
@@ -544,5 +1014,403 @@ mod tests {
         let _ = store.remove_chunk(ChunkPos::new(0, 0));
         assert_eq!(store.loaded_positions().len(), 4);
         assert!(!store.loaded_positions().contains(&ChunkPos::new(0, 0)));
+    }
+
+    // -- Palette / light-plane storage equivalence --------------------
+
+    fn xorshift32(state: &mut u32) -> u32 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        *state = x;
+        x
+    }
+
+    /// Section-local (x, y, z) for cell index `i`.
+    fn coords(i: usize) -> (u8, u8, u8) {
+        ((i & 15) as u8, ((i >> 8) & 15) as u8, ((i >> 4) & 15) as u8)
+    }
+
+    fn assert_section_matches_model(s: &Section, model: &[BlockState; 4096]) {
+        for (i, &want) in model.iter().enumerate() {
+            let (x, y, z) = coords(i);
+            assert_eq!(s.get_block(x, y, z), want, "cell {i}");
+        }
+        assert!(s.iter_blocks().eq(model.iter().copied()));
+        assert_eq!(
+            s.is_all_air(),
+            model.iter().all(|b| b.id().get() == 0),
+            "is_all_air"
+        );
+        let ids = s.block_id_bytes();
+        let data = s.data_nibbles();
+        for i in 0..SECTION_CELLS {
+            assert_eq!(ids[i], model[i].id().get(), "ids cell {i}");
+            assert_eq!(get_nibble(&data, i), model[i].meta(), "data cell {i}");
+        }
+    }
+
+    #[test]
+    fn section_palette_random_roundtrip_matches_dense_model() {
+        for distinct in [1usize, 2, 3, 16, 17, 32, 100, 257] {
+            let mut rng = 0x1234_5678u32 ^ (distinct as u32).wrapping_mul(0x9E37_79B9);
+            if rng == 0 {
+                rng = 1;
+            }
+            let choices: Vec<BlockState> = (0..distinct)
+                .map(|k| BlockState::from_raw(k as u16))
+                .collect();
+            let mut model = [BlockState::AIR; SECTION_CELLS];
+            let mut s = Section::new(5);
+            // Two random fill passes: the second overwrites cells in
+            // an established palette (stale-entry path included).
+            for _pass in 0..2 {
+                for (i, slot) in model.iter_mut().enumerate() {
+                    let st = choices[(xorshift32(&mut rng) as usize) % distinct];
+                    *slot = st;
+                    let (x, y, z) = coords(i);
+                    s.set_block(x, y, z, st);
+                }
+                assert_section_matches_model(&s, &model);
+            }
+        }
+        // Single non-air state: promotion is one-way, so the section
+        // keeps a 2-entry 1-bit palette (516 heap bytes) rather than
+        // demoting back to Single; contents are uniform stone.
+        let mut s = Section::new(0);
+        for i in 0..SECTION_CELLS {
+            let (x, y, z) = coords(i);
+            s.set_block(x, y, z, BlockState::new(BlockId(1), 0));
+        }
+        assert!(matches!(s.blocks, BlockStorage::Paletted { .. }));
+        assert_eq!(s.stored_bytes(), 516);
+        assert!(!s.is_all_air());
+        assert!(s.iter_blocks().all(|b| b == BlockState::new(BlockId(1), 0)));
+    }
+
+    #[test]
+    fn section_random_ops_match_dense_model() {
+        for seed in [1u32, 7, 0xDEAD_BEEF] {
+            let mut rng = seed;
+            let mut s = Section::new(3);
+            let mut blocks = [BlockState::AIR; SECTION_CELLS];
+            let mut block_light = [0u8; SECTION_CELLS];
+            let mut sky_light = [0u8; SECTION_CELLS];
+            for _ in 0..8000 {
+                let i = (xorshift32(&mut rng) % SECTION_CELLS as u32) as usize;
+                let (x, y, z) = coords(i);
+                match xorshift32(&mut rng) % 4 {
+                    0 => {
+                        let st =
+                            BlockState::from_raw(((xorshift32(&mut rng) % 8192) as u16) & 0xFFF);
+                        s.set_block(x, y, z, st);
+                        blocks[i] = st;
+                        assert_eq!(s.get_block(x, y, z), st);
+                    }
+                    1 => {
+                        let v = (xorshift32(&mut rng) % 16) as u8;
+                        s.set_block_light(x, y, z, v).unwrap();
+                        block_light[i] = v;
+                        assert_eq!(s.get_block_light(x, y, z), v);
+                    }
+                    2 => {
+                        let v = (xorshift32(&mut rng) % 16) as u8;
+                        s.set_sky_light(x, y, z, v).unwrap();
+                        sky_light[i] = v;
+                        assert_eq!(s.get_sky_light(x, y, z), v);
+                    }
+                    _ => {
+                        assert_eq!(s.get_block(x, y, z), blocks[i]);
+                        assert_eq!(s.get_block_light(x, y, z), block_light[i]);
+                        assert_eq!(s.get_sky_light(x, y, z), sky_light[i]);
+                    }
+                }
+            }
+            assert_section_matches_model(&s, &blocks);
+            let bl = s.block_light_nibbles();
+            let sl = s.sky_light_nibbles();
+            for i in 0..SECTION_CELLS {
+                assert_eq!(get_nibble(&bl, i), block_light[i], "block light {i}");
+                assert_eq!(get_nibble(&sl, i), sky_light[i], "sky light {i}");
+            }
+            assert_eq!(
+                s.set_block_light(0, 0, 0, 16),
+                Err(WorldError::InvalidLight(16))
+            );
+            assert_eq!(
+                s.set_sky_light(15, 15, 15, 16),
+                Err(WorldError::InvalidLight(16))
+            );
+        }
+    }
+
+    #[test]
+    fn section_logical_equality_across_encodings() {
+        let states = [
+            BlockState::AIR,
+            BlockState::new(BlockId(1), 0),
+            BlockState::new(BlockId(3), 2),
+            BlockState::new(BlockId(35), 14),
+            BlockState::new(BlockId(50), 7),
+        ];
+        let mut model = [BlockState::AIR; SECTION_CELLS];
+        // Incremental build (first-use palette order).
+        let mut a = Section::new(2);
+        for i in 0..SECTION_CELLS {
+            let st = states[i % states.len()];
+            model[i] = st;
+            let (x, y, z) = coords(i);
+            a.set_block(x, y, z, st);
+            a.set_sky_light(x, y, z, 15).unwrap();
+        }
+        // Bulk build from dense arrays (sky becomes Uniform(15)).
+        let mut ids = [0u8; 4096];
+        let mut data = [0u8; 2048];
+        for i in 0..SECTION_CELLS {
+            ids[i] = model[i].id().get();
+            set_nibble(&mut data, i, model[i].meta());
+        }
+        let b = Section::from_anvil_arrays(2, &ids, &data, &[0; 2048], &[0xFF; 2048]);
+        assert_eq!(a, b);
+        // Stale palette entries (overwrite then restore) compare equal.
+        let mut c = a.clone();
+        c.set_block(0, 0, 0, BlockState::new(BlockId(1), 0));
+        let (x, y, z) = coords(0);
+        c.set_block(x, y, z, model[0]);
+        assert_eq!(a, c);
+        // Differing y, cell, or light value breaks equality.
+        let mut d = a.clone();
+        d.y = 3;
+        assert_ne!(a, d);
+        let mut e = a.clone();
+        e.set_block(0, 0, 0, BlockState::new(BlockId(1), 0));
+        assert_ne!(a, e);
+        let mut f = a.clone();
+        f.set_block_light(0, 0, 0, 1).unwrap();
+        assert_ne!(a, f);
+        // Zero plane ≡ Uniform(0) ≡ all-zero nibbles.
+        let fresh = Section::new(9);
+        let bulk_zero =
+            Section::from_anvil_arrays(9, &[0; 4096], &[0; 2048], &[0; 2048], &[0; 2048]);
+        let mut rewritten = bulk_zero.clone();
+        rewritten.set_block_light(0, 0, 0, 7).unwrap();
+        rewritten.set_block_light(0, 0, 0, 0).unwrap();
+        assert_eq!(fresh, bulk_zero);
+        assert_eq!(fresh, rewritten);
+        assert_eq!(fresh.stored_bytes(), 0);
+    }
+
+    #[test]
+    fn section_light_singleton_promotes_on_write() {
+        let mut s = Section::new(0);
+        assert_eq!(s.stored_bytes(), 0);
+        // Writing the singleton value allocates nothing.
+        s.set_sky_light(0, 0, 0, 0).unwrap();
+        assert_eq!(s.stored_bytes(), 0);
+        // First differing write materializes the plane; other cells
+        // keep the previous uniform value.
+        s.set_sky_light(15, 15, 15, 15).unwrap();
+        assert_eq!(s.sky_light.stored_bytes(), 2048);
+        assert_eq!(s.get_sky_light(0, 0, 0), 0);
+        assert_eq!(s.get_sky_light(15, 15, 15), 15);
+        assert_eq!(s.get_sky_light(1, 1, 1), 0);
+        assert_eq!(s.get_block_light(15, 15, 15), 0);
+        assert_eq!(s.block_light.stored_bytes(), 0);
+        // Uniform bulk planes stay array-free until written.
+        let mut u =
+            Section::from_anvil_arrays(0, &[0; 4096], &[0; 2048], &[0; 2048], &[0xFF; 2048]);
+        assert_eq!(u.stored_bytes(), 0);
+        for &(x, y, z) in &[(0u8, 0u8, 0u8), (15, 15, 15), (15, 0, 15), (0, 15, 0)] {
+            assert_eq!(u.get_sky_light(x, y, z), 15, "uniform cell {x},{y},{z}");
+        }
+        u.set_sky_light(0, 0, 0, 3).unwrap();
+        assert_eq!(u.get_sky_light(0, 0, 0), 3);
+        assert_eq!(u.get_sky_light(15, 15, 15), 15);
+        assert_eq!(u.stored_bytes(), 2048);
+        assert_eq!(
+            u.set_sky_light(0, 0, 0, 255),
+            Err(WorldError::InvalidLight(255))
+        );
+    }
+
+    #[test]
+    fn section_direct_fallback_over_threshold() {
+        // 3000 distinct raws via bulk build.
+        let mut ids = [0u8; 4096];
+        let mut data = [0u8; 2048];
+        let mut model = [BlockState::AIR; SECTION_CELLS];
+        for i in 0..SECTION_CELLS {
+            let raw = (i % 3000) as u16;
+            model[i] = BlockState::from_raw(raw);
+            ids[i] = (raw >> 4) as u8;
+            set_nibble(&mut data, i, (raw & 0xF) as u8);
+        }
+        let s = Section::from_anvil_arrays(1, &ids, &data, &[0; 2048], &[0; 2048]);
+        assert!(matches!(s.blocks, BlockStorage::Direct(_)));
+        assert_eq!(s.stored_bytes(), 8192);
+        assert_section_matches_model(&s, &model);
+        // Incremental promotion at the same threshold.
+        let mut t = Section::new(1);
+        let mut model_t = [BlockState::AIR; SECTION_CELLS];
+        for (i, slot) in model_t[..3000].iter_mut().enumerate() {
+            *slot = BlockState::from_raw(i as u16);
+            let (x, y, z) = coords(i);
+            t.set_block(x, y, z, *slot);
+        }
+        assert!(matches!(t.blocks, BlockStorage::Direct(_)));
+        t.set_block(15, 15, 15, BlockState::new(BlockId(1), 9));
+        model_t[SECTION_CELLS - 1] = BlockState::new(BlockId(1), 9);
+        assert_section_matches_model(&t, &model_t);
+    }
+
+    #[test]
+    fn chunk_store_light_at_world_bounds() {
+        let mut store = ChunkStore::new();
+        assert!(store
+            .insert_chunk(Chunk::new(ChunkPos::new(0, 0)))
+            .is_none());
+        let top = BlockPos::new(15, 255, 15);
+        store.set_sky_light(top, 15).unwrap();
+        store.set_block_light(BlockPos::new(0, 0, 0), 9).unwrap();
+        assert_eq!(store.sky_light(top), 15);
+        assert_eq!(store.block_light(BlockPos::new(0, 0, 0)), 9);
+        assert_eq!(store.sky_light(BlockPos::new(0, 0, 0)), 0);
+        assert_eq!(
+            store.set_sky_light(BlockPos::new(0, 256, 0), 1),
+            Err(WorldError::OutOfRangeY(256))
+        );
+        assert_eq!(store.sky_light(BlockPos::new(0, 256, 0)), 0);
+    }
+
+    #[test]
+    fn typical_terrain_section_stored_bytes() {
+        // Layered surface section: stone, dirt, grass, sparse water,
+        // air above; sky light 15 at/above the grass line.
+        let mut s = Section::new(4);
+        for i in 0..SECTION_CELLS {
+            let (x, y, z) = coords(i);
+            let st = match y {
+                0..=9 => BlockState::new(BlockId(1), 0),
+                10..=12 => BlockState::new(BlockId(3), 0),
+                13 => BlockState::new(BlockId(2), 0),
+                14 if i % 97 == 0 => BlockState::new(BlockId(9), 0),
+                _ => BlockState::AIR,
+            };
+            s.set_block(x, y, z, st);
+            let sky = if y >= 13 { 15 } else { 0 };
+            s.set_sky_light(x, y, z, sky).unwrap();
+        }
+        let kind = match &s.blocks {
+            BlockStorage::Single(_) => "single",
+            BlockStorage::Paletted { bits, palette, .. } => {
+                eprintln!(
+                    "terrain blocks: paletted bits={bits} palette={} heap={}",
+                    palette.len(),
+                    s.blocks.stored_bytes()
+                );
+                "paletted"
+            }
+            BlockStorage::Direct(_) => "direct",
+        };
+        eprintln!(
+            "typical terrain section: kind={kind} stored_bytes={} \
+             (dense arrays held 10240)",
+            s.stored_bytes()
+        );
+        // 5 states -> 3 bits/cell, plus one materialized sky plane.
+        assert!(s.stored_bytes() < 10240 / 2);
+        assert_eq!(s.get_block(0, 13, 0), BlockState::new(BlockId(2), 0));
+        assert_eq!(s.get_sky_light(0, 13, 0), 15);
+        assert_eq!(s.get_sky_light(0, 0, 0), 0);
+    }
+    #[test]
+    fn section_fluid_count_maintained_on_set_block() {
+        let water = BlockState::new(BlockId(9), 0);
+        let lava = BlockState::new(BlockId(10), 3);
+        let stone = BlockState::new(BlockId(1), 0);
+        let mut s = Section::new(4);
+        assert_eq!(s.fluid_count(), 0);
+        assert!(!s.has_fluid());
+        s.set_block(1, 2, 3, water);
+        s.set_block(2, 2, 3, lava);
+        s.set_block(3, 2, 3, stone);
+        assert_eq!(s.fluid_count(), 2);
+        assert!(s.has_fluid());
+        // Overwrites in both directions, fluid→fluid keeps the count.
+        s.set_block(1, 2, 3, lava);
+        assert_eq!(s.fluid_count(), 2);
+        s.set_block(1, 2, 3, stone);
+        assert_eq!(s.fluid_count(), 1);
+        s.set_block(2, 2, 3, BlockState::AIR);
+        assert_eq!(s.fluid_count(), 0);
+        assert!(!s.has_fluid());
+        // Invariant: count equals a fresh scan of the cells.
+        s.set_block(15, 15, 15, water);
+        s.set_block(0, 0, 0, BlockState::new(BlockId(8), 8));
+        let scanned = s
+            .iter_blocks()
+            .filter(|b| is_fluid_id(b.id().get()))
+            .count();
+        assert_eq!(s.fluid_count() as usize, scanned);
+    }
+
+    #[test]
+    fn section_fluid_count_from_anvil_arrays() {
+        let mut ids = [0u8; 4096];
+        ids[0] = 9; // still water
+        ids[100] = 8; // flowing water
+        ids[4095] = 11; // still lava
+        ids[7] = 1; // stone: not fluid
+        let s = Section::from_anvil_arrays(0, &ids, &[0; 2048], &[0; 2048], &[0; 2048]);
+        assert_eq!(s.fluid_count(), 3);
+        assert!(s.has_fluid());
+    }
+
+    #[test]
+    fn store_fluid_cells_skip_scan_matches_naive_scan() {
+        let mut store = ChunkStore::new();
+        // Chunk (0,0): fluids in sections 3 (y48..63) and 4 (y64..79),
+        // stone-only section 3-adjacent and absent sections elsewhere.
+        let mut c0 = Chunk::new(ChunkPos::new(0, 0));
+        c0.set(1, 63, 2, BlockState::new(BlockId(9), 0)).unwrap();
+        c0.set(2, 64, 2, BlockState::new(BlockId(8), 1)).unwrap();
+        c0.set(0, 0, 0, BlockState::new(BlockId(11), 0)).unwrap();
+        c0.set(5, 100, 5, BlockState::new(BlockId(1), 0)).unwrap();
+        let _ = store.insert_chunk(c0);
+        // Chunk (-1,2): one lava cell near the max corner; negative x/z.
+        let mut c1 = Chunk::new(ChunkPos::new(-1, 2));
+        c1.set(15, 200, 15, BlockState::new(BlockId(10), 7))
+            .unwrap();
+        let _ = store.insert_chunk(c1);
+        // Chunk (3,-2): loaded but entirely fluid-free.
+        let mut c2 = Chunk::new(ChunkPos::new(3, -2));
+        c2.set(0, 10, 0, BlockState::new(BlockId(1), 0)).unwrap();
+        let _ = store.insert_chunk(c2);
+
+        // Naive reference: full y/z/x scan of every loaded chunk in
+        // loaded_positions order (the canonical rebuild order).
+        let mut want: Vec<(i32, i32, i32)> = Vec::new();
+        for pos in store.loaded_positions() {
+            let chunk = store.chunk_if_loaded(pos).unwrap();
+            for y in 0..256u16 {
+                for z in 0..16u8 {
+                    for x in 0..16u8 {
+                        if matches!(chunk.get(x, y, z).id().get(), 8..=11) {
+                            want.push((
+                                pos.x * 16 + i32::from(x),
+                                i32::from(y),
+                                pos.z * 16 + i32::from(z),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(store.fluid_cells(), want);
+        assert_eq!(
+            store.fluid_cells(),
+            vec![(-1, 200, 47), (0, 0, 0), (1, 63, 2), (2, 64, 2)]
+        );
     }
 }

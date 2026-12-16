@@ -1,10 +1,13 @@
 //! Populate-stage decoration for one `mc189_world::Chunk` (candidate).
 //!
-//! Scope: ore blobs, trees, and flora only. Lakes, dungeons, and structures
-//! belong to other populate stages and are not generated here. Stage order
-//! inside this module is fixed — ores (incl. dirt/gravel blobs, gated
-//! emerald), then trees, then flora, matching the candidate populate order
-//! `minables/ores -> decorations` (order M).
+//! Scope: lakes, ore blobs, trees, and flora only. Dungeons, structures,
+//! discs, and snow/ice belong to other populate stages and are not
+//! generated here (honest gaps, not stubs). Stage order inside this
+//! module is fixed — lakes, then ores (incl. dirt/gravel blobs, gated
+//! emerald), then trees, then flora, matching the candidate populate
+//! order `lakes -> ... -> minables/ores -> decorations` (order M; the
+//! structures/dungeons stages that precede lakes in the candidate
+//! order are absent from this pass).
 //!
 //! RNG contract: there is no seeding in this file. The caller owns the
 //! population RNG stream (`JavaRandom`, already seeded per-chunk by the
@@ -25,15 +28,25 @@
 //! `Chunk::heightmap` (a caller at populate time may hold a stale
 //! heightmap; the scan is self-consistent with the blocks actually
 //! present). Vanilla uses its heightmap — candidate divergence, flagged.
+//! At the end of [`decorate_chunk_with_params`] the stored heightmap is
+//! refreshed from the final blocks (topmost cell with sky opacity > 0,
+//! plus one; zero-opacity flora above the surface does not raise it),
+//! so callers lighting or spawning from the heightmap see canopies.
+//! The refresh is the identity on undecorated base terrain, whose
+//! blocks are all opaque or water. `terrain_populated` is set true by
+//! the full entry points; dungeons/structures/discs/snow are not part
+//! of this pass, so the flag means "this pass ran", nothing more.
 //!
 //! Confidence tags: H/M/L follow the usual usage. **No constant here is
 //! golden-verified**; counts marked L are candidates to be fitted against
 //! fresh 1.8.9 chunks (decorator counts).
 //!
-//! Integration note: this file is not compiled into the crate until
-//! central adds `pub mod decorate;` to `lib.rs` and a `mc189-world`
-//! dependency to this crate's `Cargo.toml` (`mc189-core` and
-//! `mc189-java-math` are used as-is).
+//! Integration: `VoxelWorld::load_chunk` (mc189-game) calls
+//! [`decorate_populated_chunk`] between terrain generation and its
+//! sky-light fill. That path loads one chunk at a time, so the
+//! cross-chunk clip above applies there: canopy/lake cells landing in a
+//! neighbour chunk are dropped until populate gains a neighbour-aware
+//! writer (see the chunk-local note above).
 
 use mc189_core::{BiomeId, BlockId, BlockState};
 use mc189_java_math::JavaRandom;
@@ -59,6 +72,8 @@ pub const GRASS_BLOCK_ID: u8 = 2;
 pub const DIRT_ID: u8 = 3;
 pub const WATER_ID: u8 = 9;
 pub const FLOWING_WATER_ID: u8 = 8;
+pub const LAVA_ID: u8 = 11;
+pub const FLOWING_LAVA_ID: u8 = 10;
 pub const SAND_ID: u8 = 12; // meta 1 = red sand
 pub const GRAVEL_ID: u8 = 13;
 pub const COAL_ORE_ID: u8 = 16;
@@ -469,6 +484,109 @@ fn surface_y(chunk: &Chunk, x: i32, z: i32) -> Option<i32> {
         }
     }
     None
+}
+
+// ---------------------------------------------------------------------------
+// Lakes (water/lava) — first stage of this pass [candidate forms below]
+// ---------------------------------------------------------------------------
+
+/// Water-lake roll bound: `nextInt(4) == 0` fires a water lake [MED].
+pub const WATER_LAKE_ROLL_BOUND: i32 = 4;
+/// Lava-lake roll bound: `nextInt(50) == 0` fires a lava lake [L].
+pub const LAVA_LAKE_ROLL_BOUND: i32 = 50;
+/// Lava-lake centre-Y inner spread: the inner draw is
+/// `nextInt(248) + 8` [MED form].
+pub const LAVA_LAKE_Y_INNER_SPREAD: i32 = 248;
+/// Lava-lake centre-Y inner offset (see [`LAVA_LAKE_Y_INNER_SPREAD`]).
+pub const LAVA_LAKE_Y_INNER_OFFSET: i32 = 8;
+/// Fixed lake ellipsoid radii [L candidate shape]. The shape consumes
+/// no random draws (see [`place_lake`]); any vanilla shape draws are
+/// an unmodelled gap, so the stream after a fired lake desyncs from
+/// vanilla until golden fitting models them.
+pub const LAKE_RADIUS_XZ: i32 = 4;
+pub const LAKE_RADIUS_Y: i32 = 2;
+
+const STILL_WATER: BlockState = bs(WATER_ID, 0);
+const STILL_LAVA: BlockState = bs(LAVA_ID, 0);
+
+/// Blocks a lake may overwrite: stone family, dirt, gravel, sand [L].
+fn is_lake_replaceable(s: BlockState) -> bool {
+    is_stone_family(s) || matches!(id_of(s), DIRT_ID | GRAVEL_ID | SAND_ID)
+}
+
+/// Lava-lake centre Y candidate [MED form, L bound composition]:
+/// `nextInt(nextInt(248) + 8)` — the inner draw is evaluated first,
+/// then the outer bound draw. Two draws; range `0..=254`, biased low.
+pub fn lava_lake_center_y(rand: &mut JavaRandom) -> i32 {
+    let inner = rand.next_int_bound(LAVA_LAKE_Y_INNER_SPREAD) + LAVA_LAKE_Y_INNER_OFFSET;
+    rand.next_int_bound(inner)
+}
+
+/// Place one fixed-radius ellipsoid lake centred at `(cx, cy, cz)`
+/// [L candidate shape, no draws]. Interior cells (normalised
+/// ellipsoid distance <= 1) at or below the centre replace
+/// lake-replaceable blocks with `liquid`; interior cells above the
+/// centre carve lake-replaceable blocks to air. The rim band
+/// (distance <= 1.5) at or below the centre lines replaceable blocks
+/// with stone. Cells outside this chunk are clipped (module-doc
+/// simplification). Returns cells written (liquid + carved + rim).
+fn place_lake(chunk: &mut Chunk, cx: i32, cy: i32, cz: i32, liquid: BlockState) -> usize {
+    let mut placed = 0usize;
+    for dx in -LAKE_RADIUS_XZ..=LAKE_RADIUS_XZ {
+        for dz in -LAKE_RADIUS_XZ..=LAKE_RADIUS_XZ {
+            for dy in -LAKE_RADIUS_Y..=LAKE_RADIUS_Y {
+                let nx = dx as f64 / LAKE_RADIUS_XZ as f64;
+                let ny = dy as f64 / LAKE_RADIUS_Y as f64;
+                let nz = dz as f64 / LAKE_RADIUS_XZ as f64;
+                let norm = nx * nx + ny * ny + nz * nz;
+                let (x, y, z) = (cx + dx, cy + dy, cz + dz);
+                let Some(cur) = get_local(chunk, x, y, z) else {
+                    continue;
+                };
+                if norm <= 1.0 && is_lake_replaceable(cur) {
+                    let target = if dy <= 0 { liquid } else { BlockState::AIR };
+                    if set_local(chunk, x, y, z, target) {
+                        placed += 1;
+                    }
+                } else if norm <= 2.25
+                    && dy <= 0
+                    && is_lake_replaceable(cur)
+                    && set_local(chunk, x, y, z, STONE)
+                {
+                    placed += 1;
+                }
+            }
+        }
+    }
+    placed
+}
+
+/// Lake stage, first in this pass. Draw order per chunk:
+/// water roll `nextInt(WATER_LAKE_ROLL_BOUND)`; on a hit, centre
+/// `x` then `z` (`nextInt(16)` each, chunk-local — vanilla offsets
+/// by +8 in world coordinates, a documented deviation), centre Y =
+/// [`surface_y`] scan (no draws), then [`place_lake`] with still
+/// water. Then lava roll `nextInt(LAVA_LAKE_ROLL_BOUND)`; on a hit,
+/// centre `x` then `z`, then centre Y via [`lava_lake_center_y`]
+/// (inner draw, then outer draw), then [`place_lake`] with still
+/// lava. Failed rolls consume only the roll draw. Returns the total
+/// cells written by any fired lake.
+pub fn decorate_lakes(chunk: &mut Chunk, rand: &mut JavaRandom) -> usize {
+    let mut placed = 0usize;
+    if rand.next_int_bound(WATER_LAKE_ROLL_BOUND) == 0 {
+        let cx = rand.next_int_bound(16);
+        let cz = rand.next_int_bound(16);
+        if let Some(cy) = surface_y(chunk, cx, cz) {
+            placed += place_lake(chunk, cx, cy, cz, STILL_WATER);
+        }
+    }
+    if rand.next_int_bound(LAVA_LAKE_ROLL_BOUND) == 0 {
+        let cx = rand.next_int_bound(16);
+        let cz = rand.next_int_bound(16);
+        let cy = lava_lake_center_y(rand);
+        placed += place_lake(chunk, cx, cy, cz, STILL_LAVA);
+    }
+    placed
 }
 
 // ---------------------------------------------------------------------------
@@ -1321,17 +1439,67 @@ pub fn decorate_flora(chunk: &mut Chunk, rand: &mut JavaRandom, params: &Decorat
 // Entry points
 // ---------------------------------------------------------------------------
 
-/// Full decorate pass with explicit params: ores, then trees
-/// (`params.trees_per_chunk` attempts), then flora. No draws are consumed
-/// between stages beyond each stage's own documented draws.
+/// Populate seed for one chunk [MED]: the provider constructor draws two
+/// odd-forced multipliers from `JavaRandom(world_seed)` —
+/// `a = (nextLong()/2)*2 + 1`, likewise `b` (wrapping) — and the seed is
+/// `(chunkX*a + chunkZ*b) XOR worldSeed` with wrapping `i64` arithmetic.
+/// Base terrain generation reseeds its bedrock stream with the same
+/// formula. (The `341873128712`/`132897987541` constants belong to the
+/// structure-cell grid seeding, not to populate.)
+pub fn populate_seed(world_seed: i64, chunk_x: i32, chunk_z: i32) -> i64 {
+    let mut ctor = JavaRandom::new(world_seed);
+    let a = (ctor.next_long() / 2).wrapping_mul(2).wrapping_add(1);
+    let b = (ctor.next_long() / 2).wrapping_mul(2).wrapping_add(1);
+    (chunk_x as i64)
+        .wrapping_mul(a)
+        .wrapping_add((chunk_z as i64).wrapping_mul(b))
+        ^ world_seed
+}
+
+/// Populate RNG stream for one chunk: [`populate_seed`] fed to a fresh
+/// [`JavaRandom`]. This is the caller-owned stream the stages above
+/// document their draw order against.
+pub fn populate_random(world_seed: i64, chunk_x: i32, chunk_z: i32) -> JavaRandom {
+    JavaRandom::new(populate_seed(world_seed, chunk_x, chunk_z))
+}
+
+/// Recompute `chunk.heightmap` from its current blocks: per column, the
+/// topmost non-air cell with sky opacity > 0 (per
+/// `mc189_world::lighting::sky_opacity`), plus one; 0 for an all-air
+/// column. Leaves and water count; tall grass, flowers, mushrooms,
+/// reeds, and lily pads (opacity 0) do not raise the stored value.
+fn refresh_heightmap(chunk: &mut Chunk) {
+    for z in 0..16u8 {
+        for x in 0..16u8 {
+            let mut h: u16 = 0;
+            for y in (0..256u16).rev() {
+                let s = chunk.get(x, y, z);
+                if !s.is_air() && mc189_world::lighting::sky_opacity(s) > 0 {
+                    h = y + 1;
+                    break;
+                }
+            }
+            chunk.heightmap[(z as usize) * 16 + x as usize] = h;
+        }
+    }
+}
+
+/// Full decorate pass with explicit params: lakes, then ores, then
+/// trees (`params.trees_per_chunk` attempts), then flora, then a
+/// heightmap refresh (see module doc). No draws are consumed between
+/// stages beyond each stage's own documented draws. Sets
+/// `chunk.terrain_populated`.
 pub fn decorate_chunk_with_params(
     chunk: &mut Chunk,
     rand: &mut JavaRandom,
     params: &DecorateParams,
 ) {
+    decorate_lakes(chunk, rand);
     decorate_ores(chunk, rand);
     decorate_trees(chunk, rand, params.trees_per_chunk);
     decorate_flora(chunk, rand, params);
+    refresh_heightmap(chunk);
+    chunk.terrain_populated = true;
 }
 
 /// Full decorate pass using candidate per-biome params derived from the
@@ -1341,6 +1509,15 @@ pub fn decorate_chunk_with_params(
 pub fn decorate_chunk(chunk: &mut Chunk, rand: &mut JavaRandom) {
     let params = DecorateParams::for_biome(center_biome(chunk));
     decorate_chunk_with_params(chunk, rand, &params);
+}
+
+/// Full decorate pass with the chunk's populate stream derived from
+/// `world_seed` (see [`populate_random`]; chunk coordinates come from
+/// `chunk.pos`). Equivalent to seeding a [`JavaRandom`] with
+/// [`populate_seed`] and calling [`decorate_chunk`].
+pub fn decorate_populated_chunk(chunk: &mut Chunk, world_seed: i64) {
+    let mut rand = populate_random(world_seed, chunk.pos.x, chunk.pos.z);
+    decorate_chunk(chunk, &mut rand);
 }
 
 #[cfg(test)]
@@ -1699,6 +1876,352 @@ mod tests {
         let mut rand4 = JavaRandom::new(23);
         decorate_flora(&mut wet, &mut rand4, &reed_params);
         assert!(count_id(&wet, REEDS_ID) > 0, "no reeds placed beside water");
+    }
+
+    /// Populate seed = provider-constructor form: two odd-forced
+    /// multipliers `(nextLong()/2)*2+1` from `JavaRandom(world_seed)`,
+    /// then `(cx*a + cz*b) XOR world_seed` (wrapping).
+    #[test]
+    fn populate_seed_matches_provider_formula() {
+        for world_seed in [42i64, 0, -1, 3364116392406593341, i64::MIN] {
+            let mut ctor = JavaRandom::new(world_seed);
+            let a = (ctor.next_long() / 2).wrapping_mul(2).wrapping_add(1);
+            let b = (ctor.next_long() / 2).wrapping_mul(2).wrapping_add(1);
+            for (cx, cz) in [(0, 0), (1, 0), (0, 1), (-3, 7), (100, -200)] {
+                let expect = (cx as i64)
+                    .wrapping_mul(a)
+                    .wrapping_add((cz as i64).wrapping_mul(b))
+                    ^ world_seed;
+                assert_eq!(populate_seed(world_seed, cx, cz), expect);
+                assert_eq!(
+                    populate_random(world_seed, cx, cz).raw_seed(),
+                    JavaRandom::new(expect).raw_seed()
+                );
+            }
+        }
+    }
+
+    /// Same world seed + same chunk ⇒ identical decorated blocks,
+    /// heightmap, and populated flag, twice.
+    #[test]
+    fn decorate_populated_chunk_deterministic_twice() {
+        let make = || {
+            let mut c = chunk_with_biome(4);
+            c.pos = ChunkPos::new(2, -3);
+            for x in 0..16u8 {
+                for z in 0..16u8 {
+                    c.set(x, 62, z, DIRT).unwrap();
+                    c.set(x, 63, z, bs(GRASS_BLOCK_ID, 0)).unwrap();
+                    for y in 0..62u16 {
+                        c.set(x, y, z, STONE).unwrap();
+                    }
+                }
+            }
+            c
+        };
+        let mut a = make();
+        let mut b = make();
+        decorate_populated_chunk(&mut a, 424242);
+        decorate_populated_chunk(&mut b, 424242);
+        assert!(a.terrain_populated && b.terrain_populated);
+        assert_eq!(a.heightmap, b.heightmap);
+        for id in [1u8, 3, 16, 15, 17, 18, 31, 37, 38] {
+            assert_eq!(count_id(&a, id), count_id(&b, id), "id {id}");
+        }
+        // Forest grass chunk with stone below: some feature must land.
+        assert!(
+            count_id(&a, LOG_ID) + count_id(&a, TALLGRASS_ID) + count_id(&a, COAL_ORE_ID) > 0,
+            "decorated chunk is featureless"
+        );
+    }
+
+    /// Heightmap refresh: an opaque manual log column raises its column,
+    /// a zero-opacity tall-grass cell does not, and the ground stays.
+    #[test]
+    fn heightmap_refresh_counts_canopy_not_flora() {
+        let mut chunk = grass_chunk(4);
+        // Log column at (5,5): y 64..=66.
+        for y in 64..=66u16 {
+            chunk.set(5, y, 5, bs(LOG_ID, 0)).unwrap();
+        }
+        // Tall grass at (3,3) on the y=63 grass block.
+        chunk.set(3, 64, 3, TALL_GRASS).unwrap();
+        let params = DecorateParams {
+            trees_per_chunk: 0,
+            flowers: 0,
+            grass: 0,
+            mushrooms: 0,
+            dead_bush: 0,
+            cactus: 0,
+            reeds: 0,
+            lilypads: 0,
+            pumpkins: 0,
+        };
+        let mut rand = JavaRandom::new(9);
+        decorate_chunk_with_params(&mut chunk, &mut rand, &params);
+        assert_eq!(chunk.heightmap[5 * 16 + 5], 67, "log column height");
+        assert_eq!(chunk.heightmap[3 * 16 + 3], 64, "tall grass must not raise");
+        assert_eq!(chunk.heightmap[0], 64, "plain grass column height");
+    }
+
+    /// A tree whose canopy would leave the chunk top is rejected whole:
+    /// no log/leaves written, ground untouched.
+    #[test]
+    fn tree_near_top_rejected_without_writes() {
+        let mut chunk = chunk_with_biome(4);
+        for x in 0..16u8 {
+            for z in 0..16u8 {
+                chunk.set(x, 249, z, DIRT).unwrap();
+                chunk.set(x, 250, z, bs(GRASS_BLOCK_ID, 0)).unwrap();
+            }
+        }
+        let mut rand = JavaRandom::new(7);
+        assert!(!grow_tree(
+            &mut chunk,
+            &mut rand,
+            TreeKind::SmallOak,
+            8,
+            250,
+            8
+        ));
+        assert_eq!(count_id(&chunk, LOG_ID), 0);
+        assert_eq!(count_id(&chunk, LEAVES_ID), 0);
+    }
+
+    /// Generated terrain + full decorate pass (the `load_chunk` shape):
+    /// the first tree-bearing chunk in a deterministic bounded search
+    /// must carry logs+leaves, an underground ore that replaced stone
+    /// below the pre-decorate surface, and a populated flag, with the
+    /// heightmap raised to at least the highest log in its column.
+    #[test]
+    fn generated_chunk_decorates_trees_and_underground_ores() {
+        use crate::terrain::TerrainGenerator;
+        const ORES: [u8; 7] = [
+            COAL_ORE_ID,
+            IRON_ORE_ID,
+            GOLD_ORE_ID,
+            REDSTONE_ORE_ID,
+            DIAMOND_ORE_ID,
+            LAPIS_ORE_ID,
+            EMERALD_ORE_ID,
+        ];
+        let mut found = None;
+        'search: for seed in [42i64, 1, 7, 12345, 2024, 555, 999, 31337] {
+            let gen = TerrainGenerator::new(seed, false);
+            for cz in -6i32..6 {
+                for cx in -6i32..6 {
+                    let raw = gen
+                        .biome_grid()
+                        .biome_at(cx * 16 + 8, cz * 16 + 8)
+                        .to_raw_u8();
+                    if !matches!(raw, 1 | 4 | 5 | 18 | 21 | 27 | 29 | 32 | 35) {
+                        continue;
+                    }
+                    let pre = gen.generate_chunk(ChunkPos::new(cx, cz));
+                    let mut chunk = pre.clone();
+                    decorate_populated_chunk(&mut chunk, seed);
+                    let logs = count_id(&chunk, LOG_ID)
+                        + count_id(&chunk, ACACIA_LOG_ID)
+                        + count_id(&chunk, DARK_OAK_LOG_ID);
+                    let leaves = count_id(&chunk, LEAVES_ID) + count_id(&chunk, LEAVES2_ID);
+                    if logs > 0 && leaves > 0 {
+                        found = Some((seed, cx, cz, pre, chunk));
+                        break 'search;
+                    }
+                }
+            }
+        }
+        let (seed, cx, cz, pre, chunk) = found.expect("a tree-bearing chunk in the search window");
+        assert!(chunk.terrain_populated, "seed {seed} chunk ({cx},{cz})");
+        // Underground ore: placed where the pre-decorate block was
+        // stone-family, strictly below that column's pre-decorate
+        // surface (topmost non-air, non-water block), and y < 64.
+        let mut underground_ore = false;
+        let mut top_log: Option<(u8, i32, u8)> = None;
+        for x in 0..16u8 {
+            for z in 0..16u8 {
+                if let Some(surf) = surface_y(&pre, i32::from(x), i32::from(z)) {
+                    for y in 0..64i32 {
+                        let s = chunk.get(x, y as u16, z);
+                        if ORES.contains(&s.id().get())
+                            && y < surf
+                            && is_stone_family(pre.get(x, y as u16, z))
+                        {
+                            underground_ore = true;
+                        }
+                    }
+                }
+                for y in 0..256u16 {
+                    let id = chunk.get(x, y, z).id().get();
+                    if matches!(id, LOG_ID | ACACIA_LOG_ID | DARK_OAK_LOG_ID)
+                        && top_log.is_none_or(|(_, ty, _)| i32::from(y) > ty)
+                    {
+                        top_log = Some((x, i32::from(y), z));
+                    }
+                }
+            }
+        }
+        assert!(
+            underground_ore,
+            "seed {seed} chunk ({cx},{cz}) must carry underground ore in replaced stone"
+        );
+        // Heightmap reaches at least the top log of the tallest log column.
+        let (lx, ly, lz) = top_log.expect("logs found above");
+        let h = chunk.heightmap[(lz as usize) * 16 + lx as usize];
+        assert!(
+            i32::from(h) > ly,
+            "heightmap {h} must exceed top log y={ly} at ({lx},{lz})"
+        );
+    }
+
+    /// Lava centre-Y form: `nextInt(nextInt(248) + 8)` — always in
+    /// 0..=254 and biased low (most mass at/under sea level).
+    #[test]
+    fn lava_lake_center_y_range_and_low_bias() {
+        let mut rand = JavaRandom::new(5);
+        let (mut lo, mut hi) = (i32::MAX, i32::MIN);
+        let mut low = 0usize;
+        for _ in 0..5000 {
+            let y = lava_lake_center_y(&mut rand);
+            assert!((0..=254).contains(&y), "lava centre y={y} out of 0..=254");
+            lo = lo.min(y);
+            hi = hi.max(y);
+            if y <= 63 {
+                low += 1;
+            }
+        }
+        assert!(
+            lo < 16 && hi > 200,
+            "range must span low and high: {lo}..={hi}"
+        );
+        assert!(low > 2500, "low bias: only {low}/5000 draws at y<=63");
+    }
+
+    /// Lakes on solid stone: seeds are found by replaying the
+    /// documented lake draw order (water roll, optional x/z, lava
+    /// roll, optional x/z + nested Y) on a probe stream, so a draw
+    /// order change in `decorate_lakes` breaks the placement
+    /// assertions. Water fires on the water seed, lava on the lava
+    /// seed; both replace stone with still liquid (id 9 / id 11).
+    #[test]
+    fn lakes_place_water_and_lava_on_stone() {
+        // Water seed: first roll hits. Spread candidates: consecutive
+        // small seeds correlate in the first draw's top bits (the
+        // bits a power-of-two bound reads), so step widely.
+        let mut water_seed = None;
+        for i in 0..10000i64 {
+            let cand = i.wrapping_mul(1_000_003).wrapping_add(17);
+            let mut p = JavaRandom::new(cand);
+            if p.next_int_bound(WATER_LAKE_ROLL_BOUND) == 0 {
+                water_seed = Some(cand);
+                break;
+            }
+        }
+        let water_seed = water_seed.expect("a water-hit seed in the search set");
+
+        // Lava seed: replay the full prefix; also require the centre
+        // to sit inside the stone body so the ellipsoid can place.
+        let mut lava_seed = None;
+        for i in 0..10000i64 {
+            let cand = i.wrapping_mul(1_000_003).wrapping_add(17);
+            let mut p = JavaRandom::new(cand);
+            if p.next_int_bound(WATER_LAKE_ROLL_BOUND) == 0 {
+                p.next_int_bound(16);
+                p.next_int_bound(16);
+            }
+            if p.next_int_bound(LAVA_LAKE_ROLL_BOUND) == 0 {
+                p.next_int_bound(16);
+                p.next_int_bound(16);
+                let cy = lava_lake_center_y(&mut p);
+                if (2..=126).contains(&cy) {
+                    lava_seed = Some(cand);
+                    break;
+                }
+            }
+        }
+        let lava_seed = lava_seed.expect("a lava-hit seed with in-body centre");
+
+        let mut wet = stone_chunk(1, 128);
+        let placed_w = decorate_lakes(&mut wet, &mut JavaRandom::new(water_seed));
+        assert!(placed_w > 0, "water seed {water_seed} placed nothing");
+        assert!(count_id(&wet, WATER_ID) > 0, "no still water placed");
+
+        let mut hot = stone_chunk(1, 128);
+        let placed_l = decorate_lakes(&mut hot, &mut JavaRandom::new(lava_seed));
+        assert!(placed_l > 0, "lava seed {lava_seed} placed nothing");
+        assert!(count_id(&hot, LAVA_ID) > 0, "no still lava placed");
+
+        // Determinism: same seeds on fresh identical chunks, same
+        // liquid counts.
+        let mut wet2 = stone_chunk(1, 128);
+        decorate_lakes(&mut wet2, &mut JavaRandom::new(water_seed));
+        assert_eq!(count_id(&wet2, WATER_ID), count_id(&wet, WATER_ID));
+        let mut hot2 = stone_chunk(1, 128);
+        decorate_lakes(&mut hot2, &mut JavaRandom::new(lava_seed));
+        assert_eq!(count_id(&hot2, LAVA_ID), count_id(&hot, LAVA_ID));
+    }
+
+    /// Failed lake rolls consume exactly the two roll draws and place
+    /// nothing.
+    #[test]
+    fn lakes_failed_rolls_consume_only_roll_draws() {
+        let mut seed_none = None;
+        for cand in 0..1000i64 {
+            let mut p = JavaRandom::new(cand);
+            if p.next_int_bound(WATER_LAKE_ROLL_BOUND) != 0
+                && p.next_int_bound(LAVA_LAKE_ROLL_BOUND) != 0
+            {
+                seed_none = Some(cand);
+                break;
+            }
+        }
+        let seed_none = seed_none.expect("a double-miss seed in 0..1000");
+        let mut probe = JavaRandom::new(seed_none);
+        probe.next_int_bound(WATER_LAKE_ROLL_BOUND);
+        probe.next_int_bound(LAVA_LAKE_ROLL_BOUND);
+        let mut chunk = stone_chunk(1, 128);
+        let mut rand = JavaRandom::new(seed_none);
+        assert_eq!(decorate_lakes(&mut chunk, &mut rand), 0);
+        assert_eq!(rand.raw_seed(), probe.raw_seed());
+        assert_eq!(count_id(&chunk, WATER_ID), 0);
+        assert_eq!(count_id(&chunk, LAVA_ID), 0);
+    }
+
+    /// Pinned generated-terrain case (found by scanning seed 42 chunks
+    /// for centre biomes 1/4/5/18/21/27/29/32/35; first tree-bearing
+    /// hit in cz-major order): chunk (-5,-3), centre biome 35
+    /// (savanna), grows one acacia. Tree counts are pinned exact
+    /// (populate stream on this chunk); ore/tall-grass counts are
+    /// asserted as ranges because they scale with the stone/surface
+    /// volume the base-terrain density fit produces for the chunk.
+    #[test]
+    fn generated_seed42_chunk_neg5_neg3_pinned_counts() {
+        use crate::terrain::TerrainGenerator;
+        let gen = TerrainGenerator::new(42, false);
+        let pre = gen.generate_chunk(ChunkPos::new(-5, -3));
+        assert_eq!(center_biome(&pre).to_raw_u8(), 35);
+        assert_eq!(count_id(&pre, LOG_ID) + count_id(&pre, ACACIA_LOG_ID), 0);
+        let mut chunk = pre;
+        decorate_populated_chunk(&mut chunk, 42);
+        assert!(chunk.terrain_populated);
+        assert_eq!(count_id(&chunk, ACACIA_LOG_ID), 4, "acacia trunk blocks");
+        assert_eq!(count_id(&chunk, LOG_ID), 0, "no oak-family logs in savanna");
+        assert_eq!(count_id(&chunk, LEAVES2_ID), 26, "acacia leaves");
+        assert_eq!(count_id(&chunk, LEAVES_ID), 0);
+        assert!(
+            (50..=150).contains(&count_id(&chunk, COAL_ORE_ID)),
+            "coal count {} outside density-fit range",
+            count_id(&chunk, COAL_ORE_ID)
+        );
+        assert!(
+            (50..=200).contains(&count_id(&chunk, IRON_ORE_ID)),
+            "iron count {} outside density-fit range",
+            count_id(&chunk, IRON_ORE_ID)
+        );
+        assert!(
+            count_id(&chunk, TALLGRASS_ID) > 0,
+            "savanna chunk must carry tall grass"
+        );
     }
 
     #[test]

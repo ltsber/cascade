@@ -13,4 +13,5 @@ mc189-world = { path = "../mc189-world" }
 mc189-nbt = { path = "../mc189-nbt" }
 
 [dev-dependencies]
+mc189-anvil = { path = "../mc189-anvil" }
 mc189-testutil = { path = "../mc189-testutil" }

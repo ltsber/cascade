@@ -991,11 +991,14 @@ pub const BLOCKS: [BlockDef; 198] = [
 // - `shears_drop = Some(..)`: with shears (and no Silk Touch) this
 //   entry replaces `drops` (leaves -> leaves).
 // - `fortune_multiplier = true`: Fortune increases the count.
-//   Ore entries (coal/iron/gold/diamond/emerald/lapis/redstone/
-//   quartz ore, glowstone) use vanilla's ore factor: roll the base
+//   Ore entries for coal/diamond/emerald/lapis/redstone/quartz
+//   ore and glowstone use vanilla's ore factor: roll the base
 //   count in `[min, max]`, then multiply by
 //   `max(1, rand.nextInt(fortune + 2))` (i.e. a factor in
-//   `1..=fortune + 1` with 1 double-weighted). Crop/seed entries
+//   `1..=fortune + 1` with 1 double-weighted). Iron ore and gold
+//   ore are not in that set: each drops exactly one raw item
+//   (265 / 266) and Fortune does not multiply either count.
+//   Crop/seed entries
 //   flagged true (wheat seeds, melon slices, carrots, potatoes,
 //   cocoa, nether wart) instead grant a Fortune bonus count;
 //   exact bonus shape per crop is left to implement.
@@ -1492,7 +1495,7 @@ pub const BLOCK_PROPERTIES: [BlockProperties; 198] = [
         HarvestTool::Pickaxe,
         2,
         HarvestTool::Pickaxe,
-        &[d(266, DropMetaRule::Zero, 1, 1, 1000, true)],
+        &[d(266, DropMetaRule::Zero, 1, 1, 1000, false)],
         Some(d(14, DropMetaRule::Zero, 1, 1, 1000, false)),
         None,
         Obtainable::Survival,
@@ -1507,7 +1510,7 @@ pub const BLOCK_PROPERTIES: [BlockProperties; 198] = [
         HarvestTool::Pickaxe,
         2,
         HarvestTool::Pickaxe,
-        &[d(265, DropMetaRule::Zero, 1, 1, 1000, true)],
+        &[d(265, DropMetaRule::Zero, 1, 1, 1000, false)],
         Some(d(15, DropMetaRule::Zero, 1, 1, 1000, false)),
         None,
         Obtainable::Survival,
@@ -4370,6 +4373,17 @@ mod property_tests {
         assert_eq!(dore.drops[0].item, ItemId::new(264));
         assert!(dore.drops[0].fortune_multiplier);
         assert_eq!(dore.silk_touch_drop.unwrap().item, ItemId::new(56));
+
+        // Coal ore -> coal (fortune); iron and gold ore drop exactly
+        // one raw item each and Fortune does not multiply them.
+        assert_eq!(props(16).drops[0].item, ItemId::new(263));
+        assert!(props(16).drops[0].fortune_multiplier);
+        assert_eq!(props(15).drops[0].item, ItemId::new(265));
+        assert!(!props(15).drops[0].fortune_multiplier);
+        assert_eq!(props(15).drops[0].max_count, 1);
+        assert_eq!(props(14).drops[0].item, ItemId::new(266));
+        assert!(!props(14).drops[0].fortune_multiplier);
+        assert_eq!(props(14).drops[0].max_count, 1);
 
         // Lapis ore -> 4..=9 lapis (item 351 meta 4), fortune.
         let lapis = props(21);

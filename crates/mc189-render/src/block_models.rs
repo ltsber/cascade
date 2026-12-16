@@ -111,9 +111,10 @@
 use crate::atlas::AtlasIndex;
 use crate::mesher::FaceDir;
 use crate::{Mesh, Vertex};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -638,8 +639,9 @@ pub struct ElementRotation {
 pub struct FaceDef {
     /// Authored `[u1, v1, u2, v2]` in 0..16 texture space, if present.
     pub uv: Option<[f32; 4]>,
-    /// Authored texture id: `"#var"` or a sprite path.
-    pub texture: String,
+    /// Authored texture id: `"#var"` or a sprite path. Interned on
+    /// load: equal ids across faces share one allocation.
+    pub texture: Arc<str>,
     /// Declared `cullface`; `None` = face is never culled (vanilla).
     pub cullface: Option<FaceDir>,
     /// `tintindex` if present (vanilla 1.8.9 only ever uses 0).
@@ -690,7 +692,10 @@ pub struct ResolvedModel {
     /// File stem.
     pub name: String,
     pub textures: BTreeMap<String, String>,
-    pub elements: Vec<Element>,
+    /// Element list shared by content across models on load:
+    /// models inheriting identical elements (directly or via a
+    /// parent) hold the same allocation.
+    pub elements: Arc<[Element]>,
     /// Model-level `ambientocclusion` (default true). Baked quads
     /// copy this onto [`BuiltQuad::ambient_occlusion`].
     pub ambient_occlusion: bool,
@@ -1066,8 +1071,11 @@ fn parse_element(v: &Json, ctx: &str) -> Result<Element, ModelError> {
             dir,
             FaceDef {
                 uv,
-                texture: req_str(texture_v, &format!("{ctx}.faces.{dir_name}"), "texture")?
-                    .to_string(),
+                texture: Arc::from(req_str(
+                    texture_v,
+                    &format!("{ctx}.faces.{dir_name}"),
+                    "texture",
+                )?),
                 cullface,
                 tintindex,
                 uv_rotation_deg,
@@ -1132,7 +1140,7 @@ pub fn resolve_model(
     Ok(ResolvedModel {
         name: model_key(name),
         textures,
-        elements: elements.unwrap_or_default(),
+        elements: Arc::from(elements.unwrap_or_default()),
         ambient_occlusion: ambient_occlusion.unwrap_or(true),
     })
 }
@@ -1495,7 +1503,7 @@ fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 /// (degenerate boxes) are skipped.
 pub fn build_quads(model: &ResolvedModel, rotation: &ModelRotation) -> Vec<BuiltQuad> {
     let mut out = Vec::new();
-    for el in &model.elements {
+    for el in model.elements.iter() {
         for (dir, face) in &el.faces {
             let dir = *dir;
             let rect = face.uv.unwrap_or_else(|| auto_uv_rect(dir, el.from, el.to));
@@ -1775,6 +1783,8 @@ impl BlockModelSet {
             }
         }
 
+        intern_and_dedup_models(&mut set.models);
+
         Ok(set)
     }
 
@@ -1890,6 +1900,37 @@ impl BlockModelSet {
                 name: variant.model.clone(),
             })?;
         Ok(build_quads(model, &ModelRotation::from_variant(variant)))
+    }
+}
+
+/// Share equal element lists and face texture strings across all
+/// resolved models. Texture interning runs first (each model's
+/// freshly resolved `Arc` is uniquely owned, so faces mutate in
+/// place); list sharing then replaces each model's list pointer
+/// with the canonical allocation for its content. Element lists
+/// are immutable after resolution, so sharing is invisible to
+/// baking — `build_quads` output is unchanged.
+fn intern_and_dedup_models(models: &mut BTreeMap<String, ResolvedModel>) {
+    let mut pool: HashMap<Arc<str>, Arc<str>> = HashMap::new();
+    for model in models.values_mut() {
+        let elements = Arc::make_mut(&mut model.elements);
+        for el in elements.iter_mut() {
+            for (_, face) in &mut el.faces {
+                if let Some(canonical) = pool.get(&face.texture).cloned() {
+                    face.texture = canonical;
+                } else {
+                    pool.insert(face.texture.clone(), face.texture.clone());
+                }
+            }
+        }
+    }
+    let mut uniques: Vec<Arc<[Element]>> = Vec::new();
+    for model in models.values_mut() {
+        if let Some(canonical) = uniques.iter().find(|u| ***u == *model.elements).cloned() {
+            model.elements = canonical;
+        } else {
+            uniques.push(model.elements.clone());
+        }
     }
 }
 
@@ -2508,6 +2549,69 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn loaded_set_shares_element_lists_and_face_textures() {
+        let base = std::env::temp_dir().join(format!(
+            "mc189-block-models-test-{}-dedup",
+            std::process::id()
+        ));
+        let mc = base.join("assets/minecraft");
+        std::fs::create_dir_all(mc.join("blockstates")).unwrap();
+        std::fs::create_dir_all(mc.join("models/block")).unwrap();
+        std::fs::write(
+            mc.join("blockstates/stone.json"),
+            r##"{"variants": {"": {"model": "block/cube_all"}}}"##,
+        )
+        .unwrap();
+        std::fs::write(mc.join("models/block/cube_all.json"), CUBE_MODEL).unwrap();
+        // Child inherits elements wholesale from cube_all.
+        std::fs::write(
+            mc.join("models/block/child.json"),
+            r##"{"parent": "block/cube_all", "textures": {"all": "blocks/stone"}}"##,
+        )
+        .unwrap();
+        // Twin authors byte-identical elements of its own.
+        std::fs::write(mc.join("models/block/twin.json"), CUBE_MODEL).unwrap();
+
+        let set = BlockModelSet::load_from_prepared(&base).unwrap();
+        let parent = set.model("cube_all").unwrap();
+        let child = set.model("child").unwrap();
+        let twin = set.model("twin").unwrap();
+        assert!(
+            Arc::ptr_eq(&parent.elements, &child.elements),
+            "inherited list shared"
+        );
+        assert!(
+            Arc::ptr_eq(&parent.elements, &twin.elements),
+            "identical authored list shared"
+        );
+        // All four faces authored "#all": one shared allocation,
+        // also shared with the twin's faces.
+        let mut tex_ptrs: HashSet<*const str> = HashSet::new();
+        for el in parent.elements.iter() {
+            for (_, face) in &el.faces {
+                tex_ptrs.insert(Arc::as_ptr(&face.texture));
+            }
+        }
+        assert_eq!(tex_ptrs.len(), 1, "one interned texture allocation");
+        let twin_face = &twin.elements[0].faces[0].1;
+        assert_eq!(
+            Arc::as_ptr(&twin_face.texture),
+            *tex_ptrs.iter().next().unwrap()
+        );
+        // Baking is unaffected by sharing.
+        assert_eq!(
+            build_quads(parent, &ModelRotation::IDENTITY),
+            build_quads(child, &ModelRotation::IDENTITY)
+        );
+        assert_eq!(
+            build_quads(parent, &ModelRotation::IDENTITY),
+            build_quads(twin, &ModelRotation::IDENTITY)
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     // -- Real-tree smoke --------------------------------------------------
 
     fn real_tree_set() -> Option<BlockModelSet> {
@@ -2646,6 +2750,48 @@ mod tests {
         assert!(
             quads.iter().any(|q| q.tintindex == Some(0)),
             "grass tint hook present"
+        );
+    }
+
+    #[test]
+    fn real_tree_element_and_texture_dedup_counts() {
+        let Some(set) = real_tree_set() else {
+            return;
+        };
+        let total_elements: usize = set.models.values().map(|m| m.elements.len()).sum();
+        let mut unique_lists: HashSet<usize> = HashSet::new();
+        let mut unique_elements = 0usize;
+        let mut total_faces = 0usize;
+        let mut unique_textures: HashSet<*const str> = HashSet::new();
+        for model in set.models.values() {
+            if unique_lists.insert(Arc::as_ptr(&model.elements) as *const () as usize) {
+                unique_elements += model.elements.len();
+            }
+            for el in model.elements.iter() {
+                total_faces += el.faces.len();
+                for (_, face) in &el.faces {
+                    unique_textures.insert(Arc::as_ptr(&face.texture));
+                }
+            }
+        }
+        eprintln!(
+            "model-set dedup: models={} elements={total_elements} unique_lists={} \
+             unique_elements={unique_elements} faces={total_faces} unique_face_textures={}",
+            set.models.len(),
+            unique_lists.len(),
+            unique_textures.len()
+        );
+        assert!(total_elements > 1000, "vanilla tree element count");
+        assert!(
+            unique_lists.len() * 2 < total_elements,
+            "element lists collapse: {} unique of {total_elements}",
+            unique_lists.len()
+        );
+        assert!(total_faces > 1000, "vanilla tree face count");
+        assert!(
+            unique_textures.len() * 10 < total_faces,
+            "face textures interned: {} unique of {total_faces}",
+            unique_textures.len()
         );
     }
 }

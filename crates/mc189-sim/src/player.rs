@@ -195,6 +195,25 @@ pub trait BlockWorld {
     fn is_liquid(&self, x: i32, y: i32, z: i32) -> bool {
         matches!(self.block_at(x, y, z).id().get(), 8..=11)
     }
+
+    /// Optional fast path for section-aware sweeps: a snapshot of the
+    /// 16×16×16 section at chunk `(chunk_x, chunk_z)`, vertical
+    /// section `section_y`, indexed `(y & 15) * 256 + (z & 15) * 16 +
+    /// (x & 15)` over local coordinates — the section-local order the
+    /// world storage layer uses. `Some` must agree with
+    /// [`BlockWorld::block_at`] for every cell of the section and
+    /// with the default `is_liquid` id rule; `None` (the default)
+    /// keeps the per-block fallback. Implementors only need this when
+    /// their storage resolves whole sections cheaper than per-cell
+    /// lookups.
+    fn section_blocks(
+        &self,
+        _chunk_x: i32,
+        _section_y: i32,
+        _chunk_z: i32,
+    ) -> Option<Box<[BlockState; 4096]>> {
+        None
+    }
 }
 
 /// One tick of player movement input.

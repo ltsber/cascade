@@ -10,7 +10,7 @@
 //!    (expansion 0.001 per side, extent 1.002 — MEDIUM-HIGH confidence
 //!    from the 1.8.9 `RenderGlobal.drawBlockDamageTexture` /
 //!    `EntityRenderer.renderBlockDamage` shape) with depth testing on.
-//!    Stage mapping is the brief's formula
+//!    Stage mapping is
 //!    `floor(progress * 10).clamp(0, 9)` ([`crack_stage`], HIGH),
 //!    delegated to `mc189_sim::breaking::crack_stage` (the sim
 //!    owns breaking progress; this module only renders it).
@@ -28,7 +28,7 @@
 //!    (`EffectRenderer.addBlockDestroyEffects` / `EntityBlockDustFX` in
 //!    1.8.9). The exact per-tick constants of that path are MEDIUM
 //!    confidence from memory (no decompile in this session); the
-//!    observable contract replicated here is: ~24 quads (brief range
+//!    observable contract replicated here is: ~24 quads (range
 //!    20..30), each sampling a small random texel sub-rect of the
 //!    broken block's texture, random small velocity with an upward
 //!    bias, gravity + drag, life 0.5..1.0 s, shrinking and fading over
@@ -40,14 +40,19 @@
 //!    are per-second constants tuned to the same observable burst
 //!    spread (~0.5 block) rather than transcribed per-tick values, and
 //!    the hit-puff particles vanilla emits while damaging a block are
-//!    not spawned (only the completion burst, per the brief).
+//!    not spawned (only the completion burst).
 
 use mc189_core::{BlockPos, BlockState};
 use mc189_java_math::JavaRandom;
+use mc189_registry::blocks::{
+    DropMetaRule as RegistryDropMetaRule, HarvestTool as RegistryHarvestTool, BLOCK_PROPERTIES,
+};
 use mc189_render::atlas::AtlasIndex;
 use mc189_render::mesher::{texture_name_for, FaceDir, CUBE_FACES};
 use mc189_render::{Camera, Mesh, RenderLayer, Vertex};
-use mc189_sim::breaking::{BlockSurface, BreakingBlockInfo, DropSpec, ToolKind};
+use mc189_sim::breaking::{
+    BlockSurface, BreakingBlockInfo, DropMetaRule as SimDropMetaRule, DropSpec, ToolKind,
+};
 
 // ---------------------------------------------------------------------------
 // Crack overlay
@@ -164,70 +169,156 @@ pub fn build_crack_overlay_mesh(pos: BlockPos, progress: f32, atlas: &AtlasIndex
 }
 
 // ---------------------------------------------------------------------------
-// Breaking info mapping (contract seam)
+// Breaking info from registry properties
 // ---------------------------------------------------------------------------
 //
-// The breaking simulation (`BreakingState` / `tick_breaking`
-// / `BreakEvent` in `mc189-sim::breaking`). That module landed
-// concurrently with this file's first draft, which used a local
-// placeholder step; the placeholder has been replaced by the real
-// The tick (play.rs drives it at 20 Hz and feeds its `Progress`
-// events into `breaking_progress` + `build_crack_overlay_mesh`).
-// It deliberately defines its own input contract —
-// `BreakingBlockInfo {hardness, tool, min_level, speed_tool,
-// surface, drops, silk_drop}` — because the registry exposes no
-// hardness/harvest fields yet (see the module docs for the
-// integrator mapping note). `breaking_info_for` below is that
-// mapping for the common blocks: vanilla 1.8.9 hardness +
-// required/effective tool (HIGH confidence for the listed ids).
-// `drops`/`silk_drop` are intentionally empty until the registry
-// drop tables + a drop/inventory landing exist (this slice spawns
-// no item entities in any mode — play.rs logs non-empty completion
-// drops when they appear); fill the tables here once and the
-// completion payload carries them with no other change.
+// `mc189-registry` owns the per-block data (`BLOCK_PROPERTIES`:
+// hardness, required/effective tool, harvest level, drop rows);
+// `mc189-sim::breaking::BreakingBlockInfo` is the input shape the
+// break tick consumes. [`breaking_info_from_registry`] converts one
+// registry row into sim terms:
+//
+// - hardness: registry milli-hardness as float (`-1.0` stays
+//   unbreakable outside creative);
+// - required tool: registry `None` becomes `Hand` (any held tool
+//   harvests at level 0), the other classes map one-to-one, and the
+//   registry harvest level is copied to `min_level`;
+// - effective tool becomes `speed_tool` (`None` becomes `Hand`, i.e.
+//   no speed bonus);
+// - surface: cobweb (30) is `Web`, leaves (18, 161) are `Leaves`,
+//   wool (35) and carpet (171) are `Cloth`, everything else is
+//   `Normal` (sword/shears speeds key off the surface);
+// - drops: item id and count range are copied, `chance_milli / 1000`
+//   becomes the drop probability, and the registry fortune flag
+//   becomes `fortune_applies`;
+// - a registry Silk Touch drop, when present, becomes `silk_drop`.
+//   Silk Touch is not reachable through held items today (held tools
+//   are built from item ids only, with no enchantment source, so the
+//   silk flag is always off), but the mapping carries the row so an
+//   enchantment source needs no table change here.
+//
+// The converted rows are owned (`Vec<DropSpec>`) because the sim drop
+// shape differs from the registry row shape; borrow them through
+// [`RegistryBreakingInfo::breaking_info`] for as long as the owned
+// value lives.
+//
+// Approximations at this seam, all consequences of the sim drop
+// shape:
+// - the registry `shears_drop` has no counterpart in the sim roller,
+//   so it is not wired: leaves broken with shears roll the normal
+//   sapling entry instead of dropping leaves;
+// - mutually exclusive registry entries (gravel: gravel or flint)
+//   have no exclusivity flag in the sim shape, so both roll
+//   independently and gravel can drop both or neither;
+// - count ranges roll uniformly, so registry rows whose real count
+//   derives from block state (snow layers, double slabs) are plain
+//   ranges here.
+//
+// Block ids with no registry row (198 and above) use a defined
+// fallback row: hardness 1.0, hand-harvested, no drops. Air and the
+// fluid ids have registry rows, but the break tick refuses those
+// targets before progress and the aiming raycast excludes them.
 
-const NO_DROPS: &[DropSpec] = &[];
+/// Owned sim breaking input for one block, converted from its
+/// registry properties row. See the section notes above for the
+/// mapping and its approximations.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegistryBreakingInfo {
+    pub hardness: f32,
+    pub tool: ToolKind,
+    pub min_level: u8,
+    pub speed_tool: ToolKind,
+    pub surface: BlockSurface,
+    pub drops: Vec<DropSpec>,
+    pub silk_drop: Option<DropSpec>,
+}
 
-/// Input row for `state`: vanilla hardness + required harvest
-/// tool / effective speed tool. Air and fluids map to the trivial
-/// hardness-0 hand row (`tick_breaking` refuses them defensively
-/// before progress, and the play raycast excludes them anyway);
-/// bedrock is hardness -1 (unbreakable in survival, instant in
-/// creative by default). Unknown ids fall back to hardness 1.0,
-/// hand-harvested (documented default).
-pub fn breaking_info_for(state: BlockState) -> BreakingBlockInfo<'static> {
-    use ToolKind as T;
-    match state.id().get() {
-        1 => BreakingBlockInfo::new(1.5, T::Pickaxe, 0, NO_DROPS), // stone
-        2 => BreakingBlockInfo::new(0.6, T::Hand, 0, NO_DROPS).with_speed_tool(T::Shovel), // grass
-        3 => BreakingBlockInfo::new(0.5, T::Hand, 0, NO_DROPS).with_speed_tool(T::Shovel), // dirt
-        4 => BreakingBlockInfo::new(2.0, T::Pickaxe, 0, NO_DROPS), // cobblestone
-        5 => BreakingBlockInfo::new(2.0, T::Hand, 0, NO_DROPS).with_speed_tool(T::Axe), // planks
-        12 => BreakingBlockInfo::new(0.5, T::Hand, 0, NO_DROPS).with_speed_tool(T::Shovel), // sand
-        13 => BreakingBlockInfo::new(0.6, T::Hand, 0, NO_DROPS).with_speed_tool(T::Shovel), // gravel
-        17 => BreakingBlockInfo::new(2.0, T::Hand, 0, NO_DROPS).with_speed_tool(T::Axe),    // log
-        18 => BreakingBlockInfo::new(0.2, T::Hand, 0, NO_DROPS)
-            .with_speed_tool(T::Shears)
-            .with_surface(BlockSurface::Leaves), // leaves
-        20 => BreakingBlockInfo::new(0.3, T::Hand, 0, NO_DROPS),                            // glass
-        24 => BreakingBlockInfo::new(0.8, T::Pickaxe, 0, NO_DROPS), // sandstone
-        30 => BreakingBlockInfo::new(4.0, T::Sword, 0, NO_DROPS).with_surface(BlockSurface::Web), // cobweb
-        35 => BreakingBlockInfo::new(0.8, T::Hand, 0, NO_DROPS).with_surface(BlockSurface::Cloth), // wool
-        41 => BreakingBlockInfo::new(3.0, T::Pickaxe, 2, NO_DROPS), // gold block
-        42 => BreakingBlockInfo::new(5.0, T::Pickaxe, 2, NO_DROPS), // iron block
-        45 => BreakingBlockInfo::new(2.0, T::Pickaxe, 0, NO_DROPS), // bricks
-        48 => BreakingBlockInfo::new(2.0, T::Pickaxe, 0, NO_DROPS), // mossy cobblestone
-        49 => BreakingBlockInfo::new(50.0, T::Pickaxe, 3, NO_DROPS), // obsidian
-        56 => BreakingBlockInfo::new(3.0, T::Pickaxe, 2, NO_DROPS), // diamond ore
-        79 => BreakingBlockInfo::new(0.5, T::Pickaxe, 0, NO_DROPS), // ice
-        80 => BreakingBlockInfo::new(0.2, T::Hand, 0, NO_DROPS).with_speed_tool(T::Shovel), // snow
-        82 => BreakingBlockInfo::new(0.6, T::Hand, 0, NO_DROPS).with_speed_tool(T::Shovel), // clay
-        87 => BreakingBlockInfo::new(0.4, T::Pickaxe, 0, NO_DROPS), // netherrack
-        98 => BreakingBlockInfo::new(1.5, T::Pickaxe, 0, NO_DROPS), // stone bricks
-        112 => BreakingBlockInfo::new(2.0, T::Pickaxe, 0, NO_DROPS), // nether bricks
-        121 => BreakingBlockInfo::new(3.0, T::Pickaxe, 0, NO_DROPS), // end stone
-        7 => BreakingBlockInfo::new(-1.0, T::Pickaxe, 3, NO_DROPS), // bedrock
-        _ => BreakingBlockInfo::new(1.0, T::Hand, 0, NO_DROPS),
+impl RegistryBreakingInfo {
+    /// Borrow this owned value as the sim input shape. The borrow
+    /// lasts as long as `self`.
+    pub fn breaking_info(&self) -> BreakingBlockInfo<'_> {
+        let mut info =
+            BreakingBlockInfo::new(self.hardness, self.tool, self.min_level, &self.drops);
+        info.speed_tool = self.speed_tool;
+        info.surface = self.surface;
+        info.silk_drop = self.silk_drop.as_ref();
+        info
+    }
+}
+
+fn tool_kind(tool: RegistryHarvestTool) -> ToolKind {
+    match tool {
+        RegistryHarvestTool::None => ToolKind::Hand,
+        RegistryHarvestTool::Pickaxe => ToolKind::Pickaxe,
+        RegistryHarvestTool::Axe => ToolKind::Axe,
+        RegistryHarvestTool::Shovel => ToolKind::Shovel,
+        RegistryHarvestTool::Sword => ToolKind::Sword,
+        RegistryHarvestTool::Shears => ToolKind::Shears,
+    }
+}
+
+fn surface_for(id: u8) -> BlockSurface {
+    match id {
+        30 => BlockSurface::Web,
+        18 | 161 => BlockSurface::Leaves,
+        35 | 171 => BlockSurface::Cloth,
+        _ => BlockSurface::Normal,
+    }
+}
+
+/// Convert a registry drop meta rule to the sim shape. Rules the sim
+/// shape cannot express are approximated by a fixed value and lose
+/// the state-derived part: a mossy cobblestone wall reads as the
+/// plain wall, a dark-oak leaves sapling reads as the acacia
+/// sapling, and a damaged anvil reads as a pristine one.
+fn sim_meta_rule(rule: RegistryDropMetaRule) -> SimDropMetaRule {
+    match rule {
+        RegistryDropMetaRule::Zero => SimDropMetaRule::Fixed(0),
+        RegistryDropMetaRule::BlockMeta => SimDropMetaRule::BlockMeta,
+        RegistryDropMetaRule::SpeciesMask3 => SimDropMetaRule::BlockMetaMasked(3),
+        RegistryDropMetaRule::SpeciesMask7 => SimDropMetaRule::BlockMetaMasked(7),
+        RegistryDropMetaRule::Fixed(meta) => SimDropMetaRule::Fixed(u16::from(meta)),
+        RegistryDropMetaRule::WallMossy => SimDropMetaRule::Fixed(0),
+        RegistryDropMetaRule::Leaves2Sapling => SimDropMetaRule::Fixed(4),
+        RegistryDropMetaRule::AnvilDamage => SimDropMetaRule::Fixed(0),
+    }
+}
+
+fn drop_spec(entry: &mc189_registry::blocks::DropEntry) -> DropSpec {
+    DropSpec {
+        item_id: entry.item.get(),
+        meta_rule: sim_meta_rule(entry.meta_rule),
+        count_min: entry.min_count,
+        count_max: entry.max_count,
+        chance: f32::from(entry.chance_milli) / 1000.0,
+        fortune_applies: entry.fortune_multiplier,
+    }
+}
+
+/// Breaking input for `state`, converted from its registry
+/// properties row. Ids without a registry row use the fallback row
+/// described in the section notes (hardness 1.0, hand, no drops).
+pub fn breaking_info_from_registry(state: BlockState) -> RegistryBreakingInfo {
+    let id = state.id().get();
+    let Some(props) = BLOCK_PROPERTIES.get(usize::from(id)) else {
+        return RegistryBreakingInfo {
+            hardness: 1.0,
+            tool: ToolKind::Hand,
+            min_level: 0,
+            speed_tool: ToolKind::Hand,
+            surface: BlockSurface::Normal,
+            drops: Vec::new(),
+            silk_drop: None,
+        };
+    };
+    RegistryBreakingInfo {
+        hardness: props.hardness(),
+        tool: tool_kind(props.required_tool),
+        min_level: props.harvest_level,
+        speed_tool: tool_kind(props.effective_tool),
+        surface: surface_for(id),
+        drops: props.drops.iter().map(drop_spec).collect(),
+        silk_drop: props.silk_touch_drop.as_ref().map(drop_spec),
     }
 }
 
@@ -235,7 +326,7 @@ pub fn breaking_info_for(state: BlockState) -> BreakingBlockInfo<'static> {
 // Break particles
 // ---------------------------------------------------------------------------
 
-/// Particles spawned per completed break (brief range 20..30;
+/// Particles spawned per completed break (range 20..30;
 /// vanilla's exact count is MEDIUM confidence, see module docs).
 pub const BURST_COUNT: usize = 24;
 
@@ -720,7 +811,11 @@ mod tests {
     fn breaking_info_hand_times_match_vanilla() {
         use mc189_sim::breaking::HeldTool;
         let hand = HeldTool::hand();
-        let ticks = |id: u8| breaking_info_for(state(id)).break_time_ticks(&hand);
+        let ticks = |id: u8| {
+            breaking_info_from_registry(state(id))
+                .breaking_info()
+                .break_time_ticks(&hand)
+        };
         // Vanilla hand break times (ticks): dirt 15 (0.75 s), stone
         // 150 (7.5 s, unharvestable divisor), glass 9, obsidian 5000.
         assert_eq!(ticks(3), Some(15), "dirt");
@@ -731,7 +826,9 @@ mod tests {
         // Wooden pickaxe (item 270) on stone: ceil(1.5*30/2) = 23.
         let wood_pick = HeldTool::from_item_id(270);
         assert_eq!(
-            breaking_info_for(state(1)).break_time_ticks(&wood_pick),
+            breaking_info_from_registry(state(1))
+                .breaking_info()
+                .break_time_ticks(&wood_pick),
             Some(23),
             "stone by wood pick"
         );
@@ -740,13 +837,83 @@ mod tests {
     }
 
     #[test]
-    fn b4_tick_drives_crack_progress_to_completion() {
+    fn breaking_info_from_registry_table() {
+        use mc189_sim::breaking::{DropMetaRule as SimMeta, HeldTool};
+
+        // Stone: drops cobblestone (item 4, fixed meta 0), pickaxe.
+        let stone = breaking_info_from_registry(state(1));
+        assert_eq!(stone.hardness, 1.5);
+        assert_eq!(stone.tool, ToolKind::Pickaxe);
+        assert_eq!(stone.min_level, 0);
+        assert_eq!(stone.drops.len(), 1);
+        assert_eq!(stone.drops[0].item_id, 4);
+        assert_eq!(stone.drops[0].meta_rule, SimMeta::Fixed(0));
+        assert_eq!((stone.drops[0].count_min, stone.drops[0].count_max), (1, 1));
+        assert_eq!(stone.drops[0].chance, 1.0);
+        assert!(!stone.drops[0].fortune_applies);
+        // The Silk Touch row is carried (item 1, block meta) even
+        // though held tools never set the silk flag today.
+        let silk = stone.silk_drop.expect("stone silk row");
+        assert_eq!(silk.item_id, 1);
+        assert_eq!(silk.meta_rule, SimMeta::BlockMeta);
+
+        // Diamond ore: drops diamond (264) with Fortune; iron and
+        // gold ore drop one raw item each without Fortune.
+        let diamond = breaking_info_from_registry(state(56));
+        assert_eq!(diamond.drops[0].item_id, 264);
+        assert!(diamond.drops[0].fortune_applies);
+        assert_eq!(diamond.min_level, 2);
+        let iron = breaking_info_from_registry(state(15));
+        assert_eq!(iron.drops[0].item_id, 265);
+        assert!(!iron.drops[0].fortune_applies);
+        let gold = breaking_info_from_registry(state(14));
+        assert_eq!(gold.drops[0].item_id, 266);
+        assert!(!gold.drops[0].fortune_applies);
+
+        // Leaves: a 5% sapling entry with species-masked meta, and
+        // the leaves surface for the shears speed rule.
+        let leaves = breaking_info_from_registry(state(18));
+        assert_eq!(leaves.surface, BlockSurface::Leaves);
+        assert_eq!(leaves.speed_tool, ToolKind::Shears);
+        assert_eq!(leaves.drops.len(), 1);
+        assert_eq!(leaves.drops[0].item_id, 6);
+        assert!(
+            (leaves.drops[0].chance - 0.05).abs() < 1e-6,
+            "leaves sapling chance {}",
+            leaves.drops[0].chance
+        );
+        assert_eq!(leaves.drops[0].meta_rule, SimMeta::BlockMetaMasked(3));
+
+        // Species-masked meta carries through for logs.
+        let log = breaking_info_from_registry(state(17));
+        assert_eq!(log.drops[0].meta_rule, SimMeta::BlockMetaMasked(3));
+
+        // Bedrock: unbreakable outside creative.
+        let bedrock = breaking_info_from_registry(state(7));
+        assert_eq!(bedrock.hardness, -1.0);
+        assert_eq!(
+            bedrock.breaking_info().break_time_ticks(&HeldTool::hand()),
+            None
+        );
+
+        // Unknown ids use the documented fallback row (hardness
+        // 1.0, hand, no drops).
+        let unknown = breaking_info_from_registry(state(200));
+        assert_eq!(unknown.hardness, 1.0);
+        assert_eq!(unknown.tool, ToolKind::Hand);
+        assert!(unknown.drops.is_empty());
+        assert!(unknown.silk_drop.is_none());
+    }
+
+    #[test]
+    fn breaking_tick_drives_crack_progress_to_completion() {
         use mc189_sim::breaking::{
             tick_breaking, BreakEvent, BreakTickInput, BreakingState, HeldTool,
         };
         use mc189_sim::gamemode::GameMode;
         let pos = BlockPos::new(1, 64, 2);
-        let info = breaking_info_for(state(3)); // dirt: 15 ticks by hand
+        let owned = breaking_info_from_registry(state(3)); // dirt: 15 ticks by hand
+        let info = owned.breaking_info();
         let mut st: Option<BreakingState> = None;
         let mut rng = JavaRandom::new(1);
         let mk = |held: bool| BreakTickInput {
@@ -774,13 +941,14 @@ mod tests {
         // Progress feeds this module's overlay directly.
         let mesh = build_crack_overlay_mesh(pos, last, &test_atlas());
         assert_eq!(mesh.vertices.len(), 24);
-        // Tick 15 completes: state cleared, empty drops (no-drop slice).
+        // Tick 15 completes: state cleared, and the rolled drops
+        // carry one dirt item (meta from the block state).
         match tick_breaking(&mut st, &mk(true), &mut rng) {
             BreakEvent::Completed(c) => {
                 assert_eq!(c.pos, pos);
                 assert_eq!(c.target, state(3));
                 assert!(!c.instant);
-                assert!(c.drops.is_empty());
+                assert_eq!(c.drops, vec![mc189_sim::inventory::ItemStack::new(3, 1, 0)]);
             }
             other => panic!("expected Completed, got {other:?}"),
         }

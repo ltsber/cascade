@@ -26,6 +26,7 @@ use eframe::egui::{
 };
 use mc189_core::{BlockId, BlockPos, BlockState, ChunkPos};
 use mc189_java_math::JavaRandom;
+use mc189_registry::VanillaRegistry;
 use mc189_render::atlas::{
     build_entity_atlas, AtlasBuilder, AtlasIndex, TooLargePolicy, BLOCK_GUTTER,
 };
@@ -77,7 +78,7 @@ const LOAD_RADIUS: i32 = 3;
 /// machine streaming is capped at radius 6 (13x13) for perf.
 const MAX_STREAM_RADIUS: i32 = 6;
 const TICK_SECS: f64 = 0.05;
-/// Scripted-walk teleport targets (`CASCADE_STREAM_WALK=1`, PERF2):
+/// Scripted-walk teleport targets (`CASCADE_STREAM_WALK=1`):
 /// straight, straight, diagonal-ish, multi-chunk jump.
 const STREAM_WALK_TARGETS: [ChunkPos; 4] = [
     ChunkPos::new(1, 0),
@@ -109,12 +110,19 @@ impl HotbarSlot {
 
 /// (display name, item id) template for the selection cycle:
 /// blocks in slots 1..=10 (digits 1-9 + scroll), then the three
-/// test foods (scroll only: slots 11..=13). Blocks are ids <= 255;
-/// foods use their numeric item ids (bread 297, apple 260, cooked
-/// steak 364). The live hotbar is a `Vec<HotbarSlot>` initialised
-/// from this list ([`default_hotbar`]); pick-block / debug-give
-/// replace the selected slot's entry in that Vec only.
-const HOTBAR_DEFAULTS: [(&str, u16); 13] = [
+/// test foods (scroll only: slots 11..=13) and an egg stack
+/// (scroll only: slot 14). Blocks are ids <= 255; foods use their
+/// numeric item ids (bread 297, apple 260, cooked steak 364); the
+/// egg uses item 344. The egg slot is appended rather than taking
+/// the place of an existing slot, so the block and food slot
+/// positions above it are unchanged; its purpose is crediting —
+/// dropped eggs (and any other egg drop) increment this stack
+/// through the same matching path as other credited items. It is
+/// not food and, being above the block id range, places nothing.
+/// The live hotbar is a `Vec<HotbarSlot>` initialised from this
+/// list ([`default_hotbar`]); pick-block / debug-give replace the
+/// selected slot's entry in that Vec only.
+const HOTBAR_DEFAULTS: [(&str, u16); 14] = [
     ("Stone", 1),
     ("Cobblestone", 4),
     ("Oak Planks", 5),
@@ -128,14 +136,17 @@ const HOTBAR_DEFAULTS: [(&str, u16); 13] = [
     ("Bread", 297),
     ("Apple", 260),
     ("Cooked Steak", 364),
+    ("Egg", 344),
 ];
 
 /// Test-stack counts parallel to [`HOTBAR_DEFAULTS`]: blocks stay 1
-/// (placement never decrements — the pre-existing slice behaviour,
-/// counts are display-only for them); foods are finite test stacks
-/// — bread 3, apple 1, steak 2. Eating decrements; a count of 0
-/// makes the slot empty (eat refused, HUD row blank).
-const HOTBAR_INITIAL_COUNTS: [u32; HOTBAR_DEFAULTS.len()] = [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 3, 1, 2];
+/// (placement never decrements block stacks, so their counts are
+/// display-only); foods are finite test stacks — bread 3, apple 1,
+/// steak 2 — and eating decrements them; the egg stack starts at
+/// 1 and dropped eggs increment it. A count of 0 makes a slot
+/// empty (eat refused, HUD row blank).
+const HOTBAR_INITIAL_COUNTS: [u32; HOTBAR_DEFAULTS.len()] =
+    [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 3, 1, 2, 1];
 
 /// Initial dynamic hotbar slots (meta 0) from [`HOTBAR_DEFAULTS`].
 fn default_hotbar() -> Vec<HotbarSlot> {
@@ -150,216 +161,6 @@ fn default_hotbar_counts() -> Vec<u32> {
     HOTBAR_INITIAL_COUNTS.to_vec()
 }
 
-/// Vanilla 1.8.9 block registry short names, ids 0..=197 in order,
-/// transcribed from `mc189-registry::blocks::BLOCKS`
-/// (`crates/mc189-registry/src/blocks.rs`; verified there, e.g.
-/// 166 = `"barrier"`, 90 = `"portal"`, 51 = `"fire"`, 2 = `"grass"`).
-/// `mc189-game` has no `mc189-registry` dependency yet and this
-/// change is scoped to `play.rs`, so the names are embedded here
-/// for picked/given-slot display only; the integrator can replace
-/// [`block_display_name`] with a `VanillaRegistry::block` lookup
-/// once the game crate depends on the registry crate.
-const BLOCK_REGISTRY_NAMES: [&str; 198] = [
-    "air",
-    "stone",
-    "grass",
-    "dirt",
-    "cobblestone",
-    "planks",
-    "sapling",
-    "bedrock",
-    "flowing_water",
-    "water",
-    "flowing_lava",
-    "lava",
-    "sand",
-    "gravel",
-    "gold_ore",
-    "iron_ore",
-    "coal_ore",
-    "log",
-    "leaves",
-    "sponge",
-    "glass",
-    "lapis_ore",
-    "lapis_block",
-    "dispenser",
-    "sandstone",
-    "noteblock",
-    "bed",
-    "golden_rail",
-    "detector_rail",
-    "sticky_piston",
-    "web",
-    "tallgrass",
-    "deadbush",
-    "piston",
-    "piston_head",
-    "wool",
-    "piston_extension",
-    "yellow_flower",
-    "red_flower",
-    "brown_mushroom",
-    "red_mushroom",
-    "gold_block",
-    "iron_block",
-    "double_stone_slab",
-    "stone_slab",
-    "brick_block",
-    "tnt",
-    "bookshelf",
-    "mossy_cobblestone",
-    "obsidian",
-    "torch",
-    "fire",
-    "mob_spawner",
-    "oak_stairs",
-    "chest",
-    "redstone_wire",
-    "diamond_ore",
-    "diamond_block",
-    "crafting_table",
-    "wheat",
-    "farmland",
-    "furnace",
-    "lit_furnace",
-    "standing_sign",
-    "wooden_door",
-    "ladder",
-    "rail",
-    "stone_stairs",
-    "wall_sign",
-    "lever",
-    "stone_pressure_plate",
-    "iron_door",
-    "wooden_pressure_plate",
-    "redstone_ore",
-    "lit_redstone_ore",
-    "unlit_redstone_torch",
-    "redstone_torch",
-    "stone_button",
-    "snow_layer",
-    "ice",
-    "snow",
-    "cactus",
-    "clay",
-    "reeds",
-    "jukebox",
-    "fence",
-    "pumpkin",
-    "netherrack",
-    "soul_sand",
-    "glowstone",
-    "portal",
-    "lit_pumpkin",
-    "cake",
-    "unpowered_repeater",
-    "powered_repeater",
-    "stained_glass",
-    "trapdoor",
-    "monster_egg",
-    "stonebrick",
-    "brown_mushroom_block",
-    "red_mushroom_block",
-    "iron_bars",
-    "glass_pane",
-    "melon_block",
-    "pumpkin_stem",
-    "melon_stem",
-    "vine",
-    "fence_gate",
-    "brick_stairs",
-    "stone_brick_stairs",
-    "mycelium",
-    "waterlily",
-    "nether_brick",
-    "nether_brick_fence",
-    "nether_brick_stairs",
-    "nether_wart",
-    "enchanting_table",
-    "brewing_stand",
-    "cauldron",
-    "end_portal",
-    "end_portal_frame",
-    "end_stone",
-    "dragon_egg",
-    "redstone_lamp",
-    "lit_redstone_lamp",
-    "double_wooden_slab",
-    "wooden_slab",
-    "cocoa",
-    "sandstone_stairs",
-    "emerald_ore",
-    "ender_chest",
-    "tripwire_hook",
-    "tripwire",
-    "emerald_block",
-    "spruce_stairs",
-    "birch_stairs",
-    "jungle_stairs",
-    "command_block",
-    "beacon",
-    "cobblestone_wall",
-    "flower_pot",
-    "carrots",
-    "potatoes",
-    "wooden_button",
-    "skull",
-    "anvil",
-    "trapped_chest",
-    "light_weighted_pressure_plate",
-    "heavy_weighted_pressure_plate",
-    "unpowered_comparator",
-    "powered_comparator",
-    "daylight_detector",
-    "redstone_block",
-    "quartz_ore",
-    "hopper",
-    "quartz_block",
-    "quartz_stairs",
-    "activator_rail",
-    "dropper",
-    "stained_hardened_clay",
-    "stained_glass_pane",
-    "leaves2",
-    "log2",
-    "acacia_stairs",
-    "dark_oak_stairs",
-    "slime",
-    "barrier",
-    "iron_trapdoor",
-    "prismarine",
-    "sea_lantern",
-    "hay_block",
-    "carpet",
-    "hardened_clay",
-    "coal_block",
-    "packed_ice",
-    "double_plant",
-    "standing_banner",
-    "wall_banner",
-    "daylight_detector_inverted",
-    "red_sandstone",
-    "red_sandstone_stairs",
-    "double_stone_slab2",
-    "stone_slab2",
-    "spruce_fence_gate",
-    "birch_fence_gate",
-    "jungle_fence_gate",
-    "dark_oak_fence_gate",
-    "acacia_fence_gate",
-    "spruce_fence",
-    "birch_fence",
-    "jungle_fence",
-    "dark_oak_fence",
-    "acacia_fence",
-    "spruce_door",
-    "birch_door",
-    "jungle_door",
-    "acacia_door",
-    "dark_oak_door",
-];
-
 /// Display name for a block id+meta: a default-slot display name
 /// when the id+meta match a default exactly (so grass keeps
 /// "Grass Block", oak planks keep "Oak Planks", ...), otherwise
@@ -372,7 +173,11 @@ fn block_display_name(id: u16, meta: u8) -> String {
             return name.to_string();
         }
     }
-    let Some(&raw) = BLOCK_REGISTRY_NAMES.get(usize::from(id)) else {
+    let Some(raw) = u8::try_from(id)
+        .ok()
+        .and_then(|b| VanillaRegistry::block(BlockId::new(b)))
+        .map(|def| def.name)
+    else {
         return format!("Block {id}");
     };
     raw.split('_')
@@ -670,6 +475,11 @@ struct SettingsFile {
     /// Persisted gamemode id (0..=3); absent/invalid loads as None.
     #[serde(default)]
     gamemode: Option<i8>,
+    /// Persisted renderer backend (`"opengl"`/`"vulkan"`); absent or
+    /// empty selects the default (opengl). Selection and validation
+    /// live in `mc189_render::backend`.
+    #[serde(default)]
+    renderer: String,
 }
 
 fn settings_to_file(s: &GameSettings, gamemode: GameMode) -> SettingsFile {
@@ -742,6 +552,7 @@ fn settings_to_file(s: &GameSettings, gamemode: GameMode) -> SettingsFile {
         chat_links_prompt: s.chat.links_prompt,
         keybinds,
         gamemode: Some(gamemode.id()),
+        renderer: s.renderer.clone(),
     }
 }
 
@@ -782,6 +593,9 @@ fn settings_from_file(f: &SettingsFile) -> (GameSettings, Option<GameMode>) {
     if !f.language.trim().is_empty() {
         s.language = f.language.clone();
     }
+    // Raw passthrough (empty = unset): startup selection via
+    // `mc189_render::backend` handles validation/fallback + logging.
+    s.renderer = f.renderer.clone();
     s.snooper = f.snooper;
     s.sounds = SoundVolumes {
         master: f.sounds[0],
@@ -1121,8 +935,8 @@ fn selected_is_food(hotbar: &[HotbarSlot], selected: usize) -> bool {
 }
 
 /// First 9 hotbar entries as HUD stacks (`hud.rs` draws 9 slots);
-/// entries beyond slot 9 (bricks + foods) are scroll-only and not
-/// drawn. Count 0 (or a missing count) = empty slot; the id comes
+/// entries beyond slot 9 (bricks, foods, egg) are scroll-only and
+/// not drawn. Count 0 (or a missing count) = empty slot; the id comes
 /// from the dynamic slot, so a picked/given block shows its own
 /// icon in the HUD row. Counts pass through unchanged — the HUD
 /// itself hides counts <= 1, so picked blocks (count 1) show no
@@ -1296,11 +1110,11 @@ fn apply_interact_outcome(
 
 /// Dropped-item credit (hotbar-only inventory): increment the
 /// first hotbar stack already holding `item` by `count`; `true`
-/// iff credited. Only non-block stacks carry meaningful counts
-/// here (the food slots), and a laid egg (344) can only match a
-/// slot already holding 344 — the default hotbar has none, so
-/// eggs log-ignore in `tick_animals` until a slot holds eggs.
-/// No matching slot (or a zero count) mutates nothing.
+/// iff credited. Matching is by item id only. The default hotbar
+/// carries the stacks drops commonly land in — blocks, the finite
+/// foods, and eggs (item 344 in the appended egg slot) — so a laid
+/// egg credits that stack. No matching slot (or a zero count)
+/// mutates nothing.
 fn credit_dropped_item(hotbar: &[HotbarSlot], counts: &mut [u32], item: u16, count: u32) -> bool {
     if count == 0 {
         return false;
@@ -1315,6 +1129,23 @@ fn credit_dropped_item(hotbar: &[HotbarSlot], counts: &mut [u32], item: u16, cou
         }
         None => false,
     }
+}
+
+/// Credit every entry of a completed break's rolled drops to the
+/// first matching hotbar stack (see [`credit_dropped_item`]).
+/// Returns the total number of individual items credited across
+/// all entries; entries with no matching stack contribute 0 and
+/// stay visible only in the caller's completion log line. The
+/// inventory is hotbar-only, so uncredited items go nowhere.
+fn credit_completion_drops(hotbar: &[HotbarSlot], counts: &mut [u32], drops: &[ItemStack]) -> u32 {
+    let mut credited = 0u32;
+    for drop in drops {
+        let count = u32::from(drop.count);
+        if credit_dropped_item(hotbar, counts, drop.id, count) {
+            credited = credited.saturating_add(count);
+        }
+    }
+    credited
 }
 
 /// `CASCADE_ANIMAL_VARIANT=<u8>` parse: trimmed decimal; absent,
@@ -2021,7 +1852,7 @@ fn load_block_models(prepared_root: Option<&Path>) -> Option<BlockModelSet> {
 /// (`body_pitch = π`, from `state.hanging`) and squid tentacle
 /// swing + `vel_y` tilt via their pose helpers. Mooshroom
 /// arm: the cow-clone table at the mooshroom texture
-/// (`model_mooshroom`, painted-only caps). LIMIT:
+/// (`model_mooshroom`, painted-only caps). Limitation:
 /// The wolf `collar_color` is not tinted — `build_part_mesh`
 /// has no per-part tint hook, so the collar overlay always samples
 /// its texture as-is. Love hearts are particles — skipped.
@@ -2679,6 +2510,49 @@ fn parse_stream_jobs(value: Option<String>) -> usize {
     }
 }
 
+/// `CASCADE_VSYNC` env override parse: `"0"` -> `Some(false)`,
+/// `"1"` -> `Some(true)`, anything else/absent -> `None` (the
+/// persisted setting decides; see [`native_vsync_enabled`]).
+fn parse_vsync_env(raw: Option<&str>) -> Option<bool> {
+    match raw.map(str::trim) {
+        Some("0") => Some(false),
+        Some("1") => Some(true),
+        _ => None,
+    }
+}
+
+/// Map persisted window settings + env override to the eframe 0.29
+/// `NativeOptions::vsync` bool (the only swap control that API
+/// exposes: `true` -> glutin `SwapInterval::Wait(1)`, `false` ->
+/// `DontWait`; there is no finer interval to encode a finite
+/// framerate). Precedence: env override wins; otherwise the
+/// persisted `use_vsync` decides exactly (on -> wait, off -> never
+/// wait, i.e. uncapped), preserving the pre-existing default of
+/// vsync-on when the setting is on. `max_framerate` is consulted
+/// for the resolution record: with vsync requested the swap wait
+/// stays on for finite limits too (a `DontWait` swap would exceed
+/// the requested finite cap, and no sub-refresh interval exists
+/// to express it), while an unlimited limit leaves the refresh
+/// wait as the sole cap — identical to the historical behaviour.
+/// Toggling either setting in-game therefore takes effect at the
+/// next launch (window options are fixed at creation).
+fn native_vsync_enabled(
+    use_vsync_setting: bool,
+    max_framerate: i32,
+    env_override: Option<bool>,
+) -> bool {
+    if let Some(v) = env_override {
+        return v;
+    }
+    if !use_vsync_setting {
+        return false;
+    }
+    // Consulted (finite vs unlimited) but both keep the wait on;
+    // see the doc comment above.
+    let _finite_limit = max_framerate < crate::screens_ui::MAX_FRAMERATE;
+    true
+}
+
 /// Scripted-walk teleport height: target chunk's
 /// `height_at`; >0 -> h+2.0, ==0 (ungenerated) -> 74.0 (the spawn
 /// fallback height plus the same +2.0).
@@ -2698,8 +2572,8 @@ fn walk_teleport_pos(target: ChunkPos, height: u16) -> [f64; 3] {
     ]
 }
 
-/// Walk-script target for a monotonic frame number (PERF2:
-/// frames 180/420/660/900 -> (1,0)/(2,0)/(3,3)/(6,3)).
+/// Walk-script target for a monotonic frame number (frames
+/// 180/420/660/900 -> (1,0)/(2,0)/(3,3)/(6,3)).
 fn walk_target_for_frame(frame_count: u64) -> Option<ChunkPos> {
     match frame_count {
         180 => Some(STREAM_WALK_TARGETS[0]),
@@ -2803,7 +2677,7 @@ struct PlayApp {
     /// `VoxelWorld` (`load_chunk`/`is_loaded`/`block`/`set_block`).
     world: VoxelWorld,
     prepared: Vec<ChunkPos>,
-    /// Budgeted streaming queues (PERF2), all nearest-first
+    /// Budgeted streaming queues, all nearest-first
     /// around `stream_center` and deduped via `contains`: chunks
     /// desired but not yet generated / generated but not yet meshed /
     /// meshed neighbours whose border changed (lowest priority).
@@ -2884,9 +2758,9 @@ struct PlayApp {
     /// 20 Hz from the break site below; cleared by the tick on
     /// release/target change/completion/refusal.
     breaking_state: Option<BreakingState>,
-    /// RNG for completion drop rolls (drop tables are empty in
-    /// this slice — see `particles::breaking_info_for` — so this
-    /// currently consumes no draws; kept as the seam).
+    /// RNG for completion drop rolls: the break tick rolls the
+    /// completed block's drops with this generator (chance, count
+    /// and Fortune draws happen only on completion).
     breaking_rng: JavaRandom,
     /// Frame-dt accumulator pacing `tick_breaking` to the vanilla
     /// 20 Hz tick rate (reset on release/completion/refusal).
@@ -2999,15 +2873,15 @@ impl PlayApp {
         // Pre-frame wake kick: schedule a repaint
         // before any frame exists. `update` already calls
         // `request_repaint` every frame, but that cannot fire
-        // until a first `RedrawRequested` arrives; PERF2
-        // observed bare launches sitting frameless (asleep in
+        // until a first `RedrawRequested` arrives; bare launches
+        // can sit frameless (asleep in
         // `poll_schedule_timeout`) until a click. Requesting here
         // goes through egui's repaint callback -> eframe's
         // event-loop proxy -> `request_redraw`, independent of
         // window expose/focus state. Deliberately no
         // `ViewportCommand::Focus` (processed only after the
-        // first paint, races X11 visibility, steals focus; PERF2's
-        // stall persisted with the window already active) and no
+        // first paint, races X11 visibility, steals focus; the
+        // stall persists with the window already active) and no
         // cursor grab (capture still happens only on click).
         cc.egui_ctx.request_repaint();
         let mut renderer = GlowRenderer::new_from_eframe(cc)?;
@@ -3022,7 +2896,7 @@ impl PlayApp {
 
         let generator = TerrainGenerator::new(seed, false);
         let mut world = VoxelWorld::new();
-        // Progressive startup (PERF2): synchronously generate +
+        // Progressive startup: synchronously generate +
         // light ONLY the centre chunk (spawn `height_at(8, 8)` needs
         // exactly it); the other 48 desired chunks stream in through
         // the per-frame budget. With `CASCADE_STREAM_JOBS=0` the
@@ -3338,7 +3212,7 @@ impl PlayApp {
         }
     }
 
-    /// Mesh `pos` right now (PERF2): the shared path for pump
+    /// Mesh `pos` right now: the shared path for pump
     /// prepare jobs and for break/place edits. Removes `pos` from
     /// both pending mesh queues (its mesh is fresh; a queued job
     /// would be pure waste) and pushes it into `prepared` iff this
@@ -3435,7 +3309,7 @@ impl PlayApp {
         sort_nearest(&mut self.pending_prepare, pc);
     }
 
-    /// Run up to the per-frame job budget (PERF2): priority
+    /// Run up to the per-frame job budget: priority
     /// prepare > generate > reprepare, one job each, nearest-first.
     /// `stream_jobs == 0` drains all queues in the calling update
     /// (legacy synchronous behaviour). Returns jobs executed. There
@@ -3542,7 +3416,7 @@ impl PlayApp {
         }
         for t in targets {
             if self.world.is_loaded(t) {
-                // Immediate and unbudgeted (PERF2): edits show
+                // Immediate and unbudgeted: edits show
                 // the same frame; also dequeues the edited chunk.
                 self.prepare_chunk_now(t);
             }
@@ -3929,15 +3803,16 @@ impl PlayApp {
         }
     }
 
-    /// Build and draw one mesh per animal render state within the
-    /// 64-block render-distance cull, returning `(states, vertices)`.
-    /// The cull is inside `render_states`, so animals beyond 64
-    /// blocks cost no mesh build. Each mesh is submitted immediately
-    /// on the `Entity` layer (entity atlas uploaded once in `new`);
-    /// the glow backend rebinds TEXTURE0 on every draw, so the block
-    /// atlas is restored for any later block draw in the same frame.
-    /// Skips all work when the entity atlas is absent or no animals
-    /// exist.
+    /// Build the per-animal meshes for the render states within
+    /// the 64-block render-distance cull and submit them on the
+    /// `Entity` layer, returning `(states, vertices)`. The cull is
+    /// inside `render_states`, so animals beyond 64 blocks cost no
+    /// mesh build. With 2+ meshes they go through one batched
+    /// draw (same meshes, same order, one submission); a single
+    /// mesh keeps the plain immediate draw. The glow backend
+    /// selects TEXTURE0 per draw, so the block atlas is restored
+    /// for any later block draw in the same frame. Skips all work
+    /// when the entity atlas is absent or no animals exist.
     fn build_animal_meshes(&mut self, cam: [f64; 3]) -> (usize, usize) {
         if !(self.spawn_animals
             || self.spawn_animals2
@@ -3962,6 +3837,7 @@ impl PlayApp {
             .as_ref()
             .and_then(|shot| self.animals.get(shot.id).map(|s| (s.entity.pos, shot.pose)));
         let mut verts = 0usize;
+        let mut meshes: Vec<Mesh> = Vec::with_capacity(states.len());
         for state in &states {
             let is_specimen = pose_specimen.is_some_and(|(pos, _)| {
                 (state.pos[0] - pos[0]).powi(2)
@@ -3976,7 +3852,16 @@ impl PlayApp {
                 _ => build_animal_mesh(state, atlas, index),
             };
             verts += mesh.vertices.len();
-            self.renderer.draw_mesh(&mesh, RenderLayer::Entity);
+            meshes.push(mesh);
+        }
+        // Batch same-layer meshes into one submission when there
+        // are at least two (a single mesh gains nothing from the
+        // concatenation copy); order preserved either way.
+        if meshes.len() >= 2 {
+            let refs: Vec<&Mesh> = meshes.iter().collect();
+            self.renderer.draw_meshes(&refs, RenderLayer::Entity);
+        } else if let Some(mesh) = meshes.first() {
+            self.renderer.draw_mesh(mesh, RenderLayer::Entity);
         }
         (states.len(), verts)
     }
@@ -3999,8 +3884,8 @@ impl eframe::App for PlayApp {
         // Break particles age per rendered frame.
         self.particles.update(dt);
         if self.stream_log {
-            // Per-frame hitch accounting over raw frame intervals
-            // (PERF2); the interval ending now contains the
+            // Per-frame hitch accounting over raw frame intervals;
+            // the interval ending now contains the
             // previous frame's pump work.
             let raw_ms = raw_secs * 1000.0;
             if raw_ms > self.probe_max_ms {
@@ -4245,7 +4130,7 @@ impl eframe::App for PlayApp {
         }
 
         if self.stream_walk && !screens_active {
-            // Scripted teleports (PERF2), before the
+            // Scripted teleports, before the
             // player tick: frames 180/420/660/900 jump to
             // (1,0)/(2,0)/(3,3)/(6,3) in fly mode with zero velocity.
             // The target chunk may be ungenerated (intended stress
@@ -4421,7 +4306,7 @@ impl eframe::App for PlayApp {
         )
         .chunk_pos();
         // Budgeted streaming pump at the old `ensure_chunks` site:
-        // after player ticks, before break/place (PERF2).
+        // after player ticks, before break/place.
         let stream_t0 = self.stream_log.then_some(Instant::now());
         let jobs_done = self.pump_streaming(pc);
         if let Some(t0) = stream_t0 {
@@ -4437,10 +4322,14 @@ impl eframe::App for PlayApp {
         // no screen is open. Clicks ride the attack/use binds;
         // reach and break/place permission come from the gamemode.
         // Creative insta-breaks on the click edge (below, with a
-        // particle burst); survival timed breaking runs on the held
-        // attack bind via the `tick_breaking` tick after this
-        // chain (see `particles::breaking_info_for`); drops are not
-        // spawned in any mode (no drop entities yet).
+        // particle burst, and no drops — creative breaks drop
+        // nothing); survival timed breaking runs on the held attack
+        // bind via the `tick_breaking` tick after this chain (see
+        // `particles::breaking_info_from_registry`), crediting its
+        // rolled drops to matching hotbar stacks on completion.
+        // Item entities are not spawned or rendered for drops:
+        // credited drops appear only as hotbar counts, uncredited
+        // ones only in the completion log line.
         let can_act = was_captured && !escape && !screens_active;
         // Voxel raycast (voxel module; dedupe). `RayHit`
         // carries `dist`, which the edit path ignores; call-site
@@ -4616,14 +4505,15 @@ impl eframe::App for PlayApp {
             }
         }
 
-        // Timed breaking (`mc189-sim::breaking::tick_breaking`,
-        // see `particles::breaking_info_for`). Timed modes only, attack
-        // held on a raycast target: pace the tick at the vanilla
-        // 20 Hz rate with a frame-dt accumulator, publish
-        // `breaking_progress` for the crack overlay below, and on
-        // `Completed` break the block + spawn the burst (same site
-        // shape as the creative insta-break above). Creative never
-        // reaches here (the insta-break edge above handles it).
+        // Timed breaking (`mc189-sim::breaking::tick_breaking`, see
+        // `particles::breaking_info_from_registry`). Timed modes
+        // only, attack held on a raycast target: pace the tick at
+        // the vanilla 20 Hz rate with a frame-dt accumulator,
+        // publish `breaking_progress` for the crack overlay below,
+        // and on `Completed` break the block, credit the rolled
+        // drops to matching hotbar stacks, and spawn the burst.
+        // Creative never reaches here (the insta-break edge above
+        // handles it, dropping nothing).
         if !can_act {
             // Screens/escape/capture loss cancel any timed break.
             self.breaking_state = None;
@@ -4650,15 +4540,17 @@ impl eframe::App for PlayApp {
                             None => break,
                         },
                     };
-                    let info = particles::breaking_info_for(target_state);
+                    let owned_info = particles::breaking_info_from_registry(target_state);
+                    let info = owned_info.breaking_info();
                     let input = BreakTickInput {
                         held_attack: breaking_target.is_some(),
                         pos,
                         target: target_state,
                         info: &info,
-                        // Hotbar stacks are blocks/foods today, so this
-                        // resolves to Hand; the from_item_id seam picks
-                        // up real tools when they land on the hotbar.
+                        // The held stack resolves by item id only:
+                        // default stacks are blocks, foods and eggs,
+                        // so this is the bare hand, and no Silk Touch
+                        // or Fortune level is ever attached.
                         tool: HeldTool::from_item_id(self.hotbar[self.selected].id),
                         gamemode: self.gamemode,
                         // No CanDestroy NBT source exists yet (adventure
@@ -4678,14 +4570,10 @@ impl eframe::App for PlayApp {
                         BreakEvent::Completed(c) => {
                             self.breaking_progress = None;
                             self.breaking_tick_acc = 0.0;
-                            if !c.drops.is_empty() {
-                                eprintln!(
-                                    "cascade-particles: completion drops not spawned (no item entities yet): {:?} at {:?}",
-                                    c.drops, c.pos
-                                );
-                            }
                             // Contract: verify the world still holds
                             // the completed target before setting air.
+                            // The drops were rolled by the tick on
+                            // completion, using `breaking_rng`.
                             if self.world.block(c.pos) == c.target {
                                 let light = [
                                     self.world.store.block_light(c.pos),
@@ -4693,6 +4581,33 @@ impl eframe::App for PlayApp {
                                 ];
                                 if self.world.set_block(c.pos, BlockState::AIR).is_ok() {
                                     self.reprepare_block(c.pos);
+                                    // Hotbar-only inventory: credit
+                                    // each rolled drop to a matching
+                                    // stack. A credited total below
+                                    // the rolled total means the
+                                    // remainder had no matching stack;
+                                    // it exists only in this log line
+                                    // (no item entities are rendered).
+                                    let credited = credit_completion_drops(
+                                        &self.hotbar,
+                                        &mut self.hotbar_counts,
+                                        &c.drops,
+                                    );
+                                    if !c.drops.is_empty() {
+                                        let summary = c
+                                            .drops
+                                            .iter()
+                                            .map(|d| format!("({},{})", d.id, d.count))
+                                            .collect::<Vec<_>>()
+                                            .join(",");
+                                        eprintln!(
+                                            "cascade-drops: pos={:?} block={} drops=[{}] credited={}",
+                                            c.pos,
+                                            c.target.id().get(),
+                                            summary,
+                                            credited
+                                        );
+                                    }
                                     let n = self.particles.spawn_burst(
                                         c.pos,
                                         c.target,
@@ -4797,15 +4712,15 @@ impl eframe::App for PlayApp {
         };
         self.renderer.begin_frame(&cam, &env);
         // Two-pass translucent: opaque
-        // layers for every prepared chunk first (`prepared` vec
-        // order, as before), then the Translucent layer
-        // back-to-front by chunk-centre distance to the camera, so
-        // water surfaces blend far-to-near instead of insertion
-        // order. Animals/hand draw after both passes, unchanged.
-        for i in 0..self.prepared.len() {
-            let pos = self.prepared[i];
-            self.renderer.draw_chunk_opaque(pos);
-        }
+        // layers for every prepared chunk first, then the
+        // Translucent layer back-to-front by chunk-centre distance
+        // to the camera, so water surfaces blend far-to-near
+        // instead of insertion order. The opaque pass is
+        // layer-major (Solid for all chunks, then CutoutMipped,
+        // then Cutout) so per-layer GL state is set up once per
+        // pass; within each layer the `prepared` vec order is
+        // preserved. Animals/hand draw after both passes, unchanged.
+        self.renderer.draw_chunks_opaque_layered(&self.prepared);
         for pos in translucent_order(&self.prepared, cam.pos) {
             self.renderer.draw_chunk_translucent(pos);
         }
@@ -5086,10 +5001,37 @@ pub fn run(seed: i64, gamemode: Option<GameMode>) -> i32 {
         .with_inner_size(vec2(1280.0, 720.0))
         .with_active(true)
         .with_visible(true);
+    // Swap interval from persisted settings (`use_vsync` /
+    // `max_framerate`), loaded here because `NativeOptions` is
+    // fixed at window creation; `PlayApp::new` loads the same file
+    // for in-game use. `CASCADE_VSYNC=0|1` overrides for testing.
+    let (launch_settings, _) = load_settings(&default_settings_path());
+    let vsync = native_vsync_enabled(
+        launch_settings.use_vsync,
+        launch_settings.max_framerate,
+        parse_vsync_env(std::env::var("CASCADE_VSYNC").ok().as_deref()),
+    );
+    // Renderer backend selection (persisted `renderer` key, with
+    // `CASCADE_RENDERER` winning). The egui HUD path still paints
+    // through glow in this build, so a selected Vulkan backend is
+    // reported and OpenGL used — switching `NativeOptions::renderer`
+    // to Wgpu requires the play-loop paint restructure documented in
+    // docs/modresearch/vulkan-backend.md (next-cycle integrator step).
+    let renderer_selection =
+        mc189_render::backend::select_renderer_from_env(Some(&launch_settings.renderer));
+    if let Some(warning) = renderer_selection.warning() {
+        eprintln!("cascade play: {warning}");
+    }
+    if renderer_selection.kind == mc189_render::RendererKind::Vulkan {
+        eprintln!(
+            "cascade play: renderer \"vulkan\" selected but the wgpu/Vulkan backend is not yet wired into the HUD path; falling back to opengl"
+        );
+    }
     let options = eframe::NativeOptions {
         viewport,
         renderer: eframe::Renderer::Glow,
         depth_buffer: 24,
+        vsync,
         ..Default::default()
     };
     let result = eframe::run_native(
@@ -5134,6 +5076,36 @@ mod tests {
         assert_eq!(parse_stream_jobs(Some("8".to_string())), 8);
         assert_eq!(parse_stream_jobs(Some("9".to_string())), 8);
         assert_eq!(parse_stream_jobs(Some("999".to_string())), 8);
+    }
+
+    #[test]
+    fn native_vsync_mapping_table() {
+        // Persisted setting on -> swap waits, for both the
+        // unlimited limit (260) and finite limits (no finer eframe
+        // interval exists; DontWait would exceed a finite cap).
+        assert!(native_vsync_enabled(true, 260, None));
+        assert!(native_vsync_enabled(true, 60, None));
+        assert!(native_vsync_enabled(true, 10, None));
+        // Persisted setting off -> never waits (uncapped), any limit.
+        assert!(!native_vsync_enabled(false, 260, None));
+        assert!(!native_vsync_enabled(false, 120, None));
+        // Env override wins over every combination.
+        assert!(!native_vsync_enabled(true, 260, Some(false)));
+        assert!(!native_vsync_enabled(false, 60, Some(false)));
+        assert!(native_vsync_enabled(false, 260, Some(true)));
+        assert!(native_vsync_enabled(true, 60, Some(true)));
+    }
+
+    #[test]
+    fn parse_vsync_env_table() {
+        assert_eq!(parse_vsync_env(None), None);
+        assert_eq!(parse_vsync_env(Some("")), None);
+        assert_eq!(parse_vsync_env(Some("0")), Some(false));
+        assert_eq!(parse_vsync_env(Some("1")), Some(true));
+        assert_eq!(parse_vsync_env(Some(" 1 ")), Some(true));
+        assert_eq!(parse_vsync_env(Some("2")), None);
+        assert_eq!(parse_vsync_env(Some("true")), None);
+        assert_eq!(parse_vsync_env(Some("off")), None);
     }
 
     #[test]
@@ -5796,28 +5768,34 @@ mod tests {
     #[test]
     fn hotbar_cycle_appends_foods_with_test_counts() {
         let hotbar = default_hotbar();
-        assert_eq!(hotbar.len(), 13);
-        assert_eq!(HOTBAR_DEFAULTS.len(), 13);
-        // Blocks first (ids fit BlockId), foods appended in order.
+        assert_eq!(hotbar.len(), 14);
+        assert_eq!(HOTBAR_DEFAULTS.len(), 14);
+        // Blocks first (ids fit BlockId), foods appended in order,
+        // then the egg stack appended after them.
         assert!(hotbar[..10].iter().all(|s| s.id <= u16::from(u8::MAX)));
         assert!(hotbar.iter().all(|s| s.meta == 0));
         assert_eq!(hotbar[10], HotbarSlot::new("Bread", 297, 0));
         assert_eq!(hotbar[11], HotbarSlot::new("Apple", 260, 0));
         assert_eq!(hotbar[12], HotbarSlot::new("Cooked Steak", 364, 0));
-        for (i, entry) in hotbar.iter().enumerate().skip(10) {
+        assert_eq!(hotbar[13], HotbarSlot::new("Egg", 344, 0));
+        for (i, entry) in hotbar.iter().enumerate().skip(10).take(3) {
             assert!(selected_is_food(&hotbar, i), "slot {i} must be food");
             assert!(mc189_sim::survival::food_def_for_id(entry.id).is_some());
         }
         for i in 0..10 {
             assert!(!selected_is_food(&hotbar, i), "slot {i} must not be food");
         }
+        // The egg slot is not food: eating stays refused there.
+        assert!(!selected_is_food(&hotbar, 13), "egg slot must not be food");
         assert!(!selected_is_food(&hotbar, 99), "out of range is not food");
-        // Documented finite test stacks: bread 3, apple 1, steak 2.
+        // Documented finite test stacks: bread 3, apple 1, steak 2,
+        // egg 1.
         let counts = default_hotbar_counts();
         assert_eq!(counts, HOTBAR_INITIAL_COUNTS.to_vec());
         assert_eq!(counts[10], 3);
         assert_eq!(counts[11], 1);
         assert_eq!(counts[12], 2);
+        assert_eq!(counts[13], 1);
         assert!(counts[..10].iter().all(|&c| c == 1));
     }
 
@@ -5946,31 +5924,69 @@ mod tests {
 
     #[test]
     fn credit_dropped_item_egg_slot_and_misses() {
-        // Default hotbar has no egg (344) slot: a laid egg is not
-        // credited and no count changes (hotbar-only inventory).
-        let mut hotbar = default_hotbar();
+        // The default hotbar carries an egg (344) stack in the
+        // appended slot 14 (index 13) starting at count 1, so a
+        // dropped egg credits it.
+        let hotbar = default_hotbar();
         let mut counts = default_hotbar_counts();
-        assert!(!credit_dropped_item(&hotbar, &mut counts, 344, 1));
-        assert_eq!(counts, default_hotbar_counts());
-        // A slot already holding 344 credits (saturating add).
-        hotbar[10] = HotbarSlot::new("Egg", 344, 0);
-        counts[10] = 2;
+        assert_eq!(hotbar[13], HotbarSlot::new("Egg", 344, 0));
+        assert_eq!(counts[13], 1);
         assert!(credit_dropped_item(&hotbar, &mut counts, 344, 1));
-        assert_eq!(counts[10], 3);
-        // Zero-count and non-matching items credit nothing.
+        assert_eq!(counts[13], 2);
+        // Crediting saturates instead of overflowing.
+        counts[13] = u32::MAX;
+        assert!(credit_dropped_item(&hotbar, &mut counts, 344, 1));
+        assert_eq!(counts[13], u32::MAX);
+        counts[13] = 2;
+        // Zero-count drops and items with no matching stack credit
+        // nothing and mutate no count.
         assert!(!credit_dropped_item(&hotbar, &mut counts, 344, 0));
-        assert!(!credit_dropped_item(&hotbar, &mut counts, 297, 4));
-        assert_eq!(counts[10], 3);
+        assert!(!credit_dropped_item(&hotbar, &mut counts, 9999, 4));
+        assert_eq!(counts[13], 2);
+        assert_eq!(counts[10], 3, "bread stack untouched");
+    }
+
+    #[test]
+    fn credit_completion_drops_credits_matching_stacks() {
+        let hotbar = default_hotbar();
+        let mut counts = default_hotbar_counts();
+        // Dirt (slot index 3, count 1), an egg pair (index 13,
+        // count 1) and cobblestone (index 1, count 1) all have
+        // matching default stacks; diamond (264) has none.
+        let drops = [
+            ItemStack::new(3, 1, 0),
+            ItemStack::new(344, 2, 0),
+            ItemStack::new(4, 1, 0),
+            ItemStack::new(264, 1, 0),
+        ];
+        assert_eq!(credit_completion_drops(&hotbar, &mut counts, &drops), 4);
+        assert_eq!(counts[3], 2, "dirt credited");
+        assert_eq!(counts[13], 3, "eggs credited");
+        assert_eq!(counts[1], 2, "cobblestone credited");
+        assert_eq!(counts[0], 1, "stone stack untouched");
+        // Empty drops credit nothing and mutate nothing.
+        let before = counts.clone();
+        assert_eq!(credit_completion_drops(&hotbar, &mut counts, &[]), 0);
+        assert_eq!(counts, before);
     }
 
     #[test]
     fn block_display_name_registry_anchors() {
-        // BLOCKS anchors (id -> registry name), meta-0 defaults
-        // keep their hotbar display names.
-        assert_eq!(BLOCK_REGISTRY_NAMES.len(), 198);
-        assert_eq!(BLOCK_REGISTRY_NAMES[166], "barrier");
-        assert_eq!(BLOCK_REGISTRY_NAMES[90], "portal");
-        assert_eq!(BLOCK_REGISTRY_NAMES[51], "fire");
+        // Registry anchors (id -> registry name) behind the
+        // title-cased display names; meta-0 defaults keep their
+        // hotbar display names.
+        assert_eq!(
+            VanillaRegistry::block(BlockId::new(166)).map(|d| d.name),
+            Some("barrier")
+        );
+        assert_eq!(
+            VanillaRegistry::block(BlockId::new(90)).map(|d| d.name),
+            Some("portal")
+        );
+        assert_eq!(
+            VanillaRegistry::block(BlockId::new(51)).map(|d| d.name),
+            Some("fire")
+        );
         assert_eq!(block_display_name(2, 0), "Grass Block");
         assert_eq!(block_display_name(1, 0), "Stone");
         assert_eq!(block_display_name(166, 0), "Barrier");
@@ -5981,6 +5997,7 @@ mod tests {
         assert_eq!(block_display_name(5, 1), "Planks");
         assert_eq!(block_display_name(35, 14), "Wool");
         // Outside the registry table.
+        assert_eq!(block_display_name(200, 0), "Block 200");
         assert_eq!(block_display_name(9999, 0), "Block 9999");
         assert_eq!(
             hotbar_slot_for_block(BlockState::new(BlockId(166), 0)),

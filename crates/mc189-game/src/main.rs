@@ -5,18 +5,11 @@
 //! KeepAlive) for a bounded time and prints a per-packet-id summary.
 //! No game world yet — that arrives with later mc189-game work.
 
-// Not-yet-wired modules (dead-code policy):
-// `panorama` and `panorama_gl` have no non-test caller yet — they
-// are consumed by the main-menu wiring (`panorama`
-// is used only by `panorama_gl` and its own tests; `panorama_gl`
-// only by its own tests). Until that caller lands, `dead_code` is
-// allowed at these module declarations only — remove each allow
-// when its caller lands, rather than adding allows inside
-// `panorama*.rs`. The extra clippy allows on `panorama_gl` likewise
-// cover only pre-existing test-code warnings in `panorama_gl.rs`
-// tests (`needless_range_loop` + `field_reassign_with_default`);
-// drop those two allows when that file's owner fixes the test
-// code (the `dead_code` allow stays until the wiring).
+// Module-wiring notes:
+// `panorama_gl` is called by `title.rs` and needs no allow. The
+// `dead_code` allow on `panorama` covers only its direction API
+// (`Face`/`FACE_ORDER`/`face_order`), which the binary build uses
+// only through tests; drop it if that API gains a runtime caller.
 // `voxel` needs no allow: it is live code since the `play.rs`
 // dedupe onto `VoxelWorld`, and its former `manual_range_contains`
 // allow was removed with the dedupe (clippy stays clean without it).
@@ -31,8 +24,6 @@ mod hand;
 mod hud;
 #[allow(dead_code)]
 mod panorama;
-#[allow(dead_code)]
-#[allow(clippy::needless_range_loop, clippy::field_reassign_with_default)]
 mod panorama_gl;
 mod play;
 #[allow(dead_code)]
@@ -44,6 +35,7 @@ mod play;
     clippy::unnecessary_map_or
 )]
 mod screens_ui;
+mod title;
 mod voxel;
 
 use mc189_protocol47::offline::OfflineClient;
@@ -59,7 +51,8 @@ const USAGE: &str = "\
 Usage: cascade <command> [args]
 
 Commands:
-  (no args)                       Launch the playable singleplayer window
+  (no args)                       Show the title (main menu) screen
+  --title                         Show the title (main menu) screen
   --play [--seed <n>] [--gamemode <mode>]
                                   Launch the playable singleplayer window
                                   (default seed 3364116392406593341;
@@ -380,6 +373,41 @@ fn run_play(args: &[String]) -> i32 {
     }
 }
 
+/// Route selected by the first CLI argument (pure; tested).
+/// No argument at all selects the title screen, like `--title`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartupCommand {
+    Title,
+    Play,
+    Help,
+    Version,
+    Status,
+    OfflineLogin,
+    Unknown,
+}
+
+fn startup_command(first_arg: Option<&str>) -> StartupCommand {
+    match first_arg {
+        None | Some("--title") => StartupCommand::Title,
+        Some("--play") => StartupCommand::Play,
+        Some(cmd) if is_help_flag(cmd) => StartupCommand::Help,
+        Some(cmd) if is_version_flag(cmd) => StartupCommand::Version,
+        Some("--status") => StartupCommand::Status,
+        Some("--offline-login") => StartupCommand::OfflineLogin,
+        Some(_) => StartupCommand::Unknown,
+    }
+}
+
+/// Show the title screen; Singleplayer from the menu launches
+/// the playable window with the default seed, Quit exits 0.
+fn run_title() -> i32 {
+    match title::run() {
+        Ok(title::TitleOutcome::Quit) => 0,
+        Ok(title::TitleOutcome::LaunchSingleplayer) => play::run(DEFAULT_PLAY_SEED, None),
+        Err(code) => code,
+    }
+}
+
 /// `--help` and its `-h` alias (exact spellings only).
 fn is_help_flag(arg: &str) -> bool {
     arg == "--help" || arg == "-h"
@@ -392,23 +420,28 @@ fn is_version_flag(arg: &str) -> bool {
 
 fn real_main() -> i32 {
     let args: Vec<String> = std::env::args().collect();
-    let Some(cmd) = args.get(1) else {
-        // No args: launch the playable window (the common case).
-        return run_play(&[]);
-    };
-    if is_help_flag(cmd) {
-        print!("{USAGE}");
-        return 0;
-    }
-    if is_version_flag(cmd) {
-        println!("Cascade 0.1.0 (mc189-game skeleton)");
-        return 0;
-    }
-    match cmd.as_str() {
-        "--play" => run_play(&args[2..]),
-        "--status" => run_status(&args[2..]),
-        "--offline-login" => run_offline_login(&args[2..]),
-        other => usage_error(Some(&format!("unknown command '{other}'"))),
+    match startup_command(args.get(1).map(String::as_str)) {
+        StartupCommand::Title => {
+            if args.len() > 2 {
+                return usage_error(Some("--title takes no arguments"));
+            }
+            run_title()
+        }
+        StartupCommand::Help => {
+            print!("{USAGE}");
+            0
+        }
+        StartupCommand::Version => {
+            println!("Cascade 0.1.0 (mc189-game skeleton)");
+            0
+        }
+        StartupCommand::Play => run_play(&args[2..]),
+        StartupCommand::Status => run_status(&args[2..]),
+        StartupCommand::OfflineLogin => run_offline_login(&args[2..]),
+        StartupCommand::Unknown => {
+            let other = args.get(1).map(String::as_str).unwrap_or_default();
+            usage_error(Some(&format!("unknown command '{other}'")))
+        }
     }
 }
 
@@ -578,6 +611,27 @@ mod tests {
         assert!(parse_play_args(&a(&["--gamemode", "hardcore"])).is_err());
         assert!(parse_play_args(&a(&["--gamemode="])).is_err());
         assert!(parse_play_args(&a(&["--bogus"])).is_err());
+    }
+
+    #[test]
+    fn startup_routing_title_default_play_skips() {
+        // No args and --title show the menu; --play skips straight
+        // to the game window.
+        assert_eq!(startup_command(None), StartupCommand::Title);
+        assert_eq!(startup_command(Some("--title")), StartupCommand::Title);
+        assert_eq!(startup_command(Some("--play")), StartupCommand::Play);
+        // Unchanged routes.
+        assert_eq!(startup_command(Some("--help")), StartupCommand::Help);
+        assert_eq!(startup_command(Some("-h")), StartupCommand::Help);
+        assert_eq!(startup_command(Some("--version")), StartupCommand::Version);
+        assert_eq!(startup_command(Some("-V")), StartupCommand::Version);
+        assert_eq!(startup_command(Some("--status")), StartupCommand::Status);
+        assert_eq!(
+            startup_command(Some("--offline-login")),
+            StartupCommand::OfflineLogin
+        );
+        assert_eq!(startup_command(Some("--bogus")), StartupCommand::Unknown);
+        assert!(USAGE.contains("--title"));
     }
 
     #[test]

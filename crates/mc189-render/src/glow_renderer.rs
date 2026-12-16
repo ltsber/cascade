@@ -19,9 +19,21 @@
 //!   [`GlowRenderer::destroy`] delete the old GPU buffers.
 //! - `RenderLayer::Entity` draws sample the entity atlas (uploaded
 //!   via `set_entity_atlas`: `NEAREST`, no mipmaps) on TEXTURE0 when
-//!   one is set, else the block atlas; no shader change. Every draw
-//!   rebinds TEXTURE0 and TEXTURE1 for its own layer, so an entity
-//!   draw never leaks into subsequent block draws.
+//!   one is set, else the block atlas; no shader change. Texture
+//!   binds are cached per frame (see [`GlStateCache`]): TEXTURE0/
+//!   TEXTURE1 are rebound only when the layer's source changes, the
+//!   sampler uniforms are set once in `begin_frame`, and the whole
+//!   cache resets unconditionally every `begin_frame`, so an entity
+//!   draw never leaks into subsequent block draws. Set
+//!   `CASCADE_GL_STATE_CACHE=0` to restore unconditional per-draw
+//!   setup.
+//! - Prepared chunk columns are frustum-culled against planes
+//!   extracted from the view-projection matrix in `begin_frame`
+//!   (padded column AABB, fail-open on degenerate input); all
+//!   layers of a culled column are skipped together.
+//!   `CASCADE_FRUSTUM_CULL=0` disables the test.
+//!   [`GlowRenderer::draw_meshes`] batches same-layer immediate
+//!   meshes into one scratch-buffer draw with rebased indices.
 //! - No face culling, no MSAA control, no texture-array/atlas-shelf
 //!   handling (the atlas arrives as one `AtlasImage`).
 //! - [`Renderer::present`] is `gl.flush()` only: eframe owns the
@@ -42,6 +54,7 @@ use crate::{
     RenderError, RenderLayer, RenderOpts, Renderer, Vertex, WorldAccess,
 };
 use eframe::glow::{self, HasContext};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -108,9 +121,22 @@ void main() {
 /// (Field-wise, not a raw struct copy: implicit tail padding in
 /// `Vertex` is never read, and every uploaded byte is deterministic.)
 fn serialize_vertices(vertices: &[Vertex]) -> Vec<u8> {
-    let mut out = vec![0u8; vertices.len() * 32];
+    let mut out = Vec::with_capacity(vertices.len() * 32);
+    write_vertices_into(&mut out, vertices);
+    out
+}
+
+/// Append field-wise 32-byte vertex records to `out` (zero-filled
+/// records first, so tail padding bytes are deterministic). The
+/// append-into form lets the immediate draw paths reuse scratch
+/// buffers across draws instead of allocating per draw; produced
+/// bytes are identical to [`serialize_vertices`] for the appended
+/// slice.
+fn write_vertices_into(out: &mut Vec<u8>, vertices: &[Vertex]) {
+    let start = out.len();
+    out.resize(start + vertices.len() * 32, 0);
     for (i, v) in vertices.iter().enumerate() {
-        let rec = &mut out[i * 32..(i + 1) * 32];
+        let rec = &mut out[start + i * 32..start + (i + 1) * 32];
         for (j, component) in v.pos.iter().enumerate() {
             rec[j * 4..j * 4 + 4].copy_from_slice(&component.to_le_bytes());
         }
@@ -125,15 +151,35 @@ fn serialize_vertices(vertices: &[Vertex]) -> Vec<u8> {
         rec[25] = v.pad;
         // Bytes 26..32 stay zero (tail padding).
     }
-    out
 }
 
 fn serialize_indices(indices: &[u32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(indices.len() * 4);
-    for index in indices {
-        out.extend_from_slice(&index.to_le_bytes());
-    }
+    write_indices_into(&mut out, indices, 0);
     out
+}
+
+/// Append indices (little-endian u32) to `out`, rebased by
+/// `vertex_base` (the vertex count already staged before this
+/// mesh) so several meshes can share one index buffer.
+fn write_indices_into(out: &mut Vec<u8>, indices: &[u32], vertex_base: u32) {
+    for &index in indices {
+        out.extend_from_slice(&index.wrapping_add(vertex_base).to_le_bytes());
+    }
+}
+
+/// Append one mesh to staging byte buffers at `vertex_base`:
+/// vertices verbatim, indices rebased. Caller guarantees
+/// `vertex_base + mesh.vertices.len()` does not overflow `u32`
+/// (see the flush guard in [`GlowRenderer::draw_meshes`]).
+fn append_mesh_to_scratch(
+    vert_bytes: &mut Vec<u8>,
+    idx_bytes: &mut Vec<u8>,
+    mesh: &Mesh,
+    vertex_base: u32,
+) {
+    write_vertices_into(vert_bytes, &mesh.vertices);
+    write_indices_into(idx_bytes, &mesh.indices, vertex_base);
 }
 
 /// Flip an RGBA8 image vertically (trait contract: first row is the
@@ -213,8 +259,9 @@ fn chunk_layer_index(layer: RenderLayer) -> usize {
 /// other case — all block layers, and Entity draws before any
 /// `set_entity_atlas` — falls back to the block atlas. Stateless,
 /// so a block draw after entity draws always re-selects the block
-/// atlas (both draw paths rebind on every draw; nothing needs
-/// restoring after an entity draw).
+/// atlas (both draw paths select per draw, rebinding on a source
+/// change — see `bind_textures_cached`; nothing needs restoring
+/// after an entity draw).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Texture0Source {
     BlockAtlas,
@@ -239,6 +286,129 @@ fn min_filter_for_source(src: Texture0Source) -> u32 {
         Texture0Source::BlockAtlas => glow::LINEAR_MIPMAP_LINEAR,
         Texture0Source::EntityAtlas => glow::NEAREST,
     }
+}
+
+/// Desired per-layer GL state (pure mapping, see
+/// [`layer_gl_state`]). `depth_func` is `Some(LEQUAL)` iff the
+/// depth test is on; the cached path keys the func write off it.
+struct LayerGlState {
+    alpha_test: f32,
+    blend: bool,
+    depth_test: bool,
+    depth_mask: bool,
+}
+
+/// Per-layer GL state + alpha threshold. Pins the exact values the
+/// unconditional path has always issued: thresholds Solid/Gui 0.0,
+/// CutoutMipped/Cutout/Entity 0.5, Translucent 0.01; blend on only
+/// for Translucent/Gui; depth test off only for Gui; depth writes
+/// off only for Translucent. Backface culling stays off for every
+/// layer (handled at the call sites).
+fn layer_gl_state(layer: RenderLayer) -> LayerGlState {
+    let alpha_test = match layer {
+        RenderLayer::Solid => 0.0,
+        RenderLayer::CutoutMipped => 0.5,
+        RenderLayer::Cutout | RenderLayer::Entity => 0.5,
+        RenderLayer::Translucent => 0.01,
+        RenderLayer::Gui => 0.0,
+    };
+    LayerGlState {
+        alpha_test,
+        blend: matches!(layer, RenderLayer::Translucent | RenderLayer::Gui),
+        depth_test: layer != RenderLayer::Gui,
+        depth_mask: layer != RenderLayer::Translucent,
+    }
+}
+
+/// Kill-switch parse for the opt-out env vars
+/// (`CASCADE_GL_STATE_CACHE=0`, `CASCADE_FRUSTUM_CULL=0`): only an
+/// exact `"0"` (after trimming) disables; absent/anything else
+/// keeps the feature on.
+fn env_feature_enabled(raw: Option<&str>) -> bool {
+    raw.map(str::trim) != Some("0")
+}
+
+/// GL state already issued by this renderer in the current frame.
+/// `None`/`false` means "unknown, re-issue". Reset unconditionally
+/// in `begin_frame` (which re-issues the base state itself) and on
+/// any texture upload or `destroy`, because egui paints after
+/// `present` and may leave arbitrary bindings behind, and the
+/// texture setters rebind units themselves. Interior mutability
+/// (`RefCell`) keeps the `&self` persistent-draw path borrow-free
+/// against `prepared`; the renderer is single-threaded by contract
+/// (see the module lifetime docs), so no `Sync` is needed.
+#[derive(Clone, Copy, Default)]
+struct GlStateCache {
+    program_bound: bool,
+    tex0_source: Option<Texture0Source>,
+    tex1_bound: bool,
+    alpha_test: Option<f32>,
+    blend: Option<bool>,
+    depth_test: Option<bool>,
+    depth_func: Option<u32>,
+    depth_mask: Option<bool>,
+    cull_face: Option<bool>,
+}
+
+/// Extract the six frustum planes from a column-major
+/// view-projection matrix (Gribb-Hartmann), each normalized so
+/// `(a, b, c)` is a unit inward normal and the inside half-space
+/// is `a*x + b*y + c*z + d >= 0`. Returns `None` on any
+/// non-finite or near-zero plane normal (degenerate matrix);
+/// callers fail open (draw) on `None`.
+fn extract_frustum(vp: &[f32; 16]) -> Option<[[f32; 4]; 6]> {
+    let row = |i: usize| [vp[i], vp[4 + i], vp[8 + i], vp[12 + i]];
+    let (r0, r1, r2, r3) = (row(0), row(1), row(2), row(3));
+    let add = |a: [f32; 4], b: [f32; 4]| [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]];
+    let sub = |a: [f32; 4], b: [f32; 4]| [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]];
+    let raw = [
+        add(r3, r0),
+        sub(r3, r0),
+        add(r3, r1),
+        sub(r3, r1),
+        add(r3, r2),
+        sub(r3, r2),
+    ];
+    let mut planes = [[0.0f32; 4]; 6];
+    for (plane, c) in planes.iter_mut().zip(raw) {
+        let len = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+        if !len.is_finite() || len < 1e-12 {
+            return None;
+        }
+        *plane = [c[0] / len, c[1] / len, c[2] / len, c[3] / len];
+    }
+    Some(planes)
+}
+
+/// AABB-vs-frustum test (p-vertex per plane): `false` only when
+/// some plane puts the whole box strictly outside. Fail-open by
+/// construction at the edges (a box touching a plane counts as
+/// intersecting, and callers pad + fail open on degenerate input).
+fn aabb_intersects_frustum(planes: &[[f32; 4]; 6], min: [f32; 3], max: [f32; 3]) -> bool {
+    for [a, b, c, d] in planes {
+        let x = if *a >= 0.0 { max[0] } else { min[0] };
+        let y = if *b >= 0.0 { max[1] } else { min[1] };
+        let z = if *c >= 0.0 { max[2] } else { min[2] };
+        if a * x + b * y + c * z + d < 0.0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Block-space AABB of one prepared chunk column
+/// (`x*16..x*16+16`, `0..256`, `z*16..z*16+16`) grown by a 1-block
+/// margin on every side (frustum-edge safety for geometry at the
+/// box boundary, in the spirit of the padded section boxes other
+/// clients use).
+fn column_aabb(pos: ChunkPos) -> ([f32; 3], [f32; 3]) {
+    const MARGIN: f32 = 1.0;
+    let x0 = pos.x as f32 * 16.0;
+    let z0 = pos.z as f32 * 16.0;
+    (
+        [x0 - MARGIN, -MARGIN, z0 - MARGIN],
+        [x0 + 16.0 + MARGIN, 256.0 + MARGIN, z0 + 16.0 + MARGIN],
+    )
 }
 
 /// One persistent GPU layer buffer set. The VAO captures the VBO/EBO
@@ -313,6 +483,32 @@ pub struct GlowRenderer {
     prepared: HashMap<ChunkPos, PreparedGpu>,
     handles: HashMap<ChunkPos, ChunkMeshHandle>,
     next_handle: u64,
+    /// Per-frame GL state cache (see [`GlStateCache`]); `RefCell`
+    /// because the persistent-draw path is `&self`.
+    state_cache: RefCell<GlStateCache>,
+    /// `CASCADE_GL_STATE_CACHE=0` disables diffing (every draw
+    /// issues the full unconditional setup, the pre-cache
+    /// behaviour). Read once at construction.
+    gl_state_cache_enabled: bool,
+    /// Reused serialization staging for the immediate paths
+    /// (`draw_mesh` / `draw_meshes`); `clear()`ed per draw, capacity
+    /// retained, so steady-state draws allocate nothing.
+    scratch_vert_bytes: Vec<u8>,
+    scratch_idx_bytes: Vec<u8>,
+    /// Frustum planes from the latest `begin_frame`
+    /// view-projection; `None` before the first frame or on a
+    /// degenerate matrix (culling fails open then).
+    frustum: Option<[[f32; 4]; 6]>,
+    /// `CASCADE_FRUSTUM_CULL=0` disables column culling.
+    frustum_culling_enabled: bool,
+    /// Column cull counters since construction or the last stats
+    /// log line (see `present`).
+    frustum_tested: u64,
+    frustum_culled: u64,
+    /// `CASCADE_STATS_LOG=1` or `CASCADE_FPS_LOG=1`: emit a
+    /// `cascade-stats:` line every 120 presents.
+    stats_enabled: bool,
+    stats_frames: u32,
 }
 
 impl GlowRenderer {
@@ -437,6 +633,21 @@ impl GlowRenderer {
             prepared: HashMap::new(),
             handles: HashMap::new(),
             next_handle: 0,
+            state_cache: RefCell::new(GlStateCache::default()),
+            gl_state_cache_enabled: env_feature_enabled(
+                std::env::var("CASCADE_GL_STATE_CACHE").ok().as_deref(),
+            ),
+            scratch_vert_bytes: Vec::new(),
+            scratch_idx_bytes: Vec::new(),
+            frustum: None,
+            frustum_culling_enabled: env_feature_enabled(
+                std::env::var("CASCADE_FRUSTUM_CULL").ok().as_deref(),
+            ),
+            frustum_tested: 0,
+            frustum_culled: 0,
+            stats_enabled: std::env::var("CASCADE_STATS_LOG").is_ok_and(|v| v == "1")
+                || std::env::var("CASCADE_FPS_LOG").is_ok_and(|v| v == "1"),
+            stats_frames: 0,
         };
         renderer.set_lightmap(&Lightmap16::generate(1.0, 1.0));
         Ok(renderer)
@@ -524,6 +735,213 @@ impl GlowRenderer {
         }
     }
 
+    /// Forget all cached GL state (next draw re-issues everything).
+    /// Called on texture uploads (the setters rebind texture units
+    /// themselves and replace the handles the cache describes) and
+    /// on `destroy`.
+    fn invalidate_state_cache(&self) {
+        *self.state_cache.borrow_mut() = GlStateCache::default();
+    }
+
+    /// Bind the program (validity already checked by callers).
+    /// Cached mode: at most once per frame (also (re)sets the
+    /// sampler uniforms on the transition, so a stray draw without
+    /// `begin_frame` still samples TEXTURE0/TEXTURE1 correctly);
+    /// disabled mode: unconditional, exactly as before caching.
+    ///
+    /// Safety: live-context argument as in `new`.
+    unsafe fn bind_program_cached(&self) {
+        let gl = &*self.gl;
+        if !self.gl_state_cache_enabled {
+            gl.use_program(self.program);
+            return;
+        }
+        let mut cache = self.state_cache.borrow_mut();
+        if !cache.program_bound {
+            gl.use_program(self.program);
+            gl.uniform_1_i32(self.u_atlas.as_ref(), 0);
+            gl.uniform_1_i32(self.u_lightmap.as_ref(), 1);
+            cache.program_bound = true;
+        }
+    }
+
+    /// Bind TEXTURE0 (per-layer source) + TEXTURE1 (lightmap).
+    /// Cached mode binds each unit only when its content last
+    /// changed (sampler uniforms are frame state, set in
+    /// `begin_frame`); disabled mode rebinds both units and both
+    /// sampler uniforms per draw, as before caching.
+    ///
+    /// Safety: live-context argument as in `new`.
+    unsafe fn bind_textures_cached(&self, layer: RenderLayer) {
+        let gl = &*self.gl;
+        if !self.gl_state_cache_enabled {
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, self.texture0_for_layer(layer));
+            gl.active_texture(glow::TEXTURE0 + 1);
+            gl.bind_texture(glow::TEXTURE_2D, self.lightmap_texture);
+            gl.uniform_1_i32(self.u_atlas.as_ref(), 0);
+            gl.uniform_1_i32(self.u_lightmap.as_ref(), 1);
+            return;
+        }
+        let mut cache = self.state_cache.borrow_mut();
+        let src = texture0_source(layer, self.entity_texture.is_some());
+        if cache.tex0_source != Some(src) {
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, self.texture0_for_layer(layer));
+            cache.tex0_source = Some(src);
+        }
+        if !cache.tex1_bound {
+            gl.active_texture(glow::TEXTURE0 + 1);
+            gl.bind_texture(glow::TEXTURE_2D, self.lightmap_texture);
+            cache.tex1_bound = true;
+        }
+    }
+
+    /// Frustum test for one prepared column (fail-open): draws
+    /// when culling is disabled, when no usable frustum exists
+    /// (before the first `begin_frame`, or a degenerate matrix),
+    /// or when the padded column AABB intersects. Updates the
+    /// cull counters (counted per `draw_chunk_layers` call, so a
+    /// layer-major pass over the same column tests it once per
+    /// layer drawn).
+    fn column_visible(&mut self, pos: ChunkPos) -> bool {
+        if !self.frustum_culling_enabled {
+            return true;
+        }
+        let Some(planes) = self.frustum else {
+            return true;
+        };
+        self.frustum_tested += 1;
+        let (min, max) = column_aabb(pos);
+        let visible = aabb_intersects_frustum(&planes, min, max);
+        if !visible {
+            self.frustum_culled += 1;
+        }
+        visible
+    }
+
+    /// Columns culled since construction / the last stats log.
+    pub fn frustum_culled_columns(&self) -> u64 {
+        self.frustum_culled
+    }
+
+    /// Column tests since construction / the last stats log.
+    pub fn frustum_tested_columns(&self) -> u64 {
+        self.frustum_tested
+    }
+
+    /// Draw the opaque layers for every column in `positions` in
+    /// layer-major order (`Solid` for all, then `CutoutMipped` for
+    /// all, then `Cutout` for all), preserving `positions` order
+    /// within each layer. Layer-major order is what lets the GL
+    /// state cache reuse one setup per layer pass instead of
+    /// re-diffing per chunk; for depth-tested, non-blended opaque
+    /// layers the rasterized result is identical to per-chunk
+    /// interleaving (the depth buffer resolves overlaps, and the
+    /// per-layer submission order is unchanged). Frustum-culled
+    /// columns are skipped for every layer (see `column_visible`).
+    pub fn draw_chunks_opaque_layered(&mut self, positions: &[ChunkPos]) {
+        for layer in OPAQUE_CHUNK_LAYERS {
+            for &pos in positions {
+                self.draw_chunk_layers(pos, &[layer]);
+            }
+        }
+    }
+
+    /// Draw several same-layer immediate meshes as one submission:
+    /// vertices/indices are concatenated into the reused scratch
+    /// buffers (indices rebased by running vertex offset, order
+    /// preserved) and uploaded + drawn once. Empty meshes are
+    /// skipped. If the cumulative vertex count would overflow the
+    /// `u32` index space the staged batch is flushed as its own
+    /// draw first (never happens at realistic entity counts; the
+    /// guard keeps rebasing wrap-free by construction). Output is
+    /// pixel-identical to drawing the meshes one by one in the
+    /// same order: same triangles, same order, same layer state.
+    pub fn draw_meshes(&mut self, meshes: &[&Mesh], layer: RenderLayer) {
+        let (Some(_program), Some(_vao), Some(_vbo), Some(_ebo)) =
+            (self.program, self.vao, self.vbo, self.ebo)
+        else {
+            return; // destroyed (or never fully constructed)
+        };
+        self.scratch_vert_bytes.clear();
+        self.scratch_idx_bytes.clear();
+        let mut vertex_base: u32 = 0;
+        let mut staged_indices: u32 = 0;
+        for mesh in meshes {
+            if mesh.is_empty() || mesh.vertices.len() > u32::MAX as usize {
+                continue;
+            }
+            let count = mesh.vertices.len() as u32;
+            if vertex_base.checked_add(count).is_none() {
+                self.draw_scratch_immediate(layer);
+                self.scratch_vert_bytes.clear();
+                self.scratch_idx_bytes.clear();
+                vertex_base = 0;
+                staged_indices = 0;
+            }
+            append_mesh_to_scratch(
+                &mut self.scratch_vert_bytes,
+                &mut self.scratch_idx_bytes,
+                mesh,
+                vertex_base,
+            );
+            vertex_base += count;
+            staged_indices += mesh.indices.len() as u32;
+        }
+        if staged_indices > 0 {
+            self.draw_scratch_immediate(layer);
+        }
+    }
+
+    /// Upload the staged scratch buffers and draw them on the
+    /// scratch VAO with `layer` state. No-op when destroyed or
+    /// when nothing is staged.
+    fn draw_scratch_immediate(&mut self, layer: RenderLayer) {
+        let (Some(_program), Some(vao), Some(vbo), Some(ebo)) =
+            (self.program, self.vao, self.vbo, self.ebo)
+        else {
+            return; // destroyed (or never fully constructed)
+        };
+        if self.scratch_idx_bytes.is_empty() {
+            return;
+        }
+        let index_count = (self.scratch_idx_bytes.len() / 4) as i32;
+        // Safety: live context; buffers/VAO/program all belong to it.
+        // Immediate upload: refill the scratch buffers every draw.
+        // Chunk layers normally take the persistent path in
+        // `draw_chunk`; this serves arbitrary meshes (and layers
+        // whose one-time upload failed).
+        unsafe {
+            let gl = &*self.gl;
+            self.bind_program_cached();
+            gl.bind_vertex_array(Some(vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+            gl.buffer_data_u8_slice(
+                glow::ARRAY_BUFFER,
+                &self.scratch_vert_bytes,
+                glow::STREAM_DRAW,
+            );
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
+            gl.buffer_data_u8_slice(
+                glow::ELEMENT_ARRAY_BUFFER,
+                &self.scratch_idx_bytes,
+                glow::STREAM_DRAW,
+            );
+            // TEXTURE0 selection per layer lives in
+            // `bind_textures_cached` (cached per frame; entity
+            // atlas iff `layer == Entity` and one is set, else
+            // block atlas — see `texture0_source`), so entity
+            // draws cannot leak into later block draws on either
+            // path: the next block draw rebinds TEXTURE0 on a
+            // source mismatch (and `begin_frame` resets the cache).
+            self.bind_textures_cached(layer);
+            self.apply_layer_state_cached(layer);
+            gl.draw_elements(glow::TRIANGLES, index_count, glow::UNSIGNED_INT, 0);
+            gl.bind_vertex_array(None);
+        }
+    }
+
     /// Draw the stored prepared mesh for `pos` in painter order
     /// (`Solid`, `CutoutMipped`, `Cutout`, `Translucent`).
     ///
@@ -532,15 +950,10 @@ impl GlowRenderer {
     /// `prepare_chunk`); a layer without one (empty, or its upload
     /// failed / it was prepared after `destroy`) falls back to the
     /// immediate [`Renderer::draw_mesh`] path, which no-ops when
-    /// destroyed.
-    ///
-    /// Temporarily takes the [`PreparedGpu`] out of `self.prepared`
-    /// so each missing-buffer layer can be drawn via the `&mut self`
-    /// `draw_mesh` call without holding a borrow of `self.prepared`
-    /// across it, then re-inserts it. No-op if no mesh is stored for
-    /// `pos`. Safe to call after [`Self::destroy`]: the GPU layers
-    /// are gone and `draw_mesh` is a no-op then, and the entry is
-    /// still re-inserted.
+    /// destroyed. Frustum-culled columns (see `column_visible`)
+    /// draw nothing. No-op if no mesh is stored for `pos`. Safe to
+    /// call after [`Self::destroy`]: the GPU layers are gone and
+    /// `draw_mesh` is a no-op then.
     pub fn draw_chunk(&mut self, pos: ChunkPos) {
         self.draw_chunk_layers(pos, &CHUNK_LAYERS);
     }
@@ -564,24 +977,37 @@ impl GlowRenderer {
         self.draw_chunk_layers(pos, &TRANSLUCENT_CHUNK_LAYERS);
     }
 
-    /// Shared remove/reinsert implementation behind [`Self::draw_chunk`],
-    /// [`Self::draw_chunk_opaque`] and [`Self::draw_chunk_translucent`]:
-    /// draws `layers` for `pos` in slice order (persistent-GPU path
-    /// where available, immediate fallback otherwise), exactly as
-    /// `draw_chunk` did for all of [`CHUNK_LAYERS`].
+    /// Shared implementation behind [`Self::draw_chunk`],
+    /// [`Self::draw_chunk_opaque`], [`Self::draw_chunk_translucent`]
+    /// and [`Self::draw_chunks_opaque_layered`]: draws `layers` for
+    /// `pos` in slice order (persistent-GPU path where available,
+    /// immediate fallback otherwise), exactly as `draw_chunk` did
+    /// for all of [`CHUNK_LAYERS`]. The map is only borrowed, never
+    /// removed/re-inserted: the persistent path is `&self` (its GL
+    /// cache is interior), and the rare fallback meshes (missing
+    /// GPU buffers) are cloned out during that shared borrow and
+    /// drawn after it drops via the `&mut self` immediate path.
     fn draw_chunk_layers(&mut self, pos: ChunkPos, layers: &[RenderLayer]) {
-        let Some(prepared) = self.prepared.remove(&pos) else {
+        if !self.column_visible(pos) {
             return;
-        };
-        for layer in layers {
-            let layer = *layer;
-            if let Some(gpu) = prepared.layers[chunk_layer_index(layer)].as_ref() {
-                self.draw_gpu_layer(gpu, layer);
-            } else if !prepared.meshed.layer(layer).is_empty() {
-                self.draw_mesh(prepared.meshed.layer(layer), layer);
+        }
+        let mut fallbacks: Vec<(RenderLayer, Mesh)> = Vec::new();
+        {
+            let Some(prepared) = self.prepared.get(&pos) else {
+                return;
+            };
+            for layer in layers {
+                let layer = *layer;
+                if let Some(gpu) = prepared.layers[chunk_layer_index(layer)].as_ref() {
+                    self.draw_gpu_layer(gpu, layer);
+                } else if !prepared.meshed.layer(layer).is_empty() {
+                    fallbacks.push((layer, prepared.meshed.layer(layer).clone()));
+                }
             }
         }
-        self.prepared.insert(pos, prepared);
+        for (layer, mesh) in &fallbacks {
+            self.draw_mesh(mesh, *layer);
+        }
     }
 
     /// Upload one layer mesh into a fresh persistent VAO/VBO/EBO
@@ -665,15 +1091,10 @@ impl GlowRenderer {
         // Safety: live context; VAO/buffers/program belong to it.
         unsafe {
             let gl = &*self.gl;
-            gl.use_program(self.program);
+            self.bind_program_cached();
             gl.bind_vertex_array(Some(gpu.vao));
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, self.texture0_for_layer(layer));
-            gl.active_texture(glow::TEXTURE0 + 1);
-            gl.bind_texture(glow::TEXTURE_2D, self.lightmap_texture);
-            gl.uniform_1_i32(self.u_atlas.as_ref(), 0);
-            gl.uniform_1_i32(self.u_lightmap.as_ref(), 1);
-            self.apply_layer_state(layer);
+            self.bind_textures_cached(layer);
+            self.apply_layer_state_cached(layer);
             gl.draw_elements(
                 glow::TRIANGLES,
                 gpu.index_count as i32,
@@ -720,6 +1141,8 @@ impl GlowRenderer {
     /// uploads become no-ops) but still satisfies the trait. Must be
     /// called while the GL context is still alive.
     pub fn destroy(&mut self) {
+        self.invalidate_state_cache();
+        self.frustum = None;
         // Per-chunk GPU buffers first, while `program` is still
         // `Some` (the delete helpers key GL calls off it). CPU-side
         // meshes are kept, matching the pre-existing contract that
@@ -765,8 +1188,10 @@ impl GlowRenderer {
         }
     }
 
-    /// Per-layer GL state + alpha uniform. Called at the top of every
-    /// draw so state never leaks between layers/frames.
+    /// Per-layer GL state + alpha uniform, unconditional form
+    /// (the `CASCADE_GL_STATE_CACHE=0` path): issued at the top of
+    /// every draw so state never leaks between layers/frames.
+    /// Values come from [`layer_gl_state`].
     ///
     /// Deliberately does NOT touch the min filter (or the active
     /// texture unit): filtering is by *texture*, set once at upload
@@ -782,31 +1207,75 @@ impl GlowRenderer {
     /// Safety: live-context argument as in `new`.
     unsafe fn apply_layer_state(&self, layer: RenderLayer) {
         let gl = &*self.gl;
-        let alpha_test = match layer {
-            RenderLayer::Solid => 0.0,
-            RenderLayer::CutoutMipped => 0.5,
-            RenderLayer::Cutout | RenderLayer::Entity => 0.5,
-            RenderLayer::Translucent => 0.01,
-            RenderLayer::Gui => 0.0,
-        };
-        gl.uniform_1_f32(self.u_alpha_test.as_ref(), alpha_test);
-        match layer {
-            RenderLayer::Translucent | RenderLayer::Gui => {
-                gl.enable(glow::BLEND);
-                gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
-            }
-            _ => gl.disable(glow::BLEND),
-        }
-        if layer == RenderLayer::Gui {
-            gl.disable(glow::DEPTH_TEST);
+        let want = layer_gl_state(layer);
+        gl.uniform_1_f32(self.u_alpha_test.as_ref(), want.alpha_test);
+        if want.blend {
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
         } else {
+            gl.disable(glow::BLEND);
+        }
+        if want.depth_test {
             gl.enable(glow::DEPTH_TEST);
             gl.depth_func(glow::LEQUAL);
+        } else {
+            gl.disable(glow::DEPTH_TEST);
         }
         // Translucent geometry must not write depth (sort artifacts);
         // every other layer restores writes here, every draw.
-        gl.depth_mask(layer != RenderLayer::Translucent);
+        gl.depth_mask(want.depth_mask);
         gl.disable(glow::CULL_FACE);
+    }
+
+    /// Cached form of [`Self::apply_layer_state`]: issues only the
+    /// calls whose target differs from what this frame already
+    /// issued (see [`GlStateCache`]). With the cache disabled this
+    /// is exactly the unconditional form. The issued sequence
+    /// always ends in the same GL state as the unconditional form
+    /// for `layer`.
+    ///
+    /// Safety: live-context argument as in `new`.
+    unsafe fn apply_layer_state_cached(&self, layer: RenderLayer) {
+        if !self.gl_state_cache_enabled {
+            self.apply_layer_state(layer);
+            return;
+        }
+        let gl = &*self.gl;
+        let want = layer_gl_state(layer);
+        let mut cache = self.state_cache.borrow_mut();
+        if cache.alpha_test != Some(want.alpha_test) {
+            gl.uniform_1_f32(self.u_alpha_test.as_ref(), want.alpha_test);
+            cache.alpha_test = Some(want.alpha_test);
+        }
+        if cache.blend != Some(want.blend) {
+            if want.blend {
+                gl.enable(glow::BLEND);
+                gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+            } else {
+                gl.disable(glow::BLEND);
+            }
+            cache.blend = Some(want.blend);
+        }
+        if cache.depth_test != Some(want.depth_test) {
+            if want.depth_test {
+                gl.enable(glow::DEPTH_TEST);
+            } else {
+                gl.disable(glow::DEPTH_TEST);
+            }
+            cache.depth_test = Some(want.depth_test);
+        }
+        if want.depth_test && cache.depth_func != Some(glow::LEQUAL) {
+            gl.depth_func(glow::LEQUAL);
+            cache.depth_func = Some(glow::LEQUAL);
+        }
+        if cache.depth_mask != Some(want.depth_mask) {
+            gl.depth_mask(want.depth_mask);
+            cache.depth_mask = Some(want.depth_mask);
+        }
+        if cache.cull_face != Some(false) {
+            gl.disable(glow::CULL_FACE);
+            cache.cull_face = Some(false);
+        }
     }
 }
 
@@ -873,6 +1342,7 @@ impl Renderer for GlowRenderer {
                 gl.delete_texture(old);
             }
         }
+        self.invalidate_state_cache();
     }
 
     fn set_entity_atlas(&mut self, atlas: &AtlasImage) {
@@ -939,6 +1409,7 @@ impl Renderer for GlowRenderer {
                 gl.delete_texture(old);
             }
         }
+        self.invalidate_state_cache();
     }
 
     fn set_lightmap(&mut self, lightmap: &Lightmap16) {
@@ -989,6 +1460,7 @@ impl Renderer for GlowRenderer {
                 gl.delete_texture(old);
             }
         }
+        self.invalidate_state_cache();
     }
 
     fn prepare_chunk(
@@ -1044,7 +1516,7 @@ impl Renderer for GlowRenderer {
     }
 
     fn draw_mesh(&mut self, mesh: &Mesh, layer: RenderLayer) {
-        let (Some(_program), Some(vao), Some(vbo), Some(ebo)) =
+        let (Some(_program), Some(_vao), Some(_vbo), Some(_ebo)) =
             (self.program, self.vao, self.vbo, self.ebo)
         else {
             return; // destroyed (or never fully constructed)
@@ -1052,41 +1524,18 @@ impl Renderer for GlowRenderer {
         if mesh.is_empty() {
             return;
         }
-        let vertex_bytes = serialize_vertices(&mesh.vertices);
-        let index_bytes = serialize_indices(&mesh.indices);
-        // Safety: live context; buffers/VAO/program all belong to it.
-        // Immediate upload: refill the scratch buffers every draw.
-        // Chunk layers normally take the persistent path in
-        // `draw_chunk`; this serves arbitrary meshes (and layers
-        // whose one-time upload failed).
-        unsafe {
-            let gl = &*self.gl;
-            gl.use_program(self.program);
-            gl.bind_vertex_array(Some(vao));
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &vertex_bytes, glow::STREAM_DRAW);
-            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
-            gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, &index_bytes, glow::STREAM_DRAW);
-            // TEXTURE0 is rebound on every draw (entity atlas iff
-            // `layer == Entity` and one is set, else block atlas —
-            // see `texture0_source`), so entity draws cannot leak
-            // into later block draws on either path. TEXTURE1
-            // (lightmap) is likewise rebound below, untouched.
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, self.texture0_for_layer(layer));
-            gl.active_texture(glow::TEXTURE0 + 1);
-            gl.bind_texture(glow::TEXTURE_2D, self.lightmap_texture);
-            gl.uniform_1_i32(self.u_atlas.as_ref(), 0);
-            gl.uniform_1_i32(self.u_lightmap.as_ref(), 1);
-            self.apply_layer_state(layer);
-            gl.draw_elements(
-                glow::TRIANGLES,
-                mesh.indices.len() as i32,
-                glow::UNSIGNED_INT,
-                0,
-            );
-            gl.bind_vertex_array(None);
-        }
+        // Stage into the reused scratch buffers (capacity kept
+        // across draws; byte-identical to the former per-call
+        // allocations) and submit via the shared immediate path.
+        self.scratch_vert_bytes.clear();
+        self.scratch_idx_bytes.clear();
+        append_mesh_to_scratch(
+            &mut self.scratch_vert_bytes,
+            &mut self.scratch_idx_bytes,
+            mesh,
+            0,
+        );
+        self.draw_scratch_immediate(layer);
     }
 
     fn begin_frame(&mut self, cam: &Camera, env: &Environment) {
@@ -1095,6 +1544,9 @@ impl Renderer for GlowRenderer {
             return;
         };
         let vp = cam.view_projection_matrix(self.aspect());
+        // Planes for column culling this frame (None = degenerate
+        // matrix, culling fails open for the whole frame).
+        self.frustum = extract_frustum(&vp);
         let cam_pos = [
             finite_f32(cam.pos[0]),
             finite_f32(cam.pos[1]),
@@ -1132,6 +1584,25 @@ impl Renderer for GlowRenderer {
             gl.uniform_1_i32(self.u_lightmap.as_ref(), 1);
             gl.uniform_1_f32(self.u_alpha_test.as_ref(), 0.0);
         }
+        // Unconditional reset: the cache now describes exactly the
+        // state issued above (program bound, samplers set, base
+        // blend/depth/alpha state), with both texture units
+        // unknown — egui painted after the previous frame's
+        // `present` and may have left anything bound, so the first
+        // draw of each unit rebinds. This reset (plus the depth
+        // mask restore before the clear above) is what makes
+        // skipping redundant setup within the frame safe.
+        *self.state_cache.borrow_mut() = GlStateCache {
+            program_bound: true,
+            tex0_source: None,
+            tex1_bound: false,
+            alpha_test: Some(0.0),
+            blend: Some(false),
+            depth_test: Some(true),
+            depth_func: Some(glow::LEQUAL),
+            depth_mask: Some(true),
+            cull_face: Some(false),
+        };
     }
 
     fn present(&mut self) {
@@ -1141,6 +1612,18 @@ impl Renderer for GlowRenderer {
         // Safety: flush on a live context. No swap: eframe presents.
         unsafe {
             self.gl.flush();
+        }
+        if self.stats_enabled {
+            self.stats_frames += 1;
+            if self.stats_frames >= 120 {
+                self.stats_frames = 0;
+                eprintln!(
+                    "cascade-stats: frustum tested={} culled={} frames=120",
+                    self.frustum_tested, self.frustum_culled
+                );
+                self.frustum_tested = 0;
+                self.frustum_culled = 0;
+            }
         }
     }
 }
@@ -1396,5 +1879,112 @@ mod tests {
             chunk_layer_index(RenderLayer::Solid)
         );
         assert_eq!(chunk_layer_index(RenderLayer::Solid), 0);
+    }
+
+    #[test]
+    fn layer_gl_state_table() {
+        // (alpha, blend, depth_test, depth_mask) per layer — the
+        // exact values both the unconditional and cached paths
+        // issue.
+        let table = [
+            (RenderLayer::Solid, 0.0, false, true, true),
+            (RenderLayer::CutoutMipped, 0.5, false, true, true),
+            (RenderLayer::Cutout, 0.5, false, true, true),
+            (RenderLayer::Translucent, 0.01, true, true, false),
+            (RenderLayer::Entity, 0.5, false, true, true),
+            (RenderLayer::Gui, 0.0, true, false, true),
+        ];
+        for (layer, alpha, blend, depth_test, depth_mask) in table {
+            let st = layer_gl_state(layer);
+            assert_eq!(st.alpha_test, alpha, "{layer:?} alpha");
+            assert_eq!(st.blend, blend, "{layer:?} blend");
+            assert_eq!(st.depth_test, depth_test, "{layer:?} depth_test");
+            assert_eq!(st.depth_mask, depth_mask, "{layer:?} depth_mask");
+        }
+    }
+
+    #[test]
+    fn env_feature_enabled_table() {
+        assert!(env_feature_enabled(None));
+        assert!(env_feature_enabled(Some("1")));
+        assert!(env_feature_enabled(Some("")));
+        assert!(env_feature_enabled(Some("00")));
+        assert!(env_feature_enabled(Some("off")));
+        assert!(!env_feature_enabled(Some("0")));
+        assert!(!env_feature_enabled(Some(" 0 ")));
+    }
+
+    #[test]
+    fn frustum_extract_and_column_test() {
+        // Origin camera, yaw 0 (facing +Z/south), fov 90, aspect 1.
+        let cam = Camera::default();
+        let planes = extract_frustum(&cam.view_projection_matrix(1.0))
+            .expect("default camera frustum extracts");
+        // Normalized normals.
+        for [a, b, c, _d] in planes {
+            let len = (a * a + b * b + c * c).sqrt();
+            assert!((len - 1.0).abs() < 1e-5, "unit normal, len={len}");
+        }
+        let visible = |pos: ChunkPos| {
+            let (min, max) = column_aabb(pos);
+            aabb_intersects_frustum(&planes, min, max)
+        };
+        // The camera column and the columns ahead within the
+        // 90-degree cone are visible.
+        assert!(visible(ChunkPos::new(0, 0)), "camera column");
+        assert!(visible(ChunkPos::new(0, 1)), "ahead +Z");
+        assert!(visible(ChunkPos::new(0, 3)), "ahead +Z far");
+        // Behind the camera (-Z) is fully outside the near plane.
+        // (Column (0,-1) still intersects: its padded box reaches
+        // z=1, in front of the near plane beside the camera.)
+        assert!(visible(ChunkPos::new(0, -1)), "camera fringe column");
+        assert!(!visible(ChunkPos::new(0, -2)), "behind camera");
+        assert!(!visible(ChunkPos::new(0, -4)), "behind camera far");
+        // Far to the side at close range is outside the side planes.
+        assert!(!visible(ChunkPos::new(4, 0)), "side, past 45 degrees");
+        // The padded AABB corners: the column diagonal ahead-east
+        // straddles the right plane, so it stays visible.
+        assert!(visible(ChunkPos::new(1, 1)), "diagonal ahead-right");
+        // Degenerate matrices fail open at extraction.
+        assert_eq!(extract_frustum(&[0.0f32; 16]), None);
+        let mut nan_vp = cam.view_projection_matrix(1.0);
+        nan_vp[5] = f32::NAN;
+        assert_eq!(extract_frustum(&nan_vp), None);
+    }
+
+    #[test]
+    fn column_aabb_values() {
+        let (min, max) = column_aabb(ChunkPos::new(1, -2));
+        assert_eq!(min, [15.0, -1.0, -33.0]);
+        assert_eq!(max, [33.0, 257.0, -15.0]);
+        let (min, max) = column_aabb(ChunkPos::new(0, 0));
+        assert_eq!(min, [-1.0, -1.0, -1.0]);
+        assert_eq!(max, [17.0, 257.0, 17.0]);
+    }
+
+    #[test]
+    fn append_mesh_to_scratch_rebases_indices() {
+        let v = |x: f32| Vertex::new([x, 0.0, 0.0], [9, 9, 9, 9], [0, 0], [15, 15], [0, 0, 0]);
+        let m1 = Mesh::new(vec![v(1.0), v(2.0)], vec![0, 1, 1]);
+        let m2 = Mesh::new(vec![v(3.0), v(4.0), v(5.0)], vec![2, 0]);
+        let (mut vb, mut ib) = (Vec::new(), Vec::new());
+        append_mesh_to_scratch(&mut vb, &mut ib, &m1, 0);
+        append_mesh_to_scratch(&mut vb, &mut ib, &m2, 2);
+        // Vertex bytes are the plain concatenation of the two
+        // serializations (append form == allocate form).
+        let mut expect_v = serialize_vertices(&m1.vertices);
+        expect_v.extend_from_slice(&serialize_vertices(&m2.vertices));
+        assert_eq!(vb, expect_v);
+        // Indices: m2's rebased by its vertex base (2).
+        let decoded: Vec<u32> = ib
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(decoded, vec![0, 1, 1, 4, 2]);
+        // Appending to non-empty staging keeps the prefix intact.
+        let mut vb2 = vec![0xEEu8; 7];
+        write_vertices_into(&mut vb2, &m2.vertices);
+        assert_eq!(&vb2[..7], &[0xEEu8; 7]);
+        assert_eq!(&vb2[7..], serialize_vertices(&m2.vertices).as_slice());
     }
 }

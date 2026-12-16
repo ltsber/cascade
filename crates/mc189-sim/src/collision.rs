@@ -64,10 +64,150 @@ const EPS: f64 = 1e-7;
 /// Tolerance for "feet exactly on a box top" ground-contact tests.
 const CONTACT_EPS: f64 = 1e-3;
 
+/// Cached-section block accessor threaded through one move (and,
+/// optionally, the probes that precede it). Resolves the current
+/// 16×16×16 section once — via [`BlockWorld::section_blocks`] when
+/// the world provides it (1–3 section fills per typical move) — and
+/// otherwise falls back to per-block reads with a small direct-mapped
+/// memo, so the repeated scans inside one move (ground contact,
+/// sneak support, step-assist retry, probes) do not re-ask the world
+/// for blocks already read. Callers create one cursor per move (or
+/// reset one cursor between moves over the same world); the world is
+/// assumed not to change under a live cursor, matching the sweep's
+/// existing assumption that repeated reads within a move agree.
+pub struct SectionCursor<'a> {
+    world: &'a dyn BlockWorld,
+    section_key: Option<(i32, i32, i32)>,
+    section_miss: Option<(i32, i32, i32)>,
+    section: Option<Box<[BlockState; 4096]>>,
+    memo: [MemoEntry; 256],
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MemoEntry {
+    pos: (i32, i32, i32),
+    state: BlockState,
+    valid: bool,
+}
+
+const EMPTY_MEMO: MemoEntry = MemoEntry {
+    pos: (0, 0, 0),
+    state: BlockState::AIR,
+    valid: false,
+};
+
+#[inline]
+fn memo_slot(x: i32, y: i32, z: i32) -> usize {
+    // Shift/xor mix only: swept blocks are contiguous, so nearby
+    // coordinates must spread across slots, but this runs per block
+    // read and must stay cheaper than the reads it saves. Collisions
+    // only cost a miss (entries are compared in full).
+    let h =
+        (x as u32) ^ ((y as u32) << 4) ^ ((z as u32) << 8) ^ ((x as u32) >> 5) ^ ((z as u32) >> 3);
+    (h & 0xFF) as usize
+}
+
+#[inline]
+fn section_local_idx(x: i32, y: i32, z: i32) -> usize {
+    ((y & 15) as usize) * 256 + ((z & 15) as usize) * 16 + ((x & 15) as usize)
+}
+
+impl<'a> SectionCursor<'a> {
+    pub fn new(world: &'a dyn BlockWorld) -> Self {
+        Self {
+            world,
+            section_key: None,
+            section_miss: None,
+            section: None,
+            memo: [EMPTY_MEMO; 256],
+        }
+    }
+
+    /// Drop all cached state (section snapshot and memo) while
+    /// keeping the cursor bound to its world. Required between
+    /// moves if the world may have changed.
+    pub fn reset(&mut self) {
+        self.section_key = None;
+        self.section_miss = None;
+        self.memo = [EMPTY_MEMO; 256];
+    }
+
+    /// Fill the section snapshot for `key` through the world's fast
+    /// path; returns true when a snapshot for `key` is now live.
+    /// A miss is remembered so fallback worlds are not re-asked per
+    /// block.
+    fn ensure_section(&mut self, key: (i32, i32, i32)) -> bool {
+        if self.section_key == Some(key) && self.section.is_some() {
+            return true;
+        }
+        if self.section_miss == Some(key) {
+            return false;
+        }
+        match self.world.section_blocks(key.0, key.1, key.2) {
+            Some(section) => {
+                self.section = Some(section);
+                self.section_key = Some(key);
+                true
+            }
+            None => {
+                self.section = None;
+                self.section_key = None;
+                self.section_miss = Some(key);
+                false
+            }
+        }
+    }
+
+    /// Block state at a block coordinate, through the cached section
+    /// when the world provides one, else through the per-move memo
+    /// and finally the world.
+    #[inline]
+    pub fn block_at(&mut self, x: i32, y: i32, z: i32) -> BlockState {
+        let key = (x >> 4, y >> 4, z >> 4);
+        if self.ensure_section(key) {
+            if let Some(section) = &self.section {
+                return section[section_local_idx(x, y, z)];
+            }
+        }
+        let slot = memo_slot(x, y, z);
+        let entry = &self.memo[slot];
+        if entry.valid && entry.pos == (x, y, z) {
+            return entry.state;
+        }
+        let state = self.world.block_at(x, y, z);
+        self.memo[slot] = MemoEntry {
+            pos: (x, y, z),
+            state,
+            valid: true,
+        };
+        state
+    }
+
+    /// Liquid test with the snapshot fast path when a section
+    /// snapshot is live; otherwise the world's own `is_liquid`
+    /// (preserving any override).
+    #[inline]
+    pub fn is_liquid(&mut self, x: i32, y: i32, z: i32) -> bool {
+        let key = (x >> 4, y >> 4, z >> 4);
+        if self.ensure_section(key) {
+            if let Some(section) = &self.section {
+                return is_liquid_state(section[section_local_idx(x, y, z)]);
+            }
+        }
+        self.world.is_liquid(x, y, z)
+    }
+}
+
 /// Move `body` by its current `body.vel` (blocks/tick), without sneak
 /// edge truncation. See the module docs for the full contract.
 pub fn move_entity(body: &mut PlayerBody, world: &dyn BlockWorld) {
     move_entity_sneak(body, world, false);
+}
+
+/// [`move_entity`] through a caller-owned [`SectionCursor`] (probes
+/// and the move share one section cache; see [`SectionCursor`]).
+pub fn move_entity_with_cursor(body: &mut PlayerBody, cursor: &mut SectionCursor<'_>) {
+    move_entity_sneak_cursor(body, cursor, false);
 }
 
 /// [`move_entity`] with sneak edge truncation when `sneaking` is true.
@@ -76,6 +216,16 @@ pub fn move_entity(body: &mut PlayerBody, world: &dyn BlockWorld) {
 /// (and only while grounded after the Y phase); it does not scale the
 /// displacement — input scaling is the caller's (`player::tick`) job.
 pub fn move_entity_sneak(body: &mut PlayerBody, world: &dyn BlockWorld, sneaking: bool) {
+    let mut cursor = SectionCursor::new(world);
+    move_entity_sneak_cursor(body, &mut cursor, sneaking);
+}
+
+/// [`move_entity_sneak`] through a caller-owned [`SectionCursor`].
+pub fn move_entity_sneak_cursor(
+    body: &mut PlayerBody,
+    cursor: &mut SectionCursor<'_>,
+    sneaking: bool,
+) {
     // Step eligibility uses the grounded state carried into this move
     // (end of last tick), mirroring vanilla's `onGround` field.
     let start_on_ground = body.on_ground;
@@ -86,7 +236,7 @@ pub fn move_entity_sneak(body: &mut PlayerBody, world: &dyn BlockWorld, sneaking
     let vel = sanitize(body.vel);
 
     // -- Y first ----------------------------------------------------------
-    let y_clamped = move_axis(body, world, 1, vel[1]);
+    let y_clamped = move_axis(body, cursor, 1, vel[1]);
     if y_clamped {
         body.collided_vertically = true;
         if vel[1] < 0.0 {
@@ -95,7 +245,7 @@ pub fn move_entity_sneak(body: &mut PlayerBody, world: &dyn BlockWorld, sneaking
     }
     // Ground contact after Y (covers zero-Y resting and exact landings)
     // gates both sneak truncation and the step assist.
-    let grounded_after_y = body.on_ground || standing_on_solid(body, world);
+    let grounded_after_y = body.on_ground || standing_on_solid(body, cursor);
     if grounded_after_y {
         body.on_ground = true;
     }
@@ -104,13 +254,13 @@ pub fn move_entity_sneak(body: &mut PlayerBody, world: &dyn BlockWorld, sneaking
     // -- Horizontal displacement, sneak-truncated before the sweep -------
     let (mut dx, mut dz) = (vel[0], vel[2]);
     if sneaking && grounded_after_y {
-        dx = sneak_clamp_axis(body, world, 0, dx);
-        dz = sneak_clamp_axis(body, world, 2, dz);
+        dx = sneak_clamp_axis(body, cursor, 0, dx);
+        dz = sneak_clamp_axis(body, cursor, 2, dz);
     }
 
     // -- X, then Z ---------------------------------------------------------
-    let clamped_x = move_axis(body, world, 0, dx);
-    let clamped_z = move_axis(body, world, 2, dz);
+    let clamped_x = move_axis(body, cursor, 0, dx);
+    let clamped_z = move_axis(body, cursor, 2, dz);
     if clamped_x || clamped_z {
         body.collided_horizontally = true;
     }
@@ -121,7 +271,7 @@ pub fn move_entity_sneak(body: &mut PlayerBody, world: &dyn BlockWorld, sneaking
         // restore *that*, not the post-Y position (the partial slide
         // along the wall is real progress the player keeps).
         let pre_step_pos = body.pos;
-        if try_step(body, world, post_y_pos, dx, dz) {
+        if try_step(body, cursor, post_y_pos, dx, dz) {
             body.collided_horizontally = false;
         } else {
             body.pos = pre_step_pos;
@@ -132,7 +282,7 @@ pub fn move_entity_sneak(body: &mut PlayerBody, world: &dyn BlockWorld, sneaking
     // displacement was zero (resting), exactly as the placeholder did:
     // without it the caller's ground/air friction branches would
     // oscillate every other tick while walking on flat ground.
-    if !body.on_ground && standing_on_solid(body, world) {
+    if !body.on_ground && standing_on_solid(body, cursor) {
         body.on_ground = true;
     }
 }
@@ -145,7 +295,7 @@ pub fn move_entity_sneak(body: &mut PlayerBody, world: &dyn BlockWorld, sneaking
 /// snapshot of the original (clamped) horizontal result.
 fn try_step(
     body: &mut PlayerBody,
-    world: &dyn BlockWorld,
+    cursor: &mut SectionCursor<'_>,
     post_y_pos: [f64; 3],
     dx: f64,
     dz: f64,
@@ -153,8 +303,8 @@ fn try_step(
     body.pos = post_y_pos;
     body.pos[1] += STEP_HEIGHT;
 
-    let clamped_x = move_axis(body, world, 0, dx);
-    let clamped_z = move_axis(body, world, 2, dz);
+    let clamped_x = move_axis(body, cursor, 0, dx);
+    let clamped_z = move_axis(body, cursor, 2, dz);
     if clamped_x || clamped_z {
         body.pos = post_y_pos;
         return false;
@@ -162,8 +312,8 @@ fn try_step(
 
     // Settle: drop up to STEP_HEIGHT. Landing on a step top clamps the
     // drop, which is a genuine vertical clamp for this move.
-    let drop_clamped = move_axis(body, world, 1, -STEP_HEIGHT);
-    if drop_clamped && standing_on_solid(body, world) {
+    let drop_clamped = move_axis(body, cursor, 1, -STEP_HEIGHT);
+    if drop_clamped && standing_on_solid(body, cursor) {
         body.collided_vertically = true;
         body.on_ground = true;
     }
@@ -178,7 +328,12 @@ fn sanitize(vel: [f64; 3]) -> [f64; 3] {
 /// face in the direction of travel. Returns true if the displacement
 /// was clamped (including clamped to zero by a face already touching
 /// the leading side).
-fn move_axis(body: &mut PlayerBody, world: &dyn BlockWorld, axis: usize, delta: f64) -> bool {
+fn move_axis(
+    body: &mut PlayerBody,
+    cursor: &mut SectionCursor<'_>,
+    axis: usize,
+    delta: f64,
+) -> bool {
     if delta == 0.0 || !delta.is_finite() {
         return false;
     }
@@ -200,12 +355,12 @@ fn move_axis(body: &mut PlayerBody, world: &dyn BlockWorld, axis: usize, delta: 
     for bx in x0..=x1 {
         for by in y0..=y1 {
             for bz in z0..=z1 {
-                let state = world.block_at(bx, by, bz);
+                let state = cursor.block_at(bx, by, bz);
                 if state.is_air() {
                     continue;
                 }
-                for b in collision_boxes(state, bx, by, bz) {
-                    let b = b.map(f64::from);
+                for b in collision_template(state) {
+                    let b = offset_box(b, bx, by, bz).map(f64::from);
                     // Must overlap the body on both non-moving axes
                     // (strictly: flush faces do not overlap).
                     if !overlaps_other_axes(min, max, &b, axis) {
@@ -243,7 +398,7 @@ fn block_range(min: f64, max: f64) -> (i32, i32) {
 
 /// True if any collision-box top is (within [`CONTACT_EPS`]) exactly at
 /// the body's feet level, overlapping its footprint strictly.
-fn standing_on_solid(body: &PlayerBody, world: &dyn BlockWorld) -> bool {
+fn standing_on_solid(body: &PlayerBody, cursor: &mut SectionCursor<'_>) -> bool {
     let (min, max) = body.bounding_box();
     let feet = body.pos[1];
     let (x0, x1) = block_range(min[0], max[0]);
@@ -256,11 +411,12 @@ fn standing_on_solid(body: &PlayerBody, world: &dyn BlockWorld) -> bool {
     for bx in x0..=x1 {
         for by in y_lo..=y_hi {
             for bz in z0..=z1 {
-                let state = world.block_at(bx, by, bz);
+                let state = cursor.block_at(bx, by, bz);
                 if state.is_air() {
                     continue;
                 }
-                for b in collision_boxes(state, bx, by, bz) {
+                for b in collision_template(state) {
+                    let b = offset_box(b, bx, by, bz);
                     let top = f64::from(b[4]);
                     if (top - feet).abs() <= CONTACT_EPS
                         && f64::from(b[0]) < max[0] - EPS
@@ -279,17 +435,18 @@ fn standing_on_solid(body: &PlayerBody, world: &dyn BlockWorld) -> bool {
 
 /// True if the point `(px, pz)` (xz) is over a collision box whose top
 /// is at `feet` level (within [`CONTACT_EPS`]).
-fn support_at_point(world: &dyn BlockWorld, feet: f64, px: f64, pz: f64) -> bool {
+fn support_at_point(cursor: &mut SectionCursor<'_>, feet: f64, px: f64, pz: f64) -> bool {
     let bx = px.floor() as i32;
     let bz = pz.floor() as i32;
     let y_lo = feet.floor() as i32 - 1;
     let y_hi = feet.floor() as i32;
     for by in y_lo..=y_hi {
-        let state = world.block_at(bx, by, bz);
+        let state = cursor.block_at(bx, by, bz);
         if state.is_air() {
             continue;
         }
-        for b in collision_boxes(state, bx, by, bz) {
+        for b in collision_template(state) {
+            let b = offset_box(b, bx, by, bz);
             let top = f64::from(b[4]);
             if (top - feet).abs() <= CONTACT_EPS
                 && f64::from(b[0]) - EPS <= px
@@ -309,7 +466,12 @@ fn support_at_point(world: &dyn BlockWorld, feet: f64, px: f64, pz: f64) -> bool
 /// leading edge is pulled back to the nearest block boundary behind
 /// the proposed position (or the move is cancelled entirely if the
 /// body already overhangs that boundary). Returns the new delta.
-fn sneak_clamp_axis(body: &PlayerBody, world: &dyn BlockWorld, axis: usize, mut delta: f64) -> f64 {
+fn sneak_clamp_axis(
+    body: &PlayerBody,
+    cursor: &mut SectionCursor<'_>,
+    axis: usize,
+    mut delta: f64,
+) -> f64 {
     if delta == 0.0 {
         return 0.0;
     }
@@ -334,7 +496,7 @@ fn sneak_clamp_axis(body: &PlayerBody, world: &dyn BlockWorld, axis: usize, mut 
             } else {
                 (o, lead_in)
             };
-            support_at_point(world, feet, px, pz)
+            support_at_point(&mut *cursor, feet, px, pz)
         });
         if both_supported {
             return delta;
@@ -410,12 +572,117 @@ fn sneak_clamp_axis(body: &PlayerBody, world: &dyn BlockWorld, axis: usize, mut 
 /// UNVERIFIED against 1.8.9 `getCollisionBoundingBox == null`).
 /// Stair/fence/gate/door id lists for the rarer variants are also
 /// UNVERIFIED beyond the well-known oak/stone ids.
-pub fn collision_boxes(state: BlockState, x: i32, y: i32, z: i32) -> Vec<[f32; 6]> {
-    let id = state.id().get();
-    let meta = state.meta();
+/// Local-space (block-origin-relative) collision template for one raw
+/// block state: up to two boxes as `[min_x, min_y, min_z, max_x, max_y,
+/// max_z]` in block-local coordinates. `count` boxes are valid; slots
+/// at or after `count` are zero. Templates are indexed by the raw
+/// state (`id << 4 | meta`, 0..4096) in [`COLLISION_TEMPLATES`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CollisionTemplate {
+    pub count: u8,
+    pub boxes: [[f32; 6]; 2],
+}
 
-    // No-collision vanilla blocks: air is handled by the caller too,
-    // but returning empty here keeps this function total.
+/// Per-raw-state collision templates covering every encodable state:
+/// all 4096 `raw` values (ids 0..=255 × metas 0..=15). Built at
+/// compile time from the same category table [`collision_boxes`]
+/// documents, so the hot sweeps iterate these slices directly with no
+/// allocation and no materialized world boxes.
+pub static COLLISION_TEMPLATES: [CollisionTemplate; 4096] = {
+    let mut table = [CollisionTemplate {
+        count: 0,
+        boxes: [[0.0; 6]; 2],
+    }; 4096];
+    let mut raw: u16 = 0;
+    while raw < 4096 {
+        let mut boxes = [[0.0f32; 6]; 2];
+        let count = template_local_boxes(raw, &mut boxes);
+        table[raw as usize] = CollisionTemplate { count, boxes };
+        raw += 1;
+    }
+    table
+};
+
+/// Per-raw-state "has any collision box" flags, derived from the
+/// same template builder as [`COLLISION_TEMPLATES`]. Probes that
+/// only ask solidity use this instead of materializing boxes.
+pub static HAS_COLLISION: [bool; 4096] = {
+    let mut table = [false; 4096];
+    let mut raw = 0u16;
+    while raw < 4096 {
+        let mut boxes = [[0.0f32; 6]; 2];
+        table[raw as usize] = template_local_boxes(raw, &mut boxes) > 0;
+        raw += 1;
+    }
+    table
+};
+
+/// Per-raw-state liquid flags (ids 8..=11, any meta).
+pub static IS_LIQUID_STATE: [bool; 4096] = {
+    let mut table = [false; 4096];
+    let mut raw = 0usize;
+    while raw < 4096 {
+        let id = (raw >> 4) as u8;
+        table[raw] = matches!(id, 8..=11);
+        raw += 1;
+    }
+    table
+};
+
+/// The local-space template boxes for `state` (0, 1 or 2 boxes).
+#[inline]
+pub fn collision_template(state: BlockState) -> &'static [[f32; 6]] {
+    let template = &COLLISION_TEMPLATES[state.raw() as usize];
+    &template.boxes[..template.count as usize]
+}
+
+/// Whether `state` has any collision box (template count > 0).
+#[inline]
+pub fn has_collision(state: BlockState) -> bool {
+    HAS_COLLISION[state.raw() as usize]
+}
+
+/// Whether `state` is a liquid cell (ids 8..=11).
+#[inline]
+pub fn is_liquid_state(state: BlockState) -> bool {
+    IS_LIQUID_STATE[state.raw() as usize]
+}
+
+/// Offset one local template box to world coordinates at block origin
+/// `(x, y, z)`. The `f32` addition order is `origin + local`
+/// componentwise.
+#[inline]
+pub(crate) fn offset_box(b: &[f32; 6], x: i32, y: i32, z: i32) -> [f32; 6] {
+    [
+        x as f32 + b[0],
+        y as f32 + b[1],
+        z as f32 + b[2],
+        x as f32 + b[3],
+        y as f32 + b[4],
+        z as f32 + b[5],
+    ]
+}
+
+pub fn collision_boxes(state: BlockState, x: i32, y: i32, z: i32) -> Vec<[f32; 6]> {
+    collision_template(state)
+        .iter()
+        .map(|b| offset_box(b, x, y, z))
+        .collect()
+}
+
+#[inline]
+const fn local_box(lo: [f32; 3], hi: [f32; 3]) -> [f32; 6] {
+    [lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]]
+}
+
+/// Local boxes for one raw state; returns the box count (0, 1 or 2)
+/// and fills `out`. This is the single transcription of the category
+/// table documented on [`collision_boxes`].
+const fn template_local_boxes(raw: u16, out: &mut [[f32; 6]; 2]) -> u8 {
+    let id = (raw >> 4) as u8;
+    let meta = (raw & 0xF) as u8;
+
+    // No-collision vanilla blocks (air included: total function).
     if matches!(
         id,
         0 // air
@@ -448,172 +715,187 @@ pub fn collision_boxes(state: BlockState, x: i32, y: i32, z: i32) -> Vec<[f32; 6
         | 166 // barrier
         | 175 // double plants (sunflower, lilac, …)
     ) {
-        return Vec::new();
+        return 0;
     }
 
     match id {
         // Farmland: 15/16 high.
-        60 => vec![box_at(x, y, z, [0.0, 0.0, 0.0], [1.0, 0.9375, 1.0])],
+        60 => {
+            out[0] = local_box([0.0, 0.0, 0.0], [1.0, 0.9375, 1.0]);
+            1
+        }
         // Bed: 9/16 high (UNVERIFIED: facing does not change footprint).
-        26 => vec![box_at(x, y, z, [0.0, 0.0, 0.0], [1.0, 0.5625, 1.0])],
+        26 => {
+            out[0] = local_box([0.0, 0.0, 0.0], [1.0, 0.5625, 1.0]);
+            1
+        }
         // Cake: 0.5 high, inset 1/16 (UNVERIFIED: bite count ignored).
-        92 => vec![box_at(
-            x,
-            y,
-            z,
-            [0.0625, 0.0, 0.0625],
-            [0.9375, 0.5, 0.9375],
-        )],
+        92 => {
+            out[0] = local_box([0.0625, 0.0, 0.0625], [0.9375, 0.5, 0.9375]);
+            1
+        }
         // Cactus: inset 1/16, 15/16 high (UNVERIFIED: cactus above
         // would extend the height to 1.0; needs neighbour context).
-        81 => vec![box_at(
-            x,
-            y,
-            z,
-            [0.0625, 0.0, 0.0625],
-            [0.9375, 0.9375, 0.9375],
-        )],
+        81 => {
+            out[0] = local_box([0.0625, 0.0, 0.0625], [0.9375, 0.9375, 0.9375]);
+            1
+        }
         // Soul sand: 0.875 high.
-        88 => vec![box_at(x, y, z, [0.0, 0.0, 0.0], [1.0, 0.875, 1.0])],
+        88 => {
+            out[0] = local_box([0.0, 0.0, 0.0], [1.0, 0.875, 1.0]);
+            1
+        }
         // Snow layers: 0.125 per layer, meta = layers - 1.
         78 => {
             let height = ((meta & 7) as f32 + 1.0) * 0.125;
-            vec![box_at(
-                x,
-                y,
-                z,
-                [0.0, 0.0, 0.0],
-                [1.0, height.min(1.0), 1.0],
-            )]
+            let height = if height > 1.0 { 1.0 } else { height };
+            out[0] = local_box([0.0, 0.0, 0.0], [1.0, height, 1.0]);
+            1
         }
         // Carpet: 0.0625 high.
-        171 => vec![box_at(x, y, z, [0.0, 0.0, 0.0], [1.0, 0.0625, 1.0])],
+        171 => {
+            out[0] = local_box([0.0, 0.0, 0.0], [1.0, 0.0625, 1.0]);
+            1
+        }
         // Lily pad: very thin plate (UNVERIFIED height 1/64).
-        111 => vec![box_at(
-            x,
-            y,
-            z,
-            [0.0625, 0.0, 0.0625],
-            [0.9375, 0.015625, 0.9375],
-        )],
+        111 => {
+            out[0] = local_box([0.0625, 0.0, 0.0625], [0.9375, 0.015625, 0.9375]);
+            1
+        }
         // Enchantment table: 0.75 high (UNVERIFIED).
-        116 => vec![box_at(x, y, z, [0.0, 0.0, 0.0], [1.0, 0.75, 1.0])],
+        116 => {
+            out[0] = local_box([0.0, 0.0, 0.0], [1.0, 0.75, 1.0]);
+            1
+        }
         // End portal frame: 13/16 high (UNVERIFIED).
-        120 => vec![box_at(x, y, z, [0.0, 0.0, 0.0], [1.0, 0.8125, 1.0])],
+        120 => {
+            out[0] = local_box([0.0, 0.0, 0.0], [1.0, 0.8125, 1.0]);
+            1
+        }
         // Daylight sensor: 0.375 high (UNVERIFIED).
-        151 => vec![box_at(x, y, z, [0.0, 0.0, 0.0], [1.0, 0.375, 1.0])],
+        151 => {
+            out[0] = local_box([0.0, 0.0, 0.0], [1.0, 0.375, 1.0]);
+            1
+        }
         // Anvil: inset 1/8 footprint (UNVERIFIED; square footprint so
         // facing meta does not affect the box).
-        145 => vec![box_at(x, y, z, [0.125, 0.0, 0.125], [0.875, 1.0, 0.875])],
+        145 => {
+            out[0] = local_box([0.125, 0.0, 0.125], [0.875, 1.0, 0.875]);
+            1
+        }
         // Cauldron: outer box approximated solid (UNVERIFIED; the
         // hollow interior walls are not modelled).
-        118 => vec![box_at(x, y, z, [0.125, 0.0, 0.125], [0.875, 1.0, 0.875])],
+        118 => {
+            out[0] = local_box([0.125, 0.0, 0.125], [0.875, 1.0, 0.875]);
+            1
+        }
         // Brewing stand: centre post (UNVERIFIED).
-        117 => vec![box_at(
-            x,
-            y,
-            z,
-            [0.4375, 0.0, 0.4375],
-            [0.5625, 0.875, 0.5625],
-        )],
+        117 => {
+            out[0] = local_box([0.4375, 0.0, 0.4375], [0.5625, 0.875, 0.5625]);
+            1
+        }
         // Hopper: rim + chute (UNVERIFIED approximation).
-        154 => vec![
-            box_at(x, y, z, [0.0, 0.8125, 0.0], [1.0, 1.0, 1.0]),
-            box_at(x, y, z, [0.3125, 0.0, 0.3125], [0.6875, 0.8125, 0.6875]),
-        ],
+        154 => {
+            out[0] = local_box([0.0, 0.8125, 0.0], [1.0, 1.0, 1.0]);
+            out[1] = local_box([0.3125, 0.0, 0.3125], [0.6875, 0.8125, 0.6875]);
+            2
+        }
         // Iron bars / glass panes: centre post.
-        101 | 102 | 160 => vec![box_at(x, y, z, [0.375, 0.0, 0.375], [0.625, 1.0, 0.625])],
+        101 | 102 | 160 => {
+            out[0] = local_box([0.375, 0.0, 0.375], [0.625, 1.0, 0.625]);
+            1
+        }
         // Cocoa pod: small box on the facing side (UNVERIFIED).
-        127 => vec![cocoa_box(meta, x, y, z)],
+        127 => {
+            out[0] = cocoa_local(meta);
+            1
+        }
         // Fences & cobblestone wall: centre post, 1.5 high. Connected
         // arms need neighbour context and are not modelled.
         85 | 139 | 188 | 189 | 190 | 191 | 192 => {
-            vec![box_at(x, y, z, [0.375, 0.0, 0.375], [0.625, 1.5, 0.625])]
+            out[0] = local_box([0.375, 0.0, 0.375], [0.625, 1.5, 0.625]);
+            1
         }
         // Half slabs (stone 44 incl. all stone variants, wood 126,
         // red sandstone 182); bit 3 = top half. Double slabs
         // (43, 125, 181, …) fall through to the full-cube default.
         44 | 126 | 182 => {
             if meta & 8 != 0 {
-                vec![box_at(x, y, z, [0.0, 0.5, 0.0], [1.0, 1.0, 1.0])]
+                out[0] = local_box([0.0, 0.5, 0.0], [1.0, 1.0, 1.0]);
             } else {
-                vec![box_at(x, y, z, [0.0, 0.0, 0.0], [1.0, 0.5, 1.0])]
+                out[0] = local_box([0.0, 0.0, 0.0], [1.0, 0.5, 1.0]);
             }
+            1
         }
         // Stairs: oak 53, stone 67, brick 108, stone brick 109,
         // nether brick 114, spruce 134, birch 135, jungle 136,
         // quartz 156, red sandstone 180 (UNVERIFIED: sandstone 128,
         // acacia 163, dark oak 164).
         53 | 67 | 108 | 109 | 114 | 128 | 134 | 135 | 136 | 156 | 163 | 164 | 180 => {
-            stairs_boxes(meta, x, y, z)
+            stairs_local(meta, out)
         }
         // Doors: oak 64, iron 71, spruce…dark oak 193–197.
-        64 | 71 | 193 | 194 | 195 | 196 | 197 => door_boxes(meta, x, y, z),
+        64 | 71 | 193 | 194 | 195 | 196 | 197 => door_local(meta, out),
         // Fence gates: oak 107, spruce…dark oak 183–187.
-        107 | 183 | 184 | 185 | 186 | 187 => gate_boxes(meta, x, y, z),
+        107 | 183 | 184 | 185 | 186 | 187 => gate_local(meta, out),
         // Trapdoors: oak 96, iron 167.
-        96 | 167 => trapdoor_boxes(meta, x, y, z),
+        96 | 167 => trapdoor_local(meta, out),
         // Everything else non-air: full cube. This covers the great
         // majority of vanilla blocks (stone, ores, wood, leaves, …),
         // double slabs, pistons/heads, chests and — by design, per the
         // crate-wide rule — unknown/modded ids are treated as solid
         // full cubes rather than silently becoming walk-through air.
-        _ => vec![box_at(x, y, z, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])],
+        _ => {
+            out[0] = local_box([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
+            1
+        }
     }
-}
-
-fn box_at(x: i32, y: i32, z: i32, lo: [f32; 3], hi: [f32; 3]) -> [f32; 6] {
-    [
-        x as f32 + lo[0],
-        y as f32 + lo[1],
-        z as f32 + lo[2],
-        x as f32 + hi[0],
-        y as f32 + hi[1],
-        z as f32 + hi[2],
-    ]
 }
 
 /// Straight-stairs shape: full-width base half plus the back upper
 /// half. `meta & 3` = facing (0 south, 1 west, 2 north, 3 east),
 /// `meta & 4` = upside-down (shape mirrored in Y). Corner pieces need
 /// neighbours and degrade to this straight shape.
-fn stairs_boxes(meta: u8, x: i32, y: i32, z: i32) -> Vec<[f32; 6]> {
+const fn stairs_local(meta: u8, out: &mut [[f32; 6]; 2]) -> u8 {
     let facing = meta & 3;
     let upside_down = meta & 4 != 0;
     if !upside_down {
         let upper = match facing {
-            0 => box_at(x, y, z, [0.0, 0.5, 0.0], [1.0, 1.0, 0.5]), // back = north
-            1 => box_at(x, y, z, [0.5, 0.5, 0.0], [1.0, 1.0, 1.0]), // back = east
-            2 => box_at(x, y, z, [0.0, 0.5, 0.5], [1.0, 1.0, 1.0]), // back = south
-            _ => box_at(x, y, z, [0.0, 0.5, 0.0], [0.5, 1.0, 1.0]), // back = west
+            0 => local_box([0.0, 0.5, 0.0], [1.0, 1.0, 0.5]), // back = north
+            1 => local_box([0.5, 0.5, 0.0], [1.0, 1.0, 1.0]), // back = east
+            2 => local_box([0.0, 0.5, 0.5], [1.0, 1.0, 1.0]), // back = south
+            _ => local_box([0.0, 0.5, 0.0], [0.5, 1.0, 1.0]), // back = west
         };
-        vec![box_at(x, y, z, [0.0, 0.0, 0.0], [1.0, 0.5, 1.0]), upper]
+        out[0] = local_box([0.0, 0.0, 0.0], [1.0, 0.5, 1.0]);
+        out[1] = upper;
     } else {
         let lower = match facing {
-            0 => box_at(x, y, z, [0.0, 0.0, 0.5], [1.0, 0.5, 1.0]),
-            1 => box_at(x, y, z, [0.0, 0.0, 0.0], [0.5, 0.5, 1.0]),
-            2 => box_at(x, y, z, [0.0, 0.0, 0.0], [1.0, 0.5, 0.5]),
-            _ => box_at(x, y, z, [0.5, 0.0, 0.0], [1.0, 0.5, 1.0]),
+            0 => local_box([0.0, 0.0, 0.5], [1.0, 0.5, 1.0]),
+            1 => local_box([0.0, 0.0, 0.0], [0.5, 0.5, 1.0]),
+            2 => local_box([0.0, 0.0, 0.0], [1.0, 0.5, 0.5]),
+            _ => local_box([0.5, 0.0, 0.0], [1.0, 0.5, 1.0]),
         };
-        vec![box_at(x, y, z, [0.0, 0.5, 0.0], [1.0, 1.0, 1.0]), lower]
+        out[0] = local_box([0.0, 0.5, 0.0], [1.0, 1.0, 1.0]);
+        out[1] = lower;
     }
+    2
 }
 
 /// Door panel, 0.1875 thick (`meta & 3` facing, bit 2 open, bit 3
 /// hinge). UNVERIFIED: exact hinge/open placement (see module docs on
 /// [`collision_boxes`]); closed-panel placement follows the facing
 /// face, open panels swing to a hinge-side end strip.
-fn door_boxes(meta: u8, x: i32, y: i32, z: i32) -> Vec<[f32; 6]> {
+const fn door_local(meta: u8, out: &mut [[f32; 6]; 2]) -> u8 {
     const T: f32 = 0.1875;
     let facing = meta & 3;
     let open = meta & 4 != 0;
     let hinge = meta & 8 != 0;
-    let b = if !open {
+    out[0] = if !open {
         match facing {
-            0 => box_at(x, y, z, [0.0, 0.0, 1.0 - T], [1.0, 1.0, 1.0]),
-            1 => box_at(x, y, z, [0.0, 0.0, 0.0], [T, 1.0, 1.0]),
-            2 => box_at(x, y, z, [0.0, 0.0, 0.0], [1.0, 1.0, T]),
-            _ => box_at(x, y, z, [1.0 - T, 0.0, 0.0], [1.0, 1.0, 1.0]),
+            0 => local_box([0.0, 0.0, 1.0 - T], [1.0, 1.0, 1.0]),
+            1 => local_box([0.0, 0.0, 0.0], [T, 1.0, 1.0]),
+            2 => local_box([0.0, 0.0, 0.0], [1.0, 1.0, T]),
+            _ => local_box([1.0 - T, 0.0, 0.0], [1.0, 1.0, 1.0]),
         }
     } else {
         // Open: panel swung 90°, lying along the facing axis at one
@@ -622,69 +904,69 @@ fn door_boxes(meta: u8, x: i32, y: i32, z: i32) -> Vec<[f32; 6]> {
         match facing {
             0 | 2 => {
                 if hinge {
-                    box_at(x, y, z, [1.0 - T, 0.0, 0.0], [1.0, 1.0, 1.0])
+                    local_box([1.0 - T, 0.0, 0.0], [1.0, 1.0, 1.0])
                 } else {
-                    box_at(x, y, z, [0.0, 0.0, 0.0], [T, 1.0, 1.0])
+                    local_box([0.0, 0.0, 0.0], [T, 1.0, 1.0])
                 }
             }
             _ => {
                 if hinge {
-                    box_at(x, y, z, [0.0, 0.0, 1.0 - T], [1.0, 1.0, 1.0])
+                    local_box([0.0, 0.0, 1.0 - T], [1.0, 1.0, 1.0])
                 } else {
-                    box_at(x, y, z, [0.0, 0.0, 0.0], [1.0, 1.0, T])
+                    local_box([0.0, 0.0, 0.0], [1.0, 1.0, T])
                 }
             }
         }
     };
-    vec![b]
+    1
 }
 
 /// Fence gate (`meta & 3` facing, bit 2 open): open = no collision,
 /// closed = centred 0.25-thick panel spanning the block.
-fn gate_boxes(meta: u8, x: i32, y: i32, z: i32) -> Vec<[f32; 6]> {
+const fn gate_local(meta: u8, out: &mut [[f32; 6]; 2]) -> u8 {
     if meta & 4 != 0 {
-        return Vec::new();
+        return 0;
     }
     let facing = meta & 3;
-    let b = match facing {
-        0 | 2 => box_at(x, y, z, [0.0, 0.0, 0.375], [1.0, 1.0, 0.625]),
-        _ => box_at(x, y, z, [0.375, 0.0, 0.0], [0.625, 1.0, 1.0]),
+    out[0] = match facing {
+        0 | 2 => local_box([0.0, 0.0, 0.375], [1.0, 1.0, 0.625]),
+        _ => local_box([0.375, 0.0, 0.0], [0.625, 1.0, 1.0]),
     };
-    vec![b]
+    1
 }
 
 /// Trapdoor (`meta & 3` facing, bit 2 open, bit 3 upper half): closed =
 /// 0.1875 horizontal plate (bottom, or top when upper); open = 0.1875
 /// vertical plate at the facing edge. UNVERIFIED open placement.
-fn trapdoor_boxes(meta: u8, x: i32, y: i32, z: i32) -> Vec<[f32; 6]> {
+const fn trapdoor_local(meta: u8, out: &mut [[f32; 6]; 2]) -> u8 {
     const T: f32 = 0.1875;
     let facing = meta & 3;
     let open = meta & 4 != 0;
     let upper = meta & 8 != 0;
-    if !open {
-        let b = if upper {
-            box_at(x, y, z, [0.0, 1.0 - T, 0.0], [1.0, 1.0, 1.0])
+    out[0] = if !open {
+        if upper {
+            local_box([0.0, 1.0 - T, 0.0], [1.0, 1.0, 1.0])
         } else {
-            box_at(x, y, z, [0.0, 0.0, 0.0], [1.0, T, 1.0])
-        };
-        return vec![b];
-    }
-    let b = match facing {
-        0 => box_at(x, y, z, [0.0, 0.0, 1.0 - T], [1.0, 1.0, 1.0]),
-        1 => box_at(x, y, z, [0.0, 0.0, 0.0], [T, 1.0, 1.0]),
-        2 => box_at(x, y, z, [0.0, 0.0, 0.0], [1.0, 1.0, T]),
-        _ => box_at(x, y, z, [1.0 - T, 0.0, 0.0], [1.0, 1.0, 1.0]),
+            local_box([0.0, 0.0, 0.0], [1.0, T, 1.0])
+        }
+    } else {
+        match facing {
+            0 => local_box([0.0, 0.0, 1.0 - T], [1.0, 1.0, 1.0]),
+            1 => local_box([0.0, 0.0, 0.0], [T, 1.0, 1.0]),
+            2 => local_box([0.0, 0.0, 0.0], [1.0, 1.0, T]),
+            _ => local_box([1.0 - T, 0.0, 0.0], [1.0, 1.0, 1.0]),
+        }
     };
-    vec![b]
+    1
 }
 
 /// Cocoa pod against the facing side of its log (UNVERIFIED).
-fn cocoa_box(meta: u8, x: i32, y: i32, z: i32) -> [f32; 6] {
+const fn cocoa_local(meta: u8) -> [f32; 6] {
     match meta & 3 {
-        0 => box_at(x, y, z, [0.375, 0.25, 0.75], [0.625, 0.75, 1.0]),
-        1 => box_at(x, y, z, [0.0, 0.25, 0.375], [0.25, 0.75, 0.625]),
-        2 => box_at(x, y, z, [0.375, 0.25, 0.0], [0.625, 0.75, 0.25]),
-        _ => box_at(x, y, z, [0.75, 0.25, 0.375], [1.0, 0.75, 0.625]),
+        0 => local_box([0.375, 0.25, 0.75], [0.625, 0.75, 1.0]),
+        1 => local_box([0.0, 0.25, 0.375], [0.25, 0.75, 0.625]),
+        2 => local_box([0.375, 0.25, 0.0], [0.625, 0.75, 0.25]),
+        _ => local_box([0.75, 0.25, 0.375], [1.0, 0.75, 0.625]),
     }
 }
 
@@ -925,5 +1207,455 @@ mod tests {
         approx(b.pos[1], 64.2); // head flush under the ceiling
         assert!(b.collided_vertically);
         assert!(!b.on_ground);
+    }
+    // ---------------------------------------------------------------------
+    // Golden sweep: the pre-template implementation, kept verbatim as
+    // the reference. Every raw state at several origins must produce
+    // bit-identical boxes through the template path, and the const
+    // flag tables must agree with it everywhere.
+    // ---------------------------------------------------------------------
+
+    fn legacy_box_at(x: i32, y: i32, z: i32, lo: [f32; 3], hi: [f32; 3]) -> [f32; 6] {
+        [
+            x as f32 + lo[0],
+            y as f32 + lo[1],
+            z as f32 + lo[2],
+            x as f32 + hi[0],
+            y as f32 + hi[1],
+            z as f32 + hi[2],
+        ]
+    }
+
+    fn legacy_stairs_boxes(meta: u8, x: i32, y: i32, z: i32) -> Vec<[f32; 6]> {
+        let facing = meta & 3;
+        let upside_down = meta & 4 != 0;
+        if !upside_down {
+            let upper = match facing {
+                0 => legacy_box_at(x, y, z, [0.0, 0.5, 0.0], [1.0, 1.0, 0.5]),
+                1 => legacy_box_at(x, y, z, [0.5, 0.5, 0.0], [1.0, 1.0, 1.0]),
+                2 => legacy_box_at(x, y, z, [0.0, 0.5, 0.5], [1.0, 1.0, 1.0]),
+                _ => legacy_box_at(x, y, z, [0.0, 0.5, 0.0], [0.5, 1.0, 1.0]),
+            };
+            vec![
+                legacy_box_at(x, y, z, [0.0, 0.0, 0.0], [1.0, 0.5, 1.0]),
+                upper,
+            ]
+        } else {
+            let lower = match facing {
+                0 => legacy_box_at(x, y, z, [0.0, 0.0, 0.5], [1.0, 0.5, 1.0]),
+                1 => legacy_box_at(x, y, z, [0.0, 0.0, 0.0], [0.5, 0.5, 1.0]),
+                2 => legacy_box_at(x, y, z, [0.0, 0.0, 0.0], [1.0, 0.5, 0.5]),
+                _ => legacy_box_at(x, y, z, [0.5, 0.0, 0.0], [1.0, 0.5, 1.0]),
+            };
+            vec![
+                legacy_box_at(x, y, z, [0.0, 0.5, 0.0], [1.0, 1.0, 1.0]),
+                lower,
+            ]
+        }
+    }
+
+    fn legacy_door_boxes(meta: u8, x: i32, y: i32, z: i32) -> Vec<[f32; 6]> {
+        const T: f32 = 0.1875;
+        let facing = meta & 3;
+        let open = meta & 4 != 0;
+        let hinge = meta & 8 != 0;
+        let b = if !open {
+            match facing {
+                0 => legacy_box_at(x, y, z, [0.0, 0.0, 1.0 - T], [1.0, 1.0, 1.0]),
+                1 => legacy_box_at(x, y, z, [0.0, 0.0, 0.0], [T, 1.0, 1.0]),
+                2 => legacy_box_at(x, y, z, [0.0, 0.0, 0.0], [1.0, 1.0, T]),
+                _ => legacy_box_at(x, y, z, [1.0 - T, 0.0, 0.0], [1.0, 1.0, 1.0]),
+            }
+        } else {
+            match facing {
+                0 | 2 => {
+                    if hinge {
+                        legacy_box_at(x, y, z, [1.0 - T, 0.0, 0.0], [1.0, 1.0, 1.0])
+                    } else {
+                        legacy_box_at(x, y, z, [0.0, 0.0, 0.0], [T, 1.0, 1.0])
+                    }
+                }
+                _ => {
+                    if hinge {
+                        legacy_box_at(x, y, z, [0.0, 0.0, 1.0 - T], [1.0, 1.0, 1.0])
+                    } else {
+                        legacy_box_at(x, y, z, [0.0, 0.0, 0.0], [1.0, 1.0, T])
+                    }
+                }
+            }
+        };
+        vec![b]
+    }
+
+    fn legacy_gate_boxes(meta: u8, x: i32, y: i32, z: i32) -> Vec<[f32; 6]> {
+        if meta & 4 != 0 {
+            return Vec::new();
+        }
+        let facing = meta & 3;
+        let b = match facing {
+            0 | 2 => legacy_box_at(x, y, z, [0.0, 0.0, 0.375], [1.0, 1.0, 0.625]),
+            _ => legacy_box_at(x, y, z, [0.375, 0.0, 0.0], [0.625, 1.0, 1.0]),
+        };
+        vec![b]
+    }
+
+    fn legacy_trapdoor_boxes(meta: u8, x: i32, y: i32, z: i32) -> Vec<[f32; 6]> {
+        const T: f32 = 0.1875;
+        let facing = meta & 3;
+        let open = meta & 4 != 0;
+        let upper = meta & 8 != 0;
+        if !open {
+            let b = if upper {
+                legacy_box_at(x, y, z, [0.0, 1.0 - T, 0.0], [1.0, 1.0, 1.0])
+            } else {
+                legacy_box_at(x, y, z, [0.0, 0.0, 0.0], [1.0, T, 1.0])
+            };
+            return vec![b];
+        }
+        let b = match facing {
+            0 => legacy_box_at(x, y, z, [0.0, 0.0, 1.0 - T], [1.0, 1.0, 1.0]),
+            1 => legacy_box_at(x, y, z, [0.0, 0.0, 0.0], [T, 1.0, 1.0]),
+            2 => legacy_box_at(x, y, z, [0.0, 0.0, 0.0], [1.0, 1.0, T]),
+            _ => legacy_box_at(x, y, z, [1.0 - T, 0.0, 0.0], [1.0, 1.0, 1.0]),
+        };
+        vec![b]
+    }
+
+    fn legacy_cocoa_box(meta: u8, x: i32, y: i32, z: i32) -> [f32; 6] {
+        match meta & 3 {
+            0 => legacy_box_at(x, y, z, [0.375, 0.25, 0.75], [0.625, 0.75, 1.0]),
+            1 => legacy_box_at(x, y, z, [0.0, 0.25, 0.375], [0.25, 0.75, 0.625]),
+            2 => legacy_box_at(x, y, z, [0.375, 0.25, 0.0], [0.625, 0.75, 0.25]),
+            _ => legacy_box_at(x, y, z, [0.75, 0.25, 0.375], [1.0, 0.75, 0.625]),
+        }
+    }
+
+    fn legacy_collision_boxes(state: BlockState, x: i32, y: i32, z: i32) -> Vec<[f32; 6]> {
+        let id = state.id().get();
+        let meta = state.meta();
+        if matches!(
+            id,
+            0 | 6
+                | 8
+                | 9
+                | 10
+                | 11
+                | 27
+                | 28
+                | 66
+                | 157
+                | 30
+                | 31
+                | 37
+                | 38
+                | 39
+                | 40
+                | 50
+                | 51
+                | 55
+                | 59
+                | 63
+                | 68
+                | 65
+                | 69
+                | 70
+                | 72
+                | 147
+                | 148
+                | 75
+                | 76
+                | 77
+                | 143
+                | 83
+                | 90
+                | 93
+                | 94
+                | 104
+                | 105
+                | 106
+                | 131
+                | 132
+                | 140
+                | 144
+                | 149
+                | 150
+                | 166
+                | 175
+        ) {
+            return Vec::new();
+        }
+        match id {
+            60 => vec![legacy_box_at(x, y, z, [0.0, 0.0, 0.0], [1.0, 0.9375, 1.0])],
+            26 => vec![legacy_box_at(x, y, z, [0.0, 0.0, 0.0], [1.0, 0.5625, 1.0])],
+            92 => vec![legacy_box_at(
+                x,
+                y,
+                z,
+                [0.0625, 0.0, 0.0625],
+                [0.9375, 0.5, 0.9375],
+            )],
+            81 => vec![legacy_box_at(
+                x,
+                y,
+                z,
+                [0.0625, 0.0, 0.0625],
+                [0.9375, 0.9375, 0.9375],
+            )],
+            88 => vec![legacy_box_at(x, y, z, [0.0, 0.0, 0.0], [1.0, 0.875, 1.0])],
+            78 => {
+                let height = ((meta & 7) as f32 + 1.0) * 0.125;
+                vec![legacy_box_at(
+                    x,
+                    y,
+                    z,
+                    [0.0, 0.0, 0.0],
+                    [1.0, height.min(1.0), 1.0],
+                )]
+            }
+            171 => vec![legacy_box_at(x, y, z, [0.0, 0.0, 0.0], [1.0, 0.0625, 1.0])],
+            111 => vec![legacy_box_at(
+                x,
+                y,
+                z,
+                [0.0625, 0.0, 0.0625],
+                [0.9375, 0.015625, 0.9375],
+            )],
+            116 => vec![legacy_box_at(x, y, z, [0.0, 0.0, 0.0], [1.0, 0.75, 1.0])],
+            120 => vec![legacy_box_at(x, y, z, [0.0, 0.0, 0.0], [1.0, 0.8125, 1.0])],
+            151 => vec![legacy_box_at(x, y, z, [0.0, 0.0, 0.0], [1.0, 0.375, 1.0])],
+            145 => vec![legacy_box_at(
+                x,
+                y,
+                z,
+                [0.125, 0.0, 0.125],
+                [0.875, 1.0, 0.875],
+            )],
+            118 => vec![legacy_box_at(
+                x,
+                y,
+                z,
+                [0.125, 0.0, 0.125],
+                [0.875, 1.0, 0.875],
+            )],
+            117 => vec![legacy_box_at(
+                x,
+                y,
+                z,
+                [0.4375, 0.0, 0.4375],
+                [0.5625, 0.875, 0.5625],
+            )],
+            154 => vec![
+                legacy_box_at(x, y, z, [0.0, 0.8125, 0.0], [1.0, 1.0, 1.0]),
+                legacy_box_at(x, y, z, [0.3125, 0.0, 0.3125], [0.6875, 0.8125, 0.6875]),
+            ],
+            101 | 102 | 160 => {
+                vec![legacy_box_at(
+                    x,
+                    y,
+                    z,
+                    [0.375, 0.0, 0.375],
+                    [0.625, 1.0, 0.625],
+                )]
+            }
+            127 => vec![legacy_cocoa_box(meta, x, y, z)],
+            85 | 139 | 188 | 189 | 190 | 191 | 192 => {
+                vec![legacy_box_at(
+                    x,
+                    y,
+                    z,
+                    [0.375, 0.0, 0.375],
+                    [0.625, 1.5, 0.625],
+                )]
+            }
+            44 | 126 | 182 => {
+                if meta & 8 != 0 {
+                    vec![legacy_box_at(x, y, z, [0.0, 0.5, 0.0], [1.0, 1.0, 1.0])]
+                } else {
+                    vec![legacy_box_at(x, y, z, [0.0, 0.0, 0.0], [1.0, 0.5, 1.0])]
+                }
+            }
+            53 | 67 | 108 | 109 | 114 | 128 | 134 | 135 | 136 | 156 | 163 | 164 | 180 => {
+                legacy_stairs_boxes(meta, x, y, z)
+            }
+            64 | 71 | 193 | 194 | 195 | 196 | 197 => legacy_door_boxes(meta, x, y, z),
+            107 | 183 | 184 | 185 | 186 | 187 => legacy_gate_boxes(meta, x, y, z),
+            96 | 167 => legacy_trapdoor_boxes(meta, x, y, z),
+            _ => vec![legacy_box_at(x, y, z, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])],
+        }
+    }
+
+    #[test]
+    fn collision_templates_match_legacy_all_4096_raw_states() {
+        for raw in 0u16..4096 {
+            let state = BlockState::from_raw(raw);
+            let id = state.id().get();
+            assert_eq!(
+                HAS_COLLISION[raw as usize],
+                !legacy_collision_boxes(state, 0, 0, 0).is_empty(),
+                "HAS_COLLISION mismatch at raw {raw:#x} (id {id})"
+            );
+            assert_eq!(
+                IS_LIQUID_STATE[raw as usize],
+                matches!(id, 8..=11),
+                "IS_LIQUID_STATE mismatch at raw {raw:#x}"
+            );
+            assert_eq!(
+                has_collision(state),
+                HAS_COLLISION[raw as usize],
+                "has_collision mismatch at raw {raw:#x}"
+            );
+            assert_eq!(
+                is_liquid_state(state),
+                IS_LIQUID_STATE[raw as usize],
+                "is_liquid_state mismatch at raw {raw:#x}"
+            );
+            for (x, y, z) in [(0, 0, 0), (3, 64, -7), (-5, 10, 12)] {
+                let expected = legacy_collision_boxes(state, x, y, z);
+                let via_vec = collision_boxes(state, x, y, z);
+                assert_eq!(via_vec, expected, "collision_boxes mismatch raw {raw:#x}");
+                let via_template: Vec<[f32; 6]> = collision_template(state)
+                    .iter()
+                    .map(|b| offset_box(b, x, y, z))
+                    .collect();
+                assert_eq!(
+                    via_template, expected,
+                    "template mismatch raw {raw:#x} at ({x},{y},{z})"
+                );
+                assert_eq!(
+                    COLLISION_TEMPLATES[raw as usize].count as usize,
+                    expected.len(),
+                    "template count mismatch raw {raw:#x}"
+                );
+            }
+        }
+    }
+
+    /// Section-storage world that can answer whole-section snapshots.
+    /// `provide_sections` toggles the fast path so the same contents
+    /// can be driven through the fallback path for comparison.
+    struct SectionedWorld {
+        sections: HashMap<(i32, i32, i32), Box<[BlockState; 4096]>>,
+        provide_sections: bool,
+        block_calls: std::cell::Cell<usize>,
+        section_calls: std::cell::Cell<usize>,
+    }
+
+    impl SectionedWorld {
+        fn new(provide_sections: bool) -> Self {
+            let mut world = Self {
+                sections: HashMap::new(),
+                provide_sections,
+                block_calls: std::cell::Cell::new(0),
+                section_calls: std::cell::Cell::new(0),
+            };
+            // Stone floor top at y=64 over x/z in [-4, 8).
+            for bx in -4..8 {
+                for bz in -4..8 {
+                    world.put(bx, 63, bz, BlockState::new(BlockId(1), 0));
+                }
+            }
+            world.put(2, 64, 0, BlockState::new(BlockId(44), 0)); // bottom slab
+            world.put(0, 64, 3, BlockState::new(BlockId(1), 0)); // low wall block
+            world
+        }
+
+        fn put(&mut self, x: i32, y: i32, z: i32, state: BlockState) {
+            let key = (x >> 4, y >> 4, z >> 4);
+            let idx = (((y & 15) as usize) * 256) + ((z & 15) as usize) * 16 + ((x & 15) as usize);
+            self.sections
+                .entry(key)
+                .or_insert_with(|| Box::new([BlockState::AIR; 4096]))[idx] = state;
+        }
+
+        fn raw_block(&self, x: i32, y: i32, z: i32) -> BlockState {
+            let key = (x >> 4, y >> 4, z >> 4);
+            let idx = (((y & 15) as usize) * 256) + ((z & 15) as usize) * 16 + ((x & 15) as usize);
+            self.sections
+                .get(&key)
+                .map(|s| s[idx])
+                .unwrap_or(BlockState::AIR)
+        }
+    }
+
+    impl BlockWorld for SectionedWorld {
+        fn block_at(&self, x: i32, y: i32, z: i32) -> BlockState {
+            self.block_calls.set(self.block_calls.get() + 1);
+            self.raw_block(x, y, z)
+        }
+
+        fn section_blocks(
+            &self,
+            chunk_x: i32,
+            section_y: i32,
+            chunk_z: i32,
+        ) -> Option<Box<[BlockState; 4096]>> {
+            if !self.provide_sections {
+                return None;
+            }
+            self.section_calls.set(self.section_calls.get() + 1);
+            Some(
+                self.sections
+                    .get(&(chunk_x, section_y, chunk_z))
+                    .cloned()
+                    .unwrap_or_else(|| Box::new([BlockState::AIR; 4096])),
+            )
+        }
+    }
+
+    #[test]
+    fn section_cursor_matches_fallback_and_reduces_probes() {
+        // Cursor reads agree with direct reads across a region that
+        // spans several sections (including negative coordinates).
+        let sectioned = SectionedWorld::new(true);
+        let mut cursor = SectionCursor::new(&sectioned);
+        for x in -20..20 {
+            for y in [62, 63, 64, 65] {
+                for z in -20..20 {
+                    assert_eq!(
+                        cursor.block_at(x, y, z),
+                        sectioned.raw_block(x, y, z),
+                        "cursor mismatch at ({x},{y},{z})"
+                    );
+                    assert!(
+                        !cursor.is_liquid(x, y, z),
+                        "no liquids in fixture at ({x},{y},{z})"
+                    );
+                }
+            }
+        }
+
+        // Identical move sequences through both paths land identically.
+        let moves: [([f64; 3], [f64; 3], bool); 4] = [
+            ([0.5, 64.0, 0.5], [0.5, 0.0, 0.0], false), // step onto slab
+            ([0.5, 64.0, 0.5], [1.0, 0.0, 0.0], true),  // sneak east
+            ([0.5, 65.0, 2.5], [0.4, -1.2, 0.3], false), // fall + slide
+            ([1.5, 64.5, 0.5], [0.8, 0.0, 0.8], false), // walk off slab top
+        ];
+        let run = |provide: bool| {
+            let world = SectionedWorld::new(provide);
+            let mut results = Vec::new();
+            for (pos, vel, sneak) in moves {
+                let mut b = body(pos, vel);
+                b.on_ground = true;
+                move_entity_sneak(&mut b, &world, sneak);
+                results.push((b.pos, b.on_ground, b.collided_horizontally));
+            }
+            (results, world.block_calls.get(), world.section_calls.get())
+        };
+        let (via_fallback, fallback_blocks, _) = run(false);
+        let (via_sections, section_blocks_calls, section_fills) = run(true);
+        assert_eq!(via_sections, via_fallback, "section path diverged");
+        assert!(
+            fallback_blocks > 0,
+            "fallback path must have probed per block"
+        );
+        assert_eq!(
+            section_blocks_calls, 0,
+            "section path must not fall back to per-block reads"
+        );
+        assert!(
+            section_fills > 0 && section_fills <= 12,
+            "section fills per 4-move sequence: {section_fills}"
+        );
     }
 }
