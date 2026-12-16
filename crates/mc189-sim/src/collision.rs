@@ -587,7 +587,9 @@ pub struct CollisionTemplate {
 /// all 4096 `raw` values (ids 0..=255 × metas 0..=15). Built at
 /// compile time from the same category table [`collision_boxes`]
 /// documents, so the hot sweeps iterate these slices directly with no
-/// allocation and no materialized world boxes.
+/// allocation and no materialized world boxes. Arbitrary raw values
+/// beyond this domain index the low 12 bits; [`collision_template`]
+/// applies that truncation.
 pub static COLLISION_TEMPLATES: [CollisionTemplate; 4096] = {
     let mut table = [CollisionTemplate {
         count: 0,
@@ -629,23 +631,39 @@ pub static IS_LIQUID_STATE: [bool; 4096] = {
     table
 };
 
+/// Template-table index for `state`: the low 12 bits of the raw
+/// value, i.e. `(id << 4) | meta` exactly as [`BlockState::id`]
+/// (u8-truncated shifted raw) and [`BlockState::meta`] decompose it.
+/// Masking keeps these lookups total over every `u16` raw a
+/// `BlockState` can carry, not only the 0..4096 encodable domain the
+/// tables span.
+#[inline]
+fn template_index(state: BlockState) -> usize {
+    (state.raw() & 0xFFF) as usize
+}
+
 /// The local-space template boxes for `state` (0, 1 or 2 boxes).
+/// Total over all raw values: bits above the low 12 are truncated
+/// (see [`template_index`]).
 #[inline]
 pub fn collision_template(state: BlockState) -> &'static [[f32; 6]] {
-    let template = &COLLISION_TEMPLATES[state.raw() as usize];
+    let template = &COLLISION_TEMPLATES[template_index(state)];
     &template.boxes[..template.count as usize]
 }
 
 /// Whether `state` has any collision box (template count > 0).
+/// Total over all raw values (low-12-bit truncation, see
+/// [`template_index`]).
 #[inline]
 pub fn has_collision(state: BlockState) -> bool {
-    HAS_COLLISION[state.raw() as usize]
+    HAS_COLLISION[template_index(state)]
 }
 
-/// Whether `state` is a liquid cell (ids 8..=11).
+/// Whether `state` is a liquid cell (ids 8..=11). Total over all raw
+/// values (low-12-bit truncation, see [`template_index`]).
 #[inline]
 pub fn is_liquid_state(state: BlockState) -> bool {
-    IS_LIQUID_STATE[state.raw() as usize]
+    IS_LIQUID_STATE[template_index(state)]
 }
 
 /// Offset one local template box to world coordinates at block origin
@@ -1485,28 +1503,33 @@ mod tests {
     }
 
     #[test]
-    fn collision_templates_match_legacy_all_4096_raw_states() {
-        for raw in 0u16..4096 {
+    fn collision_templates_match_legacy_all_65536_raw_states() {
+        // Full u16 domain: the tables span only the 4096 encodable
+        // states, so lookups truncate to the low 12 bits (the same
+        // id/meta decomposition the legacy transcription below uses
+        // via `id()`/`meta()`), making every raw value answerable.
+        for raw in 0u16..=u16::MAX {
             let state = BlockState::from_raw(raw);
             let id = state.id().get();
+            let idx = (raw & 0xFFF) as usize;
             assert_eq!(
-                HAS_COLLISION[raw as usize],
+                HAS_COLLISION[idx],
                 !legacy_collision_boxes(state, 0, 0, 0).is_empty(),
                 "HAS_COLLISION mismatch at raw {raw:#x} (id {id})"
             );
             assert_eq!(
-                IS_LIQUID_STATE[raw as usize],
+                IS_LIQUID_STATE[idx],
                 matches!(id, 8..=11),
                 "IS_LIQUID_STATE mismatch at raw {raw:#x}"
             );
             assert_eq!(
                 has_collision(state),
-                HAS_COLLISION[raw as usize],
+                HAS_COLLISION[idx],
                 "has_collision mismatch at raw {raw:#x}"
             );
             assert_eq!(
                 is_liquid_state(state),
-                IS_LIQUID_STATE[raw as usize],
+                IS_LIQUID_STATE[idx],
                 "is_liquid_state mismatch at raw {raw:#x}"
             );
             for (x, y, z) in [(0, 0, 0), (3, 64, -7), (-5, 10, 12)] {
@@ -1522,12 +1545,23 @@ mod tests {
                     "template mismatch raw {raw:#x} at ({x},{y},{z})"
                 );
                 assert_eq!(
-                    COLLISION_TEMPLATES[raw as usize].count as usize,
+                    COLLISION_TEMPLATES[idx].count as usize,
                     expected.len(),
                     "template count mismatch raw {raw:#x}"
                 );
             }
         }
+        // Raw values above the encodable domain answer exactly like
+        // their low-12-bit truncation (0xABCD: id 188, meta 13).
+        let wide = BlockState::from_raw(0xABCD);
+        let truncated = BlockState::from_raw(0x0BCD);
+        assert_eq!(has_collision(wide), has_collision(truncated));
+        assert_eq!(is_liquid_state(wide), is_liquid_state(truncated));
+        assert_eq!(collision_template(wide), collision_template(truncated));
+        assert_eq!(
+            collision_boxes(wide, 2, 64, -3),
+            collision_boxes(truncated, 2, 64, -3)
+        );
     }
 
     /// Section-storage world that can answer whole-section snapshots.

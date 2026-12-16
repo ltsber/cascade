@@ -4,11 +4,9 @@
 //! [`blocks`]. Unknown/modded IDs always return `None` — raw IDs are
 //! preserved by `mc189-core` types, never substituted here.
 //!
-//! Ownership note: `src/items.rs` and `src/block_properties.rs` currently
-//! hold minimal placeholder stubs (see those files) so this crate
-//! compiles and `VanillaRegistry::item` is already wired to
-//! `items::ITEMS`; filling in those tables needs no wiring change here
-//! as long as `items::ItemDef`/`items::ITEMS` keep their names.
+//! Ownership note: `src/items.rs` holds the full 1.8.9 item table
+//! (see that file's header for provenance); `src/block_properties.rs`
+//! is still a minimal placeholder stub.
 //!
 //! Naming scheme: `BlockDef::name` is the 1.8.9 (pre-1.13-flattening)
 //! registry short name, e.g. `planks`, `log`, `wooden_door`, `dark_oak_door`.
@@ -128,9 +126,9 @@ impl VanillaRegistry {
         None
     }
 
-    /// Item definition by numeric ID. Currently always `None`: the item
-    /// table (`items::ITEMS`) is an empty placeholder stub.
-    /// This becomes a table search automatically once the real table lands.
+    /// Item definition by numeric ID (linear search over
+    /// `items::ITEMS`); `None` for ids with no vanilla item row
+    /// (198..=255, 420, 426, and anything above 431 except discs).
     #[inline]
     pub const fn item(id: ItemId) -> Option<&'static items::ItemDef> {
         let mut i = 0;
@@ -142,6 +140,28 @@ impl VanillaRegistry {
             i += 1;
         }
         None
+    }
+
+    /// Vanilla stack limit for `id` (1/16/64 from `items::ITEMS`);
+    /// 64 for ids with no row (unknown ids stack like ordinary items
+    /// for merge purposes — callers that must reject unknown ids
+    /// check [`VanillaRegistry::item`] first).
+    #[inline]
+    pub const fn max_stack(id: ItemId) -> u8 {
+        match Self::item(id) {
+            Some(def) => def.max_stack,
+            None => 64,
+        }
+    }
+
+    /// True when `id`'s damage value is durability (tools, armor,
+    /// bows, ...); false for damage-as-subtype items and unknown ids.
+    #[inline]
+    pub const fn has_damage(id: ItemId) -> bool {
+        match Self::item(id) {
+            Some(def) => def.has_damage,
+            None => false,
+        }
     }
 
     /// The item whose placement creates this block (its "item form"),
@@ -161,7 +181,7 @@ impl VanillaRegistry {
     /// Any other namespace returns `None`. Lookup order: block primary
     /// names, then block variant content names (e.g. `"white_wool"` ->
     /// block 35, `"granite"` -> block 1), then item names from
-    /// `items::ITEMS` (empty until the real table lands). Names shared by a block
+    /// `items::ITEMS`. Names shared by a block
     /// and its item (e.g. `"wooden_door"`) resolve to the block.
     /// Matching is exact and case-sensitive (vanilla names are lowercase).
     pub fn by_name(name: &str) -> Option<RegistryId> {
@@ -317,6 +337,32 @@ mod tests {
         assert_eq!(VanillaRegistry::by_name(""), None);
         assert_eq!(VanillaRegistry::by_name("minecraft:"), None);
         assert_eq!(VanillaRegistry::by_name("Minecraft:stone"), None);
+    }
+
+    #[test]
+    fn max_stack_and_has_damage_anchors() {
+        // 16-stack family.
+        for id in [323u16, 332, 333, 344, 368, 425] {
+            assert_eq!(VanillaRegistry::max_stack(ItemId::new(id)), 16, "id {id}");
+        }
+        // 1-stack: tools/armor/buckets/discs/potions/beds/books.
+        for id in [256u16, 276, 310, 325, 326, 335, 355, 373, 386, 2256, 2267] {
+            assert_eq!(VanillaRegistry::max_stack(ItemId::new(id)), 1, "id {id}");
+        }
+        // Ordinary 64-stack items and block items.
+        for id in [1u16, 260, 262, 297, 383] {
+            assert_eq!(VanillaRegistry::max_stack(ItemId::new(id)), 64, "id {id}");
+        }
+        // Unknown ids default to 64 and carry no durability flag.
+        assert_eq!(VanillaRegistry::max_stack(ItemId::new(9999)), 64);
+        assert!(!VanillaRegistry::has_damage(ItemId::new(9999)));
+        // Durability flags: tools/armor/bow true; subtype items false.
+        assert!(VanillaRegistry::has_damage(ItemId::new(276)));
+        assert!(VanillaRegistry::has_damage(ItemId::new(310)));
+        assert!(VanillaRegistry::has_damage(ItemId::new(261)));
+        assert!(!VanillaRegistry::has_damage(ItemId::new(263)));
+        assert!(!VanillaRegistry::has_damage(ItemId::new(344)));
+        assert!(!VanillaRegistry::has_damage(ItemId::new(325)));
     }
 
     #[test]

@@ -47,7 +47,7 @@
 
 use crate::AnvilError;
 use flate2::read::{GzDecoder, ZlibDecoder};
-use mc189_core::ChunkPos;
+use mc189_core::{BlockPos, ChunkPos};
 use mc189_nbt::Tag;
 use mc189_world::{Chunk, Section};
 use std::collections::BTreeMap;
@@ -84,7 +84,7 @@ const DATA_TYPED_KEYS: [&str; 14] = [
 /// Keys consumed from a chunk `Level` compound into typed `Chunk`
 /// fields; every other `Level` key goes to `Chunk::extra_nbt`
 /// (mirrors the writer's core-key list).
-const LEVEL_TYPED_KEYS: [&str; 10] = [
+const LEVEL_TYPED_KEYS: [&str; 11] = [
     "xPos",
     "zPos",
     "TerrainPopulated",
@@ -95,6 +95,7 @@ const LEVEL_TYPED_KEYS: [&str; 10] = [
     "HeightMap",
     "Biomes",
     "Sections",
+    "TileEntities",
 ];
 
 fn corrupt(msg: String) -> AnvilError {
@@ -554,6 +555,59 @@ fn parse_chunk_nbt(
         }
     }
 
+    // Block entities: `Level.TileEntities` is a list of compounds,
+    // each carrying integral `x`/`y`/`z` (world position, checked to
+    // lie inside this chunk) plus `id` and type fields. Compounds are
+    // stored verbatim in the chunk's tile-entity store — this layer
+    // validates the addressing fields only.
+    if let Some(tag) = entry(level, "TileEntities") {
+        let items = tag.as_list().ok_or_else(|| {
+            corrupt(format!(
+                "{pos_context}: \"TileEntities\" must be a List (tag {}), got {}",
+                Tag::List {
+                    elem_type: 10,
+                    items: Vec::new()
+                }
+                .type_id(),
+                tag.type_id()
+            ))
+        })?;
+        for item in items {
+            let entries = item.as_compound().ok_or_else(|| {
+                corrupt(format!(
+                    "{pos_context}: each TileEntities entry must be a Compound \
+                     (tag {}), got {}",
+                    Tag::Compound(Vec::new()).type_id(),
+                    item.type_id()
+                ))
+            })?;
+            let te_context = format!("{pos_context} TileEntities entry");
+            let coord = |key: &str| -> Result<i32, AnvilError> {
+                numeric_i32(entries, key, &te_context)?
+                    .ok_or_else(|| corrupt(format!("{te_context}: missing \"{key}\"")))
+            };
+            let (x, y, z) = (coord("x")?, coord("y")?, coord("z")?);
+            if !(0..256).contains(&y) {
+                return Err(corrupt(format!(
+                    "{te_context}: \"y\" value {y} outside 0..256"
+                )));
+            }
+            let te_pos = BlockPos::new(x, y, z);
+            if te_pos.chunk_pos() != pos {
+                return Err(corrupt(format!(
+                    "{te_context}: position ({x}, {y}, {z}) is outside \
+                     chunk ({}, {})",
+                    pos.x, pos.z
+                )));
+            }
+            if chunk.set_tile_entity(te_pos, item.clone()).is_some() {
+                return Err(corrupt(format!(
+                    "{te_context}: duplicate block entity at ({x}, {y}, {z})"
+                )));
+            }
+        }
+    }
+
     // Unknown Level keys preserved verbatim, in file order.
     chunk.extra_nbt = level
         .iter()
@@ -755,7 +809,7 @@ mod tests {
     use super::*;
     use flate2::write::{GzEncoder, ZlibEncoder};
     use flate2::Compression;
-    use mc189_core::{BlockId, BlockState};
+    use mc189_core::{BlockId, BlockPos, BlockState};
     use std::io::Write as _;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1131,6 +1185,151 @@ mod tests {
             Err(AnvilError::Corrupt(m)) => assert!(m.contains("cap"), "msg: {m}"),
             other => panic!("expected cap Corrupt, got {other:?}"),
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn chest_te_tag(x: i32, y: i32, z: i32) -> Tag {
+        Tag::Compound(vec![
+            ("x".into(), Tag::Int(x)),
+            ("y".into(), Tag::Int(y)),
+            ("z".into(), Tag::Int(z)),
+            ("id".into(), Tag::Str("Chest".into())),
+            ("Lock".into(), Tag::Str(String::new())),
+            (
+                "Items".into(),
+                Tag::List {
+                    elem_type: 10,
+                    items: vec![Tag::Compound(vec![
+                        ("Slot".into(), Tag::Byte(4)),
+                        ("id".into(), Tag::Short(260)),
+                        ("Count".into(), Tag::Byte(3)),
+                        ("Damage".into(), Tag::Short(0)),
+                    ])],
+                },
+            ),
+        ])
+    }
+
+    #[test]
+    fn tile_entities_parsed_into_store() {
+        let dir = temp_dir("tile-entities");
+        let pos = ChunkPos::new(33, -2); // x 528..543, z -32..-17
+        let p_chest = BlockPos::new(530, 64, -20);
+        let p_furnace = BlockPos::new(529, 63, -31);
+        let chest = chest_te_tag(p_chest.x, p_chest.y, p_chest.z);
+        let furnace = Tag::Compound(vec![
+            ("x".into(), Tag::Int(p_furnace.x)),
+            ("y".into(), Tag::Int(p_furnace.y)),
+            ("z".into(), Tag::Int(p_furnace.z)),
+            ("id".into(), Tag::Str("Furnace".into())),
+            ("BurnTime".into(), Tag::Short(120)),
+            ("CookTime".into(), Tag::Short(55)),
+            ("CookTimeTotal".into(), Tag::Short(200)),
+            (
+                "Items".into(),
+                Tag::List {
+                    elem_type: 10,
+                    items: vec![],
+                },
+            ),
+        ]);
+
+        let mut level = level_entries(pos);
+        level.push((
+            "TileEntities".into(),
+            Tag::List {
+                elem_type: 10,
+                items: vec![chest.clone(), furnace.clone()],
+            },
+        ));
+        let path = write_region(
+            &dir,
+            "r.1.-1-tes.mca",
+            &[RegionEntry {
+                slot: pos.region_slot(),
+                compression: COMPRESSION_ZLIB,
+                payload: zlib(&chunk_nbt_bytes(level)),
+            }],
+        );
+        let chunks = read_region_file(&path).unwrap();
+        let chunk = &chunks[&pos];
+        assert_eq!(chunk.tile_entity_count(), 2);
+        assert_eq!(chunk.tile_entity(p_chest), Some(&chest));
+        assert_eq!(chunk.tile_entity(p_furnace), Some(&furnace));
+        // TileEntities is typed now: it must not also ride in extras.
+        assert!(
+            chunk.extra_nbt.iter().all(|(k, _)| k != "TileEntities"),
+            "TileEntities leaked into extra_nbt"
+        );
+        assert_eq!(chunk.extra_nbt.len(), 2);
+        // Iteration is in ascending position order (x, then y, then z):
+        // (529, 63, -31) precedes (530, 64, -20).
+        let keys: Vec<BlockPos> = chunk.tile_entities().map(|(p, _)| p).collect();
+        assert_eq!(keys, vec![p_furnace, p_chest]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tile_entities_corrupt_cases() {
+        let dir = temp_dir("tile-entities-corrupt");
+        let pos = ChunkPos::new(33, -2);
+
+        let expect_corrupt = |label: &str, tes: Vec<Tag>| {
+            let mut level = level_entries(pos);
+            level.push((
+                "TileEntities".into(),
+                Tag::List {
+                    elem_type: 10,
+                    items: tes,
+                },
+            ));
+            let path = write_region(
+                &dir,
+                &format!("r.1.-1-te-{label}.mca"),
+                &[RegionEntry {
+                    slot: pos.region_slot(),
+                    compression: COMPRESSION_ZLIB,
+                    payload: zlib(&chunk_nbt_bytes(level)),
+                }],
+            );
+            assert!(
+                matches!(read_region_file(&path), Err(AnvilError::Corrupt(_))),
+                "{label} must be Corrupt"
+            );
+        };
+
+        // Missing coordinate.
+        let missing_y = Tag::Compound(vec![
+            ("x".into(), Tag::Int(530)),
+            ("z".into(), Tag::Int(-20)),
+            ("id".into(), Tag::Str("Chest".into())),
+        ]);
+        expect_corrupt("missing-y", vec![missing_y]);
+
+        // Position outside this chunk.
+        expect_corrupt("outside", vec![chest_te_tag(544, 64, -20)]);
+
+        // Duplicate position.
+        let dup = chest_te_tag(530, 64, -20);
+        expect_corrupt("duplicate", vec![dup.clone(), dup]);
+
+        // Non-list TileEntities.
+        let mut level = level_entries(pos);
+        level.push(("TileEntities".into(), Tag::Int(7)));
+        let path = write_region(
+            &dir,
+            "r.1.-1-te-notlist.mca",
+            &[RegionEntry {
+                slot: pos.region_slot(),
+                compression: COMPRESSION_ZLIB,
+                payload: zlib(&chunk_nbt_bytes(level)),
+            }],
+        );
+        assert!(matches!(
+            read_region_file(&path),
+            Err(AnvilError::Corrupt(_))
+        ));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

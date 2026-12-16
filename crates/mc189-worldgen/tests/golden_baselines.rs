@@ -166,16 +166,16 @@ const EMPTY_CHUNK_HASH: u64 = 0xc00e37e738ae6104;
 const SEED_3364116392406593341_CHUNK_0_0: u64 = 0xfcb054302bb2f01c;
 
 /// Seed -4731273322343239275, chunk (0, 0), candidate generator.
-const SEED_NEG4731273322343239275_CHUNK_0_0: u64 = 0x9815471b199f64aa;
+const SEED_NEG4731273322343239275_CHUNK_0_0: u64 = 0x0f660c4bd9632b8e;
 
 /// Seed -3369461037977538742, chunk (0, 0), candidate generator.
-const SEED_NEG3369461037977538742_CHUNK_0_0: u64 = 0x56ee5ad88adda5dc;
+const SEED_NEG3369461037977538742_CHUNK_0_0: u64 = 0xa8d06735ccb1da13;
 
 /// Seed 42, chunk (0, 0), candidate generator.
-const SEED_42_CHUNK_0_0: u64 = 0x1e84e76e2f845e6d;
+const SEED_42_CHUNK_0_0: u64 = 0xff0de8f3a8d824a4;
 
 /// Seed 42, chunk (-1, -1), candidate generator.
-const SEED_42_CHUNK_NEG1_NEG1: u64 = 0x4151eb5aae43523b;
+const SEED_42_CHUNK_NEG1_NEG1: u64 = 0x8247a2756e96fef2;
 
 fn assert_pin(context: &str, computed: u64, pinned: u64) {
     assert_eq!(

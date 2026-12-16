@@ -17,11 +17,14 @@
 //! light queries on absent sections return 0 in v1 (provisional — the
 //! mesher snapshot layer will apply heightmap rules when it lands).
 //! Unknown chunk NBT keys are preserved opaquely in `Chunk::extra_nbt`
-//! so load→save never drops Forge/mod data.
+//! so load→save never drops Forge/mod data. `TileEntities` is the one
+//! formerly-opaque key now parsed into typed storage: `Chunk` holds
+//! block-entity compounds keyed by world position (see
+//! `Chunk::set_tile_entity`); the Anvil layer owns the on-disk shape.
 
 use mc189_core::{BiomeId, BlockPos, BlockState, ChunkPos};
 use mc189_nbt::Tag;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 pub mod lighting;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -355,6 +358,11 @@ pub struct Section {
     /// serialized. Lets rebuilds skip fluid-free sections without
     /// scanning their cells.
     fluid_count: u16,
+    /// Derived counter: cells emitting light (emission > 0 in the
+    /// classic table). Maintained in the same write funnel as
+    /// `fluid_count`; lets block-light recomputes skip emitter-free
+    /// neighbourhoods in O(sections) instead of scanning cells.
+    emitter_count: u16,
 }
 
 #[inline]
@@ -409,6 +417,7 @@ impl Section {
             block_light: LightPlane::Zero,
             sky_light: LightPlane::Zero,
             fluid_count: 0,
+            emitter_count: 0,
         }
     }
 
@@ -424,10 +433,14 @@ impl Section {
     ) -> Self {
         let mut cells = [0u16; SECTION_CELLS];
         let mut fluid_count = 0u16;
+        let mut emitter_count = 0u16;
         for (i, cell) in cells.iter_mut().enumerate() {
             *cell = ((blocks[i] as u16) << 4) | get_nibble(data, i) as u16;
             if is_fluid_id(blocks[i]) {
                 fluid_count += 1;
+            }
+            if crate::lighting::emission_table(BlockState::from_raw(*cell)) > 0 {
+                emitter_count += 1;
             }
         }
         Self {
@@ -436,6 +449,7 @@ impl Section {
             block_light: LightPlane::from_nibbles(*block_light),
             sky_light: LightPlane::from_nibbles(*sky_light),
             fluid_count,
+            emitter_count,
         }
     }
 
@@ -450,13 +464,24 @@ impl Section {
         // of raw bits above the 12-bit id+meta form.
         let s = normalize_state(s);
         let i = idx(x, y, z);
-        let old_fluid = is_fluid_id(self.blocks.get_idx(i).id().get());
+        let old_state = self.blocks.get_idx(i);
+        let old_fluid = is_fluid_id(old_state.id().get());
         let new_fluid = is_fluid_id(s.id().get());
         match (old_fluid, new_fluid) {
             (false, true) => self.fluid_count += 1,
             (true, false) => {
                 debug_assert!(self.fluid_count > 0);
                 self.fluid_count -= 1;
+            }
+            _ => {}
+        }
+        let old_emitter = crate::lighting::emission_table(old_state) > 0;
+        let new_emitter = crate::lighting::emission_table(s) > 0;
+        match (old_emitter, new_emitter) {
+            (false, true) => self.emitter_count += 1,
+            (true, false) => {
+                debug_assert!(self.emitter_count > 0);
+                self.emitter_count -= 1;
             }
             _ => {}
         }
@@ -468,6 +493,20 @@ impl Section {
     #[inline]
     pub fn fluid_count(&self) -> u16 {
         self.fluid_count
+    }
+
+    /// Derived emitter-cell count (emission > 0), maintained on
+    /// every [`Section::set_block`].
+    #[inline]
+    pub fn emitter_count(&self) -> u16 {
+        self.emitter_count
+    }
+
+    /// Whether the block-light plane is all zero (the common case
+    /// for sections that never computed a lit neighbourhood).
+    #[inline]
+    pub fn block_light_is_zero(&self) -> bool {
+        matches!(self.block_light, LightPlane::Zero | LightPlane::Uniform(0))
     }
 
     /// Whether this section contains any fluid cell. Rebuild scans
@@ -562,8 +601,10 @@ impl Section {
 
 /// A 16×256×16 chunk column. Sparse sections, raw biome bytes preserved,
 /// heightmap stored as u16[256] in RAM (NBT IntArray conversion is the
-/// Anvil layer's job). No live entities: saved entity/block-entity NBT
-/// rides in `extra_nbt` / dedicated fields owned by later crates.
+/// Anvil layer's job). No live entities: saved entity NBT rides in
+/// `extra_nbt`; block entities live in the tile-entity store
+/// (`set_tile_entity`, kept entirely separate from section palettes,
+/// which only encode block states).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Chunk {
     pub pos: ChunkPos,
@@ -576,8 +617,18 @@ pub struct Chunk {
     pub last_update: i64,
     pub inhabited_time: i64,
     pub version: u8,
+    /// Block-entity (tile entity) compounds keyed by world position,
+    /// in sorted-position order. `None` until the first entity is
+    /// stored, so a chunk without block entities holds no heap here;
+    /// removing the last entry restores `None`. Each value is the
+    /// on-disk compound for the entity at that position (1.8.9 shape:
+    /// `x`/`y`/`z`/`id` plus type fields — see the tile-entity
+    /// accessors below); this crate stores it verbatim and never
+    /// inspects its contents.
+    tile_entities: Option<BTreeMap<BlockPos, Tag>>,
     /// Unknown Level-compound keys preserved verbatim (e.g. TileTicks,
-    /// Entities, TileEntities until their owning crates land).
+    /// Entities). `TileEntities` no longer rides here — it is parsed
+    /// into the tile-entity store above.
     pub extra_nbt: Vec<(String, Tag)>,
 }
 
@@ -593,6 +644,7 @@ impl Chunk {
             last_update: 0,
             inhabited_time: 0,
             version: 1,
+            tile_entities: None,
             extra_nbt: Vec::new(),
         }
     }
@@ -661,6 +713,76 @@ impl Chunk {
 
     pub fn allocated_sections(&self) -> usize {
         self.sections.iter().filter(|s| s.is_some()).count()
+    }
+
+    /// Block entity stored at world position `pos`, if any. Positions
+    /// outside this chunk never resolve here (see `set_tile_entity`).
+    #[inline]
+    pub fn tile_entity(&self, pos: BlockPos) -> Option<&Tag> {
+        self.tile_entities.as_ref()?.get(&pos)
+    }
+
+    /// Mutable access to the block entity at `pos`. Never allocates:
+    /// an absent entity (or an unused store) yields `None`.
+    #[inline]
+    pub fn tile_entity_mut(&mut self, pos: BlockPos) -> Option<&mut Tag> {
+        self.tile_entities.as_mut()?.get_mut(&pos)
+    }
+
+    /// Store `tag` as the block entity at `pos`, returning the
+    /// previously stored compound if any. The first store allocates
+    /// the map; an unused chunk holds no heap for this store.
+    ///
+    /// Only positions inside this chunk are accepted: a position in
+    /// another chunk stores nothing and returns `None` (the would-be
+    /// compound is dropped), so the map can never carry a foreign key
+    /// — the persistence layer relies on that when it writes the
+    /// stored compounds back under this chunk. `tag` should be the
+    /// entity's on-disk compound (a `Tag::Compound` carrying matching
+    /// `x`/`y`/`z`/`id` keys); it is stored verbatim.
+    pub fn set_tile_entity(&mut self, pos: BlockPos, tag: Tag) -> Option<Tag> {
+        if pos.chunk_pos() != self.pos {
+            return None;
+        }
+        self.tile_entities
+            .get_or_insert_with(BTreeMap::new)
+            .insert(pos, tag)
+    }
+
+    /// Remove the block entity at `pos`, returning its compound.
+    /// Removing the last entry releases the map, restoring the
+    /// no-heap state of a chunk that never had block entities.
+    pub fn remove_tile_entity(&mut self, pos: BlockPos) -> Option<Tag> {
+        let (old, empty) = {
+            let map = self.tile_entities.as_mut()?;
+            let old = map.remove(&pos);
+            (old, map.is_empty())
+        };
+        if empty {
+            self.tile_entities = None;
+        }
+        old
+    }
+
+    /// Drop every stored block entity and release the map.
+    pub fn clear_tile_entities(&mut self) {
+        self.tile_entities = None;
+    }
+
+    /// Number of block entities stored in this chunk.
+    #[inline]
+    pub fn tile_entity_count(&self) -> usize {
+        self.tile_entities.as_ref().map_or(0, BTreeMap::len)
+    }
+
+    /// Every stored block entity as `(world position, compound)`, in
+    /// ascending position order (the persistence layer's save order).
+    /// Empty when no block entity was ever stored.
+    pub fn tile_entities(&self) -> impl Iterator<Item = (BlockPos, &Tag)> + '_ {
+        self.tile_entities
+            .iter()
+            .flat_map(|map| map.iter())
+            .map(|(&pos, tag)| (pos, tag))
     }
 }
 
@@ -1412,5 +1534,112 @@ mod tests {
             store.fluid_cells(),
             vec![(-1, 200, 47), (0, 0, 0), (1, 63, 2), (2, 64, 2)]
         );
+    }
+
+    // -- Tile-entity store ---------------------------------------------
+
+    fn chest_tag(x: i32, y: i32, z: i32) -> Tag {
+        Tag::Compound(vec![
+            ("x".into(), Tag::Int(x)),
+            ("y".into(), Tag::Int(y)),
+            ("z".into(), Tag::Int(z)),
+            ("id".into(), Tag::Str("Chest".into())),
+            (
+                "Items".into(),
+                Tag::List {
+                    elem_type: 10,
+                    items: vec![Tag::Compound(vec![
+                        ("Slot".into(), Tag::Byte(0)),
+                        ("id".into(), Tag::Short(260)),
+                        ("Count".into(), Tag::Byte(3)),
+                        ("Damage".into(), Tag::Short(0)),
+                    ])],
+                },
+            ),
+        ])
+    }
+
+    #[test]
+    fn chunk_tile_entity_store_set_get_remove() {
+        let mut c = Chunk::new(ChunkPos::new(2, -1));
+        let p = BlockPos::new(33, 64, -3); // chunk (2, -1)
+        assert_eq!(c.tile_entity_count(), 0);
+        assert_eq!(c.tile_entity(p), None);
+        assert_eq!(c.tile_entities().count(), 0);
+        assert_eq!(c.tile_entity_mut(p), None);
+
+        let tag = chest_tag(p.x, p.y, p.z);
+        assert_eq!(c.set_tile_entity(p, tag.clone()), None);
+        assert_eq!(c.tile_entity(p), Some(&tag));
+        assert_eq!(c.tile_entity_count(), 1);
+        // Sections are untouched by the store: still all air here.
+        assert_eq!(c.allocated_sections(), 0);
+        assert_eq!(c.get(1, 64, 13), BlockState::AIR);
+
+        // Overwrite returns the previous compound.
+        let p2 = BlockPos::new(47, 70, -16); // also chunk (2, -1)
+        let tag2 = chest_tag(p2.x, p2.y, p2.z);
+        assert_eq!(c.set_tile_entity(p, tag2.clone()), Some(tag));
+        assert_eq!(c.tile_entity(p), Some(&tag2));
+        assert_eq!(c.set_tile_entity(p2, chest_tag(p2.x, p2.y, p2.z)), None);
+        assert_eq!(c.tile_entity_count(), 2);
+
+        // Mutable access sees and edits the stored compound.
+        let m = c.tile_entity_mut(p).unwrap();
+        assert_eq!(m.get("id").and_then(|t| t.as_str()), Some("Chest"));
+
+        // Remove returns the compound and shrinks the store.
+        assert_eq!(c.remove_tile_entity(p), Some(tag2));
+        assert_eq!(c.tile_entity(p), None);
+        assert_eq!(c.remove_tile_entity(p), None);
+        assert_eq!(c.tile_entity_count(), 1);
+    }
+
+    #[test]
+    fn chunk_tile_entity_store_rejects_foreign_positions() {
+        let mut c = Chunk::new(ChunkPos::new(0, 0));
+        // (16, 64, 0) lives in chunk (1, 0); (-1, 64, 15) in (-1, 0).
+        for p in [BlockPos::new(16, 64, 0), BlockPos::new(-1, 64, 15)] {
+            let tag = chest_tag(p.x, p.y, p.z);
+            assert_eq!(c.set_tile_entity(p, tag), None);
+            assert_eq!(c.tile_entity(p), None);
+        }
+        assert_eq!(c.tile_entity_count(), 0);
+        assert_eq!(c.tile_entities().count(), 0);
+    }
+
+    #[test]
+    fn chunk_tile_entity_iter_sorted_and_empty_state_restored() {
+        let mut c = Chunk::new(ChunkPos::new(-1, 0));
+        // A fresh chunk and a chunk whose last entity was removed
+        // compare equal and both iterate empty.
+        let fresh = Chunk::new(ChunkPos::new(-1, 0));
+        assert_eq!(c, fresh);
+
+        let positions = [
+            BlockPos::new(-1, 10, 15),
+            BlockPos::new(-16, 200, 0),
+            BlockPos::new(-1, 10, 0),
+        ];
+        for p in positions {
+            assert_eq!(c.set_tile_entity(p, chest_tag(p.x, p.y, p.z)), None);
+        }
+        let seen: Vec<BlockPos> = c.tile_entities().map(|(p, _)| p).collect();
+        let mut sorted = positions.to_vec();
+        sorted.sort();
+        assert_eq!(seen, sorted);
+        assert_eq!(c.tile_entity_count(), 3);
+
+        for p in positions {
+            assert!(c.remove_tile_entity(p).is_some());
+        }
+        assert_eq!(c.tile_entity_count(), 0);
+        assert_eq!(c.tile_entities().count(), 0);
+        assert_eq!(c, fresh);
+
+        // Clear also restores the empty state.
+        assert_eq!(c.set_tile_entity(positions[0], chest_tag(-1, 10, 15)), None);
+        c.clear_tile_entities();
+        assert_eq!(c, fresh);
     }
 }

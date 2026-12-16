@@ -11,7 +11,9 @@
 //!   (the writer expands back through the matching accessors) —
 //!   nibble packing is NOT flipped: even index = low nibble here and
 //!   in Anvil storage (candidate; see `mc189-world` crate docs).
-//!   Unknown `Level` keys ride in `Chunk::extra_nbt` verbatim.
+//!   `Level.TileEntities` compounds are parsed into the chunk's
+//!   tile-entity store (`Chunk::set_tile_entity`); every other
+//!   unknown `Level` key rides in `Chunk::extra_nbt` verbatim.
 //! - [`read_level_dat`] parses a (gzip or raw) `level.dat` root
 //!   `{FML, Forge, Data}` into [`LevelData`]: typed `Data` fields
 //!   (exact NBT tag types enforced when present), `GameRules` as a

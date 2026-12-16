@@ -659,6 +659,7 @@ fn execute(cli: &Cli) -> u8 {
     for &seed in &cli.seeds {
         let generator = TerrainGenerator::new(seed, false);
         let mut rows: Vec<ChunkMetrics> = Vec::new();
+        let mut confusion: BTreeMap<(u8, u8), usize> = BTreeMap::new();
         for cz in (cli.center_z - cli.radius)..=(cli.center_z + cli.radius) {
             for cx in (cli.center_x - cli.radius)..=(cli.center_x + cli.radius) {
                 let pos = ChunkPos::new(cx, cz);
@@ -669,6 +670,11 @@ fn execute(cli: &Cli) -> u8 {
                     None
                 };
                 let metrics = compare_chunk(seed, &ours, orig);
+                if let Some(o) = orig {
+                    for (&a, &b) in ours.biomes.iter().zip(o.biomes.iter()) {
+                        *confusion.entry((b as u8, a as u8)).or_insert(0) += 1;
+                    }
+                }
                 if cli.csv {
                     let biome_pct = if metrics.orig_present {
                         format!("{:.2}", metrics.biome_match as f64 * 100.0 / 256.0)
@@ -730,6 +736,34 @@ fn execute(cli: &Cli) -> u8 {
             eprintln!("{summary}");
         } else {
             let _ = writeln!(out, "{summary}");
+        }
+        if seed == cli.orig_seed && !confusion.is_empty() {
+            let mut mismatches: Vec<((u8, u8), usize)> = confusion
+                .iter()
+                .filter(|(&k, _)| k.0 != k.1)
+                .map(|(&k, &v)| (k, v))
+                .collect();
+            mismatches.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            for ((o, u), n) in &mismatches {
+                eprintln!("CONFUSION seed={seed} orig={o} ours={u} count={n}");
+            }
+            let mut orig_totals: BTreeMap<u8, usize> = BTreeMap::new();
+            let mut ours_totals: BTreeMap<u8, usize> = BTreeMap::new();
+            for (&(o, u), &n) in &confusion {
+                *orig_totals.entry(o).or_insert(0) += n;
+                *ours_totals.entry(u).or_insert(0) += n;
+            }
+            for (&id, &n) in &orig_totals {
+                eprintln!(
+                    "BIOME_MARGINALS seed={seed} biome={id} orig={n} ours={}",
+                    ours_totals.get(&id).copied().unwrap_or(0)
+                );
+            }
+            for (&id, &n) in &ours_totals {
+                if !orig_totals.contains_key(&id) {
+                    eprintln!("BIOME_MARGINALS seed={seed} biome={id} orig=0 ours={n}");
+                }
+            }
         }
         all_rows.extend(rows);
     }

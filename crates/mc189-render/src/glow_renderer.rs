@@ -413,7 +413,11 @@ fn column_aabb(pos: ChunkPos) -> ([f32; 3], [f32; 3]) {
 
 /// One persistent GPU layer buffer set. The VAO captures the VBO/EBO
 /// bindings and attribute pointers, so drawing needs no `buffer_data`
-/// and no per-draw attrib setup.
+/// and no per-draw attrib setup. The handle fields are plain GL
+/// names (Copy), so a `GpuLayer` value can be copied into a draw plan
+/// without creating or owning a second GL object — deletion still
+/// happens only through the owning [`PreparedGpu`] slot.
+#[derive(Clone, Copy)]
 struct GpuLayer {
     vao: glow::VertexArray,
     vbo: glow::Buffer,
@@ -428,6 +432,73 @@ struct GpuLayer {
 struct PreparedGpu {
     meshed: MeshedChunk,
     layers: [Option<GpuLayer>; 4],
+}
+
+/// Which draw path one chunk layer takes in a draw plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChunkLayerPlanKind {
+    /// Persistent GPU buffers exist for the layer.
+    Gpu,
+    /// No GPU buffers, but the CPU mesh is non-empty: immediate draw.
+    Fallback,
+}
+
+/// The layers that draw, in slice (painter) order, with their plan
+/// kind. `classify` returns `None` for layers that draw nothing
+/// (empty mesh, no GPU buffers); those are dropped without
+/// disturbing the relative order of the rest — GPU and fallback
+/// draws interleave exactly as listed.
+fn chunk_layer_plan_kinds(
+    layers: &[RenderLayer],
+    classify: impl Fn(RenderLayer) -> Option<ChunkLayerPlanKind>,
+) -> Vec<(RenderLayer, ChunkLayerPlanKind)> {
+    layers
+        .iter()
+        .filter_map(|&layer| classify(layer).map(|kind| (layer, kind)))
+        .collect()
+}
+
+/// One planned chunk-layer draw, owned so it can outlive the shared
+/// borrow of the prepared-chunk map: a copied GPU descriptor
+/// (plain GL names, see [`GpuLayer`]) or a cloned fallback mesh.
+enum ChunkLayerDraw {
+    Gpu(GpuLayer),
+    Fallback(Mesh),
+}
+
+/// Assemble the ordered draw plan for `layers` from `prepared`:
+/// persistent-GPU layers by copied descriptor, other non-empty
+/// layers by cloned mesh, empty layers omitted. The returned order
+/// is the input order restricted to drawing layers.
+fn build_chunk_layer_plan(
+    prepared: &PreparedGpu,
+    layers: &[RenderLayer],
+) -> Vec<(RenderLayer, ChunkLayerDraw)> {
+    let kinds = chunk_layer_plan_kinds(layers, |layer| {
+        if prepared.layers[chunk_layer_index(layer)].is_some() {
+            Some(ChunkLayerPlanKind::Gpu)
+        } else if !prepared.meshed.layer(layer).is_empty() {
+            Some(ChunkLayerPlanKind::Fallback)
+        } else {
+            None
+        }
+    });
+    kinds
+        .into_iter()
+        .map(|(layer, kind)| {
+            let draw = match kind {
+                ChunkLayerPlanKind::Gpu => ChunkLayerDraw::Gpu(
+                    *prepared.layers[chunk_layer_index(layer)]
+                        .as_ref()
+                        .expect("Gpu kind classified from this same prepared chunk"),
+                ),
+                ChunkLayerPlanKind::Fallback => {
+                    ChunkLayerDraw::Fallback(prepared.meshed.layer(layer).clone())
+                }
+            };
+            (layer, draw)
+        })
+        .collect()
 }
 
 /// Glow-backed [`Renderer`]. See module docs for the v1 scope and the
@@ -982,31 +1053,28 @@ impl GlowRenderer {
     /// and [`Self::draw_chunks_opaque_layered`]: draws `layers` for
     /// `pos` in slice order (persistent-GPU path where available,
     /// immediate fallback otherwise), exactly as `draw_chunk` did
-    /// for all of [`CHUNK_LAYERS`]. The map is only borrowed, never
-    /// removed/re-inserted: the persistent path is `&self` (its GL
-    /// cache is interior), and the rare fallback meshes (missing
-    /// GPU buffers) are cloned out during that shared borrow and
-    /// drawn after it drops via the `&mut self` immediate path.
+    /// for all of [`CHUNK_LAYERS`], painter order included. The map
+    /// is only borrowed, never removed/re-inserted: an owned plan
+    /// (copied GPU descriptors + cloned fallback meshes, see
+    /// [`build_chunk_layer_plan`]) is assembled under the shared
+    /// borrow and then executed in plan order, so a fallback layer
+    /// interleaves between GPU layers exactly where it sits in
+    /// `layers` instead of being deferred behind all of them.
     fn draw_chunk_layers(&mut self, pos: ChunkPos, layers: &[RenderLayer]) {
         if !self.column_visible(pos) {
             return;
         }
-        let mut fallbacks: Vec<(RenderLayer, Mesh)> = Vec::new();
-        {
+        let plan = {
             let Some(prepared) = self.prepared.get(&pos) else {
                 return;
             };
-            for layer in layers {
-                let layer = *layer;
-                if let Some(gpu) = prepared.layers[chunk_layer_index(layer)].as_ref() {
-                    self.draw_gpu_layer(gpu, layer);
-                } else if !prepared.meshed.layer(layer).is_empty() {
-                    fallbacks.push((layer, prepared.meshed.layer(layer).clone()));
-                }
+            build_chunk_layer_plan(prepared, layers)
+        };
+        for (layer, draw) in &plan {
+            match draw {
+                ChunkLayerDraw::Gpu(gpu) => self.draw_gpu_layer(gpu, *layer),
+                ChunkLayerDraw::Fallback(mesh) => self.draw_mesh(mesh, *layer),
             }
-        }
-        for (layer, mesh) in &fallbacks {
-            self.draw_mesh(mesh, *layer);
         }
     }
 
@@ -1986,5 +2054,80 @@ mod tests {
         write_vertices_into(&mut vb2, &m2.vertices);
         assert_eq!(&vb2[..7], &[0xEEu8; 7]);
         assert_eq!(&vb2[7..], serialize_vertices(&m2.vertices).as_slice());
+    }
+
+    #[test]
+    fn chunk_layer_plan_kinds_interleave_in_painter_order() {
+        // Mixed case: one fallback layer (upload failed, CPU mesh
+        // present) between GPU layers, plus an empty layer. The
+        // plan must keep slice order — Solid (GPU), CutoutMipped
+        // (fallback), Translucent (GPU) — so the translucent draw
+        // still blends over the cutout instead of being covered by
+        // a deferred fallback drawn after it.
+        use ChunkLayerPlanKind::{Fallback, Gpu};
+        let kinds = chunk_layer_plan_kinds(&CHUNK_LAYERS, |layer| match layer {
+            RenderLayer::Solid => Some(Gpu),
+            RenderLayer::CutoutMipped => Some(Fallback),
+            RenderLayer::Cutout => None,
+            RenderLayer::Translucent => Some(Gpu),
+            _ => None,
+        });
+        assert_eq!(
+            kinds,
+            vec![
+                (RenderLayer::Solid, Gpu),
+                (RenderLayer::CutoutMipped, Fallback),
+                (RenderLayer::Translucent, Gpu),
+            ]
+        );
+        // Uniform kinds keep the input order untouched, and an
+        // empty layer list plans nothing.
+        let all_gpu = chunk_layer_plan_kinds(&CHUNK_LAYERS, |_| Some(Gpu));
+        assert_eq!(
+            all_gpu.iter().map(|(layer, _)| *layer).collect::<Vec<_>>(),
+            CHUNK_LAYERS
+        );
+        assert!(chunk_layer_plan_kinds(&[], |_| Some(Gpu)).is_empty());
+        assert!(chunk_layer_plan_kinds(&CHUNK_LAYERS, |_| None).is_empty());
+    }
+
+    #[test]
+    fn build_chunk_layer_plan_clones_fallbacks_and_skips_empty() {
+        // No GPU layers at all (every upload missing): non-empty
+        // CPU meshes plan as fallbacks in order, empty layers are
+        // omitted. A mesh counts only with both vertices and
+        // indices (Mesh::is_empty), so give the kept layers both.
+        let v = Vertex::new([0.0, 0.0, 0.0], [9, 9, 9, 9], [0, 0], [15, 15], [0, 0, 0]);
+        let solid = Mesh::new(vec![v], vec![0]);
+        let cutout = Mesh::new(vec![v], vec![0]);
+        let prepared = PreparedGpu {
+            meshed: MeshedChunk {
+                solid: solid.clone(),
+                cutout_mipped: Mesh::empty(),
+                cutout: cutout.clone(),
+                translucent: Mesh::empty(),
+            },
+            layers: [None, None, None, None],
+        };
+        let plan = build_chunk_layer_plan(&prepared, &CHUNK_LAYERS);
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[0].0, RenderLayer::Solid);
+        match &plan[0].1 {
+            ChunkLayerDraw::Fallback(mesh) => assert_eq!(*mesh, solid),
+            ChunkLayerDraw::Gpu(_) => panic!("Solid planned as Gpu without GPU buffers"),
+        }
+        assert_eq!(plan[1].0, RenderLayer::Cutout);
+        match &plan[1].1 {
+            ChunkLayerDraw::Fallback(mesh) => assert_eq!(*mesh, cutout),
+            ChunkLayerDraw::Gpu(_) => panic!("Cutout planned as Gpu without GPU buffers"),
+        }
+        // Subset passes (opaque / translucent entry points) plan
+        // only their own layers, still in slice order.
+        let opaque = build_chunk_layer_plan(&prepared, &OPAQUE_CHUNK_LAYERS);
+        assert_eq!(
+            opaque.iter().map(|(layer, _)| *layer).collect::<Vec<_>>(),
+            vec![RenderLayer::Solid, RenderLayer::Cutout]
+        );
+        assert!(build_chunk_layer_plan(&prepared, &TRANSLUCENT_CHUNK_LAYERS).is_empty());
     }
 }

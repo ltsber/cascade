@@ -15,16 +15,16 @@ mod particles;
 
 use crate::hand::HandState;
 use crate::screens_ui::{
-    CloudsMode, Difficulty as SettingsDifficulty, GameSettings, GraphicsMode as SettingsGraphics,
-    GuiScaleSetting, KeyBind, ParticlesMode, ScreenBackground, ScreensUi, SmoothLighting,
-    SoundVolumes, UiAction, UiScreen,
+    BitmapText, CloudsMode, Difficulty as SettingsDifficulty, GameSettings,
+    GraphicsMode as SettingsGraphics, GuiScaleSetting, KeyBind, ParticlesMode, ScreenBackground,
+    ScreensUi, SmoothLighting, SoundVolumes, UiAction, UiScreen,
 };
 use crate::voxel::VoxelWorld;
 use eframe::egui::{
     vec2, Align2, Area, Color32, Context, CursorGrab, CursorIcon, Frame, Id, Key, LayerId, Margin,
-    Order, PointerButton, RichText, Stroke, Vec2, ViewportBuilder, ViewportCommand,
+    Order, PointerButton, Stroke, Vec2, ViewportBuilder, ViewportCommand,
 };
-use mc189_core::{BlockId, BlockPos, BlockState, ChunkPos};
+use mc189_core::{BlockId, BlockPos, BlockState, ChunkPos, ItemId};
 use mc189_java_math::JavaRandom;
 use mc189_registry::VanillaRegistry;
 use mc189_render::atlas::{
@@ -56,7 +56,7 @@ use mc189_sim::animals::{
 use mc189_sim::breaking::{BreakEvent, BreakTickInput, BreakingState, HeldTool};
 use mc189_sim::collision::move_entity;
 use mc189_sim::gamemode::GameMode;
-use mc189_sim::inventory::ItemStack;
+use mc189_sim::inventory::{ClickMode, ClickOutcome, InvRef, Inventory, ItemStack};
 use mc189_sim::player::{BlockWorld, Input, PlayerBody};
 use mc189_sim::survival::{
     DamageContext, DamageSource, Difficulty, EatCompletion, EatingState, FoodState, HealthState,
@@ -65,7 +65,8 @@ use mc189_world::WorldAccess;
 use mc189_worldgen::terrain::TerrainGenerator;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const TITLE: &str = "Cascade (1.8.9 playable slice)";
 /// Legacy default streaming radius (7x7 square), kept for the
@@ -86,42 +87,19 @@ const STREAM_WALK_TARGETS: [ChunkPos; 4] = [
     ChunkPos::new(3, 3),
     ChunkPos::new(6, 3),
 ];
-/// One dynamic hotbar slot (pick-block / debug-give): display
-/// name, numeric id (block id <= 255, or a food item id > 255 for
-/// the appended test foods), and block metadata (0 for foods and
-/// for the default slots; preserved for picked/given blocks so
-/// placement writes the picked meta, e.g. wool 35:14).
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct HotbarSlot {
-    name: String,
-    id: u16,
-    meta: u8,
-}
-
-impl HotbarSlot {
-    fn new(name: &str, id: u16, meta: u8) -> Self {
-        Self {
-            name: name.to_string(),
-            id,
-            meta,
-        }
-    }
-}
-
-/// (display name, item id) template for the selection cycle:
-/// blocks in slots 1..=10 (digits 1-9 + scroll), then the three
-/// test foods (scroll only: slots 11..=13) and an egg stack
-/// (scroll only: slot 14). Blocks are ids <= 255; foods use their
-/// numeric item ids (bread 297, apple 260, cooked steak 364); the
-/// egg uses item 344. The egg slot is appended rather than taking
-/// the place of an existing slot, so the block and food slot
-/// positions above it are unchanged; its purpose is crediting —
-/// dropped eggs (and any other egg drop) increment this stack
-/// through the same matching path as other credited items. It is
-/// not food and, being above the block id range, places nothing.
-/// The live hotbar is a `Vec<HotbarSlot>` initialised from this
-/// list ([`default_hotbar`]); pick-block / debug-give replace the
-/// selected slot's entry in that Vec only.
+/// (display name, item id) template for the starting inventory:
+/// the first nine blocks fill the hotbar (slots 0..=8, digits /
+/// scroll), Bricks follows in main slot 9, then the three test
+/// foods (bread 297, apple 260, cooked steak 364) and an egg
+/// stack (344) in main slots 10..=13, reachable by moving them
+/// to the hotbar in the E inventory screen. Blocks are ids
+/// <= 255; foods use their numeric item ids. The egg stack's
+/// purpose is crediting: dropped eggs (and any other egg drop)
+/// merge into it up to the registry stack limit (16) through
+/// [`credit_dropped_item`] before spilling to empty slots.
+/// The live inventory is the sim [`Inventory`] initialised from
+/// this list ([`default_inventory`]); pick-block / debug-give
+/// replace the selected slot's stack there.
 const HOTBAR_DEFAULTS: [(&str, u16); 14] = [
     ("Stone", 1),
     ("Cobblestone", 4),
@@ -140,15 +118,35 @@ const HOTBAR_DEFAULTS: [(&str, u16); 14] = [
 ];
 
 /// Test-stack counts parallel to [`HOTBAR_DEFAULTS`]: blocks stay 1
-/// (placement never decrements block stacks, so their counts are
-/// display-only); foods are finite test stacks — bread 3, apple 1,
-/// steak 2 — and eating decrements them; the egg stack starts at
-/// 1 and dropped eggs increment it. A count of 0 makes a slot
-/// empty (eat refused, HUD row blank).
+/// (placement never decrements block stacks in this slice, so
+/// their counts are display-only); foods are finite test stacks —
+/// bread 3, apple 1, steak 2 — and eating decrements them; the
+/// egg stack starts at 1 and dropped eggs merge into it. A count
+/// of 0 makes a slot empty (eat refused, HUD row blank).
 const HOTBAR_INITIAL_COUNTS: [u32; HOTBAR_DEFAULTS.len()] =
     [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 3, 1, 2, 1];
 
-/// Initial dynamic hotbar slots (meta 0) from [`HOTBAR_DEFAULTS`].
+/// Initial live inventory ([`HOTBAR_DEFAULTS`] with
+/// [`HOTBAR_INITIAL_COUNTS`], meta/damage 0): entries 0..=8 are
+/// the hotbar, entries 9.. are main-inventory slots (storage
+/// index == window slot for the main section in `mc189-sim`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HotbarSlot {
+    name: String,
+    id: u16,
+    meta: u8,
+}
+
+impl HotbarSlot {
+    fn new(name: &str, id: u16, meta: u8) -> Self {
+        Self {
+            name: name.to_string(),
+            id,
+            meta,
+        }
+    }
+}
+
 fn default_hotbar() -> Vec<HotbarSlot> {
     HOTBAR_DEFAULTS
         .iter()
@@ -156,9 +154,110 @@ fn default_hotbar() -> Vec<HotbarSlot> {
         .collect()
 }
 
-/// Initial dynamic stack counts parallel to [`default_hotbar`].
 fn default_hotbar_counts() -> Vec<u32> {
     HOTBAR_INITIAL_COUNTS.to_vec()
+}
+
+fn hotbar_slot_for_block_id(id: u16, meta: u8) -> HotbarSlot {
+    HotbarSlot {
+        name: block_display_name(id, meta),
+        id,
+        meta: meta & 0xF,
+    }
+}
+
+/// Hotbar slot for a targeted world block state.
+fn hotbar_slot_for_block(state: BlockState) -> HotbarSlot {
+    hotbar_slot_for_block_id(u16::from(state.id().get()), state.meta())
+}
+
+fn default_inventory() -> Inventory {
+    let mut inv = Inventory::new();
+    for (i, &(_, id)) in HOTBAR_DEFAULTS.iter().enumerate() {
+        let count = HOTBAR_INITIAL_COUNTS[i];
+        if count > 0 {
+            inv.slots[i] = Some(ItemStack::new(id, count.min(u32::from(u8::MAX)) as u8, 0));
+        }
+    }
+    inv
+}
+
+/// Registry stack limit for `id` (the `max_stack_for` closure the
+/// sim click/insert functions expect; unknown ids default to 64
+/// in the registry).
+fn max_stack_for_id(id: u16) -> u8 {
+    VanillaRegistry::max_stack(ItemId::new(id))
+}
+
+/// Slot validator for sim clicks: armor slots accept only the
+/// armor piece class they equip (feet..head); every other slot
+/// accepts any stack.
+fn inventory_slot_accepts(reference: InvRef, stack: &ItemStack) -> bool {
+    match reference {
+        InvRef::Armor(index) => mc189_sim::inventory::armor_index_for_stack(stack) == Some(index),
+        InvRef::Crafting(_) | InvRef::Slot(_) => true,
+    }
+}
+
+/// One sim inventory click (pickup / quick-move / swap / clone /
+/// throw) with the registry stack limits and the armor validator
+/// above. `window_slot` is a player-window slot (0 = crafting
+/// result, rejected by the sim mapping; -999 = outside).
+fn apply_inventory_click(
+    inv: &mut Inventory,
+    mode: ClickMode,
+    button: u8,
+    window_slot: i32,
+    hotbar_key: u8,
+) -> ClickOutcome {
+    inv.click(
+        mode,
+        button,
+        window_slot,
+        hotbar_key,
+        max_stack_for_id,
+        inventory_slot_accepts,
+    )
+}
+
+/// E-key toggle decision (pure): pressed while the inventory
+/// screen is open closes it; pressed while captured in the world
+/// opens it; anything else leaves the state alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InventoryToggle {
+    Open,
+    Close,
+    None,
+}
+
+fn inventory_toggle_action(
+    inventory_open: bool,
+    inventory_pressed: bool,
+    captured: bool,
+    any_screen_open: bool,
+) -> InventoryToggle {
+    if inventory_open {
+        if inventory_pressed {
+            InventoryToggle::Close
+        } else {
+            InventoryToggle::None
+        }
+    } else if inventory_pressed && captured && !any_screen_open {
+        InventoryToggle::Open
+    } else {
+        InventoryToggle::None
+    }
+}
+
+/// Throw one item from the selected hotbar slot (Q/drop): the
+/// sim Throw click on the selected window slot, returning the
+/// thrown single-item stack when one left the inventory.
+fn throw_selected_one(inv: &mut Inventory) -> Option<ItemStack> {
+    let window_slot = 36 + inv.selected as i32;
+    match apply_inventory_click(inv, ClickMode::Throw, 0, window_slot, 0) {
+        ClickOutcome::Thrown(stack) => Some(stack),
+        ClickOutcome::None => None,
+    }
 }
 
 /// Display name for a block id+meta: a default-slot display name
@@ -192,18 +291,46 @@ fn block_display_name(id: u16, meta: u8) -> String {
         .join(" ")
 }
 
-/// Hotbar slot for a block id+meta (pick-block / debug-give).
-fn hotbar_slot_for_block_id(id: u16, meta: u8) -> HotbarSlot {
-    HotbarSlot {
-        name: block_display_name(id, meta),
-        id,
-        meta: meta & 0xF,
-    }
+/// Stack for a block id+meta (pick-block / debug-give): the
+/// block meta rides in the stack damage (placement reads it back
+/// as the block meta), count is the picked-block count below.
+fn stack_for_block_id(id: u16, meta: u8) -> ItemStack {
+    ItemStack::new(id, PICKED_BLOCK_COUNT as u8, u16::from(meta & 0xF))
 }
 
-/// Hotbar slot for a targeted world block state.
-fn hotbar_slot_for_block(state: BlockState) -> HotbarSlot {
-    hotbar_slot_for_block_id(u16::from(state.id().get()), state.meta())
+/// Stack for a targeted world block state.
+fn stack_for_block(state: BlockState) -> ItemStack {
+    stack_for_block_id(u16::from(state.id().get()), state.meta())
+}
+
+/// Display name for an inventory stack: a default-slot display
+/// name when id+damage match a default exactly, else the
+/// registry short name title-cased (block table for ids <= 255,
+/// item table above), `Block <id>` outside both tables.
+fn stack_display_name(stack: &ItemStack) -> String {
+    if stack.damage == 0 {
+        if let Some(&(name, _)) = HOTBAR_DEFAULTS.iter().find(|&&(_, d)| d == stack.id) {
+            return name.to_string();
+        }
+    }
+    if stack.id <= 255 {
+        return block_display_name(stack.id, (stack.damage & 0xF) as u8);
+    }
+    match VanillaRegistry::item(ItemId::new(stack.id)) {
+        Some(def) => def
+            .name
+            .split('_')
+            .map(|word| {
+                let mut chars = word.chars();
+                match chars.next() {
+                    Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+                    None => String::new(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+        None => format!("Item {}", stack.id),
+    }
 }
 
 /// Stack count a picked/given block slot carries. Creative stacks
@@ -216,21 +343,14 @@ fn hotbar_slot_for_block(state: BlockState) -> HotbarSlot {
 /// finite foods.
 const PICKED_BLOCK_COUNT: u32 = 1;
 
-/// Store `slot` at `selected` with the picked-block count;
-/// `false` (no change) when `selected` is outside either slice.
-fn set_hotbar_slot_block(
-    hotbar: &mut [HotbarSlot],
-    counts: &mut [u32],
-    selected: usize,
-    slot: HotbarSlot,
-) -> bool {
-    match (hotbar.get_mut(selected), counts.get_mut(selected)) {
-        (Some(s), Some(c)) => {
-            *s = slot;
-            *c = PICKED_BLOCK_COUNT;
-            true
-        }
-        _ => false,
+/// Store `stack` at storage slot `selected`; `false` (no
+/// change) when `selected` is outside the 36 storage slots.
+fn set_inventory_slot_stack(inv: &mut Inventory, selected: usize, stack: ItemStack) -> bool {
+    if selected < inv.slots.len() {
+        inv.slots[selected] = Some(stack);
+        true
+    } else {
+        false
     }
 }
 
@@ -246,9 +366,8 @@ fn can_pick_block(mode: GameMode) -> bool {
 /// non-air block was targeted. Returns whether the slot changed;
 /// on `false` nothing is mutated (survival refusal, no target,
 /// air target, or an out-of-range `selected`).
-fn apply_pick_block(
-    hotbar: &mut [HotbarSlot],
-    counts: &mut [u32],
+fn apply_pick_block_inv(
+    inv: &mut Inventory,
     selected: usize,
     target: Option<BlockState>,
     mode: GameMode,
@@ -260,8 +379,8 @@ fn apply_pick_block(
     if state.id().get() == 0 {
         return false;
     }
-    let slot = hotbar_slot_for_block(state);
-    set_hotbar_slot_block(hotbar, counts, selected, slot)
+    let stack = stack_for_block(state);
+    set_inventory_slot_stack(inv, selected, stack)
 }
 
 /// Apply the `CASCADE_GIVE_BLOCK` debug give to `selected` (the
@@ -271,18 +390,62 @@ fn apply_pick_block(
 /// portal 90, fire 51, ...) are testable in any mode. Returns
 /// whether the slot changed; non-block ids (0 = air, > 255) and
 /// out-of-range selections are refused without mutating.
+fn apply_give_block_inv(inv: &mut Inventory, selected: usize, id: u16, meta: u8) -> bool {
+    if !(1..=255).contains(&id) || meta > 15 {
+        return false;
+    }
+    let stack = stack_for_block_id(id, meta);
+    set_inventory_slot_stack(inv, selected, stack)
+}
+
+/// Hotbar-vec pick wrapper (live hotbar fields + tests): delegates
+/// to the inventory form, then mirrors the picked stack back.
+fn apply_pick_block(
+    hotbar: &mut Vec<HotbarSlot>,
+    counts: &mut Vec<u32>,
+    selected: usize,
+    target: Option<BlockState>,
+    mode: GameMode,
+) -> bool {
+    if selected >= hotbar.len() {
+        return false;
+    }
+    let mut inv = default_inventory();
+    if !apply_pick_block_inv(&mut inv, selected, target, mode) {
+        return false;
+    }
+    let state = target.expect("successful pick has a target");
+    hotbar[selected] = HotbarSlot::new(
+        &block_display_name(u16::from(state.id().get()), state.meta()),
+        u16::from(state.id().get()),
+        state.meta(),
+    );
+    if let Some(c) = counts.get_mut(selected) {
+        *c = 1;
+    }
+    true
+}
+
+/// Hotbar-vec give wrapper (see [`apply_pick_block`]).
 fn apply_give_block(
-    hotbar: &mut [HotbarSlot],
-    counts: &mut [u32],
+    hotbar: &mut Vec<HotbarSlot>,
+    counts: &mut Vec<u32>,
     selected: usize,
     id: u16,
     meta: u8,
 ) -> bool {
-    if !(1..=255).contains(&id) || meta > 15 {
+    if selected >= hotbar.len() {
         return false;
     }
-    let slot = hotbar_slot_for_block_id(id, meta);
-    set_hotbar_slot_block(hotbar, counts, selected, slot)
+    let mut inv = default_inventory();
+    if !apply_give_block_inv(&mut inv, selected, id, meta) {
+        return false;
+    }
+    hotbar[selected] = HotbarSlot::new(&block_display_name(id, meta), id, meta);
+    if let Some(c) = counts.get_mut(selected) {
+        *c = 1;
+    }
+    true
 }
 
 /// `CASCADE_GIVE_BLOCK=<id>[:<meta>]` parse: trimmed decimal block
@@ -388,6 +551,14 @@ fn chat_visibility_raw(v: crate::screens_ui::ChatVisibility) -> u8 {
     }
 }
 
+/// Serde default for the `use_vsync` key: an absent key in a
+/// partial/older file preserves the `GameSettings` default (on),
+/// matching the pre-key behaviour where loading such a file always
+/// ran with vsync on. An explicitly present key always wins.
+fn default_use_vsync() -> bool {
+    true
+}
+
 /// On-disk settings DTO (see module note above). All fields default
 /// so partial/older files still load; conversion clamps via
 /// `GameSettings::clamp`.
@@ -419,7 +590,7 @@ struct SettingsFile {
     difficulty: u8,
     #[serde(default)]
     fullscreen: bool,
-    #[serde(default)]
+    #[serde(default = "default_use_vsync")]
     use_vsync: bool,
     #[serde(default)]
     max_framerate: i32,
@@ -561,9 +732,13 @@ fn settings_from_file(f: &SettingsFile) -> (GameSettings, Option<GameMode>) {
     let mut s = GameSettings::default();
     // Only overwrite fields the file actually carries a sane value
     // for is unnecessary: defaults above mean a missing key yields
-    // 0/false, which clamp() then fixes for ranged fields; bools
-    // defaulting false in an older partial file is acceptable v1
-    // behaviour (our own writes always emit every field).
+    // 0/false, which clamp() then fixes for ranged fields. The one
+    // bool where false would change behaviour rather than match a
+    // default is `use_vsync`, whose serde default is true (see
+    // `default_use_vsync`), so an absent key preserves vsync on;
+    // other bools defaulting false in an older partial file is
+    // acceptable v1 behaviour (our own writes always emit every
+    // field).
     s.fov = f.fov;
     s.render_distance = f.render_distance;
     s.graphics = SettingsGraphics::from_raw(f.graphics);
@@ -2366,6 +2541,13 @@ fn translucent_order(prepared: &[ChunkPos], camera: [f64; 3]) -> Vec<ChunkPos> {
 /// first_pos_per_affected_chunk)` in chunk-sorted order; the
 /// caller runs one `reprepare_block` per returned position.
 fn fluid_step(world: &mut VoxelWorld, tick: u64) -> (usize, Vec<BlockPos>) {
+    // Period gate before touching the cache: on off-period ticks the
+    // sim would return no writes anyway, so skip the cell copy (and
+    // any dirty rebuild) entirely. Water acts every 5 ticks, lava
+    // every 30 (a multiple of 5), matching the sim's own fast exit.
+    if tick % mc189_sim::fluids::WATER_TICK_PERIOD != 0 {
+        return (0, Vec::new());
+    }
     let cells = world.fluid_cells().to_vec();
     if cells.is_empty() {
         return (0, Vec::new());
@@ -2521,36 +2703,53 @@ fn parse_vsync_env(raw: Option<&str>) -> Option<bool> {
     }
 }
 
-/// Map persisted window settings + env override to the eframe 0.29
-/// `NativeOptions::vsync` bool (the only swap control that API
-/// exposes: `true` -> glutin `SwapInterval::Wait(1)`, `false` ->
-/// `DontWait`; there is no finer interval to encode a finite
-/// framerate). Precedence: env override wins; otherwise the
-/// persisted `use_vsync` decides exactly (on -> wait, off -> never
-/// wait, i.e. uncapped), preserving the pre-existing default of
-/// vsync-on when the setting is on. `max_framerate` is consulted
-/// for the resolution record: with vsync requested the swap wait
-/// stays on for finite limits too (a `DontWait` swap would exceed
-/// the requested finite cap, and no sub-refresh interval exists
-/// to express it), while an unlimited limit leaves the refresh
-/// wait as the sole cap — identical to the historical behaviour.
-/// Toggling either setting in-game therefore takes effect at the
-/// next launch (window options are fixed at creation).
-fn native_vsync_enabled(
-    use_vsync_setting: bool,
-    max_framerate: i32,
-    env_override: Option<bool>,
-) -> bool {
-    if let Some(v) = env_override {
-        return v;
+/// Map the persisted `use_vsync` setting + env override to the
+/// eframe 0.29 `NativeOptions::vsync` bool (the only swap control
+/// that API exposes: `true` -> glutin `SwapInterval::Wait(1)`,
+/// `false` -> `DontWait`; there is no finer interval). Precedence:
+/// env override wins; otherwise the persisted setting decides
+/// exactly (on -> wait for refresh, off -> never wait). Window
+/// options are fixed at creation, so toggling the setting in-game
+/// takes effect at the next launch.
+///
+/// `max_framerate` plays no part in the swap decision: with vsync
+/// on, the swap waits for refresh whatever the cap (a finite cap
+/// below refresh cannot be expressed as a swap interval), and with
+/// vsync off a finite cap is enforced by the software pacer
+/// ([`software_frame_interval`]) in the play loop instead.
+fn native_vsync_enabled(use_vsync_setting: bool, env_override: Option<bool>) -> bool {
+    env_override.unwrap_or(use_vsync_setting)
+}
+
+/// Software frame interval for the play loop, when pacing applies:
+/// the swap does not wait (vsync effectively off for this window)
+/// and the requested cap is finite and positive. Returns `None`
+/// (no pacing) when vsync waits — refresh is then the cap — or when
+/// the cap is unlimited (`>= MAX_FRAMERATE`, the settings sentinel
+/// for "Unlimited") or non-positive. Pace by sleeping until the
+/// interval deadline (see [`frame_pacing_sleep`]), never by
+/// busy-spinning. `launch_vsync` is the effective swap mode fixed
+/// at window creation; the cap itself is read live from settings
+/// each frame, so slider changes apply immediately.
+fn software_frame_interval(launch_vsync: bool, max_framerate: i32) -> Option<Duration> {
+    if launch_vsync {
+        return None;
     }
-    if !use_vsync_setting {
-        return false;
+    if max_framerate <= 0 || max_framerate >= crate::screens_ui::MAX_FRAMERATE {
+        return None;
     }
-    // Consulted (finite vs unlimited) but both keep the wait on;
-    // see the doc comment above.
-    let _finite_limit = max_framerate < crate::screens_ui::MAX_FRAMERATE;
-    true
+    Some(Duration::from_secs(1) / max_framerate as u32)
+}
+
+/// Remaining sleep before the next frame deadline: the interval
+/// minus time already spent in this frame, or zero when no pacing
+/// applies or the deadline has already passed (an over-budget
+/// frame never sleeps and never tries to catch up).
+fn frame_pacing_sleep(elapsed: Duration, interval: Option<Duration>) -> Duration {
+    match interval {
+        Some(interval) if elapsed < interval => interval - elapsed,
+        _ => Duration::ZERO,
+    }
 }
 
 /// Scripted-walk teleport height: target chunk's
@@ -2584,10 +2783,18 @@ fn walk_target_for_frame(frame_count: u64) -> Option<ChunkPos> {
     }
 }
 
-/// One dark-backed HUD text box at an anchored position.
+/// One dark-backed HUD text box at an anchored position, drawn
+/// with the vanilla bitmap font (`bitmap`, the HUD icons cache's
+/// font, so debug/status lines use the same glyphs as every other
+/// surface). `size` is the wanted glyph height in points; the
+/// bitmap unit is `size / 8` points per GUI pixel. Multi-line text
+/// (`\n`) stacks at the vanilla 10 GUI px line pitch. The
+/// `monospace` flag is retained for call-site compatibility and
+/// has no effect: the bitmap font is proportional.
 #[allow(clippy::too_many_arguments)]
 fn hud_box(
     ctx: &Context,
+    bitmap: &mut BitmapText,
     id: &str,
     anchor: Align2,
     offset: Vec2,
@@ -2597,6 +2804,14 @@ fn hud_box(
     margin: f32,
     monospace: bool,
 ) {
+    let _ = monospace;
+    let unit = (size / 8.0).max(0.01);
+    let lines: Vec<&str> = text.split('\n').collect();
+    let text_w = lines
+        .iter()
+        .map(|line| bitmap.width(line) * unit)
+        .fold(0.0f32, f32::max);
+    let text_h = lines.len() as f32 * 10.0 * unit;
     Area::new(Id::new(id))
         .anchor(anchor, offset)
         .interactable(false)
@@ -2606,11 +2821,20 @@ fn hud_box(
                 .fill(Color32::from_black_alpha(alpha))
                 .inner_margin(Margin::same(margin))
                 .show(ui, |ui| {
-                    let mut label = RichText::new(text).size(size).color(Color32::WHITE);
-                    if monospace {
-                        label = label.monospace();
+                    let (_id, rect) = ui.allocate_space(vec2(text_w, text_h));
+                    let painter = ui.painter();
+                    for (i, line) in lines.iter().enumerate() {
+                        bitmap.draw_left_top(
+                            ctx,
+                            painter,
+                            rect.min.x,
+                            rect.min.y + i as f32 * 10.0 * unit,
+                            unit,
+                            line,
+                            (255, 255, 255),
+                            true,
+                        );
                     }
-                    ui.label(label);
                 });
         });
 }
@@ -2726,6 +2950,10 @@ struct PlayApp {
     settings: GameSettings,
     /// Pause/options screen state (screens_ui unified draw).
     screens: ScreensUi,
+    /// Set when Save and Quit to Title is picked: closes this
+    /// window; `run` then re-opens the title window. Shared with
+    /// the `run` loop that owns the window lifecycle.
+    quit_to_title: Arc<Mutex<bool>>,
     /// Settings file loaded at startup / saved on change.
     settings_path: PathBuf,
     /// Last-saved settings snapshot (change-detect saves while a
@@ -2848,6 +3076,10 @@ struct PlayApp {
     /// advanced once per 20 Hz tick (frozen under screens with the
     /// rest of the tick loop; runs in pose mode).
     fluid_tick: u64,
+    /// Fluid-affected chunks awaiting mesh reprepare, drained at a
+    /// bounded rate per tick so a wide flow cannot stall a frame
+    /// with unbounded remeshes. Keyed by chunk for determinism.
+    pending_fluid_reprepare: std::collections::BTreeMap<ChunkPos, BlockPos>,
     /// `CASCADE_FLOW_LOG=1`: log `cascade-flow: tick=N writes=K
     /// chunks=M` on ticks that apply fluid writes.
     flow_log: bool,
@@ -2856,6 +3088,12 @@ struct PlayApp {
     flow_demo: bool,
     accumulator: f64,
     last_instant: Instant,
+    /// Effective vsync for this window, fixed at creation alongside
+    /// `NativeOptions::vsync` (see [`native_vsync_enabled`]).
+    /// Software pacing applies only when this is false — the swap
+    /// does not wait — and the live `max_framerate` cap is finite;
+    /// see [`software_frame_interval`].
+    launch_vsync: bool,
     fps: f32,
     // Env-gated FPS probe (`CASCADE_FPS_LOG=1`): frames + summed raw
     // frame seconds since the last report. Inert when unset.
@@ -2869,6 +3107,8 @@ impl PlayApp {
         cc: &eframe::CreationContext<'_>,
         seed: i64,
         gamemode_arg: Option<GameMode>,
+        launch_vsync: bool,
+        quit_to_title: Arc<Mutex<bool>>,
     ) -> Result<Self, mc189_render::RenderError> {
         // Pre-frame wake kick: schedule a repaint
         // before any frame exists. `update` already calls
@@ -3138,6 +3378,7 @@ impl PlayApp {
             last_saved_settings: settings.clone(),
             settings,
             screens: ScreensUi::new(),
+            quit_to_title,
             settings_path,
             gamemode,
             g_down_prev: false,
@@ -3175,10 +3416,12 @@ impl PlayApp {
             animal_first_pig,
             animals_probe_frames: 0,
             fluid_tick: 0,
+            pending_fluid_reprepare: std::collections::BTreeMap::new(),
             flow_log,
             flow_demo,
             accumulator: 0.0,
             last_instant: Instant::now(),
+            launch_vsync,
             fps: 0.0,
             fps_log: std::env::var("CASCADE_FPS_LOG").is_ok_and(|v| v == "1"),
             probe_frames: 0,
@@ -3204,10 +3447,19 @@ impl PlayApp {
         let Some(chunk) = self.world.store.chunk_if_loaded(pos) else {
             return;
         };
-        if let Err(e) =
+        let t0 = std::time::Instant::now();
+        let result =
             self.renderer
-                .prepare_chunk(chunk, &self.world.store, render_opts_for(&self.settings))
-        {
+                .prepare_chunk(chunk, &self.world.store, render_opts_for(&self.settings));
+        if std::env::var("CASCADE_TIMING").is_ok_and(|v| v == "1") {
+            eprintln!(
+                "cascade-timing: prepare {:?} {}ms result={:?}",
+                pos,
+                t0.elapsed().as_millis(),
+                result.as_ref().map(|_| ()).map_err(|e| e.to_string())
+            );
+        }
+        if let Err(e) = result {
             eprintln!("cascade play: prepare chunk {pos:?} failed: {e}");
         }
     }
@@ -3603,6 +3855,22 @@ impl PlayApp {
                 );
             }
             for pos in affected {
+                self.pending_fluid_reprepare
+                    .entry(pos.chunk_pos())
+                    .or_insert(pos);
+            }
+        }
+        // Bounded remesh drain: at most 4 chunks per tick, remainder
+        // next ticks (sorted by chunk for determinism). Fluid writes
+        // above are already applied; only the mesh lag is deferred.
+        let due: Vec<ChunkPos> = self
+            .pending_fluid_reprepare
+            .keys()
+            .take(4)
+            .cloned()
+            .collect();
+        for cp in due {
+            if let Some(pos) = self.pending_fluid_reprepare.remove(&cp) {
                 self.reprepare_block(pos);
             }
         }
@@ -4196,8 +4464,14 @@ impl eframe::App for PlayApp {
             (a_down as i32 - d_down as i32) as f32
         };
         self.accumulator += f64::from(dt);
+        // Shed debt beyond 4 ticks (200 ms): when a frame overruns,
+        // drop sim time instead of spiralling into catch-up ticks
+        // that make every following frame slower still.
+        if self.accumulator > TICK_SECS * 4.0 {
+            self.accumulator = TICK_SECS * 4.0;
+        }
         let mut ticks = 0;
-        while !screens_active && self.accumulator >= TICK_SECS && ticks < 8 {
+        while !screens_active && self.accumulator >= TICK_SECS && ticks < 4 {
             self.step_player(
                 forward,
                 strafe,
@@ -4280,7 +4554,7 @@ impl eframe::App for PlayApp {
             self.accumulator -= TICK_SECS;
             ticks += 1;
         }
-        if ticks == 8 || screens_active {
+        if ticks == 4 || screens_active {
             self.accumulator = 0.0;
         }
         // Pose-shot auto-exit: once the tick budget lapses
@@ -4844,29 +5118,39 @@ impl eframe::App for PlayApp {
         // Debug boxes keep their pre-zoom physical size (the egui
         // zoom for GUI scale would otherwise blow them up 2-4x).
         let ui_scale = self.last_gui_zoom.max(1.0);
-        hud_box(
-            ctx,
-            "cascade-hud-status",
-            Align2::LEFT_TOP,
-            vec2(8.0 / ui_scale, 8.0 / ui_scale),
-            &status,
-            14.0 / ui_scale,
-            150,
-            6.0 / ui_scale,
-            true,
-        );
+        self.hud_icons
+            .bitmap
+            .ensure(ctx, &self.assets_root, "mc189-hud-font");
+        // Debug status/help boxes are suppressed while a screen
+        // (pause/options/...) is open: the screen's translucent
+        // dim would otherwise show them through it.
+        if !self.screens.is_open() {
+            hud_box(
+                ctx,
+                &mut self.hud_icons.bitmap,
+                "cascade-hud-status",
+                Align2::LEFT_TOP,
+                vec2(8.0 / ui_scale, 8.0 / ui_scale),
+                &status,
+                14.0 / ui_scale,
+                150,
+                6.0 / ui_scale,
+                true,
+            );
 
-        hud_box(
-            ctx,
-            "cascade-hud-help",
-            Align2::CENTER_BOTTOM,
-            vec2(0.0, -8.0 / ui_scale),
-            "WASD move | Space jump/fly-up | Shift sneak/fly-down | F fly (creative) | G gamemode | LMB break | RMB place/eat-hold | MMB pick-block (creative) | 1-9/scroll select | Esc pause menu",
-            14.0 / ui_scale,
-            150,
-            6.0 / ui_scale,
-            true,
-        );
+            hud_box(
+                ctx,
+                &mut self.hud_icons.bitmap,
+                "cascade-hud-help",
+                Align2::CENTER_BOTTOM,
+                vec2(0.0, -8.0 / ui_scale),
+                "WASD move | Space jump/fly-up | Shift sneak/fly-down | F fly (creative) | G gamemode | LMB break | RMB place/eat-hold | MMB pick-block (creative) | 1-9/scroll select | Esc pause menu",
+                14.0 / ui_scale,
+                150,
+                6.0 / ui_scale,
+                true,
+            );
+        }
 
         // Pose-shot: the click-to-capture overlay is
         // suppressed — it would cover the centred specimen in
@@ -4875,6 +5159,7 @@ impl eframe::App for PlayApp {
         if !self.captured && !self.screens.is_open() && self.pose_shot.is_none() {
             hud_box(
                 ctx,
+                &mut self.hud_icons.bitmap,
                 "cascade-hud-overlay",
                 Align2::CENTER_CENTER,
                 vec2(0.0, 0.0),
@@ -4944,10 +5229,26 @@ impl eframe::App for PlayApp {
                         "cascade play: screens OpenToLan (stub: no LAN hosting in this slice)"
                     );
                 }
-                Some(UiAction::SaveAndQuitToTitle) => {
+                Some(UiAction::OpenAchievements) => {
                     eprintln!(
-                        "cascade play: screens SaveAndQuitToTitle (stub: title screen not wired; staying in game)"
+                        "cascade play: screens OpenAchievements (stub: no achievements screen in this slice)"
                     );
+                }
+                Some(UiAction::OpenStats) => {
+                    eprintln!(
+                        "cascade play: screens OpenStats (stub: no statistics screen in this slice)"
+                    );
+                }
+                Some(UiAction::SaveAndQuitToTitle) => {
+                    // Persist settings, then close this window; the
+                    // `run` loop sees the flag and re-opens the
+                    // title window (world state itself is in-memory
+                    // in this slice, as on a plain window close).
+                    self.save_settings_now();
+                    if let Ok(mut flag) = self.quit_to_title.lock() {
+                        *flag = true;
+                    }
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
                 Some(UiAction::SuperSecretSettings) => {
                     eprintln!("cascade play: screens SuperSecretSettings (stub: no post shaders in this slice)");
@@ -4982,33 +5283,34 @@ impl eframe::App for PlayApp {
             // HUD widgets also wins over any icon they set on hover.
             ctx.set_cursor_icon(CursorIcon::None);
         }
+
+        // Software frame pacing: with vsync off the swap never
+        // waits, so a finite `max_framerate` cap is honoured by
+        // sleeping until this frame's deadline (the thread sleeps;
+        // it does not spin) before returning to eframe to paint.
+        // No-op when vsync waits, when the cap is unlimited, or
+        // when this frame already overran its interval.
+        let interval = software_frame_interval(self.launch_vsync, self.settings.max_framerate);
+        let sleep_for = frame_pacing_sleep(now.elapsed(), interval);
+        if !sleep_for.is_zero() {
+            std::thread::sleep(sleep_for);
+        }
     }
 }
 
 /// Run the playable slice. Returns a process exit code: 0 on clean
 /// shutdown, 1 if renderer/window creation fails.
 pub fn run(seed: i64, gamemode: Option<GameMode>) -> i32 {
-    // Initially active/visible, best-effort: on X11
-    // winit documents `active` as Unsupported (egui-winit already
-    // defaults it to true) and eframe's glow integration forces
-    // the root window hidden until after the first paint, so
-    // these flags are inert on this stack — the pre-frame
-    // `request_repaint` kick in `PlayApp::new` is the load-bearing
-    // wake lever. Kept so supported platforms get the intent.
-    let viewport = ViewportBuilder::default()
-        .with_title(TITLE)
-        .with_app_id("cascade")
-        .with_inner_size(vec2(1280.0, 720.0))
-        .with_active(true)
-        .with_visible(true);
-    // Swap interval from persisted settings (`use_vsync` /
-    // `max_framerate`), loaded here because `NativeOptions` is
-    // fixed at window creation; `PlayApp::new` loads the same file
-    // for in-game use. `CASCADE_VSYNC=0|1` overrides for testing.
+    // Swap interval from the persisted `use_vsync` setting, loaded
+    // here because `NativeOptions` is fixed at window creation;
+    // `PlayApp::new` loads the same file for in-game use.
+    // `CASCADE_VSYNC=0|1` overrides for testing. A finite
+    // `max_framerate` does not enter the swap decision: with vsync
+    // off the play loop paces by sleeping to the cap interval (see
+    // `software_frame_interval`), with vsync on refresh is the cap.
     let (launch_settings, _) = load_settings(&default_settings_path());
     let vsync = native_vsync_enabled(
         launch_settings.use_vsync,
-        launch_settings.max_framerate,
         parse_vsync_env(std::env::var("CASCADE_VSYNC").ok().as_deref()),
     );
     // Renderer backend selection (persisted `renderer` key, with
@@ -5027,29 +5329,73 @@ pub fn run(seed: i64, gamemode: Option<GameMode>) -> i32 {
             "cascade play: renderer \"vulkan\" selected but the wgpu/Vulkan backend is not yet wired into the HUD path; falling back to opengl"
         );
     }
-    let options = eframe::NativeOptions {
-        viewport,
-        renderer: eframe::Renderer::Glow,
-        depth_buffer: 24,
-        vsync,
-        ..Default::default()
-    };
-    let result = eframe::run_native(
-        TITLE,
-        options,
-        Box::new(move |cc| match PlayApp::new(cc, seed, gamemode) {
-            Ok(app) => Ok(Box::new(app) as Box<dyn eframe::App>),
-            Err(e) => {
-                eprintln!("cascade play: renderer creation failed: {e}");
-                Err(Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
-            }
-        }),
-    );
-    match result {
-        Ok(()) => 0,
-        Err(e) => {
+    // Window loop: a plain close exits 0, but Save and Quit to
+    // Title (pause screen) sets `quit_to_title`, closes this
+    // window, and re-opens the title window here; Singleplayer
+    // from that title loops back into a fresh play window (same
+    // seed: the title has no world-select in this slice, and the
+    // gamemode falls back to the persisted one). Quit Game on the
+    // title exits 0. Windows are created sequentially, exactly as
+    // the title -> play handoff in `main` already does.
+    let quit_to_title: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
+    let mut gamemode = gamemode;
+    loop {
+        // Initially active/visible, best-effort: on X11 winit
+        // documents `active` as Unsupported (egui-winit already
+        // defaults it to true) and eframe's glow integration
+        // forces the root window hidden until after the first
+        // paint, so these flags are inert on this stack — the
+        // pre-frame `request_repaint` kick in `PlayApp::new` is
+        // the load-bearing wake lever. Kept so supported
+        // platforms get the intent.
+        let viewport = ViewportBuilder::default()
+            .with_title(TITLE)
+            .with_app_id("cascade")
+            .with_inner_size(vec2(1280.0, 720.0))
+            .with_active(true)
+            .with_visible(true);
+        let options = eframe::NativeOptions {
+            viewport,
+            renderer: eframe::Renderer::Glow,
+            depth_buffer: 24,
+            vsync,
+            ..Default::default()
+        };
+        let flag = quit_to_title.clone();
+        let result = eframe::run_native(
+            TITLE,
+            options,
+            Box::new(
+                move |cc| match PlayApp::new(cc, seed, gamemode, vsync, flag.clone()) {
+                    Ok(app) => Ok(Box::new(app) as Box<dyn eframe::App>),
+                    Err(e) => {
+                        eprintln!("cascade play: renderer creation failed: {e}");
+                        Err(Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+                    }
+                },
+            ),
+        );
+        if let Err(e) = result {
             eprintln!("cascade play: failed to run: {e}");
-            1
+            return 1;
+        }
+        let quit = quit_to_title
+            .lock()
+            .map(|mut v| {
+                let q = *v;
+                *v = false;
+                q
+            })
+            .unwrap_or(false);
+        if !quit {
+            return 0;
+        }
+        match crate::title::run() {
+            Ok(crate::title::TitleOutcome::Quit) => return 0,
+            Ok(crate::title::TitleOutcome::LaunchSingleplayer) => {
+                gamemode = None;
+            }
+            Err(code) => return code,
         }
     }
 }
@@ -5080,20 +5426,81 @@ mod tests {
 
     #[test]
     fn native_vsync_mapping_table() {
-        // Persisted setting on -> swap waits, for both the
-        // unlimited limit (260) and finite limits (no finer eframe
-        // interval exists; DontWait would exceed a finite cap).
-        assert!(native_vsync_enabled(true, 260, None));
-        assert!(native_vsync_enabled(true, 60, None));
-        assert!(native_vsync_enabled(true, 10, None));
-        // Persisted setting off -> never waits (uncapped), any limit.
-        assert!(!native_vsync_enabled(false, 260, None));
-        assert!(!native_vsync_enabled(false, 120, None));
-        // Env override wins over every combination.
-        assert!(!native_vsync_enabled(true, 260, Some(false)));
-        assert!(!native_vsync_enabled(false, 60, Some(false)));
-        assert!(native_vsync_enabled(false, 260, Some(true)));
-        assert!(native_vsync_enabled(true, 60, Some(true)));
+        // Persisted setting on -> swap waits for refresh.
+        assert!(native_vsync_enabled(true, None));
+        // Persisted setting off -> swap never waits; a finite cap
+        // is then the software pacer's job (tested below), not the
+        // swap's.
+        assert!(!native_vsync_enabled(false, None));
+        // Env override wins over the setting either way.
+        assert!(!native_vsync_enabled(true, Some(false)));
+        assert!(native_vsync_enabled(false, Some(true)));
+    }
+
+    #[test]
+    fn software_frame_limiter_table() {
+        let sec = Duration::from_secs(1);
+        // Vsync off + finite positive cap -> pace at the cap.
+        assert_eq!(
+            software_frame_interval(false, 10),
+            Some(Duration::from_millis(100))
+        );
+        assert_eq!(software_frame_interval(false, 60), Some(sec / 60));
+        assert_eq!(software_frame_interval(false, 120), Some(sec / 120));
+        assert_eq!(software_frame_interval(false, 250), Some(sec / 250));
+        // Vsync on -> no pacing at any cap (refresh is the cap).
+        assert_eq!(software_frame_interval(true, 10), None);
+        assert_eq!(software_frame_interval(true, 60), None);
+        assert_eq!(software_frame_interval(true, 260), None);
+        // Unlimited sentinel and non-positive caps -> no pacing.
+        assert_eq!(software_frame_interval(false, 260), None);
+        assert_eq!(software_frame_interval(false, 261), None);
+        assert_eq!(software_frame_interval(false, 0), None);
+        assert_eq!(software_frame_interval(false, -30), None);
+        // Sleep decision: remainder only while ahead of deadline.
+        let interval = Some(Duration::from_millis(100));
+        assert_eq!(
+            frame_pacing_sleep(Duration::from_millis(30), interval),
+            Duration::from_millis(70)
+        );
+        assert_eq!(
+            frame_pacing_sleep(Duration::from_millis(100), interval),
+            Duration::ZERO
+        );
+        assert_eq!(
+            frame_pacing_sleep(Duration::from_millis(250), interval),
+            Duration::ZERO
+        );
+        assert_eq!(
+            frame_pacing_sleep(Duration::from_millis(30), None),
+            Duration::ZERO
+        );
+        assert_eq!(
+            frame_pacing_sleep(Duration::ZERO, interval),
+            Duration::from_millis(100)
+        );
+    }
+
+    #[test]
+    fn partial_settings_without_vsync_key_defaults_on() {
+        let dir = std::env::temp_dir().join("cascade-settings-vsync-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        // Absent key: the serde default preserves vsync on (the
+        // GameSettings default), it must not flip to off.
+        std::fs::write(&path, r#"{"fov": 70}"#).unwrap();
+        let (loaded, _) = load_settings(&path);
+        assert_eq!(loaded.fov, 70.0);
+        assert!(loaded.use_vsync, "absent use_vsync key must keep vsync on");
+        // Explicit values still win exactly.
+        std::fs::write(&path, r#"{"fov": 70, "use_vsync": false}"#).unwrap();
+        let (loaded, _) = load_settings(&path);
+        assert!(!loaded.use_vsync);
+        std::fs::write(&path, r#"{"fov": 70, "use_vsync": true}"#).unwrap();
+        let (loaded, _) = load_settings(&path);
+        assert!(loaded.use_vsync);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -63,11 +63,18 @@
 //!   egui's `Key` has no modifier variants, hence the [`KeyBind`]
 //!   `Shift`/`Ctrl`/`Mouse` special cases.
 //!
-//! # Text rendering limitation (documented, v1)
+//! # Text rendering
 //!
-//! egui's proportional font is used at 10 GUI points (vanilla bitmap
-//! glyphs are 8 GUI px tall). TODO (later work): draw with the
-//! Minecraft bitmap font (`mc189-gui` `font.rs`) for exact glyphs.
+//! All screen text draws through [`BitmapText`]: the vanilla bitmap
+//! font (`ascii.png` cells at 1:1, `unicode_page_*.png` cells at
+//! half scale, advances from `glyph_sizes.bin` via
+//! `mc189_gui::font`), with the vanilla shadow pass at (+1,+1) GUI
+//! px in `(c & 0xFCFCFC) >> 2` shading, the bold double-draw at
+//! (+1,0) for `§l` glyphs, and `§` colour codes resolved through
+//! the section palette. egui remains only for input/layout events
+//! and for the fallback path taken when the bitmap assets cannot be
+//! loaded at all (missing prepared tree), where the same strings
+//! draw with egui's proportional font instead of vanishing.
 //!
 //! # Integrator wiring
 //!
@@ -87,8 +94,11 @@
 //!    then match the returned [`UiAction`]:
 //!    - `BackToGame`: re-grab the cursor (`grab_cursor`),
 //!      `self.captured = true`.
-//!    - `SaveAndQuitToTitle` / `OpenToLan`: v1 no-ops (log a line);
-//!      screen stays open unless you call `self.screens.close()`.
+//!    - `SaveAndQuitToTitle`: persist settings, then close the
+//!      play window with the quit-to-title flag set (see
+//!      `play.rs` `run`); `OpenToLan` / `OpenAchievements` /
+//!      `OpenStats`: log-only stubs (no such screens in this
+//!      slice), the pause screen stays open.
 //!    - `SuperSecretSettings`: toggle your post-effect later; v1 no-op.
 //!    - `ToggleFullscreen(on)`: send
 //!      `ViewportCommand::Fullscreen(on)`.
@@ -121,7 +131,11 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui::{
     pos2, vec2, Align2, Color32, ColorImage, Context, Event, FontId, Id, Key, LayerId, Order,
-    Painter, Pos2, Rect, Rounding, TextureHandle, TextureOptions,
+    Painter, Pos2, Rect, Rounding, TextureHandle, TextureId, TextureOptions,
+};
+use mc189_gui::font::{
+    glyph_dest_scale, glyph_left_trim, section_color, shadow_rgb, Font, GlyphPage, GLYPH_HEIGHT_PX,
+    SHADOW_OFFSET_PX,
 };
 use mc189_render::atlas::decode_png;
 
@@ -135,8 +149,9 @@ pub const BUTTON_H: f32 = 20.0;
 pub const BUTTON_PITCH: f32 = 24.0;
 /// Half-width column button (two-column options/video grid).
 pub const HALF_BUTTON_W: f32 = 150.0;
-/// egui proportional size used for all screen text (see limitation note).
-pub const GUI_FONT_SIZE: f32 = 10.0;
+/// Vanilla bitmap glyph height in GUI pixels (all screen text
+/// draws at this size; see [`BitmapText`]).
+pub const GUI_FONT_SIZE: f32 = GLYPH_HEIGHT_PX;
 
 const SHEET: f32 = 256.0;
 /// widgets.png button rows (texel y): disabled / normal / hover.
@@ -264,6 +279,8 @@ pub fn default_en(key: &str) -> Option<&'static str> {
     Some(match key {
         "menu.game" => "Game menu",
         "menu.returnToGame" => "Back to Game",
+        "gui.achievements" => "Achievements",
+        "gui.stats" => "Statistics",
         "menu.returnToMenu" => "Save and Quit to Title",
         "menu.disconnect" => "Disconnect",
         "menu.shareToLan" => "Open to LAN",
@@ -1435,6 +1452,12 @@ pub enum UiAction {
     BackToGame,
     SaveAndQuitToTitle,
     OpenToLan,
+    /// Achievements button (no achievements screen in this slice;
+    /// informational stub, the pause screen stays up).
+    OpenAchievements,
+    /// Statistics button (no stats screen in this slice;
+    /// informational stub, the pause screen stays up).
+    OpenStats,
     OpenOptions,
     OpenVideoSettings,
     OpenControls,
@@ -1476,6 +1499,9 @@ pub struct ScreensUi {
     dragging: Option<&'static str>,
     scroll_controls: f32,
     scroll_language: f32,
+    /// Vanilla bitmap font cache (ascii sheet tex + lazy unicode
+    /// pages); every text draw on these screens goes through it.
+    pub bitmap: BitmapText,
     // Runtime-loaded textures (hud.rs load-once pattern).
     widgets: Option<TextureHandle>,
     widgets_tried: bool,
@@ -1505,6 +1531,7 @@ impl ScreensUi {
             dragging: None,
             scroll_controls: 0.0,
             scroll_language: 0.0,
+            bitmap: BitmapText::new(),
             widgets: None,
             widgets_tried: false,
             dirt: None,
@@ -1627,10 +1654,393 @@ fn load_texture_from(
 // Pure draw helpers
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// Bitmap font text drawing (vanilla glyphs via egui painter images)
+// ---------------------------------------------------------------------------
+
+/// One glyph prepared for drawing (metrics resolved up front so the
+/// passes can borrow the texture caches mutably).
+#[derive(Clone, Copy)]
+struct BmpGlyphItem {
+    page: GlyphPage,
+    x_offset: f32,
+    left_trim: f32,
+    rect: mc189_gui::font::GlyphRect,
+    bold: bool,
+    color: (u8, u8, u8),
+}
+
+/// How [`BitmapText::draw_aligned`] anchors a string. Coordinates
+/// are egui points; `unit` is points per GUI pixel (1.0 on the
+/// screens, which lay out in GUI pixels under the caller's zoom).
+#[derive(Clone, Copy)]
+enum TextAnchor {
+    LeftTop(f32, f32),
+    CenterTop(f32, f32),
+    Center(f32, f32),
+    RightBottom(f32, f32),
+}
+
+/// Vanilla bitmap font renderer over an egui [`Painter`]: ascii
+/// glyphs 1:1 from `font/ascii.png`, unicode glyphs at half scale
+/// from lazily uploaded `unicode_page_*.png` textures, advances and
+/// `§` style handling from [`mc189_gui::font::Font`]. Loaded once
+/// per owner (failures cached); when the assets cannot be loaded it
+/// falls back to egui proportional text so strings never vanish.
+pub struct BitmapText {
+    font: Option<Font>,
+    tried: bool,
+    tex_prefix: String,
+    ascii_tex: Option<TextureHandle>,
+    unicode_tex: HashMap<u8, Option<TextureHandle>>,
+}
+
+impl Default for BitmapText {
+    fn default() -> BitmapText {
+        BitmapText::new()
+    }
+}
+
+impl BitmapText {
+    pub fn new() -> BitmapText {
+        BitmapText {
+            font: None,
+            tried: false,
+            tex_prefix: "mc189-bitmap".to_string(),
+            ascii_tex: None,
+            unicode_tex: HashMap::new(),
+        }
+    }
+
+    /// True when the bitmap font + ascii sheet are loaded.
+    pub fn available(&self) -> bool {
+        self.font.is_some() && self.ascii_tex.is_some()
+    }
+
+    /// Load the font for `assets_root` (once; later calls no-op).
+    /// `tex_prefix` namespaces the egui texture names for this owner.
+    pub fn ensure(&mut self, ctx: &Context, assets_root: &Path, tex_prefix: &str) {
+        if self.tried {
+            return;
+        }
+        self.tried = true;
+        self.tex_prefix = tex_prefix.to_string();
+        match Font::load(assets_root) {
+            Ok(font) => self.font = Some(font),
+            Err(e) => eprintln!(
+                "cascade bitmap font: unavailable under {}: {e}",
+                assets_root.display()
+            ),
+        }
+        self.ascii_tex = load_texture_from(
+            ctx,
+            &format!("{tex_prefix}-ascii"),
+            assets_root,
+            "font/ascii.png",
+        );
+        if self.ascii_tex.is_none() {
+            // Drawing would fall back anyway; keep width estimates
+            // consistent with the fallback text path.
+            self.font = None;
+        }
+    }
+
+    /// Advance width of `text` in GUI pixels under the bitmap font
+    /// (section codes zero-width, bold adds its +1 per glyph).
+    /// Without a loaded font, a coarse per-char estimate sizes the
+    /// fallback text boxes.
+    pub fn width(&self, text: &str) -> f32 {
+        match &self.font {
+            Some(font) => font.string_width(text),
+            None => text.chars().map(|c| if c == ' ' { 4.0 } else { 4.5 }).sum(),
+        }
+    }
+
+    /// Wrap `text` to `max_width` GUI pixels (bitmap wrap when the
+    /// font is loaded, the coarse char wrap otherwise).
+    pub fn wrap(&self, text: &str, max_width: f32) -> Vec<String> {
+        match &self.font {
+            Some(font) => font.wrap_text(text, max_width),
+            None => wrap_text(text, ((max_width.max(4.5)) / 4.5) as usize),
+        }
+    }
+
+    fn glyph_items(&self, text: &str, base: (u8, u8, u8)) -> Vec<BmpGlyphItem> {
+        let Some(font) = &self.font else {
+            return Vec::new();
+        };
+        font.layout(text)
+            .into_iter()
+            .filter_map(|quad| {
+                let rect = font.glyph_rect(quad.codepoint)?;
+                let color = match quad.style.color {
+                    Some(c) => section_color(c),
+                    None => base,
+                };
+                Some(BmpGlyphItem {
+                    page: rect.page,
+                    x_offset: quad.x_offset,
+                    left_trim: glyph_left_trim(quad.codepoint, &rect),
+                    rect,
+                    bold: quad.bold,
+                    color,
+                })
+            })
+            .collect()
+    }
+
+    fn glyph_texture(
+        &mut self,
+        ctx: &Context,
+        item: &BmpGlyphItem,
+    ) -> Option<(TextureId, f32, f32)> {
+        match item.page {
+            GlyphPage::Ascii => self.ascii_tex.as_ref().map(|t| (t.id(), 128.0, 128.0)),
+            GlyphPage::Unicode(page) => {
+                let prefix = self.tex_prefix.clone();
+                let entry = self.unicode_tex.entry(page).or_insert_with(|| {
+                    let font = self.font.as_ref()?;
+                    let img = font.unicode_page(page)?;
+                    let image = ColorImage::from_rgba_unmultiplied(
+                        [img.width as usize, img.height as usize],
+                        &img.rgba,
+                    );
+                    let tex = ctx.load_texture(
+                        format!("{prefix}-unicode-{page:02x}"),
+                        image,
+                        TextureOptions::NEAREST,
+                    );
+                    Some(tex)
+                });
+                entry
+                    .as_ref()
+                    .map(|t| (t.id(), t.size_vec2().x.max(1.0), t.size_vec2().y.max(1.0)))
+            }
+        }
+    }
+
+    fn draw_line(
+        &mut self,
+        ctx: &Context,
+        painter: &Painter,
+        origin_x: f32,
+        origin_y: f32,
+        unit: f32,
+        line: &str,
+        rgb: (u8, u8, u8),
+        shadow: bool,
+    ) {
+        let items = self.glyph_items(line, rgb);
+        // Passes: shadow (+1,+1), bold double-draw (+1,0) for bold
+        // glyphs only, then the main pass.
+        let mut passes: Vec<(f32, f32, bool, bool)> = Vec::new();
+        if shadow {
+            passes.push((SHADOW_OFFSET_PX.0, SHADOW_OFFSET_PX.1, false, true));
+        }
+        passes.push((1.0, 0.0, true, false));
+        passes.push((0.0, 0.0, false, false));
+        for &(ox, oy, bold_only, is_shadow) in &passes {
+            for item in &items {
+                if bold_only && !item.bold {
+                    continue;
+                }
+                let Some((tex_id, tex_w, tex_h)) = self.glyph_texture(ctx, item) else {
+                    continue;
+                };
+                let scale = glyph_dest_scale(item.page);
+                let color = if is_shadow {
+                    shadow_rgb(item.color)
+                } else {
+                    item.color
+                };
+                let uv = Rect::from_min_max(
+                    pos2(item.rect.x as f32 / tex_w, item.rect.y as f32 / tex_h),
+                    pos2(
+                        (item.rect.x + item.rect.width) as f32 / tex_w,
+                        (item.rect.y + item.rect.height) as f32 / tex_h,
+                    ),
+                );
+                let dest = Rect::from_min_size(
+                    pos2(
+                        origin_x + (ox + item.x_offset + item.left_trim * scale) * unit,
+                        origin_y + oy * unit,
+                    ),
+                    vec2(
+                        item.rect.width as f32 * scale * unit,
+                        item.rect.height as f32 * scale * unit,
+                    ),
+                );
+                painter.image(
+                    tex_id,
+                    dest,
+                    uv,
+                    Color32::from_rgb(color.0, color.1, color.2),
+                );
+            }
+        }
+    }
+
+    fn draw_aligned(
+        &mut self,
+        ctx: &Context,
+        painter: &Painter,
+        anchor: TextAnchor,
+        unit: f32,
+        text: &str,
+        rgb: (u8, u8, u8),
+        shadow: bool,
+    ) {
+        if !unit.is_finite() || unit <= 0.0 {
+            return;
+        }
+        for (i, line) in text.split('\n').enumerate() {
+            let dy = i as f32 * 10.0 * unit;
+            let w = self.width(line) * unit;
+            // Centring uses vanilla integer halving: the string
+            // width (an integer number of GUI px) is halved with
+            // truncation before scaling, as in
+            // `Gui.drawCenteredString`.
+            let half_w = (self.width(line) / 2.0).trunc() * unit;
+            let (x, y) = match anchor {
+                TextAnchor::LeftTop(x, y) => (x, y + dy),
+                TextAnchor::CenterTop(cx, y) => (cx - half_w, y + dy),
+                TextAnchor::Center(cx, cy) => (cx - half_w, cy - GLYPH_HEIGHT_PX / 2.0 * unit + dy),
+                TextAnchor::RightBottom(rx, by) => (rx - w, by - GLYPH_HEIGHT_PX * unit + dy),
+            };
+            if self.available() {
+                self.draw_line(ctx, painter, x, y, unit, line, rgb, shadow);
+            } else {
+                // Missing-assets fallback: egui proportional text at
+                // the same anchor/size, shadow pass included.
+                let font = FontId::proportional(GLYPH_HEIGHT_PX * unit);
+                if shadow {
+                    painter.text(
+                        pos2(x + unit, y + unit),
+                        Align2::LEFT_TOP,
+                        line,
+                        font.clone(),
+                        shadow_color(rgb),
+                    );
+                }
+                painter.text(
+                    pos2(x, y),
+                    Align2::LEFT_TOP,
+                    line,
+                    font,
+                    Color32::from_rgb(rgb.0, rgb.1, rgb.2),
+                );
+            }
+        }
+    }
+
+    /// Draw `text` with its top-left at (`x`, `y`) points.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_left_top(
+        &mut self,
+        ctx: &Context,
+        painter: &Painter,
+        x: f32,
+        y: f32,
+        unit: f32,
+        text: &str,
+        rgb: (u8, u8, u8),
+        shadow: bool,
+    ) {
+        self.draw_aligned(
+            ctx,
+            painter,
+            TextAnchor::LeftTop(x, y),
+            unit,
+            text,
+            rgb,
+            shadow,
+        );
+    }
+
+    /// Draw `text` centred horizontally on `cx`, top edge at `y`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_centered_top(
+        &mut self,
+        ctx: &Context,
+        painter: &Painter,
+        cx: f32,
+        y: f32,
+        unit: f32,
+        text: &str,
+        rgb: (u8, u8, u8),
+        shadow: bool,
+    ) {
+        self.draw_aligned(
+            ctx,
+            painter,
+            TextAnchor::CenterTop(cx, y),
+            unit,
+            text,
+            rgb,
+            shadow,
+        );
+    }
+
+    /// Draw `text` centred on `center` (both axes).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_centered_at(
+        &mut self,
+        ctx: &Context,
+        painter: &Painter,
+        center: Pos2,
+        unit: f32,
+        text: &str,
+        rgb: (u8, u8, u8),
+        shadow: bool,
+    ) {
+        self.draw_aligned(
+            ctx,
+            painter,
+            TextAnchor::Center(center.x, center.y),
+            unit,
+            text,
+            rgb,
+            shadow,
+        );
+    }
+
+    /// Draw `text` with its bottom-right corner at `pos`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_right_bottom(
+        &mut self,
+        ctx: &Context,
+        painter: &Painter,
+        pos: Pos2,
+        unit: f32,
+        text: &str,
+        rgb: (u8, u8, u8),
+        shadow: bool,
+    ) {
+        self.draw_aligned(
+            ctx,
+            painter,
+            TextAnchor::RightBottom(pos.x, pos.y),
+            unit,
+            text,
+            rgb,
+            shadow,
+        );
+    }
+}
+
 /// Measured slider mapping: `clamp((mx - (x+4)) / (w-8), 0, 1)`.
 pub fn slider_frac_from_x(rect: Rect, mouse_x: f32) -> f32 {
     let travel = (rect.width() - KNOB_W).max(1.0);
     ((mouse_x - (rect.min.x + KNOB_W / 2.0)) / travel).clamp(0.0, 1.0)
+}
+
+/// In-world dim gradient colour at fraction `t` (0 = top, 1 =
+/// bottom): `0xC0101010` -> `0xD0101010` with every channel lerped
+/// (RGB is constant 16; alpha runs 192 -> 208).
+pub fn dim_gradient_rgba(t: f32) -> (u8, u8, u8, u8) {
+    let t = t.clamp(0.0, 1.0);
+    let lerp = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+    (lerp(16, 16), lerp(16, 16), lerp(16, 16), lerp(192, 208))
 }
 
 /// Vanilla text shadow colour: `(c & 0xFCFCFC) >> 2` per channel.
@@ -1642,6 +2052,52 @@ pub fn shadow_color(rgb: (u8, u8, u8)) -> Color32 {
     )
 }
 
+/// Pause title glyph-top y in GUI pixels (vanilla
+/// `drawCenteredString(..., width / 2, 40, 0xFFFFFF)`).
+pub const PAUSE_TITLE_Y: f32 = 40.0;
+
+/// Half-width pause column button width (vanilla 98px pair buttons,
+/// left at `width/2 - 100`, right at `width/2 + 2`).
+pub const PAUSE_HALF_BUTTON_W: f32 = 98.0;
+
+/// Pure vanilla `GuiIngameMenu` geometry for a scaled screen of
+/// `scaled_w` x `scaled_h` GUI pixels (integer halves/quarters, as
+/// in vanilla): Back to Game `h/4+8` full width; Achievements /
+/// Statistics `h/4+32` as a 98px pair; an empty row at `h/4+56`;
+/// Options... / Open to LAN `h/4+80` as a 98px pair; Save and Quit
+/// to Title `h/4+104` full width. Rects are relative to the screen
+/// origin (add `screen.min` when drawing).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PauseLayout {
+    pub title_y: f32,
+    pub back_to_game: Rect,
+    pub achievements: Rect,
+    pub stats: Rect,
+    pub options: Rect,
+    pub share_to_lan: Rect,
+    pub save_and_quit: Rect,
+}
+
+/// [`pause_layout`] for float GUI-pixel dimensions (truncated to
+/// the integer scaled size first, matching vanilla int geometry).
+pub fn pause_layout(scaled_w: f32, scaled_h: f32) -> PauseLayout {
+    let w = scaled_w.max(0.0) as i32;
+    let h = scaled_h.max(0.0) as i32;
+    let half = w / 2;
+    let quarter = h / 4;
+    let rect =
+        |x: i32, y: i32, bw: f32| Rect::from_min_size(pos2(x as f32, y as f32), vec2(bw, BUTTON_H));
+    PauseLayout {
+        title_y: PAUSE_TITLE_Y,
+        back_to_game: rect(half - 100, quarter + 8, BUTTON_W),
+        achievements: rect(half - 100, quarter + 32, PAUSE_HALF_BUTTON_W),
+        stats: rect(half + 2, quarter + 32, PAUSE_HALF_BUTTON_W),
+        options: rect(half - 100, quarter + 80, PAUSE_HALF_BUTTON_W),
+        share_to_lan: rect(half + 2, quarter + 80, PAUSE_HALF_BUTTON_W),
+        save_and_quit: rect(half - 100, quarter + 104, BUTTON_W),
+    }
+}
+
 fn uv(x: f32, y: f32, w: f32, h: f32) -> Rect {
     Rect::from_min_max(
         pos2(x / SHEET, y / SHEET),
@@ -1649,22 +2105,18 @@ fn uv(x: f32, y: f32, w: f32, h: f32) -> Rect {
     )
 }
 
-fn shadowed_text(painter: &Painter, center: Pos2, text: &str, size: f32, rgb: (u8, u8, u8)) {
-    let font = FontId::proportional(size);
-    painter.text(
-        center + vec2(1.0, 1.0),
-        Align2::CENTER_CENTER,
-        text,
-        font.clone(),
-        shadow_color(rgb),
-    );
-    painter.text(
-        center,
-        Align2::CENTER_CENTER,
-        text,
-        font,
-        Color32::from_rgb(rgb.0, rgb.1, rgb.2),
-    );
+/// Centred shadowed bitmap text (button/slider labels, list rows).
+/// `center` is the anchor point in screen points (1 unit = 1 GUI px
+/// on these screens); the shadow pass offsets (+1,+1) GUI px.
+fn shadowed_text(
+    bitmap: &mut BitmapText,
+    ctx: &Context,
+    painter: &Painter,
+    center: Pos2,
+    text: &str,
+    rgb: (u8, u8, u8),
+) {
+    bitmap.draw_centered_at(ctx, painter, center, 1.0, text, rgb, true);
 }
 
 /// Naive word wrap for the snooper description (painter text does
@@ -1758,6 +2210,8 @@ fn draw_button_face(
 /// click while enabled. `id` is diagnostic (layout parity with the
 /// `mc189-gui` widget ids); hit-testing uses `rect` directly.
 fn widget_button(
+    bitmap: &mut BitmapText,
+    ctx: &Context,
     painter: &Painter,
     tex: Option<&TextureHandle>,
     input: &FrameInput,
@@ -1775,36 +2229,39 @@ fn widget_button(
         (ROW_NORMAL, TEXT_NORMAL, Color32::from_rgb(80, 80, 80))
     };
     draw_button_face(painter, tex, rect, row, fallback);
-    shadowed_text(painter, rect.center(), label, GUI_FONT_SIZE, rgb);
+    shadowed_text(bitmap, ctx, painter, rect.center(), label, rgb);
     clicked(input, rect, enabled)
 }
 
 /// Draw track+knob+label slider; returns the new fraction.
 /// Dragging state lives in `ui.dragging` (vanilla sliders grab on
 /// press anywhere in the rect and follow until release).
+#[allow(clippy::too_many_arguments)]
 fn widget_slider(
+    bitmap: &mut BitmapText,
+    ctx: &Context,
     painter: &Painter,
     tex: Option<&TextureHandle>,
     input: &FrameInput,
-    ui: &mut ScreensUi,
+    dragging: &mut Option<&'static str>,
     id: &'static str,
     rect: Rect,
     frac: f32,
     label: &str,
 ) -> f32 {
     let mut value = frac.clamp(0.0, 1.0);
-    if ui.dragging.is_none() && input.primary_pressed && hovered(input, rect) {
-        ui.dragging = Some(id);
+    if dragging.is_none() && input.primary_pressed && hovered(input, rect) {
+        *dragging = Some(id);
     }
-    if ui.dragging == Some(id) {
+    if *dragging == Some(id) {
         if let Some(p) = input.pointer {
             value = slider_frac_from_x(rect, p.x);
         }
         if !input.primary_down {
-            ui.dragging = None;
+            *dragging = None;
         }
     }
-    let active = ui.dragging == Some(id) || hovered(input, rect);
+    let active = *dragging == Some(id) || hovered(input, rect);
     // Track: dark y=46 row in two halves. Knob: 8px y=66/y=86 slice.
     draw_button_face(
         painter,
@@ -1837,7 +2294,7 @@ fn widget_slider(
             );
         }
     }
-    shadowed_text(painter, rect.center(), label, GUI_FONT_SIZE, TEXT_NORMAL);
+    shadowed_text(bitmap, ctx, painter, rect.center(), label, TEXT_NORMAL);
     value
 }
 
@@ -1869,11 +2326,15 @@ fn draw_background(
             }
         },
         ScreenBackground::DimGradient => {
-            // Translucent 0x10.. bands, alpha 192 -> 208 top to bottom.
-            let bands = 24;
+            // Vanilla in-world backdrop: one gradient rect from
+            // 0xC0101010 (top) to 0xD0101010 (bottom). Banded per
+            // screen point row here (centre-interpolated), which is
+            // indistinguishable from the single quad at 1pt rows.
+            let bands = (screen.height().ceil() as usize).clamp(1, 1024);
             let band_h = screen.height() / bands as f32;
             for i in 0..bands {
-                let alpha = 192 + ((i as u32 * 16) / bands as u32).min(16);
+                let t = (i as f32 + 0.5) / bands as f32;
+                let (r, g, b, a) = dim_gradient_rgba(t);
                 let rect = Rect::from_min_size(
                     pos2(screen.min.x, screen.min.y + band_h * i as f32),
                     vec2(screen.width(), band_h + 1.0),
@@ -1881,20 +2342,32 @@ fn draw_background(
                 painter.rect_filled(
                     rect,
                     Rounding::ZERO,
-                    Color32::from_rgba_unmultiplied(16, 16, 16, alpha as u8),
+                    Color32::from_rgba_unmultiplied(r, g, b, a),
                 );
             }
         }
     }
 }
 
-fn title(painter: &Painter, screen: Rect, y: f32, text: &str) {
-    shadowed_text(
+/// Centred white shadowed screen title; `y` is the glyph top
+/// (vanilla `drawCenteredString` semantics).
+fn title(
+    bitmap: &mut BitmapText,
+    ctx: &Context,
+    painter: &Painter,
+    screen: Rect,
+    y: f32,
+    text: &str,
+) {
+    bitmap.draw_centered_top(
+        ctx,
         painter,
-        pos2(screen.center().x, y + GUI_FONT_SIZE / 2.0),
+        screen.center().x,
+        y,
+        1.0,
         text,
-        GUI_FONT_SIZE,
-        TEXT_NORMAL,
+        (255, 255, 255),
+        true,
     );
 }
 
@@ -1909,6 +2382,8 @@ fn half_cols(screen: Rect) -> (f32, f32) {
 }
 
 fn done_button(
+    bitmap: &mut BitmapText,
+    ctx: &Context,
     painter: &Painter,
     tex: Option<&TextureHandle>,
     input: &FrameInput,
@@ -1916,7 +2391,7 @@ fn done_button(
     label: &str,
 ) -> bool {
     let rect = cell(screen.center().x - 100.0, screen.max.y - 29.0, BUTTON_W);
-    widget_button(painter, tex, input, "done", rect, label, true)
+    widget_button(bitmap, ctx, painter, tex, input, "done", rect, label, true)
 }
 
 fn cycle_label(lang: &LangMap, base_key: &str, value_key: &str) -> String {
@@ -1946,6 +2421,7 @@ impl ScreensUi {
             return None;
         }
         self.ensure_assets(ctx, assets_root, &settings.language.clone());
+        self.bitmap.ensure(ctx, assets_root, "mc189-screens-font");
         settings.clamp();
 
         let input = frame_input(ctx);
@@ -1965,72 +2441,123 @@ impl ScreensUi {
         let screen_rect = ctx.screen_rect();
         let painter =
             ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("mc189-screens-ui")));
-        draw_background(&painter, self.dirt.as_ref(), self.background, screen_rect);
+        // The pause screen always dims the live world behind it
+        // (vanilla `drawDefaultBackground` with a world loaded);
+        // sub-screens opened from pause inherit the caller's
+        // `background` choice, no-world menus keep the dirt tiles.
+        let background = if self.screen == UiScreen::Pause {
+            ScreenBackground::DimGradient
+        } else {
+            self.background
+        };
+        draw_background(&painter, self.dirt.as_ref(), background, screen_rect);
         let tex = self.widgets.clone();
 
         match self.screen {
             UiScreen::None => None,
             UiScreen::Pause => {
-                self.draw_pause(&painter, tex.as_ref(), &input, settings, screen_rect)
+                self.draw_pause(&painter, tex.as_ref(), &input, ctx, settings, screen_rect)
             }
             UiScreen::Options => {
-                self.draw_options(&painter, tex.as_ref(), &input, settings, screen_rect)
+                self.draw_options(&painter, tex.as_ref(), &input, ctx, settings, screen_rect)
             }
             UiScreen::Video => {
-                self.draw_video(&painter, tex.as_ref(), &input, settings, screen_rect)
+                self.draw_video(&painter, tex.as_ref(), &input, ctx, settings, screen_rect)
             }
             UiScreen::Controls => {
                 self.draw_controls(&painter, tex.as_ref(), &input, ctx, settings, screen_rect)
             }
             UiScreen::MouseSettings => {
-                self.draw_mouse_settings(&painter, tex.as_ref(), &input, settings, screen_rect)
+                self.draw_mouse_settings(&painter, tex.as_ref(), &input, ctx, settings, screen_rect)
             }
             UiScreen::Language => {
                 self.draw_language(&painter, tex.as_ref(), &input, ctx, settings, screen_rect)
             }
             UiScreen::MusicSounds => {
-                self.draw_music_sounds(&painter, tex.as_ref(), &input, settings, screen_rect)
+                self.draw_music_sounds(&painter, tex.as_ref(), &input, ctx, settings, screen_rect)
             }
-            UiScreen::Chat => self.draw_chat(&painter, tex.as_ref(), &input, settings, screen_rect),
+            UiScreen::Chat => {
+                self.draw_chat(&painter, tex.as_ref(), &input, ctx, settings, screen_rect)
+            }
             UiScreen::Snooper => {
-                self.draw_snooper(&painter, tex.as_ref(), &input, settings, screen_rect)
+                self.draw_snooper(&painter, tex.as_ref(), &input, ctx, settings, screen_rect)
             }
         }
     }
 
-    /// Pause (GuiIngameMenu, singleplayer): Back to Game / Options... /
-    /// Open to LAN / Save and Quit to Title. Title = `menu.game`.
+    /// Pause (`GuiIngameMenu`, singleplayer), vanilla geometry
+    /// ([`pause_layout`]): centred white `menu.game` title at y=40
+    /// over the dimmed world; Back to Game full width; an
+    /// Achievements / Statistics 98px pair; an empty row; an
+    /// Options... / Open to LAN 98px pair (LAN enabled: this client
+    /// runs an integrated singleplayer world that is not public);
+    /// Save and Quit to Title full width. Achievements/Statistics
+    /// and Open to LAN have no screens in this slice: they return
+    /// their actions and stay on the pause screen.
     pub fn draw_pause(
         &mut self,
         painter: &Painter,
         tex: Option<&TextureHandle>,
         input: &FrameInput,
+        ctx: &Context,
         settings: &mut GameSettings,
         screen: Rect,
     ) -> Option<UiAction> {
         settings.clamp();
         let lang = self.lang.clone();
-        let total = BUTTON_PITCH * 4.0 - 4.0;
-        let start_y = ((screen.height() - total) / 2.0).max(28.0);
-        title(painter, screen, start_y - 26.0, lang.get("menu.game"));
-        let x = screen.center().x - 100.0;
-        let mut action = None;
-        let rows: [(&str, &str, bool); 4] = [
-            ("back_to_game", "menu.returnToGame", true),
-            ("options", "menu.options", true),
-            ("share_to_lan", "menu.shareToLan", true),
-            ("save_and_quit", "menu.returnToMenu", true),
+        let layout = pause_layout(screen.width(), screen.height());
+        let at = |r: Rect| r.translate(screen.min.to_vec2());
+        self.bitmap.draw_centered_top(
+            ctx,
+            painter,
+            // Vanilla centres on the integer `width / 2`.
+            screen.min.x + (screen.width() as i32 / 2) as f32,
+            screen.min.y + layout.title_y,
+            1.0,
+            lang.get("menu.game"),
+            (255, 255, 255),
+            true,
+        );
+        let mut action: Option<UiAction> = None;
+        let mut click = |act: UiAction| action = Some(act);
+        let rows: [(Rect, &str, UiAction); 6] = [
+            (
+                at(layout.back_to_game),
+                "menu.returnToGame",
+                UiAction::BackToGame,
+            ),
+            (
+                at(layout.achievements),
+                "gui.achievements",
+                UiAction::OpenAchievements,
+            ),
+            (at(layout.stats), "gui.stats", UiAction::OpenStats),
+            (at(layout.options), "menu.options", UiAction::OpenOptions),
+            (
+                at(layout.share_to_lan),
+                "menu.shareToLan",
+                UiAction::OpenToLan,
+            ),
+            (
+                at(layout.save_and_quit),
+                "menu.returnToMenu",
+                UiAction::SaveAndQuitToTitle,
+            ),
         ];
-        for (i, (id, key, enabled)) in rows.iter().enumerate() {
-            let rect = cell(x, start_y + BUTTON_PITCH * i as f32, BUTTON_W);
+        for (rect, key, act) in rows {
             let label = lang.get(key).to_string();
-            if widget_button(painter, tex, input, id, rect, &label, *enabled) {
-                action = Some(match *id {
-                    "back_to_game" => UiAction::BackToGame,
-                    "options" => UiAction::OpenOptions,
-                    "share_to_lan" => UiAction::OpenToLan,
-                    _ => UiAction::SaveAndQuitToTitle,
-                });
+            if widget_button(
+                &mut self.bitmap,
+                ctx,
+                painter,
+                tex,
+                input,
+                key,
+                rect,
+                &label,
+                true,
+            ) {
+                click(act);
             }
         }
         if matches!(action, Some(UiAction::BackToGame)) {
@@ -2051,12 +2578,20 @@ impl ScreensUi {
         painter: &Painter,
         tex: Option<&TextureHandle>,
         input: &FrameInput,
+        ctx: &Context,
         settings: &mut GameSettings,
         screen: Rect,
     ) -> Option<UiAction> {
         settings.clamp();
         let lang = self.lang.clone();
-        title(painter, screen, 12.0, lang.get("options.title"));
+        title(
+            &mut self.bitmap,
+            ctx,
+            painter,
+            screen,
+            12.0,
+            lang.get("options.title"),
+        );
         let (lx, rx) = half_cols(screen);
         let y0 = 30.0;
         let row = |i: usize| y0 + BUTTON_PITCH * i as f32;
@@ -2070,10 +2605,12 @@ impl ScreensUi {
             settings.fov.round() as i32
         );
         let new_frac = widget_slider(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
-            self,
+            &mut self.dragging,
             "fov",
             cell(lx, row(0), HALF_BUTTON_W),
             fov_frac,
@@ -2082,6 +2619,8 @@ impl ScreensUi {
         settings.set_fov(FOV_MIN + new_frac * (FOV_MAX - FOV_MIN));
         let label = cycle_label(&lang, "options.difficulty", settings.difficulty.label_key());
         if widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -2096,6 +2635,8 @@ impl ScreensUi {
         // Graphics cycle | Render Distance slider
         let label = cycle_label(&lang, "options.graphics", settings.graphics.label_key());
         if widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -2114,10 +2655,12 @@ impl ScreensUi {
             settings.render_distance
         );
         let new_frac = widget_slider(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
-            self,
+            &mut self.dragging,
             "render_distance",
             cell(rx, row(1), HALF_BUTTON_W),
             rd_frac,
@@ -2131,6 +2674,8 @@ impl ScreensUi {
         // Particles cycle | GUI Scale cycle
         let label = cycle_label(&lang, "options.particles", settings.particles.label_key());
         if widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -2143,6 +2688,8 @@ impl ScreensUi {
         }
         let label = cycle_label(&lang, "options.guiScale", settings.gui_scale.label_key());
         if widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -2157,6 +2704,8 @@ impl ScreensUi {
         // View Bobbing | Mouse Settings...
         let label = toggle_label(&lang, "options.viewBobbing", settings.view_bobbing);
         if widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -2168,6 +2717,8 @@ impl ScreensUi {
             settings.view_bobbing = !settings.view_bobbing;
         }
         if widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -2182,6 +2733,8 @@ impl ScreensUi {
 
         // Music & Sounds... | Video Settings...
         if widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -2194,6 +2747,8 @@ impl ScreensUi {
             action = Some(UiAction::OpenMusicSounds);
         }
         if widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -2208,6 +2763,8 @@ impl ScreensUi {
 
         // Controls... | Language...
         if widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -2220,6 +2777,8 @@ impl ScreensUi {
             action = Some(UiAction::OpenControls);
         }
         if widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -2234,6 +2793,8 @@ impl ScreensUi {
 
         // Chat Settings... | Snooper Settings...
         if widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -2246,6 +2807,8 @@ impl ScreensUi {
             action = Some(UiAction::OpenChatSettings);
         }
         if widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -2260,6 +2823,8 @@ impl ScreensUi {
 
         // Skin Customization... (stub, disabled) | Resource Packs... (stub action)
         widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -2269,6 +2834,8 @@ impl ScreensUi {
             false,
         );
         if widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -2283,6 +2850,8 @@ impl ScreensUi {
 
         // Broadcast Settings... (stub, disabled) | Super Secret Settings
         widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -2292,6 +2861,8 @@ impl ScreensUi {
             false,
         );
         if widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -2303,7 +2874,15 @@ impl ScreensUi {
             action = Some(UiAction::SuperSecretSettings);
         }
 
-        if done_button(painter, tex, input, screen, lang.get("gui.done")) {
+        if done_button(
+            &mut self.bitmap,
+            ctx,
+            painter,
+            tex,
+            input,
+            screen,
+            lang.get("gui.done"),
+        ) {
             self.done_target();
             return Some(UiAction::Done);
         }
@@ -2319,12 +2898,20 @@ impl ScreensUi {
         painter: &Painter,
         tex: Option<&TextureHandle>,
         input: &FrameInput,
+        ctx: &Context,
         settings: &mut GameSettings,
         screen: Rect,
     ) -> Option<UiAction> {
         settings.clamp();
         let lang = self.lang.clone();
-        title(painter, screen, 12.0, lang.get("options.videoTitle"));
+        title(
+            &mut self.bitmap,
+            ctx,
+            painter,
+            screen,
+            12.0,
+            lang.get("options.videoTitle"),
+        );
         let (lx, rx) = half_cols(screen);
         let y0 = 30.0;
         let row = |i: usize| y0 + BUTTON_PITCH * i as f32;
@@ -2338,10 +2925,12 @@ impl ScreensUi {
             settings.fov.round() as i32
         );
         let v = widget_slider(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
-            self,
+            &mut self.dragging,
             "v_fov",
             cell(lx, row(0), HALF_BUTTON_W),
             fov_frac,
@@ -2356,10 +2945,12 @@ impl ScreensUi {
             settings.render_distance
         );
         let v = widget_slider(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
-            self,
+            &mut self.dragging,
             "v_rd",
             cell(rx, row(0), HALF_BUTTON_W),
             rd_frac,
@@ -2373,6 +2964,8 @@ impl ScreensUi {
         // Graphics | Smooth Lighting
         let label = cycle_label(&lang, "options.graphics", settings.graphics.label_key());
         if widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -2385,6 +2978,8 @@ impl ScreensUi {
         }
         let label = cycle_label(&lang, "options.ao", settings.smooth_lighting.label_key());
         if widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -2399,6 +2994,8 @@ impl ScreensUi {
         // Clouds | Particles
         let label = cycle_label(&lang, "options.renderClouds", settings.clouds.label_key());
         if widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -2411,6 +3008,8 @@ impl ScreensUi {
         }
         let label = cycle_label(&lang, "options.particles", settings.particles.label_key());
         if widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -2425,6 +3024,8 @@ impl ScreensUi {
         // GUI Scale | Mipmap Levels
         let label = cycle_label(&lang, "options.guiScale", settings.gui_scale.label_key());
         if widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -2441,6 +3042,8 @@ impl ScreensUi {
             settings.mipmap_levels
         );
         if widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -2468,10 +3071,12 @@ impl ScreensUi {
             )
         };
         let v = widget_slider(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
-            self,
+            &mut self.dragging,
             "v_framerate",
             cell(lx, row(4), HALF_BUTTON_W),
             fr_frac,
@@ -2484,10 +3089,12 @@ impl ScreensUi {
             (settings.brightness * 100.0).round() as i32
         );
         let v = widget_slider(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
-            self,
+            &mut self.dragging,
             "v_gamma",
             cell(rx, row(4), HALF_BUTTON_W),
             settings.brightness,
@@ -2498,6 +3105,8 @@ impl ScreensUi {
         // Fullscreen | Use VSync
         let label = toggle_label(&lang, "options.fullscreen", settings.fullscreen);
         if widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -2511,6 +3120,8 @@ impl ScreensUi {
         }
         let label = toggle_label(&lang, "options.vsync", settings.use_vsync);
         if widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -2525,6 +3136,8 @@ impl ScreensUi {
         // Use VBOs | Advanced OpenGL
         let label = toggle_label(&lang, "options.vbo", settings.use_vbo);
         if widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -2537,6 +3150,8 @@ impl ScreensUi {
         }
         let label = toggle_label(&lang, "options.advancedOpengl", settings.advanced_opengl);
         if widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -2555,6 +3170,8 @@ impl ScreensUi {
             settings.alternate_blocks,
         );
         if widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -2567,6 +3184,8 @@ impl ScreensUi {
         }
         let label = toggle_label(&lang, "options.entityShadows", settings.entity_shadows);
         if widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -2581,6 +3200,8 @@ impl ScreensUi {
         // View Bobbing | Saturation slider
         let label = toggle_label(&lang, "options.viewBobbing", settings.view_bobbing);
         if widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -2597,10 +3218,12 @@ impl ScreensUi {
             (settings.saturation * 100.0).round() as i32
         );
         let v = widget_slider(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
-            self,
+            &mut self.dragging,
             "v_sat",
             cell(rx, row(8), HALF_BUTTON_W),
             settings.saturation,
@@ -2611,6 +3234,8 @@ impl ScreensUi {
         // Enable FBOs | 3D Anaglyph
         let label = toggle_label(&lang, "options.fboEnable", settings.enable_fbo);
         if widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -2623,6 +3248,8 @@ impl ScreensUi {
         }
         let label = toggle_label(&lang, "options.anaglyph", settings.anaglyph_3d);
         if widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -2637,6 +3264,8 @@ impl ScreensUi {
         // Bottom row: Super Secret Settings | Done (150px pair).
         let bottom_y = screen.max.y - 29.0;
         if widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -2648,6 +3277,8 @@ impl ScreensUi {
             action = Some(UiAction::SuperSecretSettings);
         }
         if widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -2679,7 +3310,14 @@ impl ScreensUi {
     ) -> Option<UiAction> {
         settings.clamp();
         let lang = self.lang.clone();
-        title(painter, screen, 12.0, lang.get("controls.title"));
+        title(
+            &mut self.bitmap,
+            ctx,
+            painter,
+            screen,
+            12.0,
+            lang.get("controls.title"),
+        );
 
         // Capture scan first (events of this frame).
         if let Some(target) = self.listening {
@@ -2731,12 +3369,15 @@ impl ScreensUi {
             let bind = settings.keybinds.get(*target);
             let is_listening = self.listening == Some(*target);
             // Action name, left-aligned in the left column.
-            painter.text(
-                pos2(label_x + 4.0, y + BUTTON_H / 2.0),
-                Align2::LEFT_CENTER,
+            self.bitmap.draw_left_top(
+                ctx,
+                painter,
+                label_x + 4.0,
+                y + BUTTON_H / 2.0 - GLYPH_HEIGHT_PX / 2.0,
+                1.0,
                 &name,
-                FontId::proportional(GUI_FONT_SIZE),
-                Color32::from_rgb(224, 224, 224),
+                TEXT_NORMAL,
+                true,
             );
             let fixed = target.is_mouse_fixed();
             let bind_label = if is_listening {
@@ -2745,13 +3386,25 @@ impl ScreensUi {
                 key_display(bind, &lang)
             };
             let rect = cell(bind_x, y, HALF_BUTTON_W);
-            if widget_button(painter, tex, input, "bind", rect, &bind_label, !fixed) {
+            if widget_button(
+                &mut self.bitmap,
+                ctx,
+                painter,
+                tex,
+                input,
+                "bind",
+                rect,
+                &bind_label,
+                !fixed,
+            ) {
                 self.listening = Some(*target);
             }
             // Per-row reset when modified.
             if !fixed && !settings.keybinds.is_default(*target) {
                 let reset_rect = cell(bind_x - 52.0, y, 48.0);
                 if widget_button(
+                    &mut self.bitmap,
+                    ctx,
                     painter,
                     tex,
                     input,
@@ -2769,6 +3422,8 @@ impl ScreensUi {
         // Footer: Mouse Settings... | Reset Keys, then Done.
         let mut action = None;
         if widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -2782,6 +3437,8 @@ impl ScreensUi {
         }
         let reset_label = lang.get("controls.resetAll").to_string();
         if widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -2793,7 +3450,15 @@ impl ScreensUi {
             settings.keybinds.reset();
             self.listening = None;
         }
-        if done_button(painter, tex, input, screen, lang.get("gui.done")) {
+        if done_button(
+            &mut self.bitmap,
+            ctx,
+            painter,
+            tex,
+            input,
+            screen,
+            lang.get("gui.done"),
+        ) {
             self.done_target();
             return Some(UiAction::Done);
         }
@@ -2807,12 +3472,20 @@ impl ScreensUi {
         painter: &Painter,
         tex: Option<&TextureHandle>,
         input: &FrameInput,
+        ctx: &Context,
         settings: &mut GameSettings,
         screen: Rect,
     ) -> Option<UiAction> {
         settings.clamp();
         let lang = self.lang.clone();
-        title(painter, screen, 12.0, "Mouse Settings");
+        title(
+            &mut self.bitmap,
+            ctx,
+            painter,
+            screen,
+            12.0,
+            "Mouse Settings",
+        );
         let (lx, rx) = half_cols(screen);
         let y0 = 44.0;
         let row = |i: usize| y0 + BUTTON_PITCH * i as f32;
@@ -2823,10 +3496,12 @@ impl ScreensUi {
             (settings.mouse_sensitivity * 100.0).round() as i32
         );
         let v = widget_slider(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
-            self,
+            &mut self.dragging,
             "sens",
             cell(lx, row(0), HALF_BUTTON_W),
             settings.mouse_sensitivity,
@@ -2836,6 +3511,8 @@ impl ScreensUi {
 
         let label = toggle_label(&lang, "options.invertMouse", settings.invert_mouse_y);
         if widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -2848,6 +3525,8 @@ impl ScreensUi {
         }
         let label = toggle_label(&lang, "options.touchscreen", settings.touchscreen);
         if widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -2859,7 +3538,15 @@ impl ScreensUi {
             settings.touchscreen = !settings.touchscreen;
         }
 
-        if done_button(painter, tex, input, screen, lang.get("gui.done")) {
+        if done_button(
+            &mut self.bitmap,
+            ctx,
+            painter,
+            tex,
+            input,
+            screen,
+            lang.get("gui.done"),
+        ) {
             self.done_target();
             return Some(UiAction::Done);
         }
@@ -2879,7 +3566,14 @@ impl ScreensUi {
     ) -> Option<UiAction> {
         settings.clamp();
         let lang = self.lang.clone();
-        title(painter, screen, 12.0, lang.get("options.language"));
+        title(
+            &mut self.bitmap,
+            ctx,
+            painter,
+            screen,
+            12.0,
+            lang.get("options.language"),
+        );
         let list_top = 36.0;
         let list_bottom = screen.max.y - 29.0 - BUTTON_PITCH - 16.0;
         let list_h = (list_bottom - list_top).max(0.0);
@@ -2912,7 +3606,14 @@ impl ScreensUi {
                 painter.rect_filled(rect, Rounding::ZERO, Color32::from_rgb(60, 60, 60));
             }
             let rgb = if selected { TEXT_HOVER } else { TEXT_NORMAL };
-            shadowed_text(painter, rect.center(), &info.display(), GUI_FONT_SIZE, rgb);
+            shadowed_text(
+                &mut self.bitmap,
+                ctx,
+                painter,
+                rect.center(),
+                &info.display(),
+                rgb,
+            );
             if clicked(input, rect, true) && info.code != settings.language {
                 settings.language = info.code.clone();
                 action = Some(UiAction::LanguageChanged(info.code.clone()));
@@ -2921,13 +3622,22 @@ impl ScreensUi {
         // Warning line above Done (options.languageWarning).
         let warn_y = screen.max.y - 29.0 - 14.0;
         shadowed_text(
+            &mut self.bitmap,
+            ctx,
             painter,
             pos2(screen.center().x, warn_y),
             lang.get("options.languageWarning"),
-            GUI_FONT_SIZE,
             TEXT_NORMAL,
         );
-        if done_button(painter, tex, input, screen, lang.get("gui.done")) {
+        if done_button(
+            &mut self.bitmap,
+            ctx,
+            painter,
+            tex,
+            input,
+            screen,
+            lang.get("gui.done"),
+        ) {
             self.done_target();
             return Some(UiAction::Done);
         }
@@ -2941,12 +3651,20 @@ impl ScreensUi {
         painter: &Painter,
         tex: Option<&TextureHandle>,
         input: &FrameInput,
+        ctx: &Context,
         settings: &mut GameSettings,
         screen: Rect,
     ) -> Option<UiAction> {
         settings.clamp();
         let lang = self.lang.clone();
-        title(painter, screen, 12.0, lang.get("options.sounds.title"));
+        title(
+            &mut self.bitmap,
+            ctx,
+            painter,
+            screen,
+            12.0,
+            lang.get("options.sounds.title"),
+        );
         let (lx, rx) = half_cols(screen);
         let y0 = 36.0;
         let row = |i: usize| y0 + BUTTON_PITCH * i as f32;
@@ -2967,10 +3685,12 @@ impl ScreensUi {
             let value = settings.sounds.get(i);
             let label = format!("{}: {}%", lang.get(key), (value * 100.0).round() as i32);
             let v = widget_slider(
+                &mut self.bitmap,
+                ctx,
                 painter,
                 tex,
                 input,
-                self,
+                &mut self.dragging,
                 ids[i],
                 cell(col, row(r), HALF_BUTTON_W),
                 value,
@@ -2978,7 +3698,15 @@ impl ScreensUi {
             );
             settings.sounds.set(i, v);
         }
-        if done_button(painter, tex, input, screen, lang.get("gui.done")) {
+        if done_button(
+            &mut self.bitmap,
+            ctx,
+            painter,
+            tex,
+            input,
+            screen,
+            lang.get("gui.done"),
+        ) {
             self.done_target();
             return Some(UiAction::Done);
         }
@@ -2992,12 +3720,20 @@ impl ScreensUi {
         painter: &Painter,
         tex: Option<&TextureHandle>,
         input: &FrameInput,
+        ctx: &Context,
         settings: &mut GameSettings,
         screen: Rect,
     ) -> Option<UiAction> {
         settings.clamp();
         let lang = self.lang.clone();
-        title(painter, screen, 12.0, lang.get("options.chat.title"));
+        title(
+            &mut self.bitmap,
+            ctx,
+            painter,
+            screen,
+            12.0,
+            lang.get("options.chat.title"),
+        );
         let (lx, rx) = half_cols(screen);
         let y0 = 36.0;
         let row = |i: usize| y0 + BUTTON_PITCH * i as f32;
@@ -3009,6 +3745,8 @@ impl ScreensUi {
             settings.chat.visibility.label_key(),
         );
         if widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -3021,6 +3759,8 @@ impl ScreensUi {
         }
         let label = toggle_label(&lang, "options.chat.color", settings.chat.colors);
         if widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -3038,10 +3778,12 @@ impl ScreensUi {
             (settings.chat.scale * 100.0).round() as i32
         );
         let v = widget_slider(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
-            self,
+            &mut self.dragging,
             "chat_scale",
             cell(lx, row(1), HALF_BUTTON_W),
             settings.chat.scale,
@@ -3054,10 +3796,12 @@ impl ScreensUi {
             (settings.chat.width * 100.0).round() as i32
         );
         let v = widget_slider(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
-            self,
+            &mut self.dragging,
             "chat_width",
             cell(rx, row(1), HALF_BUTTON_W),
             settings.chat.width,
@@ -3071,10 +3815,12 @@ impl ScreensUi {
             (settings.chat.opacity * 100.0).round() as i32
         );
         let v = widget_slider(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
-            self,
+            &mut self.dragging,
             "chat_opacity",
             cell(lx, row(2), HALF_BUTTON_W),
             settings.chat.opacity,
@@ -3087,10 +3833,12 @@ impl ScreensUi {
             (settings.chat.height_focused * 100.0).round() as i32
         );
         let v = widget_slider(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
-            self,
+            &mut self.dragging,
             "chat_hf",
             cell(rx, row(2), HALF_BUTTON_W),
             settings.chat.height_focused,
@@ -3104,10 +3852,12 @@ impl ScreensUi {
             (settings.chat.height_unfocused * 100.0).round() as i32
         );
         let v = widget_slider(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
-            self,
+            &mut self.dragging,
             "chat_hu",
             cell(lx, row(3), HALF_BUTTON_W),
             settings.chat.height_unfocused,
@@ -3116,6 +3866,8 @@ impl ScreensUi {
         settings.chat.height_unfocused = v.clamp(0.0, 1.0);
         let label = toggle_label(&lang, "options.chat.links", settings.chat.links);
         if widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -3133,6 +3885,8 @@ impl ScreensUi {
             settings.chat.links_prompt,
         );
         if widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -3144,7 +3898,15 @@ impl ScreensUi {
             settings.chat.links_prompt = !settings.chat.links_prompt;
         }
 
-        if done_button(painter, tex, input, screen, lang.get("gui.done")) {
+        if done_button(
+            &mut self.bitmap,
+            ctx,
+            painter,
+            tex,
+            input,
+            screen,
+            lang.get("gui.done"),
+        ) {
             self.done_target();
             return Some(UiAction::Done);
         }
@@ -3159,15 +3921,25 @@ impl ScreensUi {
         painter: &Painter,
         tex: Option<&TextureHandle>,
         input: &FrameInput,
+        ctx: &Context,
         settings: &mut GameSettings,
         screen: Rect,
     ) -> Option<UiAction> {
         settings.clamp();
         let lang = self.lang.clone();
-        title(painter, screen, 12.0, lang.get("options.snooper.title"));
+        title(
+            &mut self.bitmap,
+            ctx,
+            painter,
+            screen,
+            12.0,
+            lang.get("options.snooper.title"),
+        );
         let x = screen.center().x - 100.0;
         let label = toggle_label(&lang, "options.snooper", settings.snooper);
         if widget_button(
+            &mut self.bitmap,
+            ctx,
             painter,
             tex,
             input,
@@ -3179,17 +3951,28 @@ impl ScreensUi {
             settings.snooper = !settings.snooper;
         }
         let desc = lang.get("options.snooper.desc").to_string();
-        let max_chars = ((screen.width() - 40.0) / (GUI_FONT_SIZE * 0.55)).max(20.0) as usize;
-        for (i, line) in wrap_text(&desc, max_chars).iter().enumerate() {
+        // Wrap by real glyph advances when the bitmap font is
+        // loaded (coarse char wrap in the fallback path).
+        let lines = self.bitmap.wrap(&desc, (screen.width() - 40.0).max(20.0));
+        for (i, line) in lines.iter().enumerate() {
             shadowed_text(
+                &mut self.bitmap,
+                ctx,
                 painter,
                 pos2(screen.center().x, 84.0 + BUTTON_PITCH * i as f32),
                 line,
-                GUI_FONT_SIZE,
                 TEXT_NORMAL,
             );
         }
-        if done_button(painter, tex, input, screen, lang.get("gui.done")) {
+        if done_button(
+            &mut self.bitmap,
+            ctx,
+            painter,
+            tex,
+            input,
+            screen,
+            lang.get("gui.done"),
+        ) {
             self.done_target();
             return Some(UiAction::Done);
         }
@@ -3456,6 +4239,139 @@ mod tests {
         // (0xE0 & 0xFC) >> 2 = 56; hover yellow (255,255,160) -> (63,63,40).
         assert_eq!(shadow_color((224, 224, 224)), Color32::from_rgb(56, 56, 56));
         assert_eq!(shadow_color((255, 255, 160)), Color32::from_rgb(63, 63, 40));
+    }
+
+    #[test]
+    fn pause_layout_matches_vanilla_geometry() {
+        // 320x240 scaled minimum: half=160, quarter=60.
+        let l = pause_layout(320.0, 240.0);
+        assert_eq!(l.title_y, 40.0);
+        let check = |r: Rect, x: f32, y: f32, w: f32| {
+            assert_eq!((r.min.x, r.min.y, r.width(), r.height()), (x, y, w, 20.0));
+        };
+        check(l.back_to_game, 60.0, 68.0, 200.0); // h/4 + 8
+        check(l.achievements, 60.0, 92.0, 98.0); // h/4 + 32
+        check(l.stats, 162.0, 92.0, 98.0);
+        check(l.options, 60.0, 140.0, 98.0); // h/4 + 80 (empty row at +56)
+        check(l.share_to_lan, 162.0, 140.0, 98.0);
+        check(l.save_and_quit, 60.0, 164.0, 200.0); // h/4 + 104
+                                                    // The pair columns tile the full-width column exactly:
+                                                    // left 98 + 4px gutter (half+2 - (half-100+98)) + right 98 = 200.
+        assert_eq!(l.stats.min.x - l.achievements.min.x, 102.0);
+        assert_eq!(l.stats.max.x - l.achievements.min.x, 200.0);
+        // Integer halving at odd sizes (426 wide -> half 213).
+        let l2 = pause_layout(426.0, 241.0);
+        assert_eq!(l2.back_to_game.min.x, 113.0);
+        assert_eq!(l2.back_to_game.min.y, 68.0); // 241/4 = 60 (int), +8
+    }
+
+    #[test]
+    fn dim_gradient_endpoints() {
+        assert_eq!(dim_gradient_rgba(0.0), (16, 16, 16, 192)); // 0xC0101010
+        assert_eq!(dim_gradient_rgba(1.0), (16, 16, 16, 208)); // 0xD0101010
+        assert_eq!(dim_gradient_rgba(0.5), (16, 16, 16, 200));
+        // Out-of-range clamps.
+        assert_eq!(dim_gradient_rgba(-1.0), dim_gradient_rgba(0.0));
+        assert_eq!(dim_gradient_rgba(2.0), dim_gradient_rgba(1.0));
+    }
+
+    #[test]
+    fn pause_lang_keys_default_en() {
+        assert_eq!(default_en("menu.game"), Some("Game menu"));
+        assert_eq!(default_en("menu.returnToGame"), Some("Back to Game"));
+        assert_eq!(default_en("gui.achievements"), Some("Achievements"));
+        assert_eq!(default_en("gui.stats"), Some("Statistics"));
+        assert_eq!(default_en("menu.options"), Some("Options..."));
+        assert_eq!(default_en("menu.shareToLan"), Some("Open to LAN"));
+        assert_eq!(
+            default_en("menu.returnToMenu"),
+            Some("Save and Quit to Title")
+        );
+        let lang = LangMap::new("en_US");
+        assert_eq!(lang.get("menu.shareToLan"), "Open to LAN");
+    }
+
+    /// Repo vanilla assets, soft-skipping when the tree is absent.
+    fn vanilla_root() -> Option<PathBuf> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local-assets/vanilla-1.8.9");
+        root.join("assets/minecraft/lang/en_US.lang")
+            .is_file()
+            .then_some(root)
+    }
+
+    #[test]
+    fn real_en_us_pause_strings_when_present() {
+        let Some(root) = vanilla_root() else { return };
+        let text = std::fs::read_to_string(root.join("assets/minecraft/lang/en_US.lang")).unwrap();
+        let table = parse_lang_text(&text);
+        for (key, expected) in [
+            ("menu.game", "Game menu"),
+            ("menu.returnToGame", "Back to Game"),
+            ("gui.achievements", "Achievements"),
+            ("gui.stats", "Statistics"),
+            ("menu.options", "Options..."),
+            ("menu.shareToLan", "Open to LAN"),
+            ("menu.returnToMenu", "Save and Quit to Title"),
+        ] {
+            assert_eq!(
+                table.get(key).map(String::as_str),
+                Some(expected),
+                "en_US {key}"
+            );
+            // Built-in fallback matches the shipped lang value.
+            assert_eq!(default_en(key), Some(expected), "fallback {key}");
+        }
+    }
+
+    #[test]
+    fn real_font_pause_label_coverage_when_present() {
+        let Some(root) = vanilla_root() else { return };
+        let sizes = root.join("assets/minecraft/font/glyph_sizes.bin");
+        if let Ok(meta) = std::fs::metadata(&sizes) {
+            assert_eq!(meta.len(), 65536);
+        }
+        let Ok(font) = Font::load(&root) else { return };
+        // Measured ascii advances (same pins as mc189-gui).
+        assert_eq!(font.glyph_advance('i'), 2.0);
+        assert_eq!(font.glyph_advance('l'), 3.0);
+        assert_eq!(font.glyph_advance('t'), 4.0);
+        assert_eq!(font.glyph_advance('f'), 5.0);
+        assert_eq!(font.glyph_advance('I'), 4.0);
+        assert_eq!(font.glyph_advance(' '), 4.0);
+        // Every pause label glyph has a real ink rect in the sheet.
+        for label in [
+            "Game menu",
+            "Back to Game",
+            "Achievements",
+            "Statistics",
+            "Options...",
+            "Open to LAN",
+            "Save and Quit to Title",
+        ] {
+            for ch in label.chars() {
+                if ch == ' ' {
+                    continue;
+                }
+                assert!(
+                    font.glyph_rect(ch).is_some(),
+                    "no glyph for {ch:?} in {label:?}"
+                );
+            }
+        }
+        assert!(font.string_width("Back to Game") > font.string_width("Back"));
+        // Bold adds +1 per glyph (4 glyphs in "Back").
+        assert_eq!(font.string_width("§lBack"), font.string_width("Back") + 4.0);
+        assert_eq!(font.string_width("§cBack"), font.string_width("Back"));
+    }
+
+    #[test]
+    fn bitmap_fallback_width_without_assets() {
+        let bmp = BitmapText::new();
+        assert!(!bmp.available());
+        assert!(bmp.width("Back") > 0.0);
+        // Fallback wrap still produces lines.
+        let lines = bmp.wrap("one two three four five", 30.0);
+        assert!(lines.len() > 1);
     }
 
     #[test]

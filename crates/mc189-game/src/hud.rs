@@ -54,6 +54,14 @@
 //! setting). At 1280x720 that gives 3, at 854x480 it gives 2, at
 //! 1920x1080 it gives 4 — physical proportions matching vanilla auto.
 //!
+//! The only HUD text (hotbar stack counts, XP level number) draws
+//! with the vanilla bitmap font through
+//! [`crate::screens_ui::BitmapText`] at the same `unit` scale —
+//! glyphs 8 GUI px tall like every other screen — instead of egui's
+//! proportional font. There is no chat-line surface in this module
+//! (no chat renderer exists in the play slice yet); chat *settings*
+//! live on the options screens.
+//!
 //! # Integrator wiring (play.rs / main.rs, not done here)
 //!
 //! 1. `main.rs`: add `mod hud;` next to `mod play;`.
@@ -76,10 +84,12 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{
-    pos2, vec2, Align2, Color32, ColorImage, Context, FontId, Id, LayerId, Order, Painter, Pos2,
-    Rect, Rounding, Stroke, TextureHandle, TextureOptions, Vec2,
+    pos2, vec2, Color32, ColorImage, Context, Id, LayerId, Order, Painter, Pos2, Rect, Rounding,
+    Stroke, TextureHandle, TextureOptions, Vec2,
 };
 use mc189_render::atlas::decode_png;
+
+use crate::screens_ui::BitmapText;
 
 // ---------------------------------------------------------------------------
 // Sprite rects (texels in the 256x256 sheets; see module evidence table)
@@ -419,6 +429,7 @@ pub fn item_texture_relpath(item_id: u16) -> Option<&'static str> {
         263 => "items/coal.png",
         276 => "items/diamond_sword.png",
         297 => "items/bread.png",
+        344 => "items/egg.png",
         364 => "items/beef_cooked.png",
         _ => return None,
     })
@@ -467,6 +478,11 @@ fn load_texture_from(
 /// asset tree costs one filesystem probe per sheet/item, not per frame.
 #[derive(Default)]
 pub struct HudIcons {
+    /// Vanilla bitmap font for the HUD numbers (hotbar counts, XP
+    /// level); loaded once, egui text only as the missing-assets
+    /// fallback inside [`BitmapText`]. Also borrowed by the play
+    /// debug boxes, which draw through the same cache.
+    pub bitmap: BitmapText,
     icons: Option<TextureHandle>,
     icons_tried: bool,
     widgets: Option<TextureHandle>,
@@ -549,26 +565,29 @@ fn draw_sprite(
     }
 }
 
-/// Shadowed text like vanilla `drawStringWithShadow`: a black copy
-/// offset by one vanilla pixel down-right, then the colour copy.
-fn shadowed_text(
+/// Shadowed HUD number via the vanilla bitmap font (the shadow is
+/// the `(c & 0xFCFCFC) >> 2` pass at (+1,+1) vanilla px, exactly as
+/// in vanilla `drawStringWithShadow`).
+#[allow(clippy::too_many_arguments)]
+fn shadowed_number(
+    icons: &mut HudIcons,
+    ctx: &Context,
     painter: &Painter,
     pos: Pos2,
-    anchor: Align2,
+    right_aligned: bool,
     text: &str,
-    size: f32,
-    color: Color32,
+    rgb: (u8, u8, u8),
     unit: f32,
 ) {
-    let font = FontId::proportional(size);
-    painter.text(
-        pos + vec2(unit, unit),
-        anchor,
-        text,
-        font.clone(),
-        Color32::from_black_alpha(200),
-    );
-    painter.text(pos, anchor, text, font, color);
+    if right_aligned {
+        icons
+            .bitmap
+            .draw_right_bottom(ctx, painter, pos, unit, text, rgb, true);
+    } else {
+        icons
+            .bitmap
+            .draw_centered_at(ctx, painter, pos, unit, text, rgb, true);
+    }
 }
 
 /// Draw the full HUD for one frame. Cheap when assets are missing:
@@ -583,6 +602,7 @@ pub fn draw(ctx: &Context, state: &HudState, assets_root: &Path, icons: &mut Hud
 
     let icons_tex = icons.icons_texture(ctx, assets_root);
     let widgets_tex = icons.widgets_texture(ctx, assets_root);
+    icons.bitmap.ensure(ctx, assets_root, "mc189-hud-font");
 
     // --- Hotbar frame ------------------------------------------------------
     draw_sprite(
@@ -612,13 +632,14 @@ pub fn draw(ctx: &Context, state: &HudState, assets_root: &Path, icons: &mut Hud
         }
         if count > 1 {
             let pos = Pos2::new(item_rect.max.x - unit, item_rect.max.y - unit);
-            shadowed_text(
+            shadowed_number(
+                icons,
+                ctx,
                 &painter,
                 pos,
-                Align2::RIGHT_BOTTOM,
+                true,
                 &count.to_string(),
-                9.0 * unit,
-                Color32::WHITE,
+                (255, 255, 255),
                 unit,
             );
         }
@@ -738,13 +759,14 @@ pub fn draw(ctx: &Context, state: &HudState, assets_root: &Path, icons: &mut Hud
         }
     }
     if state.xp_level > 0 {
-        shadowed_text(
+        shadowed_number(
+            icons,
+            ctx,
             &painter,
             lay.xp_level_pos,
-            Align2::CENTER_CENTER,
+            false,
             &state.xp_level.to_string(),
-            9.0 * unit,
-            Color32::from_rgb(0x80, 0xFF, 0x20),
+            (0x80, 0xFF, 0x20),
             unit,
         );
     }
@@ -760,6 +782,16 @@ mod tests {
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 0.01
+    }
+
+    #[test]
+    fn hud_icons_bitmap_starts_unloaded_with_fallback_width() {
+        let icons = HudIcons::new();
+        assert!(!icons.bitmap.available());
+        // Fallback sizing stays positive so count/XP boxes keep a
+        // sane size when no prepared asset tree is present.
+        assert!(icons.bitmap.width("64") > 0.0);
+        assert!(icons.bitmap.width("12") > icons.bitmap.width("1"));
     }
 
     #[test]

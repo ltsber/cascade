@@ -231,6 +231,72 @@ impl Style {
     }
 }
 
+/// Vanilla `§` colour palette (index 0..=15), as RGB triples.
+pub const SECTION_COLORS: [(u8, u8, u8); 16] = [
+    (0x00, 0x00, 0x00),
+    (0x00, 0x00, 0xAA),
+    (0x00, 0xAA, 0x00),
+    (0x00, 0xAA, 0xAA),
+    (0xAA, 0x00, 0x00),
+    (0xAA, 0x00, 0xAA),
+    (0xFF, 0xAA, 0x00),
+    (0xAA, 0xAA, 0xAA),
+    (0x55, 0x55, 0x55),
+    (0x55, 0x55, 0xFF),
+    (0x55, 0xFF, 0x55),
+    (0x55, 0xFF, 0xFF),
+    (0xFF, 0x55, 0x55),
+    (0xFF, 0x55, 0xFF),
+    (0xFF, 0xFF, 0x55),
+    (0xFF, 0xFF, 0xFF),
+];
+
+/// Palette colour for a section-code colour digit (masked to 0..=15).
+#[must_use]
+pub const fn section_color(code: u8) -> (u8, u8, u8) {
+    SECTION_COLORS[(code & 0xF) as usize]
+}
+
+/// Shadow pass offset in GUI pixels: one pixel right and down.
+pub const SHADOW_OFFSET_PX: (f32, f32) = (1.0, 1.0);
+
+/// Vanilla shadow shading: `(c & 0xFCFCFC) >> 2` per channel.
+#[must_use]
+pub const fn shadow_rgb(rgb: (u8, u8, u8)) -> (u8, u8, u8) {
+    (
+        (rgb.0 & 0xFC) >> 2,
+        (rgb.1 & 0xFC) >> 2,
+        (rgb.2 & 0xFC) >> 2,
+    )
+}
+
+/// Destination height of one glyph line in GUI pixels (the ascii
+/// cell height; unicode cells draw at half scale to the same height).
+pub const GLYPH_HEIGHT_PX: f32 = 8.0;
+
+/// Destination scale (relative to sheet texels) for glyphs of a
+/// page: ascii cells draw 1:1, unicode 16px cells draw at 0.5 so
+/// every glyph lands 8 GUI px tall.
+#[must_use]
+pub const fn glyph_dest_scale(page: GlyphPage) -> f32 {
+    match page {
+        GlyphPage::Ascii => 1.0,
+        GlyphPage::Unicode(_) => 0.5,
+    }
+}
+
+/// Ink left trim of `rect` inside its cell, in sheet texels: how far
+/// right of the pen the visible ink starts. Callers add
+/// `trim * glyph_dest_scale(page)` to the pen position.
+#[must_use]
+pub fn glyph_left_trim(codepoint: char, rect: &GlyphRect) -> f32 {
+    let cp = codepoint as u32;
+    match rect.page {
+        GlyphPage::Ascii => rect.x as f32 - (cp % 16) as f32 * 8.0,
+        GlyphPage::Unicode(_) => rect.x as f32 - ((cp & 0xFF) % 16) as f32 * 16.0,
+    }
+}
+
 fn hex_digit(value: u8) -> char {
     match value & 0xF {
         0..=9 => (b'0' + (value & 0xF)) as char,
@@ -979,6 +1045,32 @@ mod tests {
         assert_eq!(quads[1].page, GlyphPage::Unicode(0x4E));
         assert_eq!(quads[1].x_offset, 7.0);
         assert_eq!(quads[1].width, 17.0);
+    }
+
+    #[test]
+    fn section_palette_shadow_and_trim_helpers() {
+        assert_eq!(section_color(0), (0, 0, 0));
+        assert_eq!(section_color(7), (0xAA, 0xAA, 0xAA));
+        assert_eq!(section_color(12), (0xFF, 0x55, 0x55));
+        assert_eq!(section_color(15), (255, 255, 255));
+        // Out-of-range digits mask to the low nibble.
+        assert_eq!(section_color(0x1C), section_color(12));
+        assert_eq!(SHADOW_OFFSET_PX, (1.0, 1.0));
+        assert_eq!(shadow_rgb((255, 255, 255)), (63, 63, 63));
+        assert_eq!(shadow_rgb((224, 224, 224)), (56, 56, 56));
+        assert_eq!(shadow_rgb((255, 255, 160)), (63, 63, 40));
+        assert_eq!(shadow_rgb((0, 0, 0)), (0, 0, 0));
+        assert_eq!(glyph_dest_scale(GlyphPage::Ascii), 1.0);
+        assert_eq!(glyph_dest_scale(GlyphPage::Unicode(0x4E)), 0.5);
+        assert_eq!(GLYPH_HEIGHT_PX, 8.0);
+
+        let (_assets, font) = make_font();
+        let rect_a = font.glyph_rect('a').unwrap();
+        // 'a' ink starts at column 0 of its cell (trim 0).
+        assert_eq!(glyph_left_trim('a', &rect_a), 0.0);
+        let rect_u = font.glyph_rect('\u{100}').unwrap();
+        // U+0100 ink starts at column 1 of its 16px cell.
+        assert_eq!(glyph_left_trim('\u{100}', &rect_u), 1.0);
     }
 
     #[test]

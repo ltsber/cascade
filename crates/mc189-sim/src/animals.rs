@@ -11,7 +11,10 @@
 //!    `is_liquid`; `standing_on_grass` = block below feet is id 2;
 //!    `ahead_blocked` = solid-or-liquid block 1.0 ahead of the feet
 //!    centre at feet level, along yaw; `ceiling_dist` = distance from
-//!    the head top to the first solid block above, capped at 16.0)
+//!    the head top to the first solid block above, capped at 16.0 —
+//!    measured only for the bat kind and `Flight` movers, every other
+//!    species keeps the 16.0 no-hit default; see
+//!    [`species_probe_mask`])
 //!    and build an [`AiContext`] (`hurt_recently = panic_ticks > 0`,
 //!    attacker from the stored hurt, tempt target iff the held item
 //!    is a tempt food and the species sneak gate passes, live
@@ -158,8 +161,16 @@ pub const CEILING_PROBE_CAP: f32 = 16.0;
 /// read solely by the bat flight goal, and the hanging snap keys off
 /// the flight mover; every other species ships goals that never read
 /// either, so their ceiling inputs stay at the no-hit defaults).
+///
+/// Eligibility is keyed on [`AnimalKind`] (plus the `Flight` mover in
+/// the tick bridge), not on [`SpeciesParams`] or on goals installed
+/// by the caller: a custom non-bat, non-flight species with a custom
+/// ceiling-reading goal receives the 16.0 no-hit default rather than
+/// a measured distance. There is no per-species opt-in.
 pub const PROBE_CEILING: u8 = 1;
 /// Species probe mask: which step-1 world probes a species needs.
+/// Keyed on kind alone — see [`PROBE_CEILING`] for the ceiling
+/// probe's bat/flight-only eligibility.
 pub const fn species_probe_mask(kind: AnimalKind) -> u8 {
     match kind {
         AnimalKind::Bat => PROBE_CEILING,
@@ -167,11 +178,16 @@ pub const fn species_probe_mask(kind: AnimalKind) -> u8 {
     }
 }
 /// Radius (blocks, 3D inclusive) of the section-index neighbour
-/// list handed to goals as `nearby_entities`. Every shipped
+/// list handed to goals as `nearby_entities`. This is a hard cap on
+/// the list the bridge fills: animals farther than 16.0 blocks are
+/// absent from it, in spawn order within the cap, and indices into
+/// the list are positions within that capped subset. Every shipped
 /// consumer of that list gates on a range well inside it
 /// (`WatchClosest` 6.0, legacy `Mate` 8.0), and the bridge's own
 /// mate/prey searches use their explicit ranges (≤16.0) against the
-/// same index.
+/// same index. A caller-installed goal configured with a range
+/// beyond 16.0 (e.g. `WatchClosest::new(32.0)`) therefore never sees
+/// targets past the cap through `nearby_entities`/`nearest_nearby`.
 pub const NEARBY_QUERY_RADIUS: f64 = 16.0;
 
 /// 16×16×16 section coordinates of a position (floor per axis).
@@ -404,6 +420,14 @@ impl AnimalKind {
 /// ≈0.20–0.24, panic ≈0.33–0.38 blocks/tick displacement); foods are
 /// raw 1.8.9 item ids. These consts are the single home for
 /// species params — no duplicate copies for new species.
+///
+/// Two bridge behaviours are not governed by these params: the
+/// goal-facing `nearby_entities` list is capped at
+/// [`NEARBY_QUERY_RADIUS`] regardless of species (the separate
+/// `prey_pos` search instead uses `aggro_range`), and ceiling-probe
+/// eligibility follows [`species_probe_mask`] on `kind` plus the
+/// `Flight` mover — bat/flight only, with no opt-in field here; see
+/// [`PROBE_CEILING`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SpeciesParams {
     pub kind: AnimalKind,
@@ -1403,6 +1427,18 @@ impl AnimalWorld {
         let walk_bounds = input.walk_bounds;
         self.tick_count += 1;
         let tick_count = self.tick_count;
+        // Bound the id index: ids are monotonic, so dead high ids
+        // leave a MAX tail. Truncate past the highest live id when
+        // the tail dominates (future spawns re-extend on demand).
+        if self.id_to_idx.len() > 1024 + self.animals.len() * 4 {
+            let max_live = self
+                .animals
+                .iter()
+                .map(|a| a.entity.id as usize)
+                .max()
+                .unwrap_or(0);
+            self.id_to_idx.truncate(max_live + 1);
+        }
         let mut events = std::mem::take(&mut self.pending_events);
 
         // Dropped-item aging (records laid on earlier
@@ -1501,8 +1537,10 @@ impl AnimalWorld {
             // Neighbour list for the ctx (only consumed when the
             // scheduler runs; sitting animals skip it), in spawn
             // order within [`NEARBY_QUERY_RADIUS`] via the section
-            // index. Indices in the list are spawn-order positions,
-            // so `nearest_nearby` tie-breaking is unchanged.
+            // index. The list is the spawn-ordered subset inside the
+            // cap, so `nearest_nearby` indices are positions within
+            // that subset and its tie-breaking matches a spawn-order
+            // scan over the same subset.
             if !sitting {
                 fill_nearby_indexed(
                     animals,

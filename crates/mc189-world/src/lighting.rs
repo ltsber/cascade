@@ -387,6 +387,91 @@ pub fn compute_light_for_chunk(
     (sky_sections, block_sections)
 }
 
+/// Fast snapshot over the 3x3 neighbourhood via chunk-local reads
+/// (no per-cell store hash lookup). Unloaded chunks read as AIR,
+/// matching `snapshot_block` semantics.
+fn snapshot_volume_fast(store: &ChunkStore, pos: ChunkPos) -> Vec<BlockState> {
+    let mut blocks = vec![BlockState::AIR; VOLUME * VOLUME * HEIGHT];
+    for dz in -1..=1i32 {
+        for dx in -1..=1i32 {
+            let cp = ChunkPos::new(pos.x.wrapping_add(dx), pos.z.wrapping_add(dz));
+            let Some(chunk) = store.chunk_if_loaded(cp) else {
+                continue;
+            };
+            let ox = ((dx + 1) * 16) as usize;
+            let oz = ((dz + 1) * 16) as usize;
+            for y in 0..HEIGHT {
+                for lz in 0..16usize {
+                    for lx in 0..16usize {
+                        let state = chunk.get(lx as u8, y as u16, lz as u8);
+                        blocks[vol_idx(ox + lx, y, oz + lz)] = state;
+                    }
+                }
+            }
+        }
+    }
+    blocks
+}
+
+/// Block-channel-only recomputation for one chunk (the voxel load
+/// path installs only this channel; sky comes from the heightmap
+/// fill). Identical block-light result to the block half of
+/// [`compute_light_for_chunk`]: fast snapshot, emitters seeded only
+/// from sections with a nonzero emitter count, same bucket
+/// propagation. Returns per-section packed nibble arrays.
+pub fn compute_block_light_for_chunk(store: &ChunkStore, pos: ChunkPos) -> [[u8; 2048]; 16] {
+    let blocks = snapshot_volume_fast(store, pos);
+    let mut light = vec![0u8; VOLUME * VOLUME * HEIGHT];
+    // Seed emitters section-wise where the maintained count says
+    // any exist (skips the full-volume emission scan).
+    for dz in -1..=1i32 {
+        for dx in -1..=1i32 {
+            let cp = ChunkPos::new(pos.x.wrapping_add(dx), pos.z.wrapping_add(dz));
+            let Some(chunk) = store.chunk_if_loaded(cp) else {
+                continue;
+            };
+            let ox = ((dx + 1) * 16) as usize;
+            let oz = ((dz + 1) * 16) as usize;
+            for sy in 0..16u8 {
+                let Some(section) = chunk.section(sy) else {
+                    continue;
+                };
+                if section.emitter_count() == 0 {
+                    continue;
+                }
+                for ly in 0..16usize {
+                    for lz in 0..16usize {
+                        for lx in 0..16usize {
+                            let state = chunk.get(lx as u8, sy as u16 * 16 + ly as u16, lz as u8);
+                            let emission = emission_table(state);
+                            if emission > 0 {
+                                let vi = vol_idx(ox + lx, sy as usize * 16 + ly, oz + lz);
+                                if emission > light[vi] {
+                                    light[vi] = emission;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    propagate_channel(&mut light, &blocks, false);
+    let mut block_sections = [[0u8; 2048]; 16];
+    for (section_y, out) in block_sections.iter_mut().enumerate() {
+        for ly in 0..16usize {
+            for lz in 0..16usize {
+                for lx in 0..16usize {
+                    let vi = vol_idx(lx + 16, section_y * 16 + ly, lz + 16);
+                    let si = section_idx(lx, ly, lz);
+                    pack_nibble(out, si, light[vi]);
+                }
+            }
+        }
+    }
+    block_sections
+}
+
 fn install_light(
     store: &mut ChunkStore,
     pos: ChunkPos,
@@ -479,6 +564,34 @@ mod tests {
 
     fn nibble(arr: &[u8; 2048], x: usize, y_local: usize, z: usize) -> u8 {
         unpack_nibble(arr, section_idx(x, y_local, z))
+    }
+
+    #[test]
+    fn block_only_compute_matches_full_compute_block_half() {
+        let centre = ChunkPos::new(0, 0);
+        let mut store = store_with_chunks(&[
+            centre,
+            ChunkPos::new(1, 0),
+            ChunkPos::new(-1, 0),
+            ChunkPos::new(0, 1),
+            ChunkPos::new(0, -1),
+        ]);
+        // Stone floor + walls, a torch (14) and lava (15) in the
+        // centre chunk, a neighbour-chunk glowstone bleeding in.
+        for x in 0..16 {
+            for z in 0..16 {
+                set(&mut store, x, 40, z, 1);
+            }
+        }
+        set(&mut store, 8, 41, 8, 50);
+        set(&mut store, 3, 41, 3, 10);
+        set(&mut store, 20, 41, 8, 89);
+        set(&mut store, 5, 41, 5, 39);
+        let (_sky, full_block) = compute_light_for_chunk(&store, centre);
+        let block_only = compute_block_light_for_chunk(&store, centre);
+        assert_eq!(block_only, full_block);
+        // Torch cell itself is lit in the packed result.
+        assert_eq!(nibble(&block_only[2], 8, 9, 8), 14);
     }
 
     #[test]

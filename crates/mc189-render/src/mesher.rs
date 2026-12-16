@@ -615,14 +615,12 @@ pub fn is_non_cube_placeholder(id: BlockId) -> bool {
         | 70 | 72 // pressure plates
         | 75 | 76 | 77 // repeaters / comparator
         | 78 // snow layer
-        | 81 // cactus (near-cube, placeholder-skipped)
         | 83 // sugar cane
         | 85 // fence
         | 90 // tripwire
         | 92 // cake
         | 93 | 94 // comparator / repeater
         | 96 // trapdoor
-        | 101 // barrier (invisible)
         | 104 // pumpkin stem
         | 105 // melon stem
         | 106 // vines
@@ -640,6 +638,7 @@ pub fn is_non_cube_placeholder(id: BlockId) -> bool {
         | 167 // iron trapdoor
         | 171 // carpet
         | 175 // sunflower / double plant
+        | 166 // barrier (invisible in vanilla, no texture)
         | 176 | 177 // standing / wall banner
         | 178 // daylight detector (inverted)
         | 193 | 194 | 195 | 196 | 197 // wood door blocks
@@ -674,18 +673,34 @@ pub fn texture_name_for(state: BlockState, dir: FaceDir) -> &'static str {
     let id = state.id().get();
     let meta = state.meta();
     match id {
-        1 => "blocks/stone",
+        1 => match meta & 7 {
+            1 => "blocks/stone_granite",
+            2 => "blocks/stone_granite_smooth",
+            3 => "blocks/stone_diorite",
+            4 => "blocks/stone_diorite_smooth",
+            5 => "blocks/stone_andesite",
+            6 => "blocks/stone_andesite_smooth",
+            _ => "blocks/stone",
+        },
         2 => match dir {
             FaceDir::Up => "blocks/grass_top",
             FaceDir::Down => "blocks/dirt",
             _ => "blocks/grass_side",
         },
-        3 => "blocks/dirt",
+        3 => match (meta, dir) {
+            (2, FaceDir::Up) => "blocks/dirt_podzol_top",
+            (2, FaceDir::Down) => "blocks/dirt",
+            (2, _) => "blocks/dirt_podzol_side",
+            (1, _) => "blocks/coarse_dirt",
+            _ => "blocks/dirt",
+        },
         4 => "blocks/cobblestone",
-        5 => match meta & 3 {
+        5 => match meta & 7 {
             1 => "blocks/planks_spruce",
             2 => "blocks/planks_birch",
             3 => "blocks/planks_jungle",
+            4 => "blocks/planks_acacia",
+            5 => "blocks/planks_big_oak",
             _ => "blocks/planks_oak",
         },
         7 => "blocks/bedrock",
@@ -705,7 +720,13 @@ pub fn texture_name_for(state: BlockState, dir: FaceDir) -> &'static str {
             }
         }
         11 => "blocks/lava_flow",
-        12 => "blocks/sand",
+        12 => {
+            if meta & 1 != 0 {
+                "blocks/red_sand"
+            } else {
+                "blocks/sand"
+            }
+        }
         13 => "blocks/gravel",
         14 => "blocks/gold_ore",
         15 => "blocks/iron_ore",
@@ -726,14 +747,22 @@ pub fn texture_name_for(state: BlockState, dir: FaceDir) -> &'static str {
             3 => "blocks/leaves_jungle",
             _ => "blocks/leaves_oak",
         },
-        19 => "blocks/sponge",
+        19 => {
+            if meta & 1 != 0 {
+                "blocks/sponge_wet"
+            } else {
+                "blocks/sponge"
+            }
+        }
         20 => "blocks/glass",
         21 => "blocks/lapis_ore",
         22 => "blocks/lapis_block",
         23 => "blocks/dispenser_front_horizontal",
-        24 => match dir {
-            FaceDir::Up => "blocks/sandstone_top",
-            FaceDir::Down => "blocks/sandstone_bottom",
+        24 => match (meta & 3, dir) {
+            (1, _) => "blocks/sandstone_carved",
+            (2, _) => "blocks/sandstone_smooth",
+            (_, FaceDir::Up) => "blocks/sandstone_top",
+            (_, FaceDir::Down) => "blocks/sandstone_bottom",
             _ => "blocks/sandstone_normal",
         },
         25 => "blocks/noteblock",
@@ -770,17 +799,37 @@ pub fn texture_name_for(state: BlockState, dir: FaceDir) -> &'static str {
         52 => "blocks/mob_spawner",
         56 => "blocks/diamond_ore",
         57 => "blocks/diamond_block",
-        61 | 62 => "blocks/furnace_side",
+        61 => match dir {
+            FaceDir::North => "blocks/furnace_front_off",
+            FaceDir::Up | FaceDir::Down => "blocks/furnace_top",
+            _ => "blocks/furnace_side",
+        },
+        62 => match dir {
+            FaceDir::North => "blocks/furnace_front_on",
+            FaceDir::Up | FaceDir::Down => "blocks/furnace_top",
+            _ => "blocks/furnace_side",
+        },
         73 | 74 => "blocks/redstone_ore",
         79 => "blocks/ice",
         80 => "blocks/snow",
         82 => "blocks/clay",
-        84 => "blocks/jukebox_side",
-        86 => "blocks/pumpkin_side",
+        84 => match dir {
+            FaceDir::Up => "blocks/jukebox_top",
+            _ => "blocks/jukebox_side",
+        },
+        86 => match dir {
+            FaceDir::North => "blocks/pumpkin_face_off",
+            FaceDir::Up => "blocks/pumpkin_top",
+            _ => "blocks/pumpkin_side",
+        },
         87 => "blocks/netherrack",
         88 => "blocks/soul_sand",
         89 => "blocks/glowstone",
-        91 => "blocks/pumpkin_side",
+        91 => match dir {
+            FaceDir::North => "blocks/pumpkin_face_on",
+            FaceDir::Up => "blocks/pumpkin_top",
+            _ => "blocks/pumpkin_side",
+        },
         95 | 102 => match meta & 15 {
             // 95 = stained glass, 102 = stained glass pane (pane
             // texture per `glass_<color>_pane_*` models); both use
@@ -804,9 +853,20 @@ pub fn texture_name_for(state: BlockState, dir: FaceDir) -> &'static str {
             14 => "blocks/glass_red",
             _ => "blocks/glass_black",
         },
-        98 => "blocks/stonebrick",
-        103 => "blocks/melon_side",
-        110 => "blocks/mycelium_side",
+        98 => match meta & 3 {
+            1 => "blocks/stonebrick_mossy",
+            2 => "blocks/stonebrick_cracked",
+            3 => "blocks/stonebrick_carved",
+            _ => "blocks/stonebrick",
+        },
+        103 => match dir {
+            FaceDir::Up | FaceDir::Down => "blocks/melon_top",
+            _ => "blocks/melon_side",
+        },
+        110 => match dir {
+            FaceDir::Up => "blocks/mycelium_top",
+            _ => "blocks/mycelium_side",
+        },
         112 => "blocks/nether_brick",
         121 => "blocks/end_stone",
         122 => "blocks/dragon_egg",
@@ -820,21 +880,347 @@ pub fn texture_name_for(state: BlockState, dir: FaceDir) -> &'static str {
         133 => "blocks/emerald_block",
         152 => "blocks/redstone_block",
         153 => "blocks/quartz_ore",
-        155 => "blocks/quartz_block_side",
+        155 => match (meta & 3, dir) {
+            (1, FaceDir::Up) | (1, FaceDir::Down) => "blocks/quartz_block_chiseled_top",
+            (1, _) => "blocks/quartz_block_chiseled",
+            (2, FaceDir::Up) | (2, FaceDir::Down) => "blocks/quartz_block_lines_top",
+            (2, _) => "blocks/quartz_block_lines",
+            (_, FaceDir::Up) => "blocks/quartz_block_top",
+            (_, FaceDir::Down) => "blocks/quartz_block_bottom",
+            _ => "blocks/quartz_block_side",
+        },
         168 => match meta & 3 {
             1 => "blocks/prismarine_bricks",
             2 => "blocks/prismarine_dark",
             _ => "blocks/prismarine_rough",
         },
         169 => "blocks/sea_lantern",
-        172 => "blocks/hardened_clay",
+        172 => match meta & 15 {
+            0 => "blocks/hardened_clay",
+            1 => "blocks/hardened_clay_stained_orange",
+            2 => "blocks/hardened_clay_stained_magenta",
+            3 => "blocks/hardened_clay_stained_light_blue",
+            4 => "blocks/hardened_clay_stained_yellow",
+            5 => "blocks/hardened_clay_stained_lime",
+            6 => "blocks/hardened_clay_stained_pink",
+            7 => "blocks/hardened_clay_stained_gray",
+            8 => "blocks/hardened_clay_stained_silver",
+            9 => "blocks/hardened_clay_stained_cyan",
+            10 => "blocks/hardened_clay_stained_purple",
+            11 => "blocks/hardened_clay_stained_blue",
+            12 => "blocks/hardened_clay_stained_brown",
+            13 => "blocks/hardened_clay_stained_green",
+            14 => "blocks/hardened_clay_stained_red",
+            _ => "blocks/hardened_clay_stained_black",
+        },
         173 => "blocks/coal_block",
         174 => "blocks/ice_packed",
-        179 => match dir {
-            FaceDir::Up => "blocks/red_sandstone_top",
-            FaceDir::Down => "blocks/red_sandstone_bottom",
+        179 => match (meta & 3, dir) {
+            (1, _) => "blocks/red_sandstone_carved",
+            (2, _) => "blocks/red_sandstone_smooth",
+            (_, FaceDir::Up) => "blocks/red_sandstone_top",
+            (_, FaceDir::Down) => "blocks/red_sandstone_bottom",
             _ => "blocks/red_sandstone_normal",
         },
+        6 => match meta & 7 {
+            1 => "blocks/sapling_spruce",
+            2 => "blocks/sapling_birch",
+            3 => "blocks/sapling_jungle",
+            4 => "blocks/sapling_roofed_oak",
+            5 => "blocks/sapling_acacia",
+            _ => "blocks/sapling_oak",
+        },
+        158 => match dir {
+            FaceDir::North => "blocks/dropper_front_vertical",
+            _ => "blocks/dropper_front_horizontal",
+        },
+        32 => "blocks/deadbush",
+        34 => "blocks/piston_top_normal",
+        36 => "blocks/piston_side",
+        37 => "blocks/flower_dandelion",
+        38 => match meta {
+            1 => "blocks/flower_blue_orchid",
+            2 => "blocks/flower_allium",
+            3 => "blocks/flower_houstonia",
+            4 => "blocks/flower_tulip_red",
+            5 => "blocks/flower_tulip_orange",
+            6 => "blocks/flower_tulip_white",
+            7 => "blocks/flower_tulip_pink",
+            8 => "blocks/flower_oxeye_daisy",
+            _ => "blocks/flower_rose",
+        },
+        39 => "blocks/mushroom_brown",
+        40 => "blocks/mushroom_red",
+        46 => match dir {
+            FaceDir::Up => "blocks/tnt_top",
+            FaceDir::Down => "blocks/tnt_bottom",
+            _ => "blocks/tnt_side",
+        },
+        51 => "blocks/fire_layer_0",
+        55 => "blocks/redstone_dust_cross",
+        58 => match dir {
+            FaceDir::Up => "blocks/crafting_table_top",
+            FaceDir::North => "blocks/crafting_table_front",
+            _ => "blocks/crafting_table_side",
+        },
+        59 => match meta & 7 {
+            1 => "blocks/wheat_stage_1",
+            2 => "blocks/wheat_stage_2",
+            3 => "blocks/wheat_stage_3",
+            4 => "blocks/wheat_stage_4",
+            5 => "blocks/wheat_stage_5",
+            6 => "blocks/wheat_stage_6",
+            7 => "blocks/wheat_stage_7",
+            _ => "blocks/wheat_stage_0",
+        },
+        60 => {
+            if meta & 1 != 0 {
+                "blocks/farmland_wet"
+            } else {
+                "blocks/farmland_dry"
+            }
+        }
+        65 => "blocks/ladder",
+        66 => "blocks/rail_normal",
+        69 => "blocks/lever",
+        70 => "blocks/stone",
+        72 => "blocks/planks_oak",
+        75 => "blocks/redstone_torch_off",
+        76 => "blocks/redstone_torch_on",
+        77 => "blocks/stone",
+        81 => match dir {
+            FaceDir::Up => "blocks/cactus_top",
+            FaceDir::Down => "blocks/cactus_bottom",
+            _ => "blocks/cactus_side",
+        },
+        83 => "blocks/reeds",
+        90 => "blocks/portal",
+        92 => match dir {
+            FaceDir::Up => "blocks/cake_top",
+            FaceDir::Down => "blocks/cake_bottom",
+            _ => "blocks/cake_side",
+        },
+        93 => "blocks/repeater_off",
+        94 => "blocks/repeater_on",
+        96 => "blocks/trapdoor",
+        97 => match meta & 7 {
+            1 => "blocks/cobblestone",
+            2 => "blocks/stonebrick",
+            3 => "blocks/cobblestone_mossy",
+            4 => "blocks/brick",
+            5 => "blocks/brick",
+            _ => "blocks/stone",
+        },
+        99 => match dir {
+            FaceDir::Up => "blocks/mushroom_block_skin_brown",
+            FaceDir::Down => "blocks/mushroom_block_skin_stem",
+            _ => "blocks/mushroom_block_skin_brown",
+        },
+        100 => match dir {
+            FaceDir::Up => "blocks/mushroom_block_skin_red",
+            FaceDir::Down => "blocks/mushroom_block_skin_stem",
+            _ => "blocks/mushroom_block_skin_red",
+        },
+        101 => "blocks/iron_bars",
+        104 => "blocks/pumpkin_stem_disconnected",
+        105 => "blocks/melon_stem_disconnected",
+        106 => "blocks/vine",
+        107 => "blocks/planks_oak",
+        111 => "blocks/waterlily",
+        113 => "blocks/nether_brick",
+        115 => match meta & 3 {
+            1 => "blocks/nether_wart_stage_1",
+            2 => "blocks/nether_wart_stage_2",
+            _ => "blocks/nether_wart_stage_0",
+        },
+        116 => match dir {
+            FaceDir::Up => "blocks/enchanting_table_top",
+            FaceDir::Down => "blocks/enchanting_table_bottom",
+            _ => "blocks/enchanting_table_side",
+        },
+        117 => "blocks/brewing_stand",
+        118 => match dir {
+            FaceDir::Up => "blocks/cauldron_top",
+            FaceDir::Down => "blocks/cauldron_bottom",
+            _ => "blocks/cauldron_side",
+        },
+        119 => "blocks/portal",
+        120 => match dir {
+            FaceDir::Up => "blocks/endframe_top",
+            _ => "blocks/endframe_side",
+        },
+        127 => match (meta >> 2) & 3 {
+            1 => "blocks/cocoa_stage_1",
+            2 => "blocks/cocoa_stage_2",
+            _ => "blocks/cocoa_stage_0",
+        },
+        131 => "blocks/trip_wire_source",
+        132 => "blocks/trip_wire",
+        137 => "blocks/command_block",
+        138 => "blocks/beacon",
+        139 => {
+            if meta & 2 != 0 {
+                "blocks/cobblestone_mossy"
+            } else {
+                "blocks/cobblestone"
+            }
+        }
+        140 => "blocks/flower_pot",
+        141 => match meta & 7 {
+            1 => "blocks/carrots_stage_1",
+            2 => "blocks/carrots_stage_2",
+            3 => "blocks/carrots_stage_3",
+            4 => "blocks/carrots_stage_3",
+            5 => "blocks/carrots_stage_3",
+            6 => "blocks/carrots_stage_3",
+            7 => "blocks/carrots_stage_3",
+            _ => "blocks/carrots_stage_0",
+        },
+        142 => match meta & 7 {
+            1 => "blocks/potatoes_stage_1",
+            2 => "blocks/potatoes_stage_2",
+            3 => "blocks/potatoes_stage_3",
+            4 => "blocks/potatoes_stage_3",
+            5 => "blocks/potatoes_stage_3",
+            6 => "blocks/potatoes_stage_3",
+            7 => "blocks/potatoes_stage_3",
+            _ => "blocks/potatoes_stage_0",
+        },
+        143 => "blocks/planks_oak",
+        145 => match dir {
+            FaceDir::Up => match (meta >> 1) & 3 {
+                1 => "blocks/anvil_top_damaged_1",
+                2 => "blocks/anvil_top_damaged_2",
+                _ => "blocks/anvil_top_damaged_0",
+            },
+            _ => "blocks/anvil_base",
+        },
+        147 => "blocks/gold_block",
+        148 => "blocks/iron_block",
+        149 => "blocks/comparator_off",
+        150 => "blocks/comparator_on",
+        151 => match dir {
+            FaceDir::Up | FaceDir::Down => "blocks/daylight_detector_top",
+            _ => "blocks/daylight_detector_side",
+        },
+        154 => "blocks/hopper_outside",
+        157 => "blocks/rail_activator",
+        159 => match meta & 15 {
+            0 => "blocks/hardened_clay",
+            1 => "blocks/hardened_clay_stained_orange",
+            2 => "blocks/hardened_clay_stained_magenta",
+            3 => "blocks/hardened_clay_stained_light_blue",
+            4 => "blocks/hardened_clay_stained_yellow",
+            5 => "blocks/hardened_clay_stained_lime",
+            6 => "blocks/hardened_clay_stained_pink",
+            7 => "blocks/hardened_clay_stained_gray",
+            8 => "blocks/hardened_clay_stained_silver",
+            9 => "blocks/hardened_clay_stained_cyan",
+            10 => "blocks/hardened_clay_stained_purple",
+            11 => "blocks/hardened_clay_stained_blue",
+            12 => "blocks/hardened_clay_stained_brown",
+            13 => "blocks/hardened_clay_stained_green",
+            14 => "blocks/hardened_clay_stained_red",
+            _ => "blocks/hardened_clay_stained_black",
+        },
+        160 => match meta & 15 {
+            0 => "blocks/glass_white",
+            1 => "blocks/glass_orange",
+            2 => "blocks/glass_magenta",
+            3 => "blocks/glass_light_blue",
+            4 => "blocks/glass_yellow",
+            5 => "blocks/glass_lime",
+            6 => "blocks/glass_pink",
+            7 => "blocks/glass_gray",
+            8 => "blocks/glass_silver",
+            9 => "blocks/glass_cyan",
+            10 => "blocks/glass_purple",
+            11 => "blocks/glass_blue",
+            12 => "blocks/glass_brown",
+            13 => "blocks/glass_green",
+            14 => "blocks/glass_red",
+            _ => "blocks/glass_black",
+        },
+        161 => {
+            if meta & 1 != 0 {
+                "blocks/leaves_big_oak"
+            } else {
+                "blocks/leaves_acacia"
+            }
+        }
+        162 => match (meta & 1, dir) {
+            (1, FaceDir::Up) | (1, FaceDir::Down) => "blocks/log_big_oak_top",
+            (1, _) => "blocks/log_big_oak",
+            (_, FaceDir::Up) | (_, FaceDir::Down) => "blocks/log_acacia_top",
+            _ => "blocks/log_acacia",
+        },
+        165 => "blocks/slime",
+        167 => "blocks/iron_trapdoor",
+        170 => match dir {
+            FaceDir::Up | FaceDir::Down => "blocks/hay_block_top",
+            _ => "blocks/hay_block_side",
+        },
+        171 => match meta & 15 {
+            0 => "blocks/wool_colored_white",
+            1 => "blocks/wool_colored_orange",
+            2 => "blocks/wool_colored_magenta",
+            3 => "blocks/wool_colored_light_blue",
+            4 => "blocks/wool_colored_yellow",
+            5 => "blocks/wool_colored_lime",
+            6 => "blocks/wool_colored_pink",
+            7 => "blocks/wool_colored_gray",
+            8 => "blocks/wool_colored_silver",
+            9 => "blocks/wool_colored_cyan",
+            10 => "blocks/wool_colored_purple",
+            11 => "blocks/wool_colored_blue",
+            12 => "blocks/wool_colored_brown",
+            13 => "blocks/wool_colored_green",
+            14 => "blocks/wool_colored_red",
+            _ => "blocks/wool_colored_black",
+        },
+        175 => match meta & 7 {
+            1 => "blocks/double_plant_syringa_bottom",
+            2 => "blocks/double_plant_grass_bottom",
+            3 => "blocks/double_plant_fern_bottom",
+            4 => "blocks/double_plant_rose_bottom",
+            5 => "blocks/double_plant_paeonia_bottom",
+            _ => "blocks/double_plant_sunflower_bottom",
+        },
+        178 => match dir {
+            FaceDir::Up | FaceDir::Down => "blocks/daylight_detector_inverted_top",
+            _ => "blocks/daylight_detector_side",
+        },
+        43 => match meta & 7 {
+            1 => "blocks/sandstone_top",
+            2 => "blocks/planks_oak",
+            3 => "blocks/cobblestone",
+            4 => "blocks/brick",
+            5 => "blocks/stonebrick",
+            6 => "blocks/nether_brick",
+            7 => "blocks/quartz_block_top",
+            _ => "blocks/stone_slab_top",
+        },
+        125 => match meta & 7 {
+            1 => "blocks/planks_spruce",
+            2 => "blocks/planks_birch",
+            3 => "blocks/planks_jungle",
+            4 => "blocks/planks_acacia",
+            5 => "blocks/planks_big_oak",
+            _ => "blocks/planks_oak",
+        },
+        181 | 182 => "blocks/red_sandstone_normal",
+        183 => "blocks/planks_spruce",
+        184 => "blocks/planks_birch",
+        185 => "blocks/planks_jungle",
+        186 => "blocks/planks_big_oak",
+        187 => "blocks/planks_acacia",
+        193 => "blocks/door_spruce_lower",
+        194 => "blocks/door_birch_lower",
+        195 => "blocks/door_jungle_lower",
+        196 => "blocks/door_acacia_lower",
+        197 => "blocks/door_dark_oak_lower",
+        64 => "blocks/door_wood_lower",
+        71 => "blocks/door_iron_lower",
         _ => "missingno",
     }
 }
@@ -887,7 +1273,7 @@ fn fluid_family(id: u8) -> Option<u8> {
 }
 
 fn is_glass_family(id: u8) -> bool {
-    matches!(id, 20 | 95 | 102)
+    matches!(id, 20 | 95 | 102 | 160)
 }
 
 fn fancy(opts: &RenderOpts) -> bool {
@@ -908,8 +1294,9 @@ pub fn is_opaque_cube(state: BlockState) -> bool {
         return false;
     }
     match id {
-        18 => false, // leaves (fancy-mode opacity)
-        79 => false, // ice
+        18 => false,  // leaves (fancy-mode opacity)
+        79 => false,  // ice
+        101 => false, // iron bars (thin model, not an opaque cube)
         _ => !is_non_cube_placeholder(state.id()),
     }
 }
@@ -934,8 +1321,9 @@ pub fn render_layer_for(state: BlockState, opts: &RenderOpts) -> RenderLayer {
                 RenderLayer::Solid
             }
         }
-        20 | 95 | 102 => RenderLayer::Cutout, // glass family
-        79 => RenderLayer::Translucent,       // ice
+        20 | 95 | 102 | 160 => RenderLayer::Cutout, // glass family (incl. stained pane)
+        79 => RenderLayer::Translucent,             // ice
+        165 => RenderLayer::Translucent,            // slime block
         _ => RenderLayer::Solid,
     }
 }
@@ -1802,11 +2190,11 @@ impl<'a> Mesher<'a> {
         }
         match state.id().get() {
             // Plants / crops / flowers (vanilla CUTOUT_MIPPED).
-            6 | 30 | 31 | 37 | 38 | 39 | 40 | 59 | 83 | 104 | 105 | 106 | 111 | 115 | 140 | 141
-            | 142 | 175 => RenderLayer::CutoutMipped,
+            6 | 30 | 31 | 32 | 37 | 38 | 39 | 40 | 59 | 83 | 104 | 105 | 106 | 111 | 115 | 127
+            | 140 | 141 | 142 | 175 => RenderLayer::CutoutMipped,
             // Alpha-test shapes (vanilla CUTOUT).
-            27 | 28 | 50 | 51 | 55 | 63 | 65 | 66 | 68 | 69 | 75 | 76 | 131 | 132 | 144 | 157
-            | 176 | 177 => RenderLayer::Cutout,
+            27 | 28 | 50 | 51 | 55 | 63 | 65 | 66 | 68 | 69 | 75 | 76 | 101 | 131 | 132 | 144
+            | 154 | 157 | 176 | 177 => RenderLayer::Cutout,
             _ => RenderLayer::Solid,
         }
     }
@@ -1820,7 +2208,7 @@ impl<'a> Mesher<'a> {
             is_opaque_cube_opts(s, self.opts)
                 || matches!(
                     s.id().get(),
-                    85 | 102 | 139 | 160 | 188 | 189 | 190 | 191 | 192
+                    85 | 101 | 102 | 113 | 139 | 160 | 188 | 189 | 190 | 191 | 192
                 )
         };
         format!(
@@ -1862,6 +2250,29 @@ impl<'a> Mesher<'a> {
             "black",
         ];
         let half = if meta & 8 != 0 { "top" } else { "bottom" };
+        // Horizontal facing (EnumFacing.getHorizontalIndex order).
+        const HF: [&str; 4] = ["south", "west", "north", "east"];
+        let hf = HF[(meta & 3) as usize];
+        // Dispenser-style facing by meta & 7.
+        const DF: [&str; 8] = [
+            "down", "up", "north", "south", "west", "east", "down", "down",
+        ];
+        let df = DF[(meta & 7) as usize];
+        const RAIL_SHAPES: [&str; 10] = [
+            "north_south",
+            "east_west",
+            "ascending_east",
+            "ascending_west",
+            "ascending_north",
+            "ascending_south",
+            "south_east",
+            "south_west",
+            "north_west",
+            "north_east",
+        ];
+        let rail_shape = RAIL_SHAPES[(meta & 15).min(9) as usize];
+        // Powered rails encode only the first six shapes.
+        let powered_rail_shape = RAIL_SHAPES[(meta & 7).min(5) as usize];
         let r = match id {
             44 => {
                 const T: [&str; 8] = [
@@ -1886,11 +2297,11 @@ impl<'a> Mesher<'a> {
                     "dark_oak_slab",
                 ];
                 (
-                    T.get((meta & 7) as usize)?.to_string(),
+                    T[(meta & 7).min(5) as usize].to_string(),
                     format!("half={half}"),
                 )
             }
-            182 if meta & 7 == 0 => ("red_sandstone_slab".to_string(), format!("half={half}")),
+            182 => ("red_sandstone_slab".to_string(), format!("half={half}")),
             43 => {
                 const T: [&str; 8] = [
                     "stone_double_slab",
@@ -1913,9 +2324,9 @@ impl<'a> Mesher<'a> {
                     "acacia_double_slab",
                     "dark_oak_double_slab",
                 ];
-                (T.get((meta & 7) as usize)?.to_string(), String::new())
+                (T[(meta & 7).min(5) as usize].to_string(), String::new())
             }
-            181 if meta & 7 == 0 => ("red_sandstone_double_slab".to_string(), String::new()),
+            181 => ("red_sandstone_double_slab".to_string(), String::new()),
             53 | 67 | 108 | 109 | 114 | 128 | 134 | 135 | 136 | 156 | 163 | 164 | 180 => {
                 let name = match id {
                     53 => "oak_stairs",
@@ -1950,8 +2361,8 @@ impl<'a> Mesher<'a> {
                 };
                 (name.to_string(), self.connection_key(pos))
             }
-            160 => ("glass_pane".to_string(), self.connection_key(pos)),
-            102 => (
+            102 => ("glass_pane".to_string(), self.connection_key(pos)),
+            160 => (
                 format!("{}_stained_glass_pane", DYE[(meta & 15) as usize]),
                 self.connection_key(pos),
             ),
@@ -2000,7 +2411,14 @@ impl<'a> Mesher<'a> {
                 ];
                 (T[(meta & 3) as usize].to_string(), "normal".to_string())
             }
-            161 => ("acacia_leaves".to_string(), "normal".to_string()),
+            161 => (
+                if meta & 1 != 0 {
+                    "dark_oak_leaves".to_string()
+                } else {
+                    "acacia_leaves".to_string()
+                },
+                "normal".to_string(),
+            ),
             5 => {
                 const T: [&str; 6] = [
                     "oak_planks",
@@ -2016,6 +2434,355 @@ impl<'a> Mesher<'a> {
                 )
             }
             19 => ("sponge".to_string(), format!("wet={}", meta & 1 != 0)),
+            6 => {
+                const T: [&str; 6] = [
+                    "oak_sapling",
+                    "spruce_sapling",
+                    "birch_sapling",
+                    "jungle_sapling",
+                    "acacia_sapling",
+                    "dark_oak_sapling",
+                ];
+                (
+                    T[(meta & 7).min(5) as usize].to_string(),
+                    format!("stage={}", (meta >> 3) & 1),
+                )
+            }
+            23 | 158 => (
+                if id == 23 {
+                    "dispenser".to_string()
+                } else {
+                    "dropper".to_string()
+                },
+                format!("facing={df}"),
+            ),
+            26 => (
+                "bed".to_string(),
+                format!(
+                    "facing={hf},part={}",
+                    if meta & 8 != 0 { "head" } else { "foot" }
+                ),
+            ),
+            27 | 28 | 157 => (
+                match id {
+                    27 => "golden_rail",
+                    28 => "detector_rail",
+                    _ => "activator_rail",
+                }
+                .to_string(),
+                format!("powered={},shape={powered_rail_shape}", meta & 8 != 0),
+            ),
+            29 | 33 => (
+                if id == 29 {
+                    "sticky_piston".to_string()
+                } else {
+                    "piston".to_string()
+                },
+                format!("extended={},facing={df}", meta & 8 != 0),
+            ),
+            31 => {
+                const T: [&str; 3] = ["tall_grass", "tall_grass", "fern"];
+                (
+                    T[(meta & 3).min(2) as usize].to_string(),
+                    "normal".to_string(),
+                )
+            }
+            34 => (
+                "piston_head".to_string(),
+                format!("facing={df},short=false,type=normal"),
+            ),
+            51 => (
+                "fire".to_string(),
+                "alt=false,east=false,flip=false,north=false,south=false,upper=0,west=false"
+                    .to_string(),
+            ),
+            55 => {
+                let conn = |dir: FaceDir| -> &'static str {
+                    let o = dir.offset();
+                    let s = self.block_at(BlockPos::new(pos.x + o[0], pos.y + o[1], pos.z + o[2]));
+                    if s.id().get() == 55 {
+                        "side"
+                    } else {
+                        "none"
+                    }
+                };
+                (
+                    "redstone_wire".to_string(),
+                    format!(
+                        "east={},north={},south={},west={}",
+                        conn(FaceDir::East),
+                        conn(FaceDir::North),
+                        conn(FaceDir::South),
+                        conn(FaceDir::West)
+                    ),
+                )
+            }
+            59 | 141 | 142 => (
+                match id {
+                    59 => "wheat",
+                    141 => "carrots",
+                    _ => "potatoes",
+                }
+                .to_string(),
+                format!("age={}", meta & 7),
+            ),
+            60 => ("farmland".to_string(), format!("moisture={}", meta & 7)),
+            61 | 62 | 86 | 91 => (
+                match id {
+                    61 => "furnace",
+                    62 => "lit_furnace",
+                    86 => "pumpkin",
+                    _ => "lit_pumpkin",
+                }
+                .to_string(),
+                format!("facing={hf}"),
+            ),
+            64 | 71 | 193 | 194 | 195 | 196 | 197 => {
+                let name = match id {
+                    64 => "wooden_door",
+                    71 => "iron_door",
+                    193 => "spruce_door",
+                    194 => "birch_door",
+                    195 => "jungle_door",
+                    196 => "acacia_door",
+                    _ => "dark_oak_door",
+                };
+                (
+                    name.to_string(),
+                    format!(
+                        "facing={hf},half=lower,hinge={},open={}",
+                        if meta & 8 != 0 { "right" } else { "left" },
+                        meta & 4 != 0
+                    ),
+                )
+            }
+            65 => ("ladder".to_string(), format!("facing={hf}")),
+            66 => ("rail".to_string(), format!("shape={rail_shape}")),
+            69 => {
+                const LEV: [&str; 8] = [
+                    "down_z", "down_x", "up_z", "up_x", "east", "west", "south", "north",
+                ];
+                (
+                    "lever".to_string(),
+                    format!(
+                        "facing={},powered={}",
+                        LEV[(meta & 7) as usize],
+                        meta & 8 != 0
+                    ),
+                )
+            }
+            70 | 72 => (
+                if id == 70 {
+                    "stone_pressure_plate".to_string()
+                } else {
+                    "wooden_pressure_plate".to_string()
+                },
+                format!("powered={}", meta & 1 != 0),
+            ),
+            75 | 76 => {
+                let facing = match meta {
+                    1 => "east",
+                    2 => "west",
+                    3 => "south",
+                    4 => "north",
+                    _ => "up",
+                };
+                (
+                    if id == 75 {
+                        "unlit_redstone_torch".to_string()
+                    } else {
+                        "redstone_torch".to_string()
+                    },
+                    format!("facing={facing}"),
+                )
+            }
+            77 | 143 => (
+                if id == 77 {
+                    "stone_button".to_string()
+                } else {
+                    "wooden_button".to_string()
+                },
+                format!("facing={df},powered={}", meta & 8 != 0),
+            ),
+            78 => (
+                "snow_layer".to_string(),
+                format!("layers={}", (meta & 7) + 1),
+            ),
+            90 => (
+                "portal".to_string(),
+                format!("axis={}", if meta & 1 != 0 { "x" } else { "z" }),
+            ),
+            92 => ("cake".to_string(), format!("bites={}", (meta & 7).min(6))),
+            93 | 94 => (
+                if id == 93 {
+                    "unpowered_repeater".to_string()
+                } else {
+                    "powered_repeater".to_string()
+                },
+                format!("delay={},facing={hf},locked=false", ((meta >> 2) & 3) + 1),
+            ),
+            96 | 167 => (
+                if id == 96 {
+                    "trapdoor".to_string()
+                } else {
+                    "iron_trapdoor".to_string()
+                },
+                format!(
+                    "facing={hf},half={},open={}",
+                    if meta & 8 != 0 { "top" } else { "bottom" },
+                    meta & 4 != 0
+                ),
+            ),
+            101 | 113 => (
+                if id == 101 {
+                    "iron_bars".to_string()
+                } else {
+                    "nether_brick_fence".to_string()
+                },
+                self.connection_key(pos),
+            ),
+            104 | 105 => (
+                if id == 104 {
+                    "pumpkin_stem".to_string()
+                } else {
+                    "melon_stem".to_string()
+                },
+                format!("age={},facing=up", meta & 7),
+            ),
+            106 => {
+                let up = {
+                    let s = self.block_at(BlockPos::new(pos.x, pos.y + 1, pos.z));
+                    is_opaque_cube_opts(s, self.opts)
+                };
+                (
+                    "vine".to_string(),
+                    format!(
+                        "east={},north={},south={},up={},west={}",
+                        meta & 8 != 0,
+                        meta & 4 != 0,
+                        meta & 1 != 0,
+                        up,
+                        meta & 2 != 0
+                    ),
+                )
+            }
+            107 | 183 | 184 | 185 | 186 | 187 => {
+                let name = match id {
+                    107 => "fence_gate",
+                    183 => "spruce_fence_gate",
+                    184 => "birch_fence_gate",
+                    185 => "jungle_fence_gate",
+                    186 => "dark_oak_fence_gate",
+                    _ => "acacia_fence_gate",
+                };
+                (
+                    name.to_string(),
+                    format!("facing={hf},in_wall=false,open={}", meta & 4 != 0),
+                )
+            }
+            110 => ("mycelium".to_string(), "snowy=false".to_string()),
+            115 => ("nether_wart".to_string(), format!("age={}", meta & 3)),
+            117 => (
+                "brewing_stand".to_string(),
+                "has_bottle_0=false,has_bottle_1=false,has_bottle_2=false".to_string(),
+            ),
+            118 => ("cauldron".to_string(), format!("level={}", meta & 3)),
+            120 => (
+                "end_portal_frame".to_string(),
+                format!("eye={},facing={hf}", meta & 4 != 0),
+            ),
+            127 => (
+                "cocoa".to_string(),
+                format!("age={},facing={hf}", (meta >> 2) & 3),
+            ),
+            131 => (
+                "tripwire_hook".to_string(),
+                format!(
+                    "attached={},facing={hf},powered={},suspended=false",
+                    meta & 8 != 0,
+                    meta & 4 != 0
+                ),
+            ),
+            139 => {
+                let name = if meta & 2 != 0 {
+                    "mossy_cobblestone_wall"
+                } else {
+                    "cobblestone_wall"
+                };
+                (
+                    name.to_string(),
+                    format!("{},up=false", self.connection_key(pos)),
+                )
+            }
+            140 => ("flower_pot".to_string(), "contents=empty".to_string()),
+            145 => (
+                "anvil".to_string(),
+                format!("damage={},facing={hf}", ((meta >> 1) & 3).min(2)),
+            ),
+            147 | 148 => (
+                if id == 147 {
+                    "light_weighted_pressure_plate".to_string()
+                } else {
+                    "heavy_weighted_pressure_plate".to_string()
+                },
+                format!("power={meta}"),
+            ),
+            149 | 150 => (
+                if id == 149 {
+                    "unpowered_comparator".to_string()
+                } else {
+                    "powered_comparator".to_string()
+                },
+                format!(
+                    "facing={hf},mode={},powered=false",
+                    if meta & 4 != 0 { "subtract" } else { "compare" }
+                ),
+            ),
+            151 | 178 => (
+                if id == 151 {
+                    "daylight_detector".to_string()
+                } else {
+                    "daylight_detector_inverted".to_string()
+                },
+                format!("power={meta}"),
+            ),
+            154 => {
+                let facing = match meta & 7 {
+                    2 => "north",
+                    3 => "south",
+                    4 => "west",
+                    5 => "east",
+                    _ => "down",
+                };
+                ("hopper".to_string(), format!("facing={facing}"))
+            }
+            155 => match meta & 3 {
+                1 => ("chiseled_quartz_block".to_string(), "normal".to_string()),
+                2 => ("quartz_column".to_string(), "axis=y".to_string()),
+                _ => ("quartz_block".to_string(), "normal".to_string()),
+            },
+            170 => {
+                let axis = match (meta >> 2) & 3 {
+                    1 => "z",
+                    2 => "x",
+                    _ => "y",
+                };
+                ("hay_block".to_string(), format!("axis={axis}"))
+            }
+            175 => {
+                const T: [&str; 6] = [
+                    "sunflower",
+                    "syringa",
+                    "double_grass",
+                    "double_fern",
+                    "double_rose",
+                    "paeonia",
+                ];
+                (
+                    T[(meta & 7).min(5) as usize].to_string(),
+                    format!("half={}", if meta & 8 != 0 { "upper" } else { "lower" }),
+                )
+            }
             _ => return None,
         };
         Some(r)
@@ -2062,6 +2829,22 @@ impl<'a> Mesher<'a> {
                 }
                 3 => ["dirt", "coarse_dirt", "podzol"].get(meta as usize)?,
                 4 => "cobblestone",
+                25 => "noteblock",
+                30 => "web",
+                32 => "dead_bush",
+                37 => "dandelion",
+                38 => [
+                    "poppy",
+                    "blue_orchid",
+                    "allium",
+                    "houstonia",
+                    "red_tulip",
+                    "orange_tulip",
+                    "white_tulip",
+                    "pink_tulip",
+                    "oxeye_daisy",
+                ]
+                .get((meta & 15).min(8) as usize)?,
                 7 => "bedrock",
                 12 => ["sand", "red_sand"][(meta & 1) as usize],
                 13 => "gravel",
@@ -2074,9 +2857,15 @@ impl<'a> Mesher<'a> {
                 24 => ["sandstone", "chiseled_sandstone", "smooth_sandstone"]
                     .get((meta & 3) as usize)?,
                 35 => return Some(format!("{}_wool", DYE[(meta & 15) as usize])),
+                39 => "brown_mushroom",
+                40 => "red_mushroom",
                 41 => "gold_block",
                 42 => "iron_block",
                 45 => "brick_block",
+                48 => "mossy_cobblestone",
+                81 => "cactus",
+                83 => "reeds",
+                84 => "jukebox",
                 46 => "tnt",
                 47 => "bookshelf",
                 49 => "obsidian",
@@ -2093,6 +2882,32 @@ impl<'a> Mesher<'a> {
                 89 => "glowstone",
                 91 => "lit_pumpkin",
                 95 => return Some(format!("{}_stained_glass", DYE[(meta & 15) as usize])),
+                97 => [
+                    "stone_monster_egg",
+                    "cobblestone_monster_egg",
+                    "stone_brick_monster_egg",
+                    "mossy_cobblestone_monster_egg",
+                    "cracked_brick_monster_egg",
+                    "mossy_brick_monster_egg",
+                ]
+                .get((meta & 7).min(5) as usize)?,
+                99 => "brown_mushroom_block",
+                100 => "red_mushroom_block",
+                111 => "waterlily",
+                112 => "nether_brick",
+                116 => "enchanting_table",
+                122 => "dragon_egg",
+                123 => "redstone_lamp",
+                124 => "lit_redstone_lamp",
+                137 => "command_block",
+                138 => "beacon",
+                159 => {
+                    return Some(format!(
+                        "{}_stained_hardened_clay",
+                        DYE[(meta & 15) as usize]
+                    ))
+                }
+                165 => "slime",
                 98 => [
                     "stonebrick",
                     "mossy_stonebrick",
@@ -2120,7 +2935,12 @@ impl<'a> Mesher<'a> {
                 }
                 173 => "coal_block",
                 174 => "packed_ice",
-                179 => ["red_sandstone", "smooth_red_sandstone"].get((meta & 3) as usize)?,
+                179 => [
+                    "red_sandstone",
+                    "chiseled_red_sandstone",
+                    "smooth_red_sandstone",
+                ]
+                .get((meta & 3) as usize)?,
                 _ => return None,
             };
         Some(name.to_string())
@@ -2156,8 +2976,14 @@ impl<'a> Mesher<'a> {
             }
         }
         if let Some(def) = set.blockstate(&name) {
-            if def.variants.len() == 1 {
-                if let Ok(quads) = set.build_quads(&name, &def.variants[0].key) {
+            // Single-variant fast path, then a last-resort pass over
+            // every authored variant: a block whose meta decoding
+            // above missed its exact property key still renders with
+            // a correctly textured vanilla model (orientation/state
+            // may default to the first authored variant) instead of
+            // falling back to the placeholder cube / missingno.
+            for variant in &def.variants {
+                if let Ok(quads) = set.build_quads(&name, &variant.key) {
                     if !quads.is_empty() {
                         return Some(quads);
                     }
@@ -3391,7 +4217,7 @@ mod tests {
         assert_eq!(tex(35, 0, FaceDir::North), "blocks/wool_colored_white");
         assert_eq!(tex(35, 15, FaceDir::North), "blocks/wool_colored_black");
         assert_eq!(tex(48, 0, FaceDir::North), "blocks/cobblestone_mossy");
-        assert_eq!(tex(91, 0, FaceDir::North), "blocks/pumpkin_side");
+        assert_eq!(tex(91, 0, FaceDir::North), "blocks/pumpkin_face_on");
         assert_eq!(tex(95, 1, FaceDir::North), "blocks/glass_orange");
         assert_eq!(tex(102, 1, FaceDir::North), "blocks/glass_orange");
         assert_eq!(tex(168, 0, FaceDir::North), "blocks/prismarine_rough");
@@ -4166,6 +4992,118 @@ mod tests {
             mesh_section_snapshot(&msnap, &opts, &atlas, Some(&set)),
             mesh_chunk_with_models(&mc, &mworld, &opts, &atlas, Some(&set))
         );
+    }
+
+    /// Texture-resolution audit over the real asset tree: every
+    /// block id 0..=197 x metas 0..=15 must resolve (real block
+    /// model, fluid texture, or placeholder cube) to sprite names
+    /// present in the production atlas built the way play.rs builds
+    /// it (16px tiles, FirstFrame oversize, gutter 4). The only
+    /// allowed unresolved ids are the vanilla entity-rendered
+    /// blocks with no blockstate file (chest/ender/trapped chest,
+    /// signs, skull, banners) plus barrier (invisible, no texture
+    /// in vanilla). Name-level resolution runs for every meta; a
+    /// baked-quad spot check runs at meta 0 per id. Soft-skips
+    /// without the runtime asset tree.
+    #[test]
+    fn texture_audit_unresolved_only_entity_rendered() {
+        let root = match std::env::var_os("CASCADE_ASSETS") {
+            Some(v) if !v.is_empty() => std::path::PathBuf::from(v),
+            _ => std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../local-assets/vanilla-1.8.9"),
+        };
+        if !root.join("assets/minecraft/blockstates").is_dir() {
+            return;
+        }
+        const JUSTIFIED: &[u8] = &[54, 63, 68, 130, 144, 146, 166, 176, 177];
+        let set = BlockModelSet::load_from_prepared(&root).unwrap();
+        let builder = crate::atlas::AtlasBuilder::new(16, 4)
+            .with_too_large_policy(crate::atlas::TooLargePolicy::FirstFrame)
+            .with_gutter(crate::atlas::BLOCK_GUTTER);
+        let (_img, atlas) = builder.build(&root).unwrap();
+        let chunk = Chunk::new(ChunkPos::new(0, 0));
+        let world = TestWorld::new(chunk.clone());
+        let opts = RenderOpts::default();
+        let m = Mesher::new_live(&chunk, &world, &opts, &atlas, Some(&set));
+        let pos = BlockPos::new(8, 64, 8);
+        // Resolved sprite names for one state at name level (no
+        // geometry bake): explicit family, then generic fallbacks
+        // mirroring `resolve_model_quads`, then any variant.
+        let sprites_for = |state: BlockState| -> Option<Vec<String>> {
+            let model_textures = |r: &crate::block_models::VariantRef| -> Option<Vec<String>> {
+                let model = set.model(&r.model)?;
+                Some(model.resolved_textures().into_values().collect())
+            };
+            if let Some((name, key)) = m.explicit_blockstate(pos, state) {
+                if let Ok(r) = set.variant_for_key(&name, &key) {
+                    if let Some(t) = model_textures(r) {
+                        return Some(t);
+                    }
+                }
+            }
+            let name = Mesher::generic_blockstate_name(state)?;
+            if let Ok(r) = set.variant_for_meta(&name, state.meta()) {
+                if let Some(t) = model_textures(r) {
+                    return Some(t);
+                }
+            }
+            for key in ["", "normal", "inventory"] {
+                if let Ok(r) = set.variant_for_key(&name, key) {
+                    if let Some(t) = model_textures(r) {
+                        return Some(t);
+                    }
+                }
+            }
+            let def = set.blockstate(&name)?;
+            let r = def.variants.first()?.refs.first()?;
+            model_textures(r)
+        };
+        let mut bad_ids: Vec<u8> = Vec::new();
+        for id in 0u8..=197 {
+            if id == 0 || JUSTIFIED.contains(&id) {
+                continue;
+            }
+            for meta in 0u8..=15 {
+                let state = BlockState::new(BlockId::new(id), meta);
+                let bad = if is_fluid(state) {
+                    let t = texture_name_for(state, FaceDir::Up);
+                    t == "missingno" || atlas.get(t).is_none()
+                } else if let Some(sprites) = sprites_for(state) {
+                    sprites
+                        .iter()
+                        .any(|s| s == "missingno" || atlas.get(s).is_none())
+                } else if !cube_model(state).is_empty() {
+                    FaceDir::ALL.iter().any(|d| {
+                        let t = texture_name_for(state, *d);
+                        t == "missingno" || atlas.get(t).is_none()
+                    })
+                } else {
+                    true
+                };
+                assert!(!bad, "unresolved texture id={id} meta={meta}");
+            }
+            // Baked spot check at meta 0 (real geometry path).
+            let state = BlockState::new(BlockId::new(id), 0);
+            if !is_fluid(state) {
+                if let Some(quads) = m.resolve_model_quads(pos, state) {
+                    for q in &quads {
+                        assert!(
+                            q.texture != "missingno" && atlas.get(&q.texture).is_some(),
+                            "baked meta0 id={id} texture {} unresolved",
+                            q.texture
+                        );
+                    }
+                } else {
+                    assert!(
+                        !cube_model(state).is_empty() || is_non_cube_placeholder(BlockId::new(id)),
+                        "meta0 id={id} neither model nor cube nor non-cube"
+                    );
+                    if !bad_ids.contains(&id) {
+                        bad_ids.push(id);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

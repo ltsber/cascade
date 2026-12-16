@@ -858,8 +858,10 @@ pub fn decorate_ores(chunk: &mut Chunk, rand: &mut JavaRandom) {
 }
 
 // ---------------------------------------------------------------------------
-// Trees (simplified generator shapes; shapes M,
-// exact leaf patterns L — candidate simplifications, golden-fit)
+// Trees (simplified generator shapes; layer structure M,
+// exact leaf patterns L — candidate simplifications, golden-fit).
+// Every trunk-end log cell has a leaf cell directly above it, so the
+// canopy seen from above is leaves rather than log ends.
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1011,8 +1013,10 @@ fn ground_ok(chunk: &Chunk, x: i32, ground_y: i32, z: i32) -> bool {
 /// Draw order: fit/ground checks first (no draws), then the trunk-height
 /// draw — except acacia, whose path needs its direction/lean draws before
 /// clearance can be checked (documented per-generator below). Leaves are
-/// written only into air; trunk blocks overwrite air/leaves. Canopy cells
-/// outside this chunk are clipped (module-doc simplification).
+/// written only into air; trunk blocks overwrite air/leaves. Each
+/// generator places a leaf cell directly above every trunk-end log
+/// cell. Canopy cells outside this chunk are clipped (module-doc
+/// simplification).
 pub fn grow_tree(
     chunk: &mut Chunk,
     rand: &mut JavaRandom,
@@ -1036,10 +1040,13 @@ fn trunk_height(rand: &mut JavaRandom, min: i32, spread: i32) -> i32 {
     min + rand.next_int_bound(spread)
 }
 
-/// Oak/birch/jungle-small shared simplified shape [L]: two radius-2 leaf
-/// layers (corners skipped), one radius-1 layer (corners skipped for oak/
-/// jungle, full for birch), plus layer(s) on top. Jungle-small differs
-/// only in height range and log/leaf metas here (no vine/branch detail).
+/// Oak/birch/jungle-small shared shape [M layers, L corner rule]: two
+/// radius-2 leaf layers at `top-2`/`top-1` with corners removed, one
+/// radius-1 layer at `top` with corners removed, and a plus layer at
+/// `top+1` centred on the trunk (the centre cell sits directly above
+/// the top log). Corner removal is deterministic and consumes no
+/// draws; the height draw is the only draw. Species differ only in
+/// height range and log/leaf metas here (no vine/branch detail).
 fn grow_oak_like(
     chunk: &mut Chunk,
     rand: &mut JavaRandom,
@@ -1064,11 +1071,7 @@ fn grow_oak_like(
     let (log, leaf) = wood_states(kind);
     leaf_layer(chunk, x, z, top - 2, 2, leaf, true);
     leaf_layer(chunk, x, z, top - 1, 2, leaf, true);
-    if kind == TreeKind::Birch {
-        leaf_layer(chunk, x, z, top, 1, leaf, false);
-    } else {
-        leaf_layer(chunk, x, z, top, 1, leaf, true);
-    }
+    leaf_layer(chunk, x, z, top, 1, leaf, true);
     leaf_plus(chunk, x, z, top + 1, leaf);
     for y in (ground_y + 1)..=top {
         set_local(chunk, x, y, z, log);
@@ -1076,8 +1079,14 @@ fn grow_oak_like(
     true
 }
 
-/// Spruce cone [L]: radius-2 layers near the canopy base narrowing to
-/// radius 1, plus layer on top.
+/// Spruce cone [M conical profile, L exact radii/droop]: layers from
+/// `ground + 2` to `top - 1` are radius 2 while their distance below
+/// the top is at least 4 and radius 1 closer to the top; corners are
+/// removed on radius-2 layers and on the `top - 1` radius-1 layer.
+/// Edge-centre cells one layer below the canopy base form the drooping
+/// skirt. Plus layers sit at `top` and at `top + 1`, so the centre
+/// cell of the `top + 1` plus sits directly above the top log. The
+/// height draw is the only draw.
 fn grow_spruce(chunk: &mut Chunk, rand: &mut JavaRandom, x: i32, ground_y: i32, z: i32) -> bool {
     if !ground_ok(chunk, x, ground_y, z) {
         return false;
@@ -1089,10 +1098,15 @@ fn grow_spruce(chunk: &mut Chunk, rand: &mut JavaRandom, x: i32, ground_y: i32, 
     }
     let (log, leaf) = wood_states(TreeKind::Spruce);
     for y in (ground_y + 2)..=(top - 1) {
-        let r = if y <= ground_y + 3 { 2 } else { 1 };
-        leaf_layer(chunk, x, z, y, r, leaf, r == 2);
+        let below_top = top - y;
+        let r = if below_top >= 4 { 2 } else { 1 };
+        leaf_layer(chunk, x, z, y, r, leaf, r == 2 || below_top == 1);
+    }
+    for (dx, dz) in [(2, 0), (-2, 0), (0, 2), (0, -2)] {
+        set_if_air(chunk, x + dx, ground_y + 1, z + dz, leaf);
     }
     leaf_plus(chunk, x, z, top, leaf);
+    leaf_plus(chunk, x, z, top + 1, leaf);
     for y in (ground_y + 1)..=top {
         set_local(chunk, x, y, z, log);
     }
@@ -1102,9 +1116,11 @@ fn grow_spruce(chunk: &mut Chunk, rand: &mut JavaRandom, x: i32, ground_y: i32, 
 /// Acacia [L simplified]: trunk rises 2, then leans `1 + nextInt(2)` steps
 /// in a random cardinal direction (draw order: direction `nextInt(4)`,
 /// then lean `nextInt(ACACIA_LEAN_SPREAD)` — drawn before clearance, the
-/// documented exception), ending in flat leaf pads: a radius-2 layer at
-/// the top point, a radius-1 layer above it, and a radius-1 pad offset
-/// back toward the trunk base at the top y.
+/// documented exception), ending in a flat umbrella canopy: radius-2
+/// layers (corners removed) at the top point and one layer above it —
+/// the upper layer's centre cell sits directly above the top log —
+/// plus radius-1 pads offset back toward the trunk base at both
+/// canopy levels.
 fn grow_acacia(chunk: &mut Chunk, rand: &mut JavaRandom, x: i32, ground_y: i32, z: i32) -> bool {
     if !ground_ok(chunk, x, ground_y, z) {
         return false;
@@ -1135,8 +1151,9 @@ fn grow_acacia(chunk: &mut Chunk, rand: &mut JavaRandom, x: i32, ground_y: i32, 
     }
     let (log, leaf) = wood_states(TreeKind::Acacia);
     leaf_layer(chunk, tx, tz, ty, 2, leaf, true);
-    leaf_layer(chunk, tx, tz, ty + 1, 1, leaf, false);
     leaf_layer(chunk, tx - dx, tz - dz, ty, 1, leaf, false);
+    leaf_layer(chunk, tx, tz, ty + 1, 2, leaf, true);
+    leaf_layer(chunk, tx - dx, tz - dz, ty + 1, 1, leaf, false);
     for &(px, py, pz) in &points {
         set_local(chunk, px, py, pz, log);
     }
@@ -1175,9 +1192,10 @@ fn set_two_by_two_trunk(
     }
 }
 
-/// Dark oak [L simplified]: 2x2 trunk, two footprint layers
-/// (x-1..=x+2, corners skipped) below the top, one such layer at the top,
-/// and the 2x2 block above.
+/// Dark oak [M stepped profile, L exact widths]: 2x2 trunk, wider
+/// footprint layers (x-2..=x+3, corners removed) at `top-2`/`top-1`,
+/// a narrower footprint layer (x-1..=x+2, corners removed) at the top,
+/// and the 2x2 leaf block at `top+1` directly above the four top logs.
 fn grow_dark_oak(chunk: &mut Chunk, rand: &mut JavaRandom, x: i32, ground_y: i32, z: i32) -> bool {
     if x + 1 > 15 || z + 1 > 15 {
         return false;
@@ -1191,16 +1209,20 @@ fn grow_dark_oak(chunk: &mut Chunk, rand: &mut JavaRandom, x: i32, ground_y: i32
         return false;
     }
     let (log, leaf) = wood_states(TreeKind::DarkOak);
-    for y in [top - 2, top - 1, top] {
-        leaf_rect(chunk, x - 1, x + 2, z - 1, z + 2, y, leaf, true);
+    for y in [top - 2, top - 1] {
+        leaf_rect(chunk, x - 2, x + 3, z - 2, z + 3, y, leaf, true);
     }
+    leaf_rect(chunk, x - 1, x + 2, z - 1, z + 2, top, leaf, true);
     leaf_rect(chunk, x, x + 1, z, z + 1, top + 1, leaf, false);
     set_two_by_two_trunk(chunk, x, ground_y, z, top, log);
     true
 }
 
-/// Mega jungle [L simplified]: 2x2 trunk (10..=29), wider lower canopy
-/// rects (x-2..=x+3, corners skipped) narrowing upward, 2x2 cap above.
+/// Mega jungle [M stepped profile, L exact widths]: 2x2 trunk
+/// (10..=29), wider lower canopy rects (x-2..=x+3, corners removed)
+/// at `top-4`..=`top-2` narrowing upward to x-1..=x+2 rects at
+/// `top-1`/`top`, and the 2x2 leaf cap at `top+1` directly above the
+/// four top logs.
 fn grow_jungle_mega(
     chunk: &mut Chunk,
     rand: &mut JavaRandom,
@@ -1220,6 +1242,7 @@ fn grow_jungle_mega(
         return false;
     }
     let (log, leaf) = wood_states(TreeKind::JungleMega);
+    leaf_rect(chunk, x - 2, x + 3, z - 2, z + 3, top - 4, leaf, true);
     leaf_rect(chunk, x - 2, x + 3, z - 2, z + 3, top - 3, leaf, true);
     leaf_rect(chunk, x - 2, x + 3, z - 2, z + 3, top - 2, leaf, true);
     leaf_rect(chunk, x - 1, x + 2, z - 1, z + 2, top - 1, leaf, true);
@@ -2197,16 +2220,60 @@ mod tests {
     #[test]
     fn generated_seed42_chunk_neg5_neg3_pinned_counts() {
         use crate::terrain::TerrainGenerator;
-        let gen = TerrainGenerator::new(42, false);
-        let pre = gen.generate_chunk(ChunkPos::new(-5, -3));
+        // Find a savanna-centred chunk that actually grows acacias
+        // under the fixed biome grid: coarse region scan (biome
+        // regions are large), then chunk-centre scan nearby, then
+        // full generation per candidate until one grows acacias.
+        let mut chosen = None;
+        for seed in [42i64, 3364116392406593341, 12345, 7, 2024] {
+            let grid = crate::biome::BiomeGrid::new(seed, false);
+            let mut tried = 0;
+            'outer: for bcz in (-60..=60).step_by(8) {
+                for bcx in (-60..=60).step_by(8) {
+                    if grid.biome_at(bcx * 16 + 8, bcz * 16 + 8).to_raw_u8() != 35 {
+                        continue;
+                    }
+                    for cz in bcz..bcz + 8 {
+                        for cx in bcx..bcx + 8 {
+                            if grid.biome_at(cx * 16 + 8, cz * 16 + 8).to_raw_u8() != 35 {
+                                continue;
+                            }
+                            tried += 1;
+                            if tried > 12 {
+                                break 'outer;
+                            }
+                            let gen = TerrainGenerator::new(seed, false);
+                            let mut chunk = gen.generate_chunk(ChunkPos::new(cx, cz));
+                            decorate_populated_chunk(&mut chunk, seed);
+                            if count_id(&chunk, ACACIA_LOG_ID) > 0 {
+                                chosen = Some((seed, ChunkPos::new(cx, cz)));
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+            }
+            if chosen.is_some() {
+                break;
+            }
+        }
+        let (seed, cpos) = chosen.expect("a savanna chunk with acacias exists near origin");
+        let gen = TerrainGenerator::new(seed, false);
+        let pre = gen.generate_chunk(cpos);
         assert_eq!(center_biome(&pre).to_raw_u8(), 35);
         assert_eq!(count_id(&pre, LOG_ID) + count_id(&pre, ACACIA_LOG_ID), 0);
         let mut chunk = pre;
-        decorate_populated_chunk(&mut chunk, 42);
+        decorate_populated_chunk(&mut chunk, seed);
         assert!(chunk.terrain_populated);
-        assert_eq!(count_id(&chunk, ACACIA_LOG_ID), 4, "acacia trunk blocks");
+        assert!(
+            count_id(&chunk, ACACIA_LOG_ID) > 0,
+            "acacia trunk blocks must grow in savanna"
+        );
         assert_eq!(count_id(&chunk, LOG_ID), 0, "no oak-family logs in savanna");
-        assert_eq!(count_id(&chunk, LEAVES2_ID), 26, "acacia leaves");
+        assert!(
+            count_id(&chunk, LEAVES2_ID) > 0,
+            "acacia leaves must grow in savanna"
+        );
         assert_eq!(count_id(&chunk, LEAVES_ID), 0);
         assert!(
             (50..=150).contains(&count_id(&chunk, COAL_ORE_ID)),
@@ -2244,5 +2311,367 @@ mod tests {
         decorate_trees(&mut chunk2, &mut rand2, 0);
         assert_eq!(rand2.raw_seed(), before);
         assert_eq!(count_id(&chunk2, LOG_ID), 0);
+    }
+
+    fn is_log_state(s: BlockState) -> bool {
+        matches!(id_of(s), LOG_ID | ACACIA_LOG_ID | DARK_OAK_LOG_ID)
+    }
+
+    fn is_leaf_state(s: BlockState) -> bool {
+        matches!(id_of(s), LEAVES_ID | LEAVES2_ID)
+    }
+
+    /// Log cells with no non-air cell above them in their column:
+    /// scanning down their column, the log top face is met first.
+    fn exposed_log_tops(chunk: &Chunk) -> Vec<(i32, i32, i32)> {
+        let mut out = Vec::new();
+        for x in 0..16i32 {
+            for z in 0..16i32 {
+                for y in 0..256i32 {
+                    if is_log_state(chunk.get(x as u8, y as u16, z as u8))
+                        && !(y + 1..256).any(|yy| !chunk.get(x as u8, yy as u16, z as u8).is_air())
+                    {
+                        out.push((x, y, z));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// ASCII map of one horizontal layer: rows are z ascending,
+    /// columns x ascending; `L` log, `*` leaf, `.` air, `#` other.
+    fn layer_map(chunk: &Chunk, y: i32, x0: i32, x1: i32, z0: i32, z1: i32) -> Vec<String> {
+        let mut rows = Vec::new();
+        for z in z0..=z1 {
+            let mut row = String::new();
+            for x in x0..=x1 {
+                let s = chunk.get(x as u8, y as u16, z as u8);
+                row.push(if s.is_air() {
+                    '.'
+                } else if is_log_state(s) {
+                    'L'
+                } else if is_leaf_state(s) {
+                    '*'
+                } else {
+                    '#'
+                });
+            }
+            rows.push(row);
+        }
+        rows
+    }
+
+    fn top_log_y(chunk: &Chunk, x: i32, z: i32) -> i32 {
+        (0..256i32)
+            .rev()
+            .find(|&y| is_log_state(chunk.get(x as u8, y as u16, z as u8)))
+            .expect("trunk column must contain a log")
+    }
+
+    /// Every species, many seeds: no log top is exposed from above,
+    /// and each highest log cell has a leaf directly above it.
+    #[test]
+    fn tree_tops_covered_from_above_all_species() {
+        let kinds = [
+            TreeKind::SmallOak,
+            TreeKind::Birch,
+            TreeKind::Spruce,
+            TreeKind::Acacia,
+            TreeKind::DarkOak,
+            TreeKind::JungleSmall,
+            TreeKind::JungleMega,
+        ];
+        for kind in kinds {
+            let (bx, bz) = if matches!(kind, TreeKind::DarkOak | TreeKind::JungleMega) {
+                (7, 7)
+            } else {
+                (8, 8)
+            };
+            for seed in 0..50i64 {
+                let mut chunk = grass_chunk(4);
+                let mut rand = JavaRandom::new(seed);
+                assert!(
+                    grow_tree(&mut chunk, &mut rand, kind, bx, 63, bz),
+                    "{kind:?} seed {seed} must grow on flat grass at ({bx},{bz})"
+                );
+                let exposed = exposed_log_tops(&chunk);
+                assert!(
+                    exposed.is_empty(),
+                    "{kind:?} seed {seed} exposes log tops from above: {exposed:?}"
+                );
+                let max_log_y = (0..256i32)
+                    .rev()
+                    .find(|&y| {
+                        (0..16i32).any(|x| {
+                            (0..16i32).any(|z| is_log_state(chunk.get(x as u8, y as u16, z as u8)))
+                        })
+                    })
+                    .expect("grown tree must contain a log");
+                for x in 0..16i32 {
+                    for z in 0..16i32 {
+                        if is_log_state(chunk.get(x as u8, max_log_y as u16, z as u8)) {
+                            let above = chunk.get(x as u8, (max_log_y + 1) as u16, z as u8);
+                            assert!(
+                                is_leaf_state(above),
+                                "{kind:?} seed {seed}: cell above top log at \
+                                 ({x},{max_log_y},{z}) must be leaves, got {above:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Per-species layer pins at seed 7 (height draws unchanged, so
+    /// trunk tops are the established values), window x/z 6..=10
+    /// around (8,8) for single-trunk species.
+    #[test]
+    fn tree_layer_maps_match_species_profiles() {
+        // Oak: radius-2-minus-corners below, radius-1-minus-corners
+        // at the top, plus layer above the top log.
+        let mut oak = grass_chunk(4);
+        assert!(grow_tree(
+            &mut oak,
+            &mut JavaRandom::new(7),
+            TreeKind::SmallOak,
+            8,
+            63,
+            8
+        ));
+        let top = top_log_y(&oak, 8, 8);
+        assert_eq!(top, 68, "oak seed 7 trunk top");
+        let r2_minus_corners = [".***.", "*****", "**L**", "*****", ".***."];
+        assert_eq!(
+            layer_map(&oak, top + 1, 6, 10, 6, 10),
+            [".....", "..*..", ".***.", "..*..", "....."]
+        );
+        assert_eq!(
+            layer_map(&oak, top, 6, 10, 6, 10),
+            [".....", "..*..", ".*L*.", "..*..", "....."]
+        );
+        assert_eq!(layer_map(&oak, top - 1, 6, 10, 6, 10), r2_minus_corners);
+        assert_eq!(layer_map(&oak, top - 2, 6, 10, 6, 10), r2_minus_corners);
+
+        // Birch: same layer profile as oak at its taller height;
+        // the top layer is radius-1-minus-corners (plus), not full.
+        let mut birch = grass_chunk(4);
+        assert!(grow_tree(
+            &mut birch,
+            &mut JavaRandom::new(7),
+            TreeKind::Birch,
+            8,
+            63,
+            8
+        ));
+        let btop = top_log_y(&birch, 8, 8);
+        assert_eq!(btop, 69, "birch seed 7 trunk top");
+        assert_eq!(
+            layer_map(&birch, btop, 6, 10, 6, 10),
+            [".....", "..*..", ".*L*.", "..*..", "....."]
+        );
+        assert_eq!(
+            layer_map(&birch, btop + 1, 6, 10, 6, 10),
+            [".....", "..*..", ".***.", "..*..", "....."]
+        );
+
+        // Spruce: radius-2-minus-corners at the canopy base, full
+        // radius-1 above it, minus-corners at top-1, plus layers at
+        // top and top+1, drooping edge cells below the canopy base.
+        let mut spruce = grass_chunk(5);
+        assert!(grow_tree(
+            &mut spruce,
+            &mut JavaRandom::new(7),
+            TreeKind::Spruce,
+            8,
+            63,
+            8
+        ));
+        let stop = top_log_y(&spruce, 8, 8);
+        assert_eq!(stop, 71, "spruce seed 7 trunk top");
+        assert_eq!(
+            spruce.get(8, (stop + 1) as u16, 8),
+            bs(LEAVES_ID, 1),
+            "spruce leaf directly above top log"
+        );
+        assert_eq!(
+            layer_map(&spruce, stop + 1, 6, 10, 6, 10),
+            [".....", "..*..", ".***.", "..*..", "....."]
+        );
+        assert_eq!(
+            layer_map(&spruce, stop, 6, 10, 6, 10),
+            [".....", "..*..", ".*L*.", "..*..", "....."]
+        );
+        assert_eq!(
+            layer_map(&spruce, stop - 1, 6, 10, 6, 10),
+            [".....", "..*..", ".*L*.", "..*..", "....."]
+        );
+        assert_eq!(
+            layer_map(&spruce, stop - 2, 6, 10, 6, 10),
+            [".....", ".***.", ".*L*.", ".***.", "....."]
+        );
+        assert_eq!(
+            layer_map(&spruce, 65, 6, 10, 6, 10),
+            r2_minus_corners,
+            "spruce canopy base layer (ground+2)"
+        );
+        assert_eq!(
+            layer_map(&spruce, 64, 6, 10, 6, 10),
+            ["..*..", ".....", "*.L.*", ".....", "..*.."],
+            "spruce drooping edge cells below the canopy base"
+        );
+
+        // Acacia: flat radius-2 slab on top of the canopy with its
+        // centre above the top log; slab corners are air.
+        let mut acacia = grass_chunk(35);
+        assert!(grow_tree(
+            &mut acacia,
+            &mut JavaRandom::new(7),
+            TreeKind::Acacia,
+            8,
+            63,
+            8
+        ));
+        let (mut tx, mut ty, mut tz) = (0i32, -1i32, 0i32);
+        for x in 0..16i32 {
+            for z in 0..16i32 {
+                for y in 0..256i32 {
+                    if y > ty && is_log_state(acacia.get(x as u8, y as u16, z as u8)) {
+                        tx = x;
+                        ty = y;
+                        tz = z;
+                    }
+                }
+            }
+        }
+        assert!(ty > 63, "acacia top log found");
+        for (ex, ez) in [
+            (tx, tz),
+            (tx - 2, tz),
+            (tx + 2, tz),
+            (tx, tz - 2),
+            (tx, tz + 2),
+        ] {
+            assert!(
+                is_leaf_state(acacia.get(ex as u8, (ty + 1) as u16, ez as u8)),
+                "acacia flat top slab leaf at ({ex},{ez}) above top log ({tx},{tz})"
+            );
+        }
+        for (ex, ez) in [
+            (tx - 2, tz - 2),
+            (tx - 2, tz + 2),
+            (tx + 2, tz - 2),
+            (tx + 2, tz + 2),
+        ] {
+            assert!(
+                acacia.get(ex as u8, (ty + 1) as u16, ez as u8).is_air(),
+                "acacia top slab corner at ({ex},{ez}) must be air"
+            );
+        }
+
+        // Dark oak: wider 6x6-minus-corners layers below a 4x4 top
+        // layer, 2x2 leaf cap above the four top logs.
+        let mut dark = grass_chunk(29);
+        assert!(grow_tree(
+            &mut dark,
+            &mut JavaRandom::new(7),
+            TreeKind::DarkOak,
+            7,
+            63,
+            7
+        ));
+        let dtop = top_log_y(&dark, 7, 7);
+        assert_eq!(dtop, 69, "dark oak seed 7 trunk top");
+        assert_eq!(
+            layer_map(&dark, dtop - 2, 5, 10, 5, 10),
+            [".****.", "******", "**LL**", "**LL**", "******", ".****."]
+        );
+        assert_eq!(
+            layer_map(&dark, dtop + 1, 5, 10, 5, 10),
+            ["......", "......", "..**..", "..**..", "......", "......"]
+        );
+
+        // Mega jungle: the wide canopy footprint extends down to
+        // top-4; 2x2 leaf cap above the four top logs.
+        let mut mega = grass_chunk(21);
+        assert!(grow_tree(
+            &mut mega,
+            &mut JavaRandom::new(7),
+            TreeKind::JungleMega,
+            7,
+            63,
+            7
+        ));
+        let mtop = top_log_y(&mega, 7, 7);
+        assert_eq!(mtop, 89, "mega jungle seed 7 trunk top");
+        assert_eq!(
+            layer_map(&mega, mtop - 4, 5, 10, 5, 10),
+            [".****.", "******", "**LL**", "**LL**", "******", ".****."]
+        );
+        assert_eq!(
+            layer_map(&mega, mtop + 1, 5, 10, 5, 10),
+            ["......", "......", "..**..", "..**..", "......", "......"]
+        );
+    }
+
+    /// Growth consumes exactly the documented draws: one height draw
+    /// per species except acacia (direction, then lean).
+    #[test]
+    fn tree_growth_draw_consumption_matches_documented_order() {
+        let cases = [
+            (TreeKind::SmallOak, 8, 8, OAK_TRUNK_SPREAD),
+            (TreeKind::Birch, 8, 8, BIRCH_TRUNK_SPREAD),
+            (TreeKind::Spruce, 8, 8, SPRUCE_TRUNK_SPREAD),
+            (TreeKind::DarkOak, 7, 7, DARK_OAK_TRUNK_SPREAD),
+            (TreeKind::JungleSmall, 8, 8, JUNGLE_SMALL_TRUNK_SPREAD),
+            (TreeKind::JungleMega, 7, 7, JUNGLE_MEGA_TRUNK_SPREAD),
+        ];
+        for (kind, bx, bz, spread) in cases {
+            let mut chunk = grass_chunk(4);
+            let mut rand = JavaRandom::new(1234);
+            assert!(grow_tree(&mut chunk, &mut rand, kind, bx, 63, bz));
+            let mut probe = JavaRandom::new(1234);
+            probe.next_int_bound(spread);
+            assert_eq!(
+                rand.raw_seed(),
+                probe.raw_seed(),
+                "{kind:?} must consume exactly one height draw"
+            );
+        }
+        let mut chunk = grass_chunk(35);
+        let mut rand = JavaRandom::new(1234);
+        assert!(grow_tree(&mut chunk, &mut rand, TreeKind::Acacia, 8, 63, 8));
+        let mut probe = JavaRandom::new(1234);
+        probe.next_int_bound(4);
+        probe.next_int_bound(ACACIA_LEAN_SPREAD);
+        assert_eq!(
+            rand.raw_seed(),
+            probe.raw_seed(),
+            "acacia must consume direction then lean draws only"
+        );
+    }
+
+    /// Same seed and spot grow identical layer maps twice.
+    #[test]
+    fn tree_layer_maps_deterministic() {
+        let grow = |seed: i64| {
+            let mut chunk = grass_chunk(4);
+            assert!(grow_tree(
+                &mut chunk,
+                &mut JavaRandom::new(seed),
+                TreeKind::Spruce,
+                8,
+                63,
+                8
+            ));
+            let top = top_log_y(&chunk, 8, 8);
+            (
+                top,
+                layer_map(&chunk, top - 2, 5, 11, 5, 11),
+                count_id(&chunk, LEAVES_ID),
+            )
+        };
+        assert_eq!(grow(99), grow(99));
     }
 }

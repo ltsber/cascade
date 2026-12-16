@@ -7,7 +7,8 @@
 //!   [`mc189_world::Chunk`]: core keys first (in the order listed in the
 //!   crate contract), then `Chunk::extra_nbt` verbatim, except that an
 //!   extra whose key collides with a core key is dropped (core wins, so
-//!   the compound never carries a key twice).
+//!   the compound never carries a key twice). `TileEntities` is a core
+//!   key emitted from the chunk's tile-entity store when non-empty.
 //! - [`serialize_chunk_nbt`] emits the vanilla 1.8.9 Anvil chunk bytes:
 //!   root `""` compound containing `Level`, uncompressed (via
 //!   `mc189_nbt::write_root`). Real 1.8.9 saves store the `Level`
@@ -58,7 +59,7 @@ const MAX_SECTOR_OFFSET: u32 = 0x00FF_FFFF;
 
 /// Keys emitted from typed `Chunk` fields; colliding `extra_nbt` keys
 /// are dropped (see module docs).
-const CORE_KEYS: [&str; 10] = [
+const CORE_KEYS: [&str; 11] = [
     "xPos",
     "zPos",
     "TerrainPopulated",
@@ -69,6 +70,7 @@ const CORE_KEYS: [&str; 10] = [
     "HeightMap",
     "Biomes",
     "Sections",
+    "TileEntities",
 ];
 
 fn err_io(e: io::Error) -> AnvilError {
@@ -94,7 +96,7 @@ fn sectors_for(payload_len: usize) -> usize {
 /// Build the `Level` compound for `chunk` (no root wrapper; see
 /// [`serialize_chunk_nbt`] for the on-disk root `""` `{Level}` shape).
 pub fn chunk_to_nbt_tag(chunk: &Chunk) -> Tag {
-    let mut level: Vec<(String, Tag)> = Vec::with_capacity(10 + chunk.extra_nbt.len());
+    let mut level: Vec<(String, Tag)> = Vec::with_capacity(11 + chunk.extra_nbt.len());
     level.push(("xPos".into(), Tag::Int(chunk.pos.x)));
     level.push(("zPos".into(), Tag::Int(chunk.pos.z)));
     level.push((
@@ -138,6 +140,21 @@ pub fn chunk_to_nbt_tag(chunk: &Chunk) -> Tag {
             items: sections,
         },
     ));
+    // Block entities, in ascending position order (the store's
+    // iteration order), compounds verbatim. The key is emitted only
+    // when the chunk holds at least one entity, so chunks without
+    // block entities serialize exactly as before this store existed;
+    // the reader treats a missing key as an empty list.
+    if chunk.tile_entity_count() > 0 {
+        let items = chunk.tile_entities().map(|(_, tag)| tag.clone()).collect();
+        level.push((
+            "TileEntities".into(),
+            Tag::List {
+                elem_type: 10, // Compound
+                items,
+            },
+        ));
+    }
     for (key, value) in &chunk.extra_nbt {
         if !CORE_KEYS.contains(&key.as_str()) {
             level.push((key.clone(), value.clone()));
@@ -363,7 +380,7 @@ pub fn write_region_file(
 mod tests {
     use super::*;
     use flate2::read::ZlibDecoder;
-    use mc189_core::{BlockId, BlockState};
+    use mc189_core::{BlockId, BlockPos, BlockState};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -676,5 +693,72 @@ mod tests {
         map.insert(ChunkPos::new(0, 0), &c);
         assert!(write_region_file(&path, &map).is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tile_entity_chest_roundtrip_through_region_bytes() {
+        let (root, path) = temp_region_path("tile-entities");
+        // Fixture chunk is (-3, 5): x -48..-33, z 80..95.
+        let p = BlockPos::new(-47, 64, 81);
+        let chest = Tag::Compound(vec![
+            ("x".into(), Tag::Int(p.x)),
+            ("y".into(), Tag::Int(p.y)),
+            ("z".into(), Tag::Int(p.z)),
+            ("id".into(), Tag::Str("Chest".into())),
+            (
+                "Items".into(),
+                Tag::List {
+                    elem_type: 10,
+                    items: vec![
+                        Tag::Compound(vec![
+                            ("Slot".into(), Tag::Byte(0)),
+                            ("id".into(), Tag::Short(260)),
+                            ("Count".into(), Tag::Byte(3)),
+                            ("Damage".into(), Tag::Short(0)),
+                        ]),
+                        Tag::Compound(vec![
+                            ("Slot".into(), Tag::Byte(13)),
+                            ("id".into(), Tag::Short(403)),
+                            ("Count".into(), Tag::Byte(1)),
+                            ("Damage".into(), Tag::Short(0)),
+                            (
+                                "tag".into(),
+                                Tag::Compound(vec![(
+                                    "display".into(),
+                                    Tag::Compound(vec![(
+                                        "Name".into(),
+                                        Tag::Str("Excalibur".into()),
+                                    )]),
+                                )]),
+                            ),
+                        ]),
+                    ],
+                },
+            ),
+        ]);
+        let mut c = fixture_chunk();
+        assert_eq!(c.set_tile_entity(p, chest.clone()), None);
+        let bytes_before = serialize_chunk_nbt(&c).unwrap();
+
+        let mut map = BTreeMap::new();
+        map.insert(c.pos, &c);
+        write_region_file(&path, &map).unwrap();
+
+        let chunks = crate::reader::read_region_file(&path).unwrap();
+        let loaded = &chunks[&c.pos];
+        assert_eq!(loaded.tile_entity_count(), 1);
+        assert_eq!(loaded.tile_entity(p), Some(&chest));
+        // Re-serializing the loaded chunk reproduces the exact bytes
+        // (section expansions, key order and TE compounds included).
+        assert_eq!(serialize_chunk_nbt(loaded).unwrap(), bytes_before);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tile_entities_absent_when_store_empty() {
+        // A chunk with no block entities serializes without the key,
+        // exactly as before the tile-entity store existed.
+        let level = chunk_to_nbt_tag(&fixture_chunk());
+        assert!(level.get("TileEntities").is_none());
     }
 }

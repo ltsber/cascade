@@ -882,6 +882,14 @@ pub struct AiContext<'a> {
     /// Current focus position (attack target, tempt player, parent…)
     /// as set by the running target task / caller.
     pub target: Option<[f64; 3]>,
+    /// Other-entity positions visible to goals this tick, in spawn
+    /// order when filled by the animal bridge. That fill is capped
+    /// at 16.0 blocks (3D inclusive): entities beyond the cap are
+    /// absent, so goals needing a longer range cannot rely on this
+    /// list (nor on [`Self::nearest_nearby`]) to see them, and
+    /// indices into the list are positions within the capped
+    /// subset. Callers filling the list themselves supply its
+    /// contents entirely.
     pub nearby_entities: Vec<[f64; 3]>,
     pub tick_count: u64,
     pub in_water: bool,
@@ -905,7 +913,9 @@ pub struct AiContext<'a> {
     // Additive animal fields (bridge in
     // animals.rs fills all of these per tick, goals may read/write
     // `hanging` only). `ceiling_dist` defaults to the 16.0 cap ("no
-    // solid found"), matching the bridge probe's no-hit value.
+    // solid found"), matching the bridge probe's no-hit value; the
+    // probe itself runs for bat/flight species only (see the field
+    // doc below).
     pub player_pos: Option<[f64; 3]>,
     pub player_sneaking: bool,
     pub sitting: bool,
@@ -914,7 +924,13 @@ pub struct AiContext<'a> {
     pub mate_pos: Option<[f64; 3]>,
     /// Nearest prey-kind animal within the species aggro range.
     pub prey_pos: Option<[f64; 3]>,
-    /// Solid-above-head distance for the bat probe, capped at 16.0.
+    /// Solid-above-head distance for the bat probe, capped at 16.0
+    /// (16.0 = no solid found within the cap). The animal bridge
+    /// measures it only for the bat kind and for `Flight` movers;
+    /// every other species — including a caller-supplied species
+    /// with a custom ceiling-reading goal installed — keeps the
+    /// 16.0 no-hit default, since eligibility is not a
+    /// per-species-params opt-in.
     pub ceiling_dist: f32,
     // Additive field (killer bunny): bridge-computed in
     // animals.rs (rabbit variant 7 + `entity.named`);
@@ -971,6 +987,10 @@ impl<'a> AiContext<'a> {
     }
 
     /// `(index, pos, dist)` of the closest entry in `nearby_entities`.
+    /// The index is the entry's position within that list as supplied
+    /// (for bridge-filled lists, within the 16.0-block capped subset
+    /// — see [`Self::nearby_entities`]); entries beyond any fill cap
+    /// are invisible here.
     pub fn nearest_nearby(&self) -> Option<(usize, [f64; 3], f64)> {
         let mut best: Option<(usize, [f64; 3], f64)> = None;
         for (i, p) in self.nearby_entities.iter().enumerate() {

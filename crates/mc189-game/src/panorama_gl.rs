@@ -2,9 +2,21 @@
 //! renderer's single atlas and build `mc189_render::Mesh` quads for
 //! `draw_mesh` at the title screen.
 //!
-//! Grid (pixel space): 3 cols x 2 rows, canvas `3*size` x `2*size`
-//! (768x512 at 256px). Face `i` (`FACE_ORDER` order) is at column
+//! Grid (pixel space): 3 cols x 2 rows, canvas
+//! `3*size*UP` x `2*size*UP` (`UP` = [`PANORAMA_UPSAMPLE`]; 3072x2048
+//! at 256px faces). Face `i` (`FACE_ORDER` order) is at column
 //! `i % 3`, pixel row `i / 3` (row 0 = top): faces 0-2 top, 3-5 below.
+//!
+//! Filtering: the shared atlas upload magnifies with NEAREST and
+//! exposes no per-texture filter choice to this crate, so the faces
+//! are pre-filtered here instead of sampled sharp: a small separable
+//! blur (stronger across u than v, matching the horizontal smear of
+//! the vanilla render-target passes) followed by bilinear
+//! [`PANORAMA_UPSAMPLE`]x upsampling. NEAREST picks on the upsampled
+//! grid then approximate LINEAR magnification of the blurred faces,
+//! and the upload's mipped min filter smooths the rest. This is an
+//! approximation of the vanilla 256x256 blur pipeline, not the
+//! render-target smear itself.
 //!
 //! Flip/v (verified): `AtlasImage` pixels are first-row-top
 //! (`lib.rs:29-32`); `GlowRenderer::set_atlas` flips on upload
@@ -29,23 +41,104 @@ pub struct PackedPanorama {
     pub tiles: [[f32; 4]; 6],
 }
 
-/// Pack `faces` into the 3x2 atlas above. `size` 0 is treated as 1;
-/// short texture bytes stay transparent black (well-formed input is
-/// `size*size*4` RGBA per face, top row first).
+/// Bilinear upsampling factor applied per face in [`pack`] (see the
+/// module docs on filtering).
+pub const PANORAMA_UPSAMPLE: u32 = 4;
+
+/// Horizontal blur kernel (radius 2, weights sum to 9) and vertical
+/// kernel (radius 1, weights sum to 4) for the pre-filter in [`pack`].
+const BLUR_U: [(i32, f32); 5] = [(-2, 1.0), (-1, 2.0), (0, 3.0), (1, 2.0), (2, 1.0)];
+const BLUR_V: [(i32, f32); 3] = [(-1, 1.0), (0, 2.0), (1, 1.0)];
+
+fn texel(tex: &[u8], size: u32, x: i32, y: i32) -> [u8; 4] {
+    let (x, y) = (x.clamp(0, size as i32 - 1), y.clamp(0, size as i32 - 1));
+    let at = (((y as u32) * size + (x as u32)) * 4) as usize;
+    tex.get(at..at + 4)
+        .and_then(|p| p.try_into().ok())
+        .unwrap_or([0, 0, 0, 0])
+}
+
+/// Separable blur of one face (edge-clamped); RGB only, alpha kept.
+/// Short input reads as transparent black, as in [`pack`]'s contract.
+fn blur_face(tex: &[u8], size: u32) -> Vec<u8> {
+    let n = (size * size) as usize;
+    let mut tmp = vec![0u8; n * 4];
+    let mut out = vec![0u8; n * 4];
+    for y in 0..size as i32 {
+        for x in 0..size as i32 {
+            let mut acc = [0.0f32; 3];
+            for &(dx, w) in &BLUR_U {
+                let p = texel(tex, size, x + dx, y);
+                for c in 0..3 {
+                    acc[c] += p[c] as f32 * w;
+                }
+            }
+            let at = (((y as u32) * size + x as u32) * 4) as usize;
+            for c in 0..3 {
+                tmp[at + c] = (acc[c] / 9.0).round().clamp(0.0, 255.0) as u8;
+            }
+            tmp[at + 3] = texel(tex, size, x, y)[3];
+        }
+    }
+    for y in 0..size as i32 {
+        for x in 0..size as i32 {
+            let mut acc = [0.0f32; 3];
+            for &(dy, w) in &BLUR_V {
+                let p = texel(&tmp, size, x, y + dy);
+                for c in 0..3 {
+                    acc[c] += p[c] as f32 * w;
+                }
+            }
+            let at = (((y as u32) * size + x as u32) * 4) as usize;
+            for c in 0..3 {
+                out[at + c] = (acc[c] / 4.0).round().clamp(0.0, 255.0) as u8;
+            }
+            out[at + 3] = tmp[at + 3];
+        }
+    }
+    out
+}
+
+/// Bilinear sample of a face at fractional texel coords (clamped).
+fn sample_bilinear(src: &[u8], size: u32, fx: f32, fy: f32) -> [u8; 4] {
+    let max = size as f32 - 1.0;
+    let (fx, fy) = (fx.clamp(0.0, max), fy.clamp(0.0, max));
+    let (x0, y0) = (fx.floor() as i32, fy.floor() as i32);
+    let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+    let mut out = [0u8; 4];
+    for (c, o) in out.iter_mut().enumerate() {
+        let top = texel(src, size, x0, y0)[c] as f32 * (1.0 - tx)
+            + texel(src, size, x0 + 1, y0)[c] as f32 * tx;
+        let bot = texel(src, size, x0, y0 + 1)[c] as f32 * (1.0 - tx)
+            + texel(src, size, x0 + 1, y0 + 1)[c] as f32 * tx;
+        *o = (top * (1.0 - ty) + bot * ty).round().clamp(0.0, 255.0) as u8;
+    }
+    out
+}
+
+/// Pack `faces` into the 3x2 atlas above, pre-filtered per the module
+/// docs. `size` 0 is treated as 1; short texture bytes read as
+/// transparent black (well-formed input is `size*size*4` RGBA per
+/// face, top row first).
 pub fn pack(faces: &PanoramaFaces) -> PackedPanorama {
     let size = faces.size.max(1);
-    let (width, height) = (3 * size, 2 * size);
+    let up = size * PANORAMA_UPSAMPLE;
+    let (width, height) = (3 * up, 2 * up);
     let mut pixels = vec![0u8; (width * height * 4) as usize];
     let mut tiles = [[0.0f32; 4]; 6];
     for (i, tex) in faces.textures.iter().enumerate() {
         let (col, row) = (i as u32 % 3, i as u32 / 3);
         let (u, v) = (col as f32 / 3.0, 0.5 - row as f32 * 0.5);
         tiles[i] = [u, v, u + 1.0 / 3.0, v + 0.5];
-        for y in 0..size {
-            let src = (y * size * 4) as usize;
-            let dst = (((row * size + y) * width + col * size) * 4) as usize;
-            if let Some(r) = tex.get(src..src + (size * 4) as usize) {
-                pixels[dst..dst + r.len()].copy_from_slice(r);
+        let blurred = blur_face(tex, size);
+        for y in 0..up {
+            // Dest texel centres back to source texel coords.
+            let fy = (y as f32 + 0.5) / PANORAMA_UPSAMPLE as f32 - 0.5;
+            for x in 0..up {
+                let fx = (x as f32 + 0.5) / PANORAMA_UPSAMPLE as f32 - 0.5;
+                let p = sample_bilinear(&blurred, size, fx, fy);
+                let dst = (((row * up + y) * width + col * up + x) * 4) as usize;
+                pixels[dst..dst + 4].copy_from_slice(&p);
             }
         }
     }
@@ -173,12 +266,12 @@ mod tests {
     #[test]
     fn pack_dims_tiles_pixels() {
         let big = pack(&synthetic_faces(256));
-        assert_eq!((big.image.width, big.image.height), (768, 512));
-        assert_eq!(big.image.pixels.len(), 768 * 512 * 4);
+        assert_eq!((big.image.width, big.image.height), (3072, 2048));
+        assert_eq!(big.image.pixels.len(), 3072 * 2048 * 4);
         assert!(big.image.validate().is_ok());
         let faces = synthetic_faces(2);
         let packed = pack(&faces);
-        assert_eq!((packed.image.width, packed.image.height), (6, 4));
+        assert_eq!((packed.image.width, packed.image.height), (24, 16));
         assert_eq!(packed.tiles[0], [0.0, 0.5, 1.0 / 3.0, 1.0]);
         assert_eq!(packed.tiles[5], [2.0 / 3.0, 0.0, 1.0, 0.5]);
         for (i, t) in packed.tiles.iter().enumerate() {
@@ -191,14 +284,47 @@ mod tests {
                 let disjoint = t[0] >= b[2] || b[0] >= t[2] || t[1] >= b[3] || b[1] >= t[3];
                 assert!(disjoint, "overlap {t:?} {b:?}");
             }
-            let (ox, oy) = ((i as u32 % 3) * 2, (i as u32 / 3) * 2);
+            // Upsampled face is 8x8 for 2px sources; its corners
+            // clamp to the blurred source corners.
+            let (ox, oy) = ((i as u32 % 3) * 8, (i as u32 / 3) * 8);
+            let blurred = blur_face(&faces.textures[i], 2);
+            assert_eq!(px(&packed.image, ox, oy), blurred[0..4], "face {i} corner");
             assert_eq!(
-                px(&packed.image, ox, oy),
-                faces.textures[i][0..4],
-                "face {i}"
+                px(&packed.image, ox + 7, oy + 7),
+                blurred[12..16],
+                "face {i} far corner"
             );
-            assert_eq!(px(&packed.image, ox + 1, oy + 1), faces.textures[i][12..16]);
         }
+    }
+
+    #[test]
+    fn pack_blur_and_bilinear_smooth_a_step() {
+        // 8x8 face: left half black, right half white. After pack,
+        // the upsampled row must ramp through mid-grey texels
+        // between the halves (blur + bilinear), not step instantly,
+        // and both plateaus keep their values at the edges.
+        let mut tex = Vec::with_capacity(8 * 8 * 4);
+        for _y in 0..8u32 {
+            for x in 0..8u32 {
+                let v = if x >= 4 { 255 } else { 0 };
+                tex.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let mut textures: [Vec<u8>; 6] = Default::default();
+        textures[0] = tex;
+        let faces = PanoramaFaces { textures, size: 8 };
+        let packed = pack(&faces);
+        let row: Vec<u8> = (0..32).map(|x| px(&packed.image, x, 16)[0]).collect();
+        assert_eq!(row[0], 0, "left plateau");
+        assert_eq!(row[31], 255, "right plateau");
+        assert!(
+            row.windows(2).all(|w| w[1] >= w[0]),
+            "monotonic ramp: {row:?}"
+        );
+        assert!(
+            row.iter().any(|&v| (32..=223).contains(&v)),
+            "mid-grey ramp texels present: {row:?}"
+        );
     }
 
     fn near_u16(got: u16, expect: f32) {

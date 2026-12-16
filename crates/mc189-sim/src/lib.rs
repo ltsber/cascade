@@ -8,6 +8,9 @@
 //! - [`redstone`] — redstone power model.
 //! - [`survival`] — hunger, damage and food mechanics.
 //! - [`player`] — [`player::PlayerBody`] tick physics.
+//! - [`tile_entities`] — typed block-entity states (chest,
+//!   furnace, dispenser/dropper, hopper, brewing stand, beacon,
+//!   jukebox) with their NBT conversion.
 
 pub mod animal_cow_chicken;
 pub mod animal_goals;
@@ -26,3 +29,4 @@ pub mod inventory;
 pub mod player;
 pub mod redstone;
 pub mod survival;
+pub mod tile_entities;

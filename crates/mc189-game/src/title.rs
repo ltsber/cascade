@@ -49,7 +49,9 @@ use crate::panorama_gl::{
 };
 use crate::screens_ui::{GameSettings, LangMap, ScreensUi, UiAction, UiScreen};
 
-const WINDOW_TITLE: &str = "Cascade (1.8.9)";
+/// Same window title as the playable window (`play.rs::TITLE`), so
+/// both windows carry one consistent name.
+const WINDOW_TITLE: &str = "Cascade (1.8.9 playable slice)";
 
 /// widgets.png button rows (texel y): disabled / normal / hover.
 const ROW_DISABLED: f32 = 46.0;
@@ -156,12 +158,28 @@ fn splash_scale(now_ms: u64, string_width: f32) -> f32 {
     pulse * 100.0 / (string_width + 32.0).max(1.0)
 }
 
+/// The panorama is drawn only behind the main menu; the loading,
+/// multiplayer, realms and options screens use the dirt (or their
+/// own) backgrounds, as in vanilla.
+fn panorama_visible(screen: TitleScreen) -> bool {
+    screen == TitleScreen::Main
+}
+
+/// Logo easter-egg roll (vanilla: once per menu creation,
+/// probability 1e-4): drawn from the Java `Random` stream seeded
+/// with the menu seed, so the roll follows the documented
+/// `nextFloat()` sequence for that seed.
+fn minceraft_roll(seed: i64) -> bool {
+    mc189_java_math::JavaRandom::new(seed).next_float() < 1.0e-4
+}
+
 /// Date-triggered splash overrides (vanilla checks the local
 /// calendar in `initGui`): Christmas Eve, New Year, Halloween.
-/// `unix_secs` is read in UTC (vanilla uses the local zone; the
-/// override can differ by a day near midnight in other zones).
-fn date_splash_override(unix_secs: i64) -> Option<&'static str> {
-    let days = unix_secs.div_euclid(86_400);
+/// The calendar date is taken at `unix_secs + offset_secs`, where
+/// the offset is the local UTC offset (see
+/// [`local_utc_offset_seconds`]); pass 0 for UTC.
+fn date_splash_override_with_offset(unix_secs: i64, offset_secs: i64) -> Option<&'static str> {
+    let days = (unix_secs + offset_secs).div_euclid(86_400);
     // Civil-from-days (proleptic Gregorian, after Hinnant).
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -176,6 +194,189 @@ fn date_splash_override(unix_secs: i64) -> Option<&'static str> {
         (1, 1) => Some("Happy new year!"),
         (10, 31) => Some("OOoooOOOoooo! Spooky!"),
         _ => None,
+    }
+}
+
+/// [`date_splash_override_with_offset`] at the local zone offset.
+fn date_splash_override(unix_secs: i64) -> Option<&'static str> {
+    date_splash_override_with_offset(unix_secs, local_utc_offset_seconds(unix_secs))
+}
+
+/// Local UTC offset (seconds east of UTC) at `unix_secs`.
+///
+/// No timezone crate is among this game's dependencies, so the
+/// offset is read from the zone database directly, in order: the
+/// `$TZ` zone file (`/usr/share/zoneinfo/<name>` for a named zone,
+/// or the path itself when absolute), a POSIX-style `$TZ` offset
+/// (`IST-5:30`), then `/etc/localtime`. Any failure falls back to
+/// UTC (offset 0).
+fn local_utc_offset_seconds(unix_secs: i64) -> i64 {
+    let tz_env = std::env::var("TZ").ok().filter(|v| !v.is_empty());
+    let mut files: Vec<PathBuf> = Vec::new();
+    if let Some(raw) = tz_env
+        .as_deref()
+        .and_then(|v| v.strip_prefix(':').or(Some(v)))
+    {
+        if raw.starts_with('/') {
+            files.push(PathBuf::from(raw));
+        } else if !raw.is_empty() && !raw.contains('\\') {
+            files.push(PathBuf::from("/usr/share/zoneinfo").join(raw));
+        }
+    }
+    files.push(PathBuf::from("/etc/localtime"));
+    for path in &files {
+        if let Ok(bytes) = std::fs::read(path) {
+            if let Some(off) = offset_from_tzif(&bytes, unix_secs) {
+                return off;
+            }
+        }
+    }
+    if let Some(raw) = tz_env.as_deref() {
+        if let Some(off) = parse_posix_tz_offset(raw) {
+            return off;
+        }
+    }
+    0
+}
+
+/// Offset of a POSIX TZ specification's standard-time part. The
+/// POSIX sign is inverted (a positive value is added to local time
+/// to get UTC), so `EST5` is UTC-5 and `IST-5:30` is UTC+5:30. A
+/// trailing DST rule is ignored. `None` for zone names (`EST` with
+/// no digits, `Europe/Paris`, ...).
+fn parse_posix_tz_offset(tz: &str) -> Option<i64> {
+    let s = tz.strip_prefix(':').unwrap_or(tz);
+    let rest = if let Some(after) = s.strip_prefix('<') {
+        after.split_once('>')?.1
+    } else {
+        let name_end = s
+            .find(|c: char| !(c.is_ascii_alphabetic()))
+            .unwrap_or(s.len());
+        if name_end == 0 {
+            return None;
+        }
+        &s[name_end..]
+    };
+    let (sign, rest) = match rest.strip_prefix('-') {
+        Some(r) => (-1i64, r),
+        None => (1i64, rest.strip_prefix('+').unwrap_or(rest)),
+    };
+    // Leading hh[:mm[:ss]] numeric prefix; anything after it (a DST
+    // name and rules, say) is not part of the standard offset.
+    fn take_num(s: &str) -> Option<(i64, &str)> {
+        let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+        if end == 0 {
+            return None;
+        }
+        Some((s[..end].parse().ok()?, &s[end..]))
+    }
+    let (hours, mut rest) = take_num(rest)?;
+    let mut mins = 0i64;
+    let mut secs = 0i64;
+    if let Some(r) = rest.strip_prefix(':') {
+        let (m, r2) = take_num(r)?;
+        mins = m;
+        rest = r2;
+        if let Some(r3) = rest.strip_prefix(':') {
+            if let Some((s2, _)) = take_num(r3) {
+                secs = s2;
+            }
+        }
+    }
+    if !(0..=24).contains(&hours) || !(0..60).contains(&mins) || !(0..60).contains(&secs) {
+        return None;
+    }
+    // POSIX offset >= 0 means west of Greenwich (add it to local to
+    // get UTC), hence the negation.
+    Some(-sign * (hours * 3600 + mins * 60 + secs))
+}
+
+/// UTC offset from TZif file bytes (versions 1-4) at `unix_secs`:
+/// the `gmtoff` of the last transition at or before the instant, or
+/// of the first standard-time type before the first transition.
+/// `None` on malformed input.
+fn offset_from_tzif(data: &[u8], unix_secs: i64) -> Option<i64> {
+    fn be_u32(data: &[u8], at: usize) -> Option<u32> {
+        data.get(at..at + 4)
+            .and_then(|b| b.try_into().ok())
+            .map(u32::from_be_bytes)
+    }
+    fn be_i64(data: &[u8], at: usize) -> Option<i64> {
+        data.get(at..at + 8)
+            .and_then(|b| b.try_into().ok())
+            .map(i64::from_be_bytes)
+    }
+    fn be_i32(data: &[u8], at: usize) -> Option<i32> {
+        data.get(at..at + 4)
+            .and_then(|b| b.try_into().ok())
+            .map(i32::from_be_bytes)
+    }
+    // (isutcnt, isstdcnt, leapcnt, timecnt, typecnt, charcnt)
+    let counts = |at: usize| -> Option<(usize, usize, usize, usize, usize, usize)> {
+        if data.get(at..at + 4)? != b"TZif" {
+            return None;
+        }
+        Some((
+            be_u32(data, at + 20)? as usize,
+            be_u32(data, at + 24)? as usize,
+            be_u32(data, at + 28)? as usize,
+            be_u32(data, at + 32)? as usize,
+            be_u32(data, at + 36)? as usize,
+            be_u32(data, at + 40)? as usize,
+        ))
+    };
+    let block_len = |c: &(usize, usize, usize, usize, usize, usize), wide: bool| -> usize {
+        let (isut, isstd, leap, time, typ, chr) = *c;
+        let tsz = if wide { 8 } else { 4 };
+        let lsz = if wide { 12 } else { 8 };
+        44 + time * tsz + time + typ * 6 + chr + leap * lsz + isstd + isut
+    };
+    let version = *data.get(4)?;
+    let (header_at, wide) = if version == 0 || version == b'1' {
+        (0usize, false)
+    } else if (b'2'..=b'4').contains(&version) {
+        // Skip the v1 block; the 8-byte-time block follows.
+        (block_len(&counts(0)?, false), true)
+    } else {
+        return None;
+    };
+    let (isut, isstd, leap, timecnt, typecnt, charcnt) = counts(header_at)?;
+    if typecnt == 0 {
+        return None;
+    }
+    let tsz = if wide { 8 } else { 4 };
+    let trans_at = header_at + 44;
+    let idx_at = trans_at + timecnt * tsz;
+    let types_at = idx_at + timecnt;
+    let gmtoff = |i: usize| -> Option<i64> {
+        if i >= typecnt {
+            return None;
+        }
+        be_i32(data, types_at + i * 6).map(i64::from)
+    };
+    let is_dst = |i: usize| -> Option<u8> { data.get(types_at + i * 6 + 4).copied() };
+    let _ = (isut, isstd, leap, charcnt); // sizes already bounded via block math below
+    if types_at + typecnt * 6 > data.len() {
+        return None;
+    }
+    let mut chosen: Option<usize> = None;
+    for k in 0..timecnt {
+        let t = if wide {
+            be_i64(data, trans_at + k * 8)?
+        } else {
+            be_i32(data, trans_at + k * 4)? as i64
+        };
+        if t > unix_secs {
+            break;
+        }
+        chosen = Some(*data.get(idx_at + k)? as usize);
+    }
+    match chosen {
+        Some(idx) => gmtoff(idx),
+        None => (0..typecnt)
+            .find(|&i| is_dst(i) == Some(0))
+            .or(Some(0))
+            .and_then(gmtoff),
     }
 }
 
@@ -402,7 +603,7 @@ impl TitleApp {
             .unwrap_or(0)
             ^ i64::from(std::process::id());
         // 1-in-10000 logo scramble, rolled once per visit.
-        let minceraft = seed.rem_euclid(10_000) == 0;
+        let minceraft = minceraft_roll(seed);
         let splash = date_splash_override(now_unix)
             .map(str::to_string)
             .or_else(|| {
@@ -1191,7 +1392,9 @@ impl eframe::App for TitleApp {
             )
         });
 
-        self.draw_panorama(fb_w, fb_h, sw, sh);
+        if panorama_visible(self.screen) {
+            self.draw_panorama(fb_w, fb_h, sw, sh);
+        }
 
         let painter = ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("cascade-title")));
 
@@ -1408,18 +1611,105 @@ mod tests {
             let days = era * 146_097 + doe - 719_468;
             days * 86_400 + 43_200
         };
-        assert_eq!(date_splash_override(ts(2026, 12, 24)), Some("Merry X-mas!"));
+        let at = |t: i64| date_splash_override_with_offset(t, 0);
+        assert_eq!(at(ts(2026, 12, 24)), Some("Merry X-mas!"));
+        assert_eq!(at(ts(2026, 1, 1)), Some("Happy new year!"));
+        assert_eq!(at(ts(2026, 10, 31)), Some("OOoooOOOoooo! Spooky!"));
+        assert_eq!(at(ts(2026, 12, 16)), None);
+        assert_eq!(at(ts(2026, 12, 25)), None);
+        assert_eq!(at(0), Some("Happy new year!"));
+        // A positive offset pulls the local date across midnight:
+        // Dec 23 23:00 UTC is already Dec 24 at UTC+2.
+        let late = ts(2026, 12, 24) - 13 * 3600;
+        assert_eq!(at(late), None);
         assert_eq!(
-            date_splash_override(ts(2026, 1, 1)),
-            Some("Happy new year!")
+            date_splash_override_with_offset(late, 2 * 3600),
+            Some("Merry X-mas!")
         );
+        // And a negative offset pushes it back.
         assert_eq!(
-            date_splash_override(ts(2026, 10, 31)),
-            Some("OOoooOOOoooo! Spooky!")
+            date_splash_override_with_offset(ts(2026, 12, 24), -13 * 3600),
+            None
         );
-        assert_eq!(date_splash_override(ts(2026, 12, 16)), None);
-        assert_eq!(date_splash_override(ts(2026, 12, 25)), None);
-        assert_eq!(date_splash_override(0), Some("Happy new year!"));
+    }
+
+    #[test]
+    fn posix_tz_offset_parsing() {
+        assert_eq!(parse_posix_tz_offset("IST-5:30"), Some(19_800));
+        assert_eq!(parse_posix_tz_offset("EST5"), Some(-18_000));
+        assert_eq!(
+            parse_posix_tz_offset("EST5EDT,M3.2.0/2,M11.1.0/2"),
+            Some(-18_000)
+        );
+        assert_eq!(parse_posix_tz_offset("UTC0"), Some(0));
+        assert_eq!(parse_posix_tz_offset("<+03>-3"), Some(3 * 3600));
+        assert_eq!(parse_posix_tz_offset("Europe/Paris"), None);
+        assert_eq!(parse_posix_tz_offset("EST"), None);
+        assert_eq!(parse_posix_tz_offset(""), None);
+        assert_eq!(parse_posix_tz_offset("X25"), None);
+    }
+
+    #[test]
+    fn tzif_offset_lookup() {
+        // Minimal TZif v1: one transition at t=1000 to type 1
+        // (UTC+2, DST); type 0 is UTC+1 standard.
+        let mut b: Vec<u8> = Vec::new();
+        b.extend_from_slice(b"TZif");
+        b.push(0); // version 1
+        b.extend_from_slice(&[0u8; 15]); // reserved
+        let cnt = |b: &mut Vec<u8>, v: u32| b.extend_from_slice(&v.to_be_bytes());
+        cnt(&mut b, 0); // isutcnt
+        cnt(&mut b, 0); // isstdcnt
+        cnt(&mut b, 0); // leapcnt
+        cnt(&mut b, 1); // timecnt
+        cnt(&mut b, 2); // typecnt
+        cnt(&mut b, 1); // charcnt
+        b.extend_from_slice(&1000i32.to_be_bytes()); // transition
+        b.push(1); // -> type 1
+        b.extend_from_slice(&3600i32.to_be_bytes()); // type 0: gmtoff
+        b.push(0); //   isdst
+        b.push(0); //   abbrind
+        b.extend_from_slice(&7200i32.to_be_bytes()); // type 1: gmtoff
+        b.push(1); //   isdst
+        b.push(0); //   abbrind
+        b.push(0); // abbreviation bytes
+        assert_eq!(offset_from_tzif(&b, 999), Some(3600));
+        assert_eq!(offset_from_tzif(&b, 1000), Some(7200));
+        assert_eq!(offset_from_tzif(&b, 5_000_000), Some(7200));
+        assert_eq!(offset_from_tzif(b"TZif", 0), None);
+        assert_eq!(offset_from_tzif(b"nope", 0), None);
+        assert_eq!(offset_from_tzif(&[], 0), None);
+    }
+
+    #[test]
+    fn minceraft_roll_uses_java_random_stream() {
+        // JavaRandom(5188).next_float() ~= 7.0e-5 < 1e-4 (first
+        // stream value); seed 0 starts at ~0.731.
+        assert!(minceraft_roll(5188));
+        assert!(!minceraft_roll(0));
+        // Rate sanity over the seed space the menu draws from.
+        let hits = (0..100_000i64).filter(|&s| minceraft_roll(s)).count();
+        assert!((1..=30).contains(&hits), "hits {hits}");
+    }
+
+    #[test]
+    fn panorama_only_on_main_screen() {
+        assert!(panorama_visible(TitleScreen::Main));
+        for s in [
+            TitleScreen::Loading,
+            TitleScreen::Multiplayer,
+            TitleScreen::Realms,
+            TitleScreen::Options,
+        ] {
+            assert!(!panorama_visible(s), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn window_title_matches_play_window() {
+        // One consistent title across the title and play windows
+        // (play.rs::TITLE carries the same string).
+        assert_eq!(WINDOW_TITLE, "Cascade (1.8.9 playable slice)");
     }
 
     #[test]

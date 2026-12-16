@@ -2,18 +2,43 @@
 //!
 //! [`VoxelWorld`] wraps the HashMap-backed
 //! [`mc189_world::ChunkStore`](mc189_world::ChunkStore). On
-//! [`VoxelWorld::load_chunk`] the generated chunk is first decorated
-//! (lakes/ores/trees/flora, per-chunk seeded; see `load_chunk`), then gets a
-//! heightmap sky-light fill (full brightness above the surface,
-//! attenuated by 2 per water cell, matching the recompute flood's cost)
-//! so the world is visible before real lighting lands. That fill is
-//! generation-time only: after a block
-//! edit, [`VoxelWorld::recompute_sky_light`] rebuilds the edited chunk's
-//! sky light from its current blocks (the play loop calls it before
-//! re-meshing an edit). Block light is left at its generated value (zero).
+//! [`VoxelWorld::load_chunk`] the chunk passes through the full
+//! generation pipeline in order: base terrain, carving (with a 3x3
+//! neighbourhood of base chunks generated as supply and dropped, never
+//! inserted), populate decoration, structure blocks clipped to the
+//! chunk, a heightmap sky-light fill (full brightness above the
+//! surface, attenuated by 2 per water cell), and finally the block
+//! light channel installed from a `mc189_world::lighting` recompute
+//! (the sky channel from that recompute is discarded, so the fill's
+//! values - including the underwater floor mirror - are preserved).
+//! Contents rolled for structure chests are recorded in the pending
+//! structure-loot store (see [`PendingChestLoot`]) for later GUI and
+//! persistence use; there is no chest tile-entity model yet.
+//!
+//! After a block edit, [`VoxelWorld::recompute_sky_light`] rebuilds the
+//! edited chunk's sky light from its current blocks, and
+//! [`VoxelWorld::set_block_and_relight`] additionally recomputes the
+//! block light channel for that chunk.
 
-use mc189_core::{BlockPos, BlockState, ChunkPos};
+use mc189_core::{BiomeId, BlockPos, BlockState, ChunkPos};
 use mc189_world::{ChunkStorage, WorldAccess, WorldAccessMut};
+
+/// Contents rolled for one structure chest block at load time.
+///
+/// Recorded on [`VoxelWorld`] by the structure stage of `load_chunk`
+/// (see [`VoxelWorld::pending_structure_loot`]). Rolls are
+/// `(slot, stack)` placements in slot order of generation, exactly as
+/// returned by `mc189_worldgen::loot::roll_chest_counted`; applying
+/// them to a chest inventory (overwrite per slot) is left to the
+/// future chest GUI/persistence layer. Entries belong to the chunk
+/// containing `pos` and are dropped when that chunk is unloaded;
+/// reloading the chunk re-rolls deterministically.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingChestLoot {
+    pub pos: BlockPos,
+    pub kind: mc189_worldgen::structures::ChestLootKind,
+    pub rolls: Vec<(usize, mc189_worldgen::loot::StackOut)>,
+}
 
 /// Gameplay voxel world backed by a [`mc189_world::ChunkStore`].
 pub struct VoxelWorld {
@@ -28,6 +53,16 @@ pub struct VoxelWorld {
     /// (any edit can create/destroy a fluid cell or open a path for
     /// one); cleared only by a `fluid_cells` rebuild.
     fluid_dirty: bool,
+    /// Rolled contents of structure chests placed by `load_chunk`,
+    /// pending a chest GUI/persistence layer. Entries are dropped
+    /// when their chunk is unloaded.
+    structure_loot: Vec<PendingChestLoot>,
+    /// Pristine base-terrain chunks (generate_chunk output) kept for
+    /// carve supply: neighbouring bases are reused across loads
+    /// instead of regenerating all eight per chunk. Bounded by a
+    /// clear-all at 384 entries; regeneration is deterministic, so
+    /// clearing never changes results, only cost.
+    base_cache: std::collections::HashMap<ChunkPos, mc189_world::Chunk>,
 }
 
 impl VoxelWorld {
@@ -38,24 +73,51 @@ impl VoxelWorld {
             // Starts dirty: hand-built stores insert chunks directly
             // via `store.insert_chunk`, bypassing `load_chunk`.
             fluid_dirty: true,
+            structure_loot: Vec::new(),
+            base_cache: std::collections::HashMap::new(),
         }
     }
 
-    /// Generate chunk `pos` with `gen`, decorate it, and insert it
-    /// (with sky-light fill). Returns `false` without generating if the
-    /// chunk is already loaded.
+    /// Generate chunk `pos` with `gen`, run the full generation
+    /// pipeline over it, and insert it. Returns `false` without
+    /// generating if the chunk is already loaded.
     ///
-    /// Stage order: base terrain ([`mc189_worldgen::terrain`]) →
-    /// populate decoration ([`mc189_worldgen::decorate`]: lakes, ores,
-    /// trees, flora; per-chunk populate stream from `gen.seed()` via
-    /// [`mc189_worldgen::decorate::populate_seed`]) → sky-light fill.
-    /// Decoration runs before the fill so the fill's heightmap sees the
-    /// final blocks: the decorate pass refreshes the heightmap to the
-    /// canopy top, so cells inside/below a canopy stay dark instead of
-    /// being flood-lit through the leaves. Decoration writes are
-    /// clipped to this chunk (canopy/lake spill into neighbours is
-    /// dropped; see the decorate module docs). Carving is not part of
-    /// this path.
+    /// Stage order:
+    ///
+    /// 1. Base terrain for `pos`, plus the eight neighbouring base
+    ///    chunks generated (undecorated, uncarved) purely as carve
+    ///    supply and structure ground-query source. The supply chunks
+    ///    are dropped at the end of this call and are never inserted
+    ///    into the store, so loading a chunk never loads its
+    ///    neighbours. (The cost is real: nine terrain generations per
+    ///    load. Supply caching across loads is future work.)
+    /// 2. Carve ([`mc189_worldgen::carve::carve_chunk`]) with all
+    ///    eight neighbour slots supplied; the centre slot stays
+    ///    `None` and is ignored by the carve contract. Carving runs
+    ///    on base terrain, before any populate stage, so decoration
+    ///    sees the carved surface.
+    /// 3. Populate decoration ([`mc189_worldgen::decorate`]: lakes,
+    ///    ores, trees, flora) on the chunk's populate stream, owned
+    ///    here so later stages draw from the same stream after it.
+    /// 4. Structures (see `apply_structure_stage`): grid candidates at
+    ///    this chunk via `structure_at_chunk` plus the mineshaft roll,
+    ///    blocks clipped to this chunk, chest contents rolled and
+    ///    recorded in the pending-loot store.
+    /// 5. Heightmap refresh (opacity rule, as in decorate) so the
+    ///    sky fill sees structure tops, then the heightmap sky fill.
+    /// 6. Block light: after insertion, the block channel of a
+    ///    `mc189_world::lighting` recompute over the chunk and its
+    ///    loaded neighbourhood is installed. Only the block channel
+    ///    is installed; the fill's sky values are preserved.
+    ///
+    /// The result depends only on `gen` and `pos`: carve supply,
+    /// ground snapshot, biome sampling (chunk-centre block of the
+    /// biome grid), populate draws, and structure generation are all
+    /// pure functions of those inputs, never of load order or of
+    /// which neighbours happen to be loaded. Structure blocks that
+    /// would spill into neighbour chunks are dropped (clipping), and
+    /// a neighbour loaded later does not re-apply them: only a start
+    /// chunk applies its own structure, to itself.
     pub fn load_chunk(
         &mut self,
         gen: &mc189_worldgen::terrain::TerrainGenerator,
@@ -64,13 +126,89 @@ impl VoxelWorld {
         if self.is_loaded(pos) {
             return false;
         }
+        let timing = std::env::var("CASCADE_TIMING").is_ok_and(|v| v == "1");
+        let t_gen = std::time::Instant::now();
         let mut chunk = gen.generate_chunk(pos);
-        mc189_worldgen::decorate::decorate_populated_chunk(&mut chunk, gen.seed());
+
+        // Carve supply from the pristine-base cache (see field doc):
+        // neighbours are generated once and reused across loads.
+        if self.base_cache.len() > 384 {
+            self.base_cache.clear();
+        }
+        for dz in -1..=1i32 {
+            for dx in -1..=1i32 {
+                if dx != 0 || dz != 0 {
+                    let npos = ChunkPos::new(pos.x.wrapping_add(dx), pos.z.wrapping_add(dz));
+                    if !self.base_cache.contains_key(&npos) {
+                        let base = gen.generate_chunk(npos);
+                        self.base_cache.insert(npos, base);
+                    }
+                }
+            }
+        }
+        let mut supply: [Option<&mc189_world::Chunk>; 9] = [None; 9];
+        for dz in -1..=1i32 {
+            for dx in -1..=1i32 {
+                let idx = mc189_worldgen::carve::neighbor_index(dx, dz);
+                if idx != mc189_worldgen::carve::NEIGHBOR_CENTER_INDEX {
+                    let npos = ChunkPos::new(pos.x.wrapping_add(dx), pos.z.wrapping_add(dz));
+                    supply[idx] = self.base_cache.get(&npos);
+                }
+            }
+        }
+        // Ground snapshot from base terrain, taken before carving or
+        // decoration can change any column tops.
+        let surface = SurfaceSnapshot::from_base_3x3(pos, &chunk, &supply);
+
+        let t_carve = std::time::Instant::now();
+        mc189_worldgen::carve::carve_chunk(&mut chunk, gen.seed(), &supply);
+
+        let mut rand = mc189_worldgen::decorate::populate_random(gen.seed(), pos.x, pos.z);
+        mc189_worldgen::decorate::decorate_chunk(&mut chunk, &mut rand);
+        let t_decorate = std::time::Instant::now();
+
+        let biome_at = |cx: i32, cz: i32| {
+            gen.biome_grid().biome_at(
+                cx.wrapping_mul(16).wrapping_add(8),
+                cz.wrapping_mul(16).wrapping_add(8),
+            )
+        };
+        let loot = apply_structure_stage(
+            &mut chunk,
+            gen.seed(),
+            &biome_at,
+            &|x, z| surface.surface_y(x, z),
+            &mut rand,
+        );
+
+        refresh_heightmap_opacity(&mut chunk);
         fill_sky_light_from_heightmap(&mut chunk);
+        let t_fill = std::time::Instant::now();
         // Not previously loaded (checked above), so no chunk is replaced.
         let _ = self.store.insert_chunk(chunk);
+        self.structure_loot.retain(|e| e.pos.chunk_pos() != pos);
+        self.structure_loot.extend(loot);
+        self.recompute_block_light(pos);
+        if timing {
+            eprintln!(
+                "cascade-timing: load {:?} supply+gen={}ms carve+decorate={}ms struct+fill={}ms blocklight={}ms",
+                pos,
+                t_carve.duration_since(t_gen).as_millis(),
+                t_decorate.duration_since(t_carve).as_millis(),
+                t_fill.duration_since(t_decorate).as_millis(),
+                t_fill.elapsed().as_millis(),
+            );
+        }
         self.fluid_dirty = true;
         true
+    }
+
+    /// Rolled structure-chest contents awaiting a chest
+    /// GUI/persistence layer, in the order their chests were rolled
+    /// during `load_chunk`. Entries for an unloaded chunk are
+    /// dropped by [`VoxelWorld::unload_chunk`].
+    pub fn pending_structure_loot(&self) -> &[PendingChestLoot] {
+        &self.structure_loot
     }
 
     /// Evict one loaded chunk from the store:
@@ -81,6 +219,7 @@ impl VoxelWorld {
     pub fn unload_chunk(&mut self, pos: ChunkPos) -> bool {
         let removed = self.store.remove_chunk(pos).is_some();
         if removed {
+            self.structure_loot.retain(|e| e.pos.chunk_pos() != pos);
             self.fluid_dirty = true;
         }
         removed
@@ -102,15 +241,28 @@ impl VoxelWorld {
                 };
                 let base_x = pos.x * 16;
                 let base_z = pos.z * 16;
-                for y in 0..256u16 {
-                    for z in 0..16u8 {
-                        for x in 0..16u8 {
-                            if matches!(chunk.get(x, y, z).id().get(), 8..=11) {
-                                self.fluid_cache.push((
-                                    base_x + i32::from(x),
-                                    i32::from(y),
-                                    base_z + i32::from(z),
-                                ));
+                // Skip sections with no fluid cells (maintained count in
+                // the world set_block funnel): dry land chunks cost one
+                // count check per section instead of a 65536-cell scan.
+                // Section-ascending iteration preserves the y,z,x order.
+                for section_y in 0..16u8 {
+                    let Some(section) = chunk.section(section_y) else {
+                        continue;
+                    };
+                    if section.fluid_count() == 0 {
+                        continue;
+                    }
+                    let y0 = u16::from(section_y) * 16;
+                    for y in y0..y0 + 16 {
+                        for z in 0..16u8 {
+                            for x in 0..16u8 {
+                                if matches!(chunk.get(x, y, z).id().get(), 8..=11) {
+                                    self.fluid_cache.push((
+                                        base_x + i32::from(x),
+                                        i32::from(y),
+                                        base_z + i32::from(z),
+                                    ));
+                                }
                             }
                         }
                     }
@@ -140,10 +292,14 @@ impl VoxelWorld {
         result
     }
 
-    /// Set a block, then recompute sky light for its chunk.
+    /// Set a block, then recompute sky and block light for its chunk.
     ///
-    /// On the [`WorldAccessMut::set_block`] error path nothing was
-    /// modified and no relight runs.
+    /// Both channels are bounded to the edited chunk: neighbours are
+    /// read (stored sky seeds for the sky pass, blocks for the block
+    /// pass snapshot) but never rewritten, so placing or removing a
+    /// torch/lava updates light inside this chunk only. On the
+    /// [`WorldAccessMut::set_block`] error path nothing was modified
+    /// and no relight runs.
     #[allow(dead_code)] // exercised by voxel tests; play.rs edits relight via reprepare
     pub fn set_block_and_relight(
         &mut self,
@@ -154,7 +310,98 @@ impl VoxelWorld {
         // Same fluid-dirty marking as `set_block`.
         self.fluid_dirty = true;
         self.recompute_sky_light(pos.chunk_pos());
+        self.recompute_block_light(pos.chunk_pos());
         Ok(())
+    }
+
+    /// Recompute the block light channel for one loaded chunk from
+    /// its current blocks; no-op if `center` is not loaded.
+    ///
+    /// Derives the channel with
+    /// [`mc189_world::lighting::compute_light_for_chunk`] (emitter
+    /// seeds plus a 6-neighbour fixpoint over the chunk and its 3x3
+    /// neighbourhood of blocks; unloaded neighbours read as air) and
+    /// installs only the block channel. The recompute's sky channel
+    /// is deliberately discarded: callers maintain sky light through
+    /// the heightmap fill / [`VoxelWorld::recompute_sky_light`], whose
+    /// semantics (including the underwater floor mirror, absent from
+    /// the lighting recompute) must not be overwritten here.
+    /// Neighbour chunks are read as a snapshot, never rewritten.
+    pub fn recompute_block_light(&mut self, center: ChunkPos) {
+        if !self.store.is_chunk_loaded(center) {
+            return;
+        }
+        // Fast path (full flood avoided): with no emitter in the
+        // centre or neighbouring chunks (per-section maintained
+        // counts) and no residual light in the centre, the block
+        // channel is already all-zero.
+        {
+            let mut needs_compute = false;
+            let mut positions = vec![center];
+            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                let p = ChunkPos::new(center.x + dx, center.z + dz);
+                if self.store.is_chunk_loaded(p) {
+                    positions.push(p);
+                }
+            }
+            for pos in &positions {
+                let Some(chunk) = self.store.chunk_if_loaded(*pos) else {
+                    continue;
+                };
+                for sy in 0..16u8 {
+                    if let Some(section) = chunk.section(sy) {
+                        if section.emitter_count() > 0 {
+                            needs_compute = true;
+                            break;
+                        }
+                    }
+                }
+                if needs_compute {
+                    break;
+                }
+            }
+            if !needs_compute {
+                if let Some(chunk) = self.store.chunk_if_loaded(center) {
+                    for sy in 0..16u8 {
+                        if let Some(section) = chunk.section(sy) {
+                            if !section.block_light_is_zero() {
+                                needs_compute = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if std::env::var("CASCADE_TIMING").is_ok_and(|v| v == "1") {
+                eprintln!(
+                    "cascade-timing: blocklight-gate {:?} needs_compute={needs_compute}",
+                    center
+                );
+            }
+            if !needs_compute {
+                return;
+            }
+        }
+        let block_sections =
+            mc189_world::lighting::compute_block_light_for_chunk(&self.store, center);
+        let Some(chunk) = self.store.chunk_mut(center) else {
+            return;
+        };
+        for sy in 0..16u8 {
+            let section = chunk.ensure_section(sy);
+            let arr = &block_sections[sy as usize];
+            for ly in 0..16u8 {
+                for z in 0..16u8 {
+                    for x in 0..16u8 {
+                        // Section nibble order: even index = low nibble.
+                        let idx = ((ly as usize) << 8) + ((z as usize) << 4) + x as usize;
+                        let byte = arr[idx >> 1];
+                        let v = if idx & 1 == 0 { byte & 0x0F } else { byte >> 4 };
+                        let _ = section.set_block_light(x, ly, z, v);
+                    }
+                }
+            }
+        }
     }
 
     /// Recompute sky light for one loaded chunk from its current
@@ -196,10 +443,13 @@ impl VoxelWorld {
     /// The mirrored value is installed after the fixpoint, so light
     /// still never propagates through opaque cells.
     ///
-    /// Limits vs vanilla: sky channel only (block light untouched, so
-    /// emitters get no light until a block-light pass exists); opacity
-    /// table is the `mc189-world` v1 table (unknown IDs opaque), not
-    /// vanilla per-block light-opacity values; no face-join occlusion.
+    /// Limits vs vanilla: this pass writes the sky channel only;
+    /// block light is recomputed separately by
+    /// [`VoxelWorld::recompute_block_light`] (which
+    /// [`VoxelWorld::set_block_and_relight`] runs right after this).
+    /// Opacity table is the `mc189-world` v1 table (unknown IDs
+    /// opaque), not vanilla per-block light-opacity values; no
+    /// face-join occlusion.
     pub fn recompute_sky_light(&mut self, center: ChunkPos) {
         // Flat index over the chunk column: y * 256 + z * 16 + x.
         let idx = |x: usize, y: usize, z: usize| (y * 16 + z) * 16 + x;
@@ -387,6 +637,180 @@ impl mc189_sim::player::BlockWorld for VoxelWorld {
     fn block_at(&self, x: i32, y: i32, z: i32) -> BlockState {
         self.block(BlockPos::new(x, y, z))
     }
+}
+
+/// Topmost solid (non-air, non-liquid) Y in one column of `chunk`,
+/// or -1 for an all-air/liquid column.
+fn top_solid_y(chunk: &mc189_world::Chunk, lx: u8, lz: u8) -> i32 {
+    for y in (0..256u16).rev() {
+        let s = chunk.get(lx, y, lz);
+        if !s.is_air() && !matches!(s.id().get(), 8..=11) {
+            return i32::from(y);
+        }
+    }
+    -1
+}
+
+/// Per-column top-solid Y over the 3x3 chunk neighbourhood of a
+/// centre chunk, snapshotted from base terrain before carving or
+/// decoration. Answers structure ground queries (`surface_y`
+/// closures): builders ask for the Y of the topmost solid block in a
+/// column, which is exactly this snapshot inside the neighbourhood.
+/// Queries outside the 48x48 area fall back to the centre chunk's
+/// centre-column value, so the answer stays a pure function of seed
+/// and centre chunk position (never of load order or store state).
+struct SurfaceSnapshot {
+    origin_x: i32,
+    origin_z: i32,
+    tops: Vec<i32>,
+    fallback: i32,
+}
+
+impl SurfaceSnapshot {
+    fn from_base_3x3(
+        center_pos: ChunkPos,
+        center: &mc189_world::Chunk,
+        supply: &[Option<&mc189_world::Chunk>; 9],
+    ) -> Self {
+        let origin_x = center_pos.x.wrapping_mul(16).wrapping_sub(16);
+        let origin_z = center_pos.z.wrapping_mul(16).wrapping_sub(16);
+        let mut tops = vec![0i32; 48 * 48];
+        for dz in -1..=1i32 {
+            for dx in -1..=1i32 {
+                let c = if dx == 0 && dz == 0 {
+                    center
+                } else {
+                    supply[mc189_worldgen::carve::neighbor_index(dx, dz)]
+                        .expect("carve supply filled for all neighbour slots")
+                };
+                for lz in 0..16u8 {
+                    for lx in 0..16u8 {
+                        let gx = ((dx + 1) * 16 + i32::from(lx)) as usize;
+                        let gz = ((dz + 1) * 16 + i32::from(lz)) as usize;
+                        tops[gz * 48 + gx] = top_solid_y(c, lx, lz);
+                    }
+                }
+            }
+        }
+        Self {
+            origin_x,
+            origin_z,
+            tops,
+            fallback: top_solid_y(center, 8, 8),
+        }
+    }
+
+    fn surface_y(&self, x: i32, z: i32) -> i32 {
+        let lx = x.wrapping_sub(self.origin_x);
+        let lz = z.wrapping_sub(self.origin_z);
+        if (0..48).contains(&lx) && (0..48).contains(&lz) {
+            self.tops[lz as usize * 48 + lx as usize]
+        } else {
+            self.fallback
+        }
+    }
+}
+
+/// Recompute `chunk.heightmap` as topmost non-air cell with sky
+/// opacity > 0, plus one - the same rule the decorate pass uses, so
+/// zero-opacity detail (tall grass, flowers, torches) placed by
+/// decorate/structures does not raise the stored heightmap, while
+/// opaque structure tops do.
+fn refresh_heightmap_opacity(chunk: &mut mc189_world::Chunk) {
+    for z in 0..16u8 {
+        for x in 0..16u8 {
+            let mut h: u16 = 0;
+            for y in (0..256u16).rev() {
+                let s = chunk.get(x, y, z);
+                if !s.is_air() && mc189_world::lighting::sky_opacity(s) > 0 {
+                    h = y + 1;
+                    break;
+                }
+            }
+            chunk.heightmap[(z as usize) * 16 + x as usize] = h;
+        }
+    }
+}
+
+/// Structure stage of chunk loading: grid candidates at this chunk
+/// plus the per-chunk mineshaft roll, generated and applied to
+/// `chunk` clipped to its bounds, with chest contents rolled.
+///
+/// Draw order on the caller's populate stream (`rand`, owned by
+/// `load_chunk` and shared with the decorate pass before this):
+/// the mineshaft gate roll first (`nextInt(80)`, plus `nextDouble`
+/// only on gate pass), then one counted loot roll per in-chunk
+/// chest in generation build order. Structure block generation
+/// itself draws from its own seeded stream inside
+/// `generate_structure_start` and consumes nothing here, so block
+/// layout is independent of populate-stream position.
+///
+/// `biome_at` is sampled at chunk-centre blocks (block `cx*16+8`,
+/// `cz*16+8`); `surface_y` must return the topmost solid Y per
+/// column and should be a pure function of base terrain (see
+/// [`SurfaceSnapshot`]). Blocks outside this chunk are dropped:
+/// only the start chunk applies its structure, and only to itself,
+/// so a later-loaded neighbour never re-applies spill. Monument
+/// starts have no generation (`generate_structure_start` returns
+/// `None`) and strongholds are placement-only; both are skipped.
+/// Chest rolls are returned for the pending-loot store; no chest
+/// block-entity exists to apply them to yet.
+fn apply_structure_stage(
+    chunk: &mut mc189_world::Chunk,
+    seed: i64,
+    biome_at: &dyn Fn(i32, i32) -> BiomeId,
+    surface_y: &dyn Fn(i32, i32) -> i32,
+    rand: &mut mc189_java_math::JavaRandom,
+) -> Vec<PendingChestLoot> {
+    use mc189_worldgen::structures::{ChestLootKind, StructureKind};
+
+    let (cx, cz) = (chunk.pos.x, chunk.pos.z);
+    let mut kinds = mc189_worldgen::structures::structure_at_chunk(seed, cx, cz, biome_at);
+    if mc189_worldgen::structures::mineshaft_chance(cx, cz, rand) {
+        kinds.push(StructureKind::Mineshaft);
+    }
+    let biome = biome_at(cx, cz);
+    let base_x = cx.wrapping_mul(16);
+    let base_z = cz.wrapping_mul(16);
+    let in_chunk = |x: i32, y: i32, z: i32| {
+        let lx = x.wrapping_sub(base_x);
+        let lz = z.wrapping_sub(base_z);
+        (0..16).contains(&lx) && (0..256).contains(&y) && (0..16).contains(&lz)
+    };
+
+    let mut loot = Vec::new();
+    for kind in kinds {
+        let Some(generated) = mc189_worldgen::structures::generate_structure_start(
+            kind, seed, cx, cz, biome, surface_y,
+        ) else {
+            continue;
+        };
+        for b in &generated.blocks {
+            if in_chunk(b.x, b.y, b.z) {
+                let lx = b.x.wrapping_sub(base_x) as u8;
+                let lz = b.z.wrapping_sub(base_z) as u8;
+                let _ = chunk.set(lx, b.y as u16, lz, b.state);
+            }
+        }
+        for chest in &generated.chests {
+            if in_chunk(chest.x, chest.y, chest.z) {
+                let rolls = match chest.loot {
+                    ChestLootKind::Temple => mc189_worldgen::loot::roll_chest_counted(
+                        rand,
+                        mc189_worldgen::loot::TEMPLE,
+                        mc189_worldgen::loot::ChestRolls::Temple,
+                        27,
+                    ),
+                };
+                loot.push(PendingChestLoot {
+                    pos: BlockPos::new(chest.x, chest.y, chest.z),
+                    kind: chest.loot,
+                    rolls,
+                });
+            }
+        }
+    }
+    loot
 }
 
 /// Set sky light 15 for every cell at or above the column heightmap value
@@ -862,6 +1286,371 @@ mod tests {
                 15
             );
         }
+    }
+
+    #[test]
+    #[ignore = "perf measurement: run explicitly with --ignored --nocapture"]
+    fn load_chunk_perf_batch_of_9() {
+        let gen = mc189_worldgen::terrain::TerrainGenerator::new(42, false);
+        let mut world = VoxelWorld::new();
+        let start = std::time::Instant::now();
+        let mut n = 0;
+        for cz in 0..3 {
+            for cx in 0..3 {
+                assert!(world.load_chunk(&gen, ChunkPos::new(cx, cz)));
+                n += 1;
+            }
+        }
+        let elapsed = start.elapsed();
+        println!(
+            "load_chunk perf: {n} chunks in {elapsed:?} ({:.2} ms/chunk)",
+            elapsed.as_secs_f64() * 1000.0 / n as f64
+        );
+    }
+
+    #[test]
+    fn load_chunk_carves_cave_pockets_below_surface() {
+        // Bounded deterministic search: a cell solid in base terrain
+        // and air in the loaded chunk, strictly below that column's
+        // base top-solid cell, is a carved pocket (decorate adds
+        // blocks, structures sit at/above the surface, so neither
+        // explains below-surface solid->air flips). Also pins that
+        // carve supply chunks are never inserted into the store.
+        let mut found: Option<(i64, i32, i32, usize, VoxelWorld, Option<BlockPos>)> = None;
+        'search: for seed in [42i64, 1, 7, 12345] {
+            let gen = mc189_worldgen::terrain::TerrainGenerator::new(seed, false);
+            for (cx, cz) in [(0, 0), (1, 0), (0, 1), (-1, 0), (0, -1), (2, 2), (-2, -1)] {
+                let pos = ChunkPos::new(cx, cz);
+                let base = gen.generate_chunk(pos);
+                let mut world = VoxelWorld::new();
+                assert!(world.load_chunk(&gen, pos));
+                assert_eq!(world.store.len(), 1, "carve supply must not be inserted");
+                let (bx, bz) = (cx * 16, cz * 16);
+                let mut carved = 0usize;
+                for lz in 0..16u8 {
+                    for lx in 0..16u8 {
+                        let top = top_solid_y(&base, lx, lz);
+                        for y in 1..top {
+                            let p = BlockPos::new(bx + i32::from(lx), y, bz + i32::from(lz));
+                            if !base.get(lx, y as u16, lz).is_air() && world.block(p).is_air() {
+                                carved += 1;
+                            }
+                        }
+                    }
+                }
+                let mut lava = None;
+                'lava: for y in 0..256i32 {
+                    for z in 0..16i32 {
+                        for x in 0..16i32 {
+                            let p = BlockPos::new(bx + x, y, bz + z);
+                            if matches!(world.block(p).id().get(), 10 | 11) {
+                                lava = Some(p);
+                                break 'lava;
+                            }
+                        }
+                    }
+                }
+                if carved >= 20 {
+                    found = Some((seed, cx, cz, carved, world, lava));
+                    break 'search;
+                }
+            }
+        }
+        let (seed, cx, cz, carved, world, lava) =
+            found.expect("a carved chunk in the search window");
+        assert!(
+            carved >= 20,
+            "seed {seed} chunk ({cx},{cz}) carved {carved} below-surface cells"
+        );
+        if let Some(p) = lava {
+            assert_eq!(world.store.block_light(p), 15, "lava pool cell emits 15");
+        }
+    }
+
+    #[test]
+    fn load_chunk_applies_structure_for_grid_candidate() {
+        use mc189_worldgen::structures::{
+            cell_candidate_chunk, generate_structure_start, structure_at_chunk, StructureKind,
+        };
+        // Cheap candidate search (no loads until a start is found):
+        // one candidate per grid kind per cell, gated by the same
+        // chunk-centre biome sample the pipeline uses.
+        let mut found: Option<(i64, i32, i32, StructureKind)> = None;
+        'search: for seed in [42i64, 1, 7, 12345, 2024, -3369461037977538742] {
+            let gen = mc189_worldgen::terrain::TerrainGenerator::new(seed, false);
+            for cell in [
+                (0, 0),
+                (0, -1),
+                (-1, 0),
+                (1, 0),
+                (0, 1),
+                (-1, -1),
+                (1, 1),
+                (-1, 1),
+                (1, -1),
+                (0, -2),
+                (-2, 0),
+            ] {
+                for kind in [StructureKind::Village, StructureKind::Scattered] {
+                    let Some((cand_x, cand_z)) = cell_candidate_chunk(seed, kind, cell.0, cell.1)
+                    else {
+                        continue;
+                    };
+                    let kinds = structure_at_chunk(seed, cand_x, cand_z, &|cx, cz| {
+                        gen.biome_grid().biome_at(cx * 16 + 8, cz * 16 + 8)
+                    });
+                    if kinds.contains(&kind) {
+                        found = Some((seed, cand_x, cand_z, kind));
+                        break 'search;
+                    }
+                }
+            }
+        }
+        let (seed, cx, cz, kind) =
+            found.expect("a village/scattered grid candidate in the search window");
+        let gen = mc189_worldgen::terrain::TerrainGenerator::new(seed, false);
+        let pos = ChunkPos::new(cx, cz);
+
+        // Expected block list from the same pure inputs the pipeline
+        // uses: base-terrain 3x3 surface snapshot + centre biome.
+        let centre_base = gen.generate_chunk(pos);
+        let mut neighbours: Vec<Chunk> = Vec::new();
+        for dz in -1..=1i32 {
+            for dx in -1..=1i32 {
+                if dx != 0 || dz != 0 {
+                    neighbours.push(gen.generate_chunk(ChunkPos::new(cx + dx, cz + dz)));
+                }
+            }
+        }
+        let mut supply: [Option<&Chunk>; 9] = [None; 9];
+        {
+            let mut iter = neighbours.iter();
+            for dz in -1..=1i32 {
+                for dx in -1..=1i32 {
+                    let idx = mc189_worldgen::carve::neighbor_index(dx, dz);
+                    if idx != mc189_worldgen::carve::NEIGHBOR_CENTER_INDEX {
+                        supply[idx] = iter.next();
+                    }
+                }
+            }
+        }
+        let surface = SurfaceSnapshot::from_base_3x3(pos, &centre_base, &supply);
+        let biome = gen.biome_grid().biome_at(cx * 16 + 8, cz * 16 + 8);
+        let generated =
+            generate_structure_start(kind, seed, cx, cz, biome, &|x, z| surface.surface_y(x, z))
+                .expect("grid candidate must generate");
+        let pending_before_unload;
+        {
+            let mut world = VoxelWorld::new();
+            assert!(world.load_chunk(&gen, pos));
+            assert_eq!(world.store.len(), 1, "only the target chunk is inserted");
+            let (bx, bz) = (cx * 16, cz * 16);
+            let mut matches = 0usize;
+            for b in &generated.blocks {
+                if b.x >= bx
+                    && b.x < bx + 16
+                    && b.z >= bz
+                    && b.z < bz + 16
+                    && (0..256).contains(&b.y)
+                {
+                    if world.block(BlockPos::new(b.x, b.y, b.z)) == b.state {
+                        matches += 1;
+                    }
+                }
+            }
+            assert!(
+                matches >= 5,
+                "kind {kind:?} seed {seed} chunk ({cx},{cz}): {matches} generated blocks present in loaded chunk"
+            );
+            for chest in &generated.chests {
+                if chest.x >= bx && chest.x < bx + 16 && chest.z >= bz && chest.z < bz + 16 {
+                    let p = BlockPos::new(chest.x, chest.y, chest.z);
+                    assert!(
+                        world
+                            .pending_structure_loot()
+                            .iter()
+                            .any(|e| e.pos == p && e.kind == chest.loot),
+                        "pending loot recorded for in-chunk chest at {p:?}"
+                    );
+                }
+            }
+            pending_before_unload = world.pending_structure_loot().len();
+            assert!(world.unload_chunk(pos));
+            assert!(
+                world
+                    .pending_structure_loot()
+                    .iter()
+                    .all(|e| e.pos.chunk_pos() != pos),
+                "unload drops this chunk's pending loot (was {pending_before_unload})"
+            );
+        }
+    }
+
+    #[test]
+    fn structure_stage_places_village_blocks_from_golden_candidate() {
+        use mc189_worldgen::structures::BIOME_PLAINS;
+        // Empirical village start (seed -3369461037977538742, chunk
+        // (17,-19)): with a plains biome closure the stage must place
+        // the village (well, roads, houses) deterministically.
+        let seed = -3369461037977538742i64;
+        let pos = ChunkPos::new(17, -19);
+        let build = || {
+            let mut chunk = flat_chunk_at(pos, BIOME_PLAINS);
+            let mut rand = mc189_worldgen::decorate::populate_random(seed, pos.x, pos.z);
+            let loot = apply_structure_stage(
+                &mut chunk,
+                seed,
+                &|_, _| BIOME_PLAINS,
+                &|_, _| 63,
+                &mut rand,
+            );
+            (chunk, loot)
+        };
+        let (chunk, loot) = build();
+        assert!(loot.is_empty(), "village builder emits no chests");
+        let mut path = 0usize;
+        let mut cobble = 0usize;
+        let mut above_ground = 0usize;
+        for y in 0..256u16 {
+            for z in 0..16u8 {
+                for x in 0..16u8 {
+                    let id = chunk.get(x, y, z).id().get();
+                    if id == 208 {
+                        path += 1; // grass-path roads
+                    }
+                    if id == 4 {
+                        cobble += 1; // well trim
+                    }
+                    if y >= 66 && !chunk.get(x, y, z).is_air() {
+                        above_ground += 1;
+                    }
+                }
+            }
+        }
+        assert!(path > 0, "village roads (grass path) placed");
+        assert!(cobble > 0, "village well trim (cobblestone) placed");
+        assert!(above_ground > 0, "village well roof/houses above ground");
+        let (again, again_loot) = build();
+        assert_eq!(chunk, again, "structure stage is deterministic");
+        assert_eq!(loot, again_loot);
+    }
+
+    #[test]
+    fn structure_stage_desert_temple_rolls_pending_loot() {
+        use mc189_worldgen::structures::{
+            cell_candidate_chunk, structure_at_chunk, ChestLootKind, StructureKind, BIOME_DESERT,
+        };
+        let mut found: Option<(i64, i32, i32)> = None;
+        'search: for seed in [42i64, 1, 7, 0, 12345, 2024] {
+            for cell in [
+                (0, 0),
+                (0, -1),
+                (-1, 0),
+                (1, 0),
+                (0, 1),
+                (-1, -1),
+                (1, -1),
+                (-1, 1),
+                (2, 0),
+                (0, 2),
+                (-2, -2),
+                (3, 1),
+            ] {
+                if let Some((cx, cz)) =
+                    cell_candidate_chunk(seed, StructureKind::Scattered, cell.0, cell.1)
+                {
+                    if structure_at_chunk(seed, cx, cz, &|_, _| BIOME_DESERT)
+                        .contains(&StructureKind::Scattered)
+                    {
+                        found = Some((seed, cx, cz));
+                        break 'search;
+                    }
+                }
+            }
+        }
+        let (seed, cx, cz) = found.expect("a desert scattered candidate");
+        let build = || {
+            let mut chunk = flat_chunk_at(ChunkPos::new(cx, cz), BIOME_DESERT);
+            let mut rand = mc189_worldgen::decorate::populate_random(seed, cx, cz);
+            let loot = apply_structure_stage(
+                &mut chunk,
+                seed,
+                &|_, _| BIOME_DESERT,
+                &|_, _| 63,
+                &mut rand,
+            );
+            (chunk, loot)
+        };
+        let (chunk, loot) = build();
+        let mut chests = 0usize;
+        for y in 0..256u16 {
+            for z in 0..16u8 {
+                for x in 0..16u8 {
+                    if chunk.get(x, y, z).id().get() == 54 {
+                        chests += 1;
+                    }
+                }
+            }
+        }
+        assert!(chests >= 1, "temple chest blocks placed in chunk");
+        assert!(
+            !loot.is_empty(),
+            "temple chest loot rolled to pending store"
+        );
+        for e in &loot {
+            assert_eq!(e.kind, ChestLootKind::Temple);
+            assert_eq!(e.pos.chunk_pos(), ChunkPos::new(cx, cz));
+            assert!(e.rolls.len() >= 2, "temple roll count is 2+nextInt(5)");
+            assert!(e.rolls.iter().all(|(slot, _)| *slot < 27));
+            assert_eq!(
+                chunk
+                    .get((e.pos.x & 15) as u8, e.pos.y as u16, (e.pos.z & 15) as u8)
+                    .id()
+                    .get(),
+                54,
+                "pending loot pos holds a chest block"
+            );
+        }
+        let (again, again_loot) = build();
+        assert_eq!(chunk, again, "temple stage is deterministic");
+        assert_eq!(loot, again_loot, "loot rolls are deterministic");
+    }
+
+    #[test]
+    fn torch_lava_and_removal_relight_block_channel() {
+        let mut world = lit_flat_world();
+        // Torch (emission 14) on the flat surface: self 14, axial
+        // neighbours 13, distance-2 cells 12; opaque stone below
+        // stores 0; sky channel untouched by the block install.
+        world
+            .set_block_and_relight(BlockPos::new(8, 64, 8), TORCH)
+            .unwrap();
+        assert_eq!(bl(&world, 8, 64, 8), 14);
+        assert_eq!(bl(&world, 9, 64, 8), 13);
+        assert_eq!(bl(&world, 8, 64, 9), 13);
+        assert_eq!(bl(&world, 8, 65, 8), 13);
+        assert_eq!(bl(&world, 10, 64, 8), 12);
+        assert_eq!(bl(&world, 8, 63, 8), 0, "opaque stone stores 0");
+        assert_eq!(sky(&world, 8, 64, 8), 15, "sky fill preserved");
+        // Removal relights from scratch: no stale torch light.
+        world
+            .set_block_and_relight(BlockPos::new(8, 64, 8), BlockState::AIR)
+            .unwrap();
+        assert_eq!(bl(&world, 8, 64, 8), 0);
+        assert_eq!(bl(&world, 9, 64, 8), 0);
+        assert_eq!(bl(&world, 8, 65, 8), 0);
+        // Lava (emission 15): self 15, neighbours 14; removal clears.
+        world
+            .set_block_and_relight(BlockPos::new(8, 64, 8), LAVA)
+            .unwrap();
+        assert_eq!(bl(&world, 8, 64, 8), 15);
+        assert_eq!(bl(&world, 9, 64, 8), 14);
+        assert_eq!(bl(&world, 8, 65, 8), 14);
+        world
+            .set_block_and_relight(BlockPos::new(8, 64, 8), BlockState::AIR)
+            .unwrap();
+        assert_eq!(bl(&world, 8, 64, 8), 0);
+        assert_eq!(bl(&world, 9, 64, 8), 0);
     }
 
     /// `load_chunk` wiring: a generated+decorated chunk carries tree
@@ -1349,6 +2138,7 @@ mod tests {
     const GLASS: BlockState = BlockState::new(BlockId(20), 0);
     const WATER: BlockState = BlockState::new(BlockId(9), 0);
     const LAVA: BlockState = BlockState::new(BlockId(10), 0);
+    const TORCH: BlockState = BlockState::new(BlockId(50), 0);
     const GRAVEL: BlockState = BlockState::new(BlockId(13), 0);
 
     /// Flat chunk (stone y < 64, heightmap 64) with the load-time
@@ -1378,6 +2168,26 @@ mod tests {
 
     fn sky(world: &VoxelWorld, x: i32, y: i32, z: i32) -> u8 {
         world.store.sky_light(BlockPos::new(x, y, z))
+    }
+
+    fn bl(world: &VoxelWorld, x: i32, y: i32, z: i32) -> u8 {
+        world.store.block_light(BlockPos::new(x, y, z))
+    }
+
+    /// Flat stone chunk (stone y<64, heightmap 64) at `pos` with every
+    /// column biome set to `biome`, for direct structure-stage tests.
+    fn flat_chunk_at(pos: ChunkPos, biome: BiomeId) -> Chunk {
+        let mut chunk = Chunk::new(pos);
+        for z in 0..16u8 {
+            for x in 0..16u8 {
+                for y in 0..64u16 {
+                    chunk.set(x, y, z, STONE).unwrap();
+                }
+                chunk.heightmap[(z as usize) * 16 + x as usize] = 64;
+                chunk.set_biome(x, z, biome);
+            }
+        }
+        chunk
     }
 
     #[test]
