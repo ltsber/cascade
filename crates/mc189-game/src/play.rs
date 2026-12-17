@@ -15,14 +15,15 @@ mod particles;
 
 use crate::hand::HandState;
 use crate::screens_ui::{
-    BitmapText, CloudsMode, Difficulty as SettingsDifficulty, GameSettings,
-    GraphicsMode as SettingsGraphics, GuiScaleSetting, KeyBind, ParticlesMode, ScreenBackground,
-    ScreensUi, SmoothLighting, SoundVolumes, UiAction, UiScreen,
+    BitmapText, CloudsMode, ContainerKind, ContainerSlot, ContainerUiEvent,
+    Difficulty as SettingsDifficulty, GameSettings, GraphicsMode as SettingsGraphics,
+    GuiScaleSetting, KeyBind, ParticlesMode, ScreenBackground, ScreensUi, SmoothLighting,
+    SoundVolumes, UiAction, UiScreen,
 };
 use crate::voxel::VoxelWorld;
 use eframe::egui::{
-    vec2, Align2, Area, Color32, Context, CursorGrab, CursorIcon, Frame, Id, Key, LayerId, Margin,
-    Order, PointerButton, Stroke, Vec2, ViewportBuilder, ViewportCommand,
+    vec2, Align2, Area, Color32, Context, CursorGrab, CursorIcon, Frame, Id, Key, Margin, Order,
+    PointerButton, Vec2, ViewportBuilder, ViewportCommand,
 };
 use mc189_core::{BlockId, BlockPos, BlockState, ChunkPos, ItemId};
 use mc189_java_math::JavaRandom;
@@ -43,8 +44,8 @@ use mc189_render::model_rabbit_squid_bat::{
     bat_model, bat_pose, rabbit_model, rabbit_pose, squid_model, squid_pose,
 };
 use mc189_render::{
-    AtlasImage, Camera, Environment, GlowRenderer, GraphicsMode as RenderGraphics, Lightmap16,
-    Mesh, RenderLayer, RenderOpts, Renderer,
+    AtlasImage, Camera, Environment, GenerationToken, GlowRenderer, GraphicsMode as RenderGraphics,
+    Lightmap16, Mesh, MeshContext, MeshJobKey, MeshWorkerPool, RenderLayer, RenderOpts, Renderer,
 };
 use mc189_sim::animal_goals::{species_scheduler, tamed_scheduler};
 use mc189_sim::animal_sounds::sound_name;
@@ -276,36 +277,374 @@ fn stash_cursor_into_inventory(inv: &mut Inventory) -> Option<ItemStack> {
     inv.insert_stack_into_inventory(cursor, max_stack_for_id)
 }
 
-/// Crafting result for the player's 2x2 grid via the sim
-/// [`mc189_sim::inventory::CraftingGrid`]. No recipe table is
-/// wired in this slice yet (the recipe-data lane owns it), so
-/// the grid is built with an empty recipe list and the result
-/// slot is display-only (always empty at present).
+/// Crafting result for the player's 2x2 grid via the shared
+/// vanilla recipe matcher (`mc189_sim::crafting`); the workbench
+/// 3x3 grid uses the same matcher.
 fn inventory_crafting_result(inv: &Inventory) -> Option<ItemStack> {
-    let mut grid = mc189_sim::inventory::CraftingGrid::new(2, &[]);
-    for i in 0..4 {
-        grid.set(i, inv.crafting[i].clone());
-    }
-    grid.result.clone()
+    mc189_sim::crafting::crafting_result(&inv.crafting, 2, 2)
 }
 
-/// Take the crafting result onto the cursor (sim
-/// `CraftingGrid::take_result` semantics, consumed ingredients
-/// written back). Display-only while no recipe table is wired:
-/// always `false` with an empty recipe list today.
+/// Take the 2x2 crafting result onto the cursor, consuming one
+/// ingredient from every nonempty grid cell on success.
 fn take_crafting_result(inv: &mut Inventory) -> bool {
-    let mut grid = mc189_sim::inventory::CraftingGrid::new(2, &[]);
-    for i in 0..4 {
-        grid.set(i, inv.crafting[i].clone());
-    }
-    let max_stack = grid.result.as_ref().map_or(64, |r| max_stack_for_id(r.id));
-    if grid.take_result(&mut inv.cursor, max_stack).is_none() {
+    let mut grid: Vec<Option<ItemStack>> = inv.crafting.iter().cloned().collect();
+    let max_stack =
+        mc189_sim::crafting::crafting_result(&grid, 2, 2).map_or(64, |r| max_stack_for_id(r.id));
+    if mc189_sim::crafting::take_crafting_result(&mut grid, 2, 2, &mut inv.cursor, max_stack)
+        .is_none()
+    {
         return false;
     }
     for i in 0..4 {
-        inv.crafting[i] = grid.grid[i].clone();
+        inv.crafting[i] = grid[i].clone();
     }
     true
+}
+
+/// GUI block kinds reachable by right-click (vanilla activation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GuiBlockKind {
+    CraftingTable,
+    Chest,
+    TrappedChest,
+    EnderChest,
+    Furnace,
+    /// Enchanting/brewing/beacon/anvil/dispenser/dropper/hopper:
+    /// dispatch-log stub screen this lane (real screens next lane).
+    Stub,
+}
+
+/// Block -> GUI kind for use-press dispatch (`None` = no GUI).
+fn gui_block_for(block_id: u16) -> Option<GuiBlockKind> {
+    Some(match block_id {
+        58 => GuiBlockKind::CraftingTable,
+        54 => GuiBlockKind::Chest,
+        146 => GuiBlockKind::TrappedChest,
+        130 => GuiBlockKind::EnderChest,
+        61 | 62 => GuiBlockKind::Furnace,
+        116 | 117 | 145 | 138 | 23 | 158 | 154 => GuiBlockKind::Stub,
+        _ => return None,
+    })
+}
+
+/// Right-click dispatch (pure): a GUI block opens its screen on a
+/// plain use-press; sneaking bypasses activation so the press
+/// falls through to block placement (vanilla rule). Animal
+/// interact keeps precedence above this in the caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UseDispatch {
+    Open(GuiBlockKind),
+    PassThrough,
+}
+
+fn use_dispatch(block_id: u16, sneaking: bool) -> UseDispatch {
+    match gui_block_for(block_id) {
+        Some(kind) if !sneaking => UseDispatch::Open(kind),
+        _ => UseDispatch::PassThrough,
+    }
+}
+
+/// Lit/unlit furnace block id for a burning flag (meta unchanged).
+fn furnace_block_id(burning: bool) -> u16 {
+    if burning {
+        62
+    } else {
+        61
+    }
+}
+
+/// Read the typed tile-entity state at `pos` from the chunk store.
+fn load_te_state(
+    store: &mc189_world::ChunkStore,
+    pos: BlockPos,
+) -> Option<mc189_sim::tile_entities::TileEntityState> {
+    let chunk = store.chunk_if_loaded(pos.chunk_pos())?;
+    let tag = chunk.tile_entity(pos)?;
+    mc189_sim::tile_entities::TileEntityState::from_nbt_compound(tag).map(|(_, state)| state)
+}
+
+/// Write the typed tile-entity state at `pos` into the chunk store.
+fn store_te_state(
+    store: &mut mc189_world::ChunkStore,
+    pos: BlockPos,
+    state: &mc189_sim::tile_entities::TileEntityState,
+) {
+    if let Some(chunk) = store.chunk_mut(pos.chunk_pos()) {
+        chunk.set_tile_entity(pos, state.to_nbt_compound(pos));
+    }
+}
+
+/// Remove any tile entity at `pos` (block broken or replaced).
+fn clear_te_state(store: &mut mc189_world::ChunkStore, pos: BlockPos) {
+    if let Some(chunk) = store.chunk_mut(pos.chunk_pos()) {
+        chunk.remove_tile_entity(pos);
+    }
+}
+
+/// Insert `stack` into a plain slice of container slots
+/// (merge-first, then first empty slot); returns the remainder.
+fn insert_into_slice(
+    slots: &mut [Option<ItemStack>],
+    mut stack: ItemStack,
+    max_stack: u8,
+) -> Option<ItemStack> {
+    for pass in 0..2 {
+        for slot in slots.iter_mut() {
+            if stack.count == 0 {
+                break;
+            }
+            let fits = match &*slot {
+                None => pass == 1,
+                Some(existing) => stack.can_merge_with(existing),
+            };
+            if fits {
+                match stack.merge_into(slot, max_stack) {
+                    None => stack.count = 0,
+                    Some(rest) => stack = rest,
+                }
+            }
+        }
+    }
+    if stack.count == 0 {
+        None
+    } else {
+        Some(stack)
+    }
+}
+
+fn container_get(
+    container: &[Option<ItemStack>],
+    inv: &Inventory,
+    slot: ContainerSlot,
+) -> Option<ItemStack> {
+    match slot {
+        ContainerSlot::Container(i) => container.get(i).cloned().flatten(),
+        ContainerSlot::PlayerMain(i) | ContainerSlot::PlayerHotbar(i) => {
+            inv.slots.get(i).cloned().flatten()
+        }
+        ContainerSlot::Result | ContainerSlot::Outside => None,
+    }
+}
+
+fn container_set(
+    container: &mut [Option<ItemStack>],
+    inv: &mut Inventory,
+    slot: ContainerSlot,
+    stack: Option<ItemStack>,
+) {
+    let stack = stack.filter(|s| !s.is_empty());
+    match slot {
+        ContainerSlot::Container(i) => {
+            if let Some(s) = container.get_mut(i) {
+                *s = stack;
+            }
+        }
+        ContainerSlot::PlayerMain(i) | ContainerSlot::PlayerHotbar(i) => inv.set_slot(i, stack),
+        ContainerSlot::Result | ContainerSlot::Outside => {}
+    }
+}
+
+/// One pickup-place step between a slot and the cursor (left =
+/// whole-stack merge/swap, right = one/half rules).
+fn pickup_slot(
+    slot: &mut Option<ItemStack>,
+    cursor: &mut Option<ItemStack>,
+    button: u8,
+    max_stack: u8,
+) {
+    if button == 0 {
+        match (slot.clone(), cursor.clone()) {
+            (Some(_), None) => {
+                *cursor = slot.take();
+            }
+            (None, Some(_)) => {
+                *slot = cursor.take();
+            }
+            (Some(mut existing), Some(mut held)) => {
+                if existing.can_merge_with(&held) {
+                    match held.merge_into(slot, max_stack) {
+                        None => *cursor = None,
+                        Some(rest) => *cursor = Some(rest),
+                    }
+                } else {
+                    std::mem::swap(&mut existing, &mut held);
+                    *slot = if existing.is_empty() {
+                        None
+                    } else {
+                        Some(existing)
+                    };
+                    *cursor = if held.is_empty() { None } else { Some(held) };
+                }
+            }
+            (None, None) => {}
+        }
+    } else {
+        // Right button: take half (rounded up) from the slot, else
+        // place one item; incompatible stacks do nothing.
+        match (slot.clone(), cursor.clone()) {
+            (Some(mut existing), None) => {
+                let take = (existing.count + 1) / 2;
+                existing.count -= take;
+                *cursor = Some(ItemStack {
+                    count: take,
+                    ..existing.clone()
+                });
+                *slot = if existing.is_empty() {
+                    None
+                } else {
+                    Some(existing)
+                };
+            }
+            (None, Some(mut held)) => {
+                held.count -= 1;
+                *slot = Some(ItemStack {
+                    count: 1,
+                    ..held.clone()
+                });
+                *cursor = if held.count == 0 { None } else { Some(held) };
+            }
+            (Some(_), Some(mut held)) => {
+                let placed = held.clone();
+                held.count -= 1;
+                if let Some(existing) = slot.as_mut() {
+                    if existing.can_merge_with(&placed) && existing.count < max_stack {
+                        existing.count += 1;
+                        *cursor = if held.count == 0 { None } else { Some(held) };
+                    }
+                }
+            }
+            (None, None) => {}
+        }
+    }
+}
+
+/// Apply one container-screen click across the container slice and
+/// the player inventory (cursor lives on `inv`). Result-slot takes
+/// are separate ([`ContainerUiEvent::TakeResult`]).
+fn apply_container_click(
+    container: &mut [Option<ItemStack>],
+    inv: &mut Inventory,
+    mode: ClickMode,
+    button: u8,
+    slot: ContainerSlot,
+    hotbar_key: u8,
+) -> ClickOutcome {
+    if slot == ContainerSlot::Outside {
+        // Click outside the panel drops the cursor stack.
+        return match inv.cursor.take() {
+            Some(stack) if !stack.is_empty() => ClickOutcome::Thrown(stack),
+            _ => ClickOutcome::None,
+        };
+    }
+    if slot == ContainerSlot::Result {
+        return ClickOutcome::None;
+    }
+    match mode {
+        ClickMode::Pickup => {
+            let max_stack =
+                container_get(container, inv, slot).map_or(64, |s| max_stack_for_id(s.id));
+            // Resolve the addressed storage, click, write back.
+            let mut held = container_get(container, inv, slot);
+            // Reuse pickup_slot on a scratch copy bound to cursor.
+            let mut scratch = held.clone();
+            pickup_slot(
+                &mut scratch,
+                &mut inv.cursor,
+                button,
+                if held.is_some() { max_stack } else { 64 },
+            );
+            held = scratch;
+            container_set(container, inv, slot, held);
+            ClickOutcome::None
+        }
+        ClickMode::QuickMove => {
+            let Some(stack) = container_get(container, inv, slot) else {
+                return ClickOutcome::None;
+            };
+            let max_stack = max_stack_for_id(stack.id);
+            let remainder = match slot {
+                ContainerSlot::Container(_) => {
+                    inv.insert_stack_into_inventory(stack, max_stack_for_id)
+                }
+                _ => insert_into_slice(container, stack, max_stack),
+            };
+            container_set(container, inv, slot, remainder);
+            ClickOutcome::None
+        }
+        ClickMode::SwapHotbar => {
+            let hotbar_slot = ContainerSlot::PlayerHotbar(usize::from(hotbar_key));
+            if matches!(slot, ContainerSlot::PlayerHotbar(_)) && slot == hotbar_slot {
+                return ClickOutcome::None;
+            }
+            let a = container_get(container, inv, slot);
+            let b = container_get(container, inv, hotbar_slot);
+            container_set(container, inv, slot, b);
+            container_set(container, inv, hotbar_slot, a);
+            ClickOutcome::None
+        }
+        ClickMode::Clone => {
+            if inv.cursor.is_none() {
+                if let Some(stack) = container_get(container, inv, slot) {
+                    inv.cursor = Some(ItemStack::new(
+                        stack.id,
+                        max_stack_for_id(stack.id),
+                        stack.damage,
+                    ));
+                }
+            }
+            ClickOutcome::None
+        }
+        ClickMode::Throw => {
+            let mut stack = container_get(container, inv, slot);
+            let thrown = match stack.as_mut() {
+                Some(s) if button == 0 => {
+                    s.count -= 1;
+                    let one = ItemStack::new(s.id, 1, s.damage);
+                    if s.count == 0 {
+                        stack = None;
+                    }
+                    Some(one)
+                }
+                Some(_) => stack.take(),
+                None => None,
+            };
+            container_set(container, inv, slot, stack);
+            match thrown {
+                Some(t) => ClickOutcome::Thrown(t),
+                None => ClickOutcome::None,
+            }
+        }
+        ClickMode::QuickCraft => ClickOutcome::None,
+    }
+}
+
+/// Live container state while a container screen is open. Typed
+/// states are loaded from the chunk tile-entity store on open and
+/// written back on every mutation and on close; ender contents are
+/// the documented per-player simplification (a personal 27-slot
+/// store on the player, shared by every ender chest).
+enum OpenContainer {
+    Crafting {
+        pos: BlockPos,
+        grid: [Option<ItemStack>; 9],
+    },
+    Chest {
+        pos: BlockPos,
+        state: Box<mc189_sim::tile_entities::ChestState>,
+    },
+    Ender {
+        state: mc189_sim::tile_entities::ChestState,
+    },
+    Furnace {
+        pos: BlockPos,
+        state: mc189_sim::inventory::FurnaceState,
+    },
+    Stub {
+        pos: BlockPos,
+        block_id: u16,
+        kind: ContainerKind,
+        title: String,
+    },
 }
 
 /// Creative-grid entries: every registry item except air, as a
@@ -2644,6 +2983,9 @@ fn retain_pending_reprepare(
 /// Parse `CASCADE_STREAM_JOBS`: None / empty /
 /// non-numeric -> 1 (default budgeted mode), `"0"` -> 0 (legacy
 /// unlimited synchronous drain), `1..=8` as-is, larger -> 8.
+/// Non-zero values now select the time-budgeted pump
+/// ([`STREAM_PUMP_BUDGET`]); only the `0` sentinel changes
+/// behaviour (unlimited synchronous drain).
 fn parse_stream_jobs(value: Option<String>) -> usize {
     match value {
         None => 1,
@@ -2652,6 +2994,60 @@ fn parse_stream_jobs(value: Option<String>) -> usize {
             Ok(n) => n.min(8),
             Err(_) => 1,
         },
+    }
+}
+
+/// Per-frame streaming pump time budget (non-legacy mode): the
+/// pump always runs at least one queued job, then stops once this
+/// much of the frame has been spent streaming.
+const STREAM_PUMP_BUDGET: Duration = Duration::from_millis(8);
+
+/// Whether the pump must stop before starting another job:
+/// never in legacy-unlimited mode, never before the first job
+/// (so a single expensive generation still progresses), and once
+/// at least one job has run and the time budget is spent.
+fn stream_pump_should_stop(
+    unlimited: bool,
+    jobs_done: u64,
+    elapsed: Duration,
+    budget: Duration,
+) -> bool {
+    !unlimited && jobs_done > 0 && elapsed >= budget
+}
+
+/// `CASCADE_ASYNC_MESH` gate: exact `"0"` (trimmed) disables the
+/// worker pool (synchronous meshing on the caller thread);
+/// anything else, including unset, enables it.
+fn parse_async_mesh_env(raw: Option<&str>) -> bool {
+    raw.map(str::trim) != Some("0")
+}
+
+/// `CASCADE_MESH_WORKERS` parse: a positive integer clamped to
+/// the pool cap of 4; absent / non-numeric / zero -> 0 (the pool
+/// picks its default count).
+fn parse_mesh_workers_env(raw: Option<&str>) -> usize {
+    match raw.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(n) if n > 0 => n.min(4),
+        _ => 0,
+    }
+}
+
+/// Take the in-flight entry for `pos` iff it still carries
+/// `token`: a result whose generation was superseded by an edit
+/// (resubmit bumps the stored token) or dropped by an eviction
+/// (entry removed) is rejected and the newer entry, if any, is
+/// left untouched.
+fn take_async_mesh_result(
+    in_flight: &mut BTreeMap<ChunkPos, GenerationToken>,
+    pos: ChunkPos,
+    token: GenerationToken,
+) -> bool {
+    match in_flight.get(&pos) {
+        Some(current) if *current == token => {
+            in_flight.remove(&pos);
+            true
+        }
+        _ => false,
     }
 }
 
@@ -2857,6 +3253,10 @@ fn look_delta(motion_x: f32, motion_y: f32, wayland: bool) -> (f32, f32) {
 // ---------------------------------------------------------------------------
 
 struct PlayApp {
+    /// Async meshing pool (`None` = synchronous caller-thread
+    /// meshing). Declared first so it drops (joining its workers)
+    /// before the renderer it never touches directly.
+    mesh_pool: Option<MeshWorkerPool>,
     renderer: GlowRenderer,
     /// Voxel world / chunk-store owner (sibling `voxel` module).
     /// Store-level API needed by the mesher/probe paths is reached
@@ -2877,8 +3277,17 @@ struct PlayApp {
     /// A radius change rebuilds the queues like a centre change.
     stream_radius: i32,
     /// Per-update streaming job budget (`CASCADE_STREAM_JOBS`);
-    /// 0 = legacy unlimited drain in a single update.
+    /// 0 = legacy unlimited drain in a single update. Non-zero
+    /// selects the time-budgeted pump ([`STREAM_PUMP_BUDGET`]).
     stream_jobs: usize,
+    /// Worker count requested for the mesh pool (0 = pool default;
+    /// `CASCADE_MESH_WORKERS`), reused when the pool is recreated
+    /// on a render-opts change.
+    mesh_workers: usize,
+    /// Submitted mesh jobs not yet applied, by chunk position: the
+    /// acceptance check for a result is exact token equality
+    /// against this map (see [`take_async_mesh_result`]).
+    mesh_in_flight: BTreeMap<ChunkPos, GenerationToken>,
     /// `CASCADE_STREAM_BUDGET=1` probe enable.
     stream_log: bool,
     /// `CASCADE_STREAM_WALK=1` scripted teleports enable.
@@ -2963,6 +3372,10 @@ struct PlayApp {
     /// HUD sprite/icon cache (hud module; lazy NEAREST loads,
     /// failures cached as coloured-rect fallbacks).
     hud_icons: crate::hud::HudIcons,
+    /// F1 (hide HUD) / F3 (debug overlay) toggles; debug off by default.
+    hud_visibility: crate::hud::HudVisibility,
+    /// Local chat lines + input field (T opens; echo only, no network).
+    chat: crate::hud::ChatState,
     /// Resolved prepared-assets root from [`load_atlas`] (the
     /// first candidate tree that built); the default tree path
     /// when the procedural fallback atlas is in use.
@@ -2972,6 +3385,16 @@ struct PlayApp {
     /// selected index is `inventory.selected`; creative
     /// pick-block and the debug give replace the selected slot.
     inventory: Inventory,
+    /// Open container state (crafting grid / chest / furnace /
+    /// ender / stub) while a container screen is up.
+    open_container: Option<OpenContainer>,
+    /// Personal ender-chest contents (27 slots): every ender chest
+    /// shares this store (documented simplification of the
+    /// per-player ender inventory).
+    ender_chest: mc189_sim::tile_entities::ChestState,
+    /// 20 Hz accumulator for furnace ticking (runs under container
+    /// screens, frozen under pause/other screens).
+    furnace_tick_acc: f32,
     /// Creative-grid entries for the E screen (registry stacks,
     /// built once at startup; empty outside Creative use).
     creative_entries: Vec<ItemStack>,
@@ -3094,7 +3517,6 @@ impl PlayApp {
         // (soft-skip to placeholder meshes when absent — see
         // `load_block_models`).
         renderer.set_block_models(load_block_models(assets_root.as_deref()));
-        renderer.set_lightmap(&Lightmap16::generate(1.0, 1.0));
 
         let generator = TerrainGenerator::new(seed, false);
         let mut world = VoxelWorld::new();
@@ -3118,6 +3540,7 @@ impl PlayApp {
             .or(persisted_gamemode)
             .unwrap_or(GameMode::Creative);
         let stream_radius = effective_stream_radius(settings.render_distance);
+        renderer.set_lightmap(&Lightmap16::generate(1.0, settings.brightness));
         let mut pending_gen: Vec<ChunkPos> = Vec::new();
         for &p in &desired_chunks(center, stream_radius) {
             if p != center && !world.is_loaded(p) {
@@ -3310,7 +3733,36 @@ impl PlayApp {
                 exit_sent: false,
             });
         }
+        // Async meshing pool, built from the renderer's atlas /
+        // block models / current render opts. Skipped when
+        // `CASCADE_ASYNC_MESH=0` or in legacy unlimited mode
+        // (`CASCADE_STREAM_JOBS=0`): both keep the synchronous
+        // caller-thread mesh path.
+        let stream_jobs = parse_stream_jobs(std::env::var("CASCADE_STREAM_JOBS").ok());
+        let mesh_workers =
+            parse_mesh_workers_env(std::env::var("CASCADE_MESH_WORKERS").ok().as_deref());
+        let mesh_pool = if stream_jobs != 0
+            && parse_async_mesh_env(std::env::var("CASCADE_ASYNC_MESH").ok().as_deref())
+        {
+            Some(MeshWorkerPool::new(
+                mesh_workers,
+                MeshContext::new(
+                    Arc::new(renderer.atlas_index().clone()),
+                    renderer.block_models().map(|m| Arc::new(m.clone())),
+                    render_opts_for(&settings),
+                ),
+            ))
+        } else {
+            None
+        };
+        if let Some(pool) = &mesh_pool {
+            eprintln!(
+                "cascade-mesh: async meshing enabled workers={}",
+                pool.worker_count()
+            );
+        }
         let mut app = Self {
+            mesh_pool,
             renderer,
             world,
             prepared: Vec::new(),
@@ -3319,7 +3771,9 @@ impl PlayApp {
             pending_reprepare: Vec::new(),
             stream_center: center,
             stream_radius,
-            stream_jobs: parse_stream_jobs(std::env::var("CASCADE_STREAM_JOBS").ok()),
+            stream_jobs,
+            mesh_workers,
+            mesh_in_flight: BTreeMap::new(),
             stream_log: std::env::var("CASCADE_STREAM_BUDGET").is_ok_and(|v| v == "1"),
             stream_walk: std::env::var("CASCADE_STREAM_WALK").is_ok_and(|v| v == "1"),
             stream_was_pending: true,
@@ -3354,8 +3808,13 @@ impl PlayApp {
             breaking_tick_acc: 0.0,
             breaking_progress: None,
             hud_icons: crate::hud::HudIcons::new(),
+            hud_visibility: crate::hud::HudVisibility::new(),
+            chat: crate::hud::ChatState::new(),
             assets_root: assets_root.unwrap_or_else(|| PathBuf::from("local-assets/vanilla-1.8.9")),
             inventory,
+            open_container: None,
+            ender_chest: mc189_sim::tile_entities::ChestState::new(),
+            furnace_tick_acc: 0.0,
             creative_entries: creative_entries(),
             food: starting_food(std::env::var("CASCADE_START_FOOD").ok().as_deref()),
             health: HealthState::new(20.0),
@@ -3410,6 +3869,9 @@ impl PlayApp {
             app.screens.open(UiScreen::Inventory);
             eprintln!("cascade-inventory: open at startup (CASCADE_OPEN_INVENTORY=1)");
         }
+        if let Ok(which) = std::env::var("CASCADE_OPEN_GUI") {
+            app.setup_gui_demo(&which);
+        }
         Ok(app)
     }
 
@@ -3434,12 +3896,22 @@ impl PlayApp {
         }
     }
 
-    /// Mesh `pos` right now: the shared path for pump
-    /// prepare jobs and for break/place edits. Removes `pos` from
-    /// both pending mesh queues (its mesh is fresh; a queued job
-    /// would be pure waste) and pushes it into `prepared` iff this
-    /// was its first successful mesh (`prepared` = drawable now).
+    /// Mesh `pos`: the shared path for pump prepare jobs and for
+    /// break/place edits. Removes `pos` from both pending mesh
+    /// queues. With a live mesh pool this captures a snapshot on
+    /// this thread and submits it (the upload lands in a later
+    /// `poll_mesh_results`); otherwise it meshes synchronously
+    /// now and pushes `pos` into `prepared` iff this was its
+    /// first successful mesh (`prepared` = drawable now).
     fn prepare_chunk_now(&mut self, pos: ChunkPos) {
+        if self
+            .mesh_pool
+            .as_ref()
+            .is_some_and(|pool| !pool.is_shutdown())
+        {
+            self.submit_mesh_async(pos);
+            return;
+        }
         self.pending_prepare.retain(|p| *p != pos);
         self.pending_reprepare.retain(|p| *p != pos);
         let was_prepared = self.prepared.contains(&pos);
@@ -3447,6 +3919,123 @@ impl PlayApp {
         if !was_prepared && self.renderer.chunk_meshes(pos).is_some() {
             self.prepared.push(pos);
         }
+    }
+
+    /// Capture a whole-column snapshot of `pos` on this thread and
+    /// queue it on the mesh pool, recording the job's token as the
+    /// only acceptable result for `pos`.
+    fn submit_mesh_async(&mut self, pos: ChunkPos) {
+        self.pending_prepare.retain(|p| *p != pos);
+        self.pending_reprepare.retain(|p| *p != pos);
+        let Some(chunk) = self.world.store.chunk_if_loaded(pos) else {
+            return;
+        };
+        let Some(pool) = &self.mesh_pool else {
+            return;
+        };
+        let timing = std::env::var("CASCADE_TIMING").is_ok_and(|v| v == "1");
+        let t0 = Instant::now();
+        let job = pool.submit_column(chunk, &self.world.store);
+        if timing {
+            eprintln!(
+                "cascade-timing: submit {:?} {}ms gen={}",
+                pos,
+                t0.elapsed().as_millis(),
+                job.generation()
+            );
+        }
+        self.mesh_in_flight.insert(pos, job.token());
+    }
+
+    /// Drop any in-flight mesh job for `pos`: bump the pool
+    /// generation (queued/running work turns stale) and forget
+    /// the stored token, so a late result can never be applied.
+    fn invalidate_async_mesh(&mut self, pos: ChunkPos) {
+        self.mesh_in_flight.remove(&pos);
+        if let Some(pool) = &self.mesh_pool {
+            pool.invalidate_chunk(pos);
+        }
+    }
+
+    /// Upload every mesh completed since the last poll whose
+    /// token still matches the in-flight entry for its chunk and
+    /// is still the pool's current generation; stale, evicted or
+    /// edited-away results are dropped. Returns uploads applied.
+    fn poll_mesh_results(&mut self) -> u64 {
+        let results = match &self.mesh_pool {
+            Some(pool) => pool.poll_results(),
+            None => return 0,
+        };
+        let mut uploaded: u64 = 0;
+        for (pos, token, meshed) in results {
+            if token.key != MeshJobKey::column(pos) {
+                continue;
+            }
+            if !take_async_mesh_result(&mut self.mesh_in_flight, pos, token) {
+                continue;
+            }
+            if self
+                .mesh_pool
+                .as_ref()
+                .is_some_and(|pool| !pool.is_current(token))
+            {
+                continue;
+            }
+            if !self.world.is_loaded(pos) {
+                continue;
+            }
+            let was_prepared = self.prepared.contains(&pos);
+            self.renderer.upload_meshed_chunk(pos, meshed);
+            if !was_prepared && self.renderer.chunk_meshes(pos).is_some() {
+                self.prepared.push(pos);
+            }
+            uploaded += 1;
+        }
+        // A job dropped inside the pool (e.g. a panicking mesh)
+        // delivers no result but leaves its in-flight entry
+        // behind; once the pool is fully idle such entries can
+        // never land, so requeue their chunks instead of stranding
+        // them unmeshed.
+        if !self.mesh_in_flight.is_empty()
+            && self
+                .mesh_pool
+                .as_ref()
+                .is_some_and(|pool| pool.pending_count() == 0)
+        {
+            let lost: Vec<ChunkPos> = self.mesh_in_flight.keys().copied().collect();
+            self.mesh_in_flight.clear();
+            eprintln!(
+                "cascade-mesh: requeue {} lost in-flight chunk(s) {:?}",
+                lost.len(),
+                lost
+            );
+            for pos in lost {
+                if !self.world.is_loaded(pos) {
+                    continue;
+                }
+                if self.renderer.chunk_meshes(pos).is_some() {
+                    push_unique_sorted(&mut self.pending_reprepare, pos, self.stream_center);
+                } else {
+                    push_unique_sorted(&mut self.pending_prepare, pos, self.stream_center);
+                }
+            }
+        }
+        uploaded
+    }
+
+    /// Streaming work outstanding this frame: any pending queue,
+    /// any submitted-but-unapplied mesh job, or any job still
+    /// queued/running inside the pool.
+    fn stream_pending(&self) -> bool {
+        queues_pending(
+            &self.pending_gen,
+            &self.pending_prepare,
+            &self.pending_reprepare,
+        ) || !self.mesh_in_flight.is_empty()
+            || self
+                .mesh_pool
+                .as_ref()
+                .is_some_and(|pool| pool.pending_count() > 0)
     }
 
     /// Rebuild the streaming queues for a new player chunk. Only
@@ -3482,6 +4071,7 @@ impl PlayApp {
         let evict = eviction_candidates(&loaded, pc, radius);
         if !evict.is_empty() {
             for &pos in &evict {
+                self.invalidate_async_mesh(pos);
                 self.world.unload_chunk(pos);
                 self.renderer.remove_chunk(pos);
             }
@@ -3523,6 +4113,7 @@ impl PlayApp {
             if self.world.is_loaded(p)
                 && self.renderer.chunk_meshes(p).is_none()
                 && !self.pending_prepare.contains(&p)
+                && !self.mesh_in_flight.contains_key(&p)
             {
                 push_unique(&mut self.pending_prepare, p);
             }
@@ -3531,48 +4122,61 @@ impl PlayApp {
         sort_nearest(&mut self.pending_prepare, pc);
     }
 
-    /// Run up to the per-frame job budget: priority
-    /// prepare > generate > reprepare, one job each, nearest-first.
-    /// `stream_jobs == 0` drains all queues in the calling update
-    /// (legacy synchronous behaviour). Returns jobs executed. There
-    /// is deliberately no neighbours-loaded gate: a chunk meshed
-    /// before a neighbour exists is re-enqueued for reprepare when
-    /// that neighbour is generated, so the settled mesh converges
-    /// to the synchronous result.
+    /// Run streaming work within the per-frame time budget:
+    /// first upload any completed async meshes, then priority
+    /// prepare > generate > reprepare, nearest-first, always at
+    /// least one job and stopping once [`STREAM_PUMP_BUDGET`] is
+    /// spent (`stream_pump_should_stop`). `stream_jobs == 0`
+    /// drains all queues in the calling update (legacy
+    /// synchronous behaviour; the pool is not created in that
+    /// mode). Returns queue jobs executed (uploads are the
+    /// completion of jobs counted when they were submitted).
+    /// There is deliberately no neighbours-loaded gate: a chunk
+    /// meshed before a neighbour exists is re-enqueued for
+    /// reprepare when that neighbour is generated, so the settled
+    /// mesh converges to the synchronous result. A neighbour with
+    /// an async mesh still in flight counts the same way: its
+    /// snapshot predates this generation, so it needs the
+    /// reprepare too.
     fn pump_streaming(&mut self, pc: ChunkPos) -> u64 {
         self.rebuild_stream_queues(pc);
+        let pump_start = Instant::now();
+        self.poll_mesh_results();
         // A rebuild can make the queues non-empty and this same call
         // can drain them again (legacy unlimited budget): record the
         // pending sighting now so the end-of-frame settled check
         // observes the whole non-empty -> empty transition instead
         // of only frame-boundary samples.
-        if queues_pending(
-            &self.pending_gen,
-            &self.pending_prepare,
-            &self.pending_reprepare,
-        ) {
+        if self.stream_pending() {
             self.stream_was_pending = true;
         }
-        let mut budget = if self.stream_jobs == 0 {
-            usize::MAX
-        } else {
-            self.stream_jobs
-        };
+        let unlimited = self.stream_jobs == 0;
         let mut jobs_done: u64 = 0;
-        while budget > 0 {
+        loop {
+            if stream_pump_should_stop(
+                unlimited,
+                jobs_done,
+                pump_start.elapsed(),
+                STREAM_PUMP_BUDGET,
+            ) {
+                break;
+            }
             if let Some(&pos) = self.pending_prepare.first() {
                 self.pending_prepare.remove(0);
                 self.prepare_chunk_now(pos);
             } else if let Some(&pos) = self.pending_gen.first() {
                 self.pending_gen.remove(0);
                 // Generate + sky-light fill + insert in one call
-                // (voxel module; dedupe).
+                // (voxel module; dedupe). Generation stays on this
+                // thread; the time budget above bounds how many
+                // generations land in one frame.
                 self.world.load_chunk(&self.generator, pos);
                 let center = self.stream_center;
                 push_unique_sorted(&mut self.pending_prepare, pos, center);
                 for n in neighbours8(pos) {
                     if self.world.is_loaded(n)
-                        && self.renderer.chunk_meshes(n).is_some()
+                        && (self.renderer.chunk_meshes(n).is_some()
+                            || self.mesh_in_flight.contains_key(&n))
                         && !self.pending_prepare.contains(&n)
                     {
                         push_unique_sorted(&mut self.pending_reprepare, n, center);
@@ -3586,7 +4190,6 @@ impl PlayApp {
             } else {
                 break;
             }
-            budget -= 1;
             jobs_done += 1;
         }
         jobs_done
@@ -3638,8 +4241,12 @@ impl PlayApp {
         }
         for t in targets {
             if self.world.is_loaded(t) {
-                // Immediate and unbudgeted: edits show
-                // the same frame; also dequeues the edited chunk.
+                // Unbudgeted: an in-flight mesh for `t` was captured
+                // before this edit, so invalidate its token first,
+                // then mesh fresh (synchronously, or by submitting
+                // a post-edit snapshot whose upload lands on a
+                // later poll). Also dequeues `t`.
+                self.invalidate_async_mesh(t);
                 self.prepare_chunk_now(t);
             }
         }
@@ -3683,6 +4290,45 @@ impl PlayApp {
             "cascade play: render opts changed -> {opts:?}; re-preparing {} chunks",
             prepared.len()
         );
+        if let Some(old_pool) = self.mesh_pool.take() {
+            // Pool context is fixed at construction: close the old
+            // pool (in-flight results are dropped), build a new one
+            // with the new opts, resubmit every prepared chunk, and
+            // requeue any unmeshed chunk whose in-flight job died
+            // with the old pool. Queued prepares/reprepares keep
+            // their place and submit against the new pool.
+            let lost: Vec<ChunkPos> = self.mesh_in_flight.keys().copied().collect();
+            self.mesh_in_flight.clear();
+            old_pool.shutdown();
+            self.mesh_pool = Some(MeshWorkerPool::new(
+                self.mesh_workers,
+                MeshContext::new(
+                    Arc::new(self.renderer.atlas_index().clone()),
+                    self.renderer.block_models().map(|m| Arc::new(m.clone())),
+                    opts,
+                ),
+            ));
+            // Requeue the prepared set for budgeted resubmission
+            // (the old meshes stay drawable until replaced), rather
+            // than capturing every snapshot in this one frame.
+            for &pos in &prepared {
+                if !self.pending_prepare.contains(&pos) {
+                    push_unique_sorted(&mut self.pending_reprepare, pos, self.stream_center);
+                }
+            }
+            for pos in lost {
+                if prepared.contains(&pos) {
+                    continue;
+                }
+                if self.world.is_loaded(pos)
+                    && self.renderer.chunk_meshes(pos).is_none()
+                    && !self.pending_prepare.contains(&pos)
+                {
+                    push_unique_sorted(&mut self.pending_prepare, pos, self.stream_center);
+                }
+            }
+            return;
+        }
         for pos in prepared {
             self.prepare_chunk_now(pos);
         }
@@ -3859,6 +4505,518 @@ impl PlayApp {
     /// from the bridge breeding sweep (verified in
     /// `mc189-sim` `tick_with_input` — the sweep installs it), so
     /// they are *not* re-installed here; only the spawn-order id
+    /// Open a container screen for the GUI block at `pos`: load
+    /// typed state from the chunk tile-entity store (or the
+    /// personal ender store) and switch the UI screen. The caller
+    /// handles capture loss and eating cancellation.
+    fn open_gui_container(&mut self, pos: BlockPos, kind: GuiBlockKind) {
+        use mc189_sim::tile_entities::{ChestState, TileEntityState};
+        let block_id = u16::from(self.world.block(pos).id().get());
+        let (screen, open) = match kind {
+            GuiBlockKind::CraftingTable => (
+                UiScreen::CraftingTable,
+                OpenContainer::Crafting {
+                    pos,
+                    grid: std::array::from_fn(|_| None),
+                },
+            ),
+            GuiBlockKind::Chest | GuiBlockKind::TrappedChest => {
+                let mut state = match load_te_state(&self.world.store, pos) {
+                    Some(TileEntityState::Chest(s)) => *s,
+                    _ => ChestState::new(),
+                };
+                state.trapped = kind == GuiBlockKind::TrappedChest;
+                (
+                    UiScreen::Chest,
+                    OpenContainer::Chest {
+                        pos,
+                        state: Box::new(state),
+                    },
+                )
+            }
+            GuiBlockKind::EnderChest => (
+                UiScreen::Chest,
+                OpenContainer::Ender {
+                    state: self.ender_chest.clone(),
+                },
+            ),
+            GuiBlockKind::Furnace => {
+                let state = match load_te_state(&self.world.store, pos) {
+                    Some(TileEntityState::Furnace(f)) => f,
+                    _ => mc189_sim::inventory::FurnaceState::new(),
+                };
+                (UiScreen::Furnace, OpenContainer::Furnace { pos, state })
+            }
+            GuiBlockKind::Stub => {
+                let title = block_display_name(block_id, 0);
+                let ckind = if block_id == 154 {
+                    ContainerKind::HopperLike
+                } else {
+                    ContainerKind::DispenserLike
+                };
+                (
+                    UiScreen::ContainerStub,
+                    OpenContainer::Stub {
+                        pos,
+                        block_id,
+                        kind: ckind,
+                        title,
+                    },
+                )
+            }
+        };
+        self.open_container = Some(open);
+        self.screens.background = ScreenBackground::DimGradient;
+        self.screens.open(screen);
+        eprintln!("cascade-gui: open kind={kind:?} pos={pos:?} block={block_id}");
+    }
+
+    /// Close the open container: write typed state back to the
+    /// chunk store (validating the block still matches), return
+    /// crafting-grid contents to the inventory (remainder logged
+    /// as dropped — no item entities in this slice), sync the
+    /// ender store, and stash any cursor stack.
+    fn close_open_container(&mut self) {
+        use mc189_sim::tile_entities::TileEntityState;
+        let Some(open) = self.open_container.take() else {
+            return;
+        };
+        match &open {
+            OpenContainer::Crafting { pos, grid } => {
+                for stack in grid.iter().flatten() {
+                    if let Some(rest) = self
+                        .inventory
+                        .insert_stack_into_inventory(stack.clone(), max_stack_for_id)
+                    {
+                        eprintln!(
+                            "cascade-gui: crafting stack {}x{} did not fit on close; dropped (no item entities in this slice)",
+                            rest.count, rest.id
+                        );
+                    }
+                }
+                eprintln!("cascade-gui: close crafting pos={pos:?}");
+            }
+            OpenContainer::Chest { pos, state } => {
+                if matches!(self.world.block(*pos).id().get(), 54 | 146) {
+                    store_te_state(
+                        &mut self.world.store,
+                        *pos,
+                        &TileEntityState::Chest(state.clone()),
+                    );
+                } else {
+                    clear_te_state(&mut self.world.store, *pos);
+                }
+                eprintln!("cascade-gui: close chest pos={pos:?}");
+            }
+            OpenContainer::Ender { state } => {
+                self.ender_chest = state.clone();
+                eprintln!("cascade-gui: close ender chest (personal store synced)");
+            }
+            OpenContainer::Furnace { pos, state } => {
+                if matches!(self.world.block(*pos).id().get(), 61 | 62) {
+                    store_te_state(
+                        &mut self.world.store,
+                        *pos,
+                        &TileEntityState::Furnace(state.clone()),
+                    );
+                } else {
+                    clear_te_state(&mut self.world.store, *pos);
+                }
+                eprintln!("cascade-gui: close furnace pos={pos:?}");
+            }
+            OpenContainer::Stub { pos, block_id, .. } => {
+                eprintln!("cascade-gui: close stub pos={pos:?} block={block_id}");
+            }
+        }
+        if let Some(rest) = stash_cursor_into_inventory(&mut self.inventory) {
+            eprintln!(
+                "cascade-gui: cursor stack {}x{} did not fit on close; dropped (no item entities in this slice)",
+                rest.count, rest.id
+            );
+        }
+    }
+
+    /// Persist the open container's typed state after a mutation
+    /// (chunk TE store, or the personal ender store).
+    fn writeback_open_te(&mut self) {
+        use mc189_sim::tile_entities::{ChestState, TileEntityState};
+        enum Wb {
+            Te(BlockPos, TileEntityState),
+            Ender(ChestState),
+            None,
+        }
+        let wb = match &self.open_container {
+            Some(OpenContainer::Chest { pos, state }) => {
+                Wb::Te(*pos, TileEntityState::Chest(state.clone()))
+            }
+            Some(OpenContainer::Furnace { pos, state }) => {
+                Wb::Te(*pos, TileEntityState::Furnace(state.clone()))
+            }
+            Some(OpenContainer::Ender { state }) => Wb::Ender(state.clone()),
+            _ => Wb::None,
+        };
+        match wb {
+            Wb::Te(pos, state) => store_te_state(&mut self.world.store, pos, &state),
+            Wb::Ender(state) => self.ender_chest = state,
+            Wb::None => {}
+        }
+    }
+
+    /// Flip a furnace block 61<->62 to match its burning state.
+    fn flip_furnace_block(&mut self, pos: BlockPos, burning: bool) {
+        let cur = self.world.block(pos);
+        let want = furnace_block_id(burning);
+        if u16::from(cur.id().get()) != want {
+            let _ = self
+                .world
+                .set_block(pos, BlockState::new(BlockId(want as u8), cur.meta()));
+            self.reprepare_block(pos);
+        }
+    }
+
+    /// Advance every furnace tile entity in loaded chunks by one
+    /// tick: load, tick, persist when changed, flip 61/62 on burn
+    /// transitions, log completed smelts. The open furnace (if
+    /// any) ticks its live state and syncs the store. Cost is
+    /// bounded by the stored furnace count.
+    fn tick_furnaces(&mut self) {
+        use mc189_sim::tile_entities::TileEntityState;
+        let open_pos = match &self.open_container {
+            Some(OpenContainer::Furnace { pos, .. }) => Some(*pos),
+            _ => None,
+        };
+        let mut positions: Vec<BlockPos> = Vec::new();
+        for cpos in self.world.store.loaded_positions() {
+            let Some(chunk) = self.world.store.chunk_if_loaded(cpos) else {
+                continue;
+            };
+            for (p, tag) in chunk.tile_entities() {
+                if tag.get("id").and_then(|t| t.as_str()) == Some("Furnace") {
+                    positions.push(p);
+                }
+            }
+        }
+        for pos in positions {
+            if Some(pos) == open_pos {
+                continue;
+            }
+            if !matches!(self.world.block(pos).id().get(), 61 | 62) {
+                clear_te_state(&mut self.world.store, pos);
+                continue;
+            }
+            let Some(TileEntityState::Furnace(mut state)) = load_te_state(&self.world.store, pos)
+            else {
+                continue;
+            };
+            let before = state.clone();
+            let before_result = state.result.as_ref().map_or(0, |s| u32::from(s.count));
+            state.tick();
+            if state == before {
+                continue;
+            }
+            let after_result = state.result.as_ref().map_or(0, |s| u32::from(s.count));
+            let burning = state.is_burning();
+            store_te_state(
+                &mut self.world.store,
+                pos,
+                &TileEntityState::Furnace(state.clone()),
+            );
+            self.flip_furnace_block(pos, burning);
+            if after_result > before_result {
+                eprintln!(
+                    "cascade-furnace: smelted at {pos:?} result={}x{}",
+                    state.result.as_ref().map_or(0, |s| s.count),
+                    state.result.as_ref().map_or(0, |s| s.id)
+                );
+            }
+        }
+        // Open furnace: tick the live state, then sync + flip.
+        let open_tick = match &mut self.open_container {
+            Some(OpenContainer::Furnace { pos, state }) => {
+                let before_result = state.result.as_ref().map_or(0, |s| u32::from(s.count));
+                state.tick();
+                let after_result = state.result.as_ref().map_or(0, |s| u32::from(s.count));
+                Some((*pos, state.clone(), before_result, after_result))
+            }
+            _ => None,
+        };
+        if let Some((pos, state, before_result, after_result)) = open_tick {
+            store_te_state(
+                &mut self.world.store,
+                pos,
+                &TileEntityState::Furnace(state.clone()),
+            );
+            self.flip_furnace_block(pos, state.is_burning());
+            if after_result > before_result {
+                eprintln!(
+                    "cascade-furnace: smelted at {pos:?} result={}x{}",
+                    state.result.as_ref().map_or(0, |s| s.count),
+                    state.result.as_ref().map_or(0, |s| s.id)
+                );
+            }
+        }
+    }
+
+    /// Draw the open container screen and apply at most one click
+    /// intent (container/cursor transfers, result takes). Returns
+    /// the screen's action (Done on Escape-close).
+    fn draw_open_container(&mut self, ctx: &Context, digit: Option<usize>) -> Option<UiAction> {
+        let (kind, title, slots, result, burn, cook) = match &self.open_container {
+            Some(OpenContainer::Crafting { grid, .. }) => (
+                ContainerKind::CraftingTable,
+                self.screens.lang().get("container.crafting").to_string(),
+                grid.to_vec(),
+                mc189_sim::crafting::crafting_result(&grid[..], 3, 3),
+                0.0,
+                0.0,
+            ),
+            Some(OpenContainer::Chest { state, .. }) => {
+                let title = if state.trapped {
+                    "Trapped Chest".to_string()
+                } else {
+                    self.screens.lang().get("container.chest").to_string()
+                };
+                (
+                    ContainerKind::Chest,
+                    title,
+                    state.slots.slots.to_vec(),
+                    None,
+                    0.0,
+                    0.0,
+                )
+            }
+            Some(OpenContainer::Ender { state }) => (
+                ContainerKind::EnderChest,
+                self.screens.lang().get("container.enderchest").to_string(),
+                state.slots.slots.to_vec(),
+                None,
+                0.0,
+                0.0,
+            ),
+            Some(OpenContainer::Furnace { state, .. }) => (
+                ContainerKind::Furnace,
+                self.screens.lang().get("container.furnace").to_string(),
+                vec![
+                    state.input.clone(),
+                    state.fuel.clone(),
+                    state.result.clone(),
+                ],
+                state.result.clone(),
+                state.burn_progress(),
+                state.cook_progress(),
+            ),
+            Some(OpenContainer::Stub { kind, title, .. }) => {
+                let len = if *kind == ContainerKind::HopperLike {
+                    5
+                } else {
+                    9
+                };
+                (*kind, title.clone(), vec![None; len], None, 0.0, 0.0)
+            }
+            None => return None,
+        };
+        let (event, action) = self.screens.draw_with_container(
+            ctx,
+            &mut self.settings,
+            &self.assets_root,
+            kind,
+            &title,
+            &slots,
+            result.as_ref(),
+            &self.inventory,
+            &mut self.hud_icons,
+            digit.map(|d| d as u8),
+            burn,
+            cook,
+        );
+        match event {
+            Some(ContainerUiEvent::Click {
+                mode,
+                button,
+                slot,
+                hotbar_key,
+            }) => {
+                if mode == ClickMode::Clone && self.gamemode != GameMode::Creative {
+                    eprintln!("cascade-gui: clone refused outside Creative");
+                } else {
+                    let outcome = match &mut self.open_container {
+                        Some(OpenContainer::Crafting { grid, .. }) => apply_container_click(
+                            &mut grid[..],
+                            &mut self.inventory,
+                            mode,
+                            button,
+                            slot,
+                            hotbar_key,
+                        ),
+                        Some(OpenContainer::Chest { state, .. }) => apply_container_click(
+                            &mut state.slots.slots,
+                            &mut self.inventory,
+                            mode,
+                            button,
+                            slot,
+                            hotbar_key,
+                        ),
+                        Some(OpenContainer::Ender { state }) => apply_container_click(
+                            &mut state.slots.slots,
+                            &mut self.inventory,
+                            mode,
+                            button,
+                            slot,
+                            hotbar_key,
+                        ),
+                        Some(OpenContainer::Furnace { state, .. }) => {
+                            let mut arr = [
+                                state.input.clone(),
+                                state.fuel.clone(),
+                                state.result.clone(),
+                            ];
+                            let outcome = apply_container_click(
+                                &mut arr,
+                                &mut self.inventory,
+                                mode,
+                                button,
+                                slot,
+                                hotbar_key,
+                            );
+                            state.input = arr[0].clone();
+                            state.fuel = arr[1].clone();
+                            state.result = arr[2].clone();
+                            outcome
+                        }
+                        Some(OpenContainer::Stub { block_id, .. }) => {
+                            eprintln!(
+                                "cascade-gui: stub click ignored block={block_id} slot={slot:?} mode={mode:?} (screen lands next lane)"
+                            );
+                            ClickOutcome::None
+                        }
+                        None => ClickOutcome::None,
+                    };
+                    if let ClickOutcome::Thrown(thrown) = outcome {
+                        eprintln!(
+                            "cascade-drop: threw {}x{} (container click)",
+                            thrown.count, thrown.id
+                        );
+                    }
+                    self.writeback_open_te();
+                }
+            }
+            Some(ContainerUiEvent::TakeResult) => {
+                match &mut self.open_container {
+                    Some(OpenContainer::Crafting { grid, .. }) => {
+                        let max_stack = mc189_sim::crafting::crafting_result(&grid[..], 3, 3)
+                            .map_or(64, |r| max_stack_for_id(r.id));
+                        if mc189_sim::crafting::take_crafting_result(
+                            &mut grid[..],
+                            3,
+                            3,
+                            &mut self.inventory.cursor,
+                            max_stack,
+                        )
+                        .is_some()
+                        {
+                            eprintln!("cascade-crafting: took workbench result onto cursor");
+                        }
+                    }
+                    Some(OpenContainer::Furnace { state, .. }) => {
+                        if let Some(stack) = state.result.clone() {
+                            let fits = match &self.inventory.cursor {
+                                None => true,
+                                Some(c) => {
+                                    c.can_merge_with(&stack)
+                                        && c.count.saturating_add(stack.count)
+                                            <= max_stack_for_id(stack.id)
+                                }
+                            };
+                            if fits {
+                                let xp = state.pending_xp;
+                                if let Some((taken, _)) = state.take_result() {
+                                    match &mut self.inventory.cursor {
+                                        None => self.inventory.cursor = Some(taken.clone()),
+                                        Some(c) => c.count += taken.count,
+                                    }
+                                    eprintln!(
+                                        "cascade-furnace: took {}x{} xp={xp:.2}",
+                                        taken.count, taken.id
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                self.writeback_open_te();
+            }
+            None => {}
+        }
+        action
+    }
+
+    /// `CASCADE_OPEN_GUI=<crafting|chest|trapped|ender|furnace|
+    /// hopper|dispenser>` capture affordance: place the block in
+    /// front of spawn, seed demo contents (sticks grid, chest
+    /// apples, iron ore + coal in the furnace), open its screen.
+    fn setup_gui_demo(&mut self, which: &str) {
+        use mc189_sim::tile_entities::{ChestState, TileEntityState};
+        let (block_id, kind) = match which {
+            "crafting" => (58u16, GuiBlockKind::CraftingTable),
+            "chest" => (54, GuiBlockKind::Chest),
+            "trapped" => (146, GuiBlockKind::TrappedChest),
+            "ender" => (130, GuiBlockKind::EnderChest),
+            "furnace" => (61, GuiBlockKind::Furnace),
+            "hopper" => (154, GuiBlockKind::Stub),
+            "dispenser" => (23, GuiBlockKind::Stub),
+            other => {
+                eprintln!("cascade-gui-demo: unknown CASCADE_OPEN_GUI={other}");
+                return;
+            }
+        };
+        let px = self.player.pos[0].floor() as i32;
+        let pz = self.player.pos[2].floor() as i32;
+        let gy = surface_y(&self.world, self.player.pos[0], self.player.pos[2]) as i32;
+        let pos = BlockPos::new(px, gy + 1, pz + 2);
+        if self
+            .world
+            .set_block(pos, BlockState::new(BlockId(block_id as u8), 0))
+            .is_ok()
+        {
+            self.reprepare_block(pos);
+        }
+        match kind {
+            GuiBlockKind::Furnace => {
+                let mut furnace = mc189_sim::inventory::FurnaceState::new();
+                furnace.input = Some(ItemStack::new(15, 1, 0));
+                furnace.fuel = Some(ItemStack::new(263, 1, 0));
+                store_te_state(
+                    &mut self.world.store,
+                    pos,
+                    &TileEntityState::Furnace(furnace),
+                );
+            }
+            GuiBlockKind::Chest | GuiBlockKind::TrappedChest => {
+                let mut state = ChestState::new();
+                state.set_slot(0, Some(ItemStack::new(260, 3, 0)));
+                store_te_state(
+                    &mut self.world.store,
+                    pos,
+                    &TileEntityState::Chest(Box::new(state)),
+                );
+            }
+            GuiBlockKind::EnderChest => {
+                self.ender_chest
+                    .set_slot(0, Some(ItemStack::new(297, 2, 0)));
+            }
+            _ => {}
+        }
+        self.open_gui_container(pos, kind);
+        if kind == GuiBlockKind::CraftingTable {
+            if let Some(OpenContainer::Crafting { grid, .. }) = self.open_container.as_mut() {
+                grid[0] = Some(ItemStack::new(5, 1, 0));
+                grid[3] = Some(ItemStack::new(5, 1, 0));
+            }
+        }
+        eprintln!("cascade-gui-demo: opened {which} at {pos:?}");
+    }
+
     /// list is appended. `Tamed` on a wolf/ocelot re-installs the
     /// tamed scheduler table (the bridge's tame roll already
     /// installs it — this guarantees the swap on the event).
@@ -4270,6 +5428,21 @@ impl eframe::App for PlayApp {
 
         let focus_regained = focused && !self.was_focused;
         self.was_focused = focused;
+        // F1 hides the whole HUD, F3 toggles the debug overlay (both
+        // edge-triggered, ignored while a screen is open). The chat
+        // keybind (default T) opens the local chat input; `/` opens
+        // it prefilled, like vanilla.
+        if !self.screens.is_open() {
+            self.hud_visibility.apply_keys(
+                snap.keys_pressed.contains(&Key::F1),
+                snap.keys_pressed.contains(&Key::F3),
+            );
+            if !self.chat.is_open() && bind_pressed(self.settings.keybinds.chat, &snap) {
+                self.chat.open_chat("");
+            } else if !self.chat.is_open() && snap.keys_pressed.contains(&Key::Slash) {
+                self.chat.open_chat("/");
+            }
+        }
         // Screens (pause/options/...): while open, gameplay input is
         // skipped below (`screens_active`) but the world still
         // renders and streams. Esc while captured opens Pause and
@@ -4279,6 +5452,15 @@ impl eframe::App for PlayApp {
         // edge and immediately close the pause it just opened.
         let mut screens_active = self.screens.is_open();
         let mut opened_this_frame = false;
+        // While the chat input is open, gameplay input is suppressed
+        // (typed letters must not move/act) and Escape closes the
+        // input instead of opening the pause menu.
+        if self.chat.is_open() {
+            screens_active = true;
+            if escape {
+                self.chat.close_chat();
+            }
+        }
         if escape && self.captured && !screens_active {
             // Opening the pause cancels any in-progress eat.
             if mc189_sim::survival::cancel_eating(&mut self.eating) {
@@ -4381,6 +5563,24 @@ impl eframe::App for PlayApp {
             }
             InventoryToggle::None => {}
         }
+        // E also closes an open container screen (vanilla closes
+        // the current GUI on the inventory key), writing state back.
+        if inv_pressed
+            && self.open_container.is_some()
+            && matches!(
+                self.screens.screen(),
+                UiScreen::CraftingTable
+                    | UiScreen::Chest
+                    | UiScreen::Furnace
+                    | UiScreen::ContainerStub
+            )
+        {
+            self.close_open_container();
+            self.screens.close();
+            self.captured = true;
+            grab_cursor(ctx);
+            screens_active = true;
+        }
         // Q drop: throw one item from the selected hotbar slot
         // (thrown stacks are logged; no item entities yet).
         if drop_pressed && self.captured && !screens_active {
@@ -4452,6 +5652,25 @@ impl eframe::App for PlayApp {
             None
         };
         let animal_pick_press = if use_pressed { animal_pick_now } else { None };
+        // GUI-block aim suppresses eating the same way (block
+        // activation precedes item use in vanilla): raycast once
+        // while use is held, resolved through the pure dispatch.
+        let gui_aim_open = if use_down && was_captured && !screens_active && !escape {
+            crate::voxel::raycast(
+                &self.world,
+                self.player.eye_pos(),
+                self.player.look_dir(),
+                self.gamemode.reach(),
+            )
+            .is_some_and(|h| {
+                matches!(
+                    use_dispatch(u16::from(self.world.block(h.pos).id().get()), sneak),
+                    UseDispatch::Open(_)
+                )
+            })
+        } else {
+            false
+        };
 
         // While a screen is open the sim is frozen (vanilla
         // singleplayer pause): no player tick, no survival/eat tick,
@@ -4536,7 +5755,11 @@ impl eframe::App for PlayApp {
             // this frame (an in-progress eat pauses, then resumes
             // once the aim leaves the animal — or is cancelled by
             // the interact press below).
-            if was_captured && self.gamemode.hunger_affects() && animal_pick_now.is_none() {
+            if was_captured
+                && self.gamemode.hunger_affects()
+                && animal_pick_now.is_none()
+                && !gui_aim_open
+            {
                 if let Some(done) = drive_eating_tick(
                     &mut self.eating,
                     &mut self.inventory,
@@ -4572,6 +5795,27 @@ impl eframe::App for PlayApp {
         }
         if ticks == 4 || screens_active {
             self.accumulator = 0.0;
+        }
+        // Furnace ticking at 20 Hz over loaded-chunk tile entities.
+        // Runs under container screens (furnaces keep smelting
+        // while their GUI is up, as in vanilla) but freezes under
+        // pause/other screens with the rest of the sim.
+        let furnace_sim_active = matches!(
+            self.screens.screen(),
+            UiScreen::None
+                | UiScreen::CraftingTable
+                | UiScreen::Chest
+                | UiScreen::Furnace
+                | UiScreen::ContainerStub
+        );
+        if furnace_sim_active {
+            self.furnace_tick_acc += dt;
+            while self.furnace_tick_acc >= TICK_SECS as f32 {
+                self.furnace_tick_acc -= TICK_SECS as f32;
+                self.tick_furnaces();
+            }
+        } else {
+            self.furnace_tick_acc = 0.0;
         }
         // Pose-shot auto-exit: once the tick budget lapses
         // (0 = never), close the window so the harness's own
@@ -4687,6 +5931,20 @@ impl eframe::App for PlayApp {
                 );
             }
         }
+        // GUI-block dispatch (pure `use_dispatch`): resolved from
+        // the raycast hit before the use chain below. Sneak falls
+        // through to placement; non-GUI blocks pass through.
+        let gui_open_kind = if use_pressed && can_act {
+            hit.and_then(|h| {
+                let block_id = u16::from(self.world.block(h.pos).id().get());
+                match use_dispatch(block_id, sneak) {
+                    UseDispatch::Open(kind) => Some((h.pos, kind)),
+                    UseDispatch::PassThrough => None,
+                }
+            })
+        } else {
+            None
+        };
         if attack_pressed {
             // Hand swing on attack click (vanilla swings even on a
             // miss); gated on the pre-frame capture like the edit.
@@ -4702,6 +5960,7 @@ impl eframe::App for PlayApp {
                     ];
                     if self.world.set_block(hit.pos, BlockState::AIR).is_ok() {
                         self.reprepare_block(hit.pos);
+                        clear_te_state(&mut self.world.store, hit.pos);
                         let n = self.particles.spawn_burst(
                             hit.pos,
                             broken,
@@ -4746,6 +6005,19 @@ impl eframe::App for PlayApp {
                     "cascade-animals: interact id={animal_id} item={held:?} sneak={sneak} outcome={outcome:?} {note}"
                 );
             }
+        } else if use_pressed && can_act && gui_open_kind.is_some() {
+            // Block activation wins over place/eat (sneak already
+            // filtered out by the dispatch): open the container
+            // screen instead of placing against the GUI block.
+            let (pos, kind) = gui_open_kind.expect("branch guarded by gui_open_kind");
+            if mc189_sim::survival::cancel_eating(&mut self.eating) {
+                self.hand.eating = false;
+            }
+            self.captured = false;
+            ctx.send_viewport_cmd(ViewportCommand::CursorGrab(CursorGrab::None));
+            ctx.send_viewport_cmd(ViewportCommand::CursorVisible(true));
+            self.open_gui_container(pos, kind);
+            opened_this_frame = true;
         } else if use_pressed
             && self.gamemode.can_place_blocks()
             && !selected_is_food(&self.inventory)
@@ -4783,6 +6055,9 @@ impl eframe::App for PlayApp {
                             .is_ok()
                     {
                         self.reprepare_block(target);
+                        // A freshly placed block starts with no
+                        // tile entity (stale state must not revive).
+                        clear_te_state(&mut self.world.store, target);
                     }
                 }
             }
@@ -4866,6 +6141,7 @@ impl eframe::App for PlayApp {
                                 ];
                                 if self.world.set_block(c.pos, BlockState::AIR).is_ok() {
                                     self.reprepare_block(c.pos);
+                                    clear_te_state(&mut self.world.store, c.pos);
                                     // Hotbar-only inventory: credit
                                     // each rolled drop to a matching
                                     // stack. A credited total below
@@ -4927,11 +6203,7 @@ impl eframe::App for PlayApp {
         // once when the queues transition non-empty -> empty. Checked
         // after edits too, since `prepare_chunk_now` can dequeue the
         // last pending chunk outside the pump.
-        let pending_now = queues_pending(
-            &self.pending_gen,
-            &self.pending_prepare,
-            &self.pending_reprepare,
-        );
+        let pending_now = self.stream_pending();
         if self.stream_log && self.stream_was_pending && !pending_now {
             eprintln!(
                 "cascade-stream-settled: at_frame={} loaded={} prepared={} vertices_desired={} jobs_total={} stream_ms_total={:.1}",
@@ -4986,12 +6258,7 @@ impl eframe::App for PlayApp {
             pitch: self.player.pitch.to_degrees(),
             fov: self.settings.fov,
         };
-        let env = Environment {
-            fog_color: [0.47, 0.65, 1.0],
-            fog_start: 40.0,
-            fog_end: 90.0,
-            sky_brightness: 1.0,
-        };
+        let env = Environment::day(effective_stream_radius(self.settings.render_distance) as u32);
         self.renderer.begin_frame(&cam, &env);
         // Two-pass translucent: opaque
         // layers for every prepared chunk first, then the
@@ -5084,17 +6351,8 @@ impl eframe::App for PlayApp {
         self.renderer.draw_mesh(&hand_mesh, RenderLayer::Cutout);
         self.renderer.present();
 
-        // --- HUD (egui paints after our GL draws) ---------------------
-        if self.captured {
-            let center = rect.center();
-            let painter = ctx.layer_painter(LayerId::new(
-                Order::Foreground,
-                Id::new("cascade-crosshair"),
-            ));
-            let stroke = Stroke::new(1.5_f32, Color32::WHITE);
-            painter.line_segment([center + vec2(-7.0, 0.0), center + vec2(7.0, 0.0)], stroke);
-            painter.line_segment([center + vec2(0.0, -7.0), center + vec2(0.0, 7.0)], stroke);
-        }
+        // --- HUD (egui paints after our GL draws; crosshair is drawn
+        // by hud::draw with invert blending) --------------------------
 
         let yaw_deg = ((self.player.yaw_degrees() % 360.0) + 360.0) % 360.0;
         let (sel_name, sel_id, sel_meta, sel_count) = match selected_stack(&self.inventory) {
@@ -5136,10 +6394,10 @@ impl eframe::App for PlayApp {
         self.hud_icons
             .bitmap
             .ensure(ctx, &self.assets_root, "mc189-hud-font");
-        // Debug status/help boxes are suppressed while a screen
-        // (pause/options/...) is open: the screen's translucent
-        // dim would otherwise show them through it.
-        if !self.screens.is_open() {
+        // The debug status box is F3-gated (off by default) and
+        // suppressed while a screen (pause/options/...) is open: the
+        // screen's translucent dim would otherwise show it through.
+        if !self.screens.is_open() && self.hud_visibility.debug_visible() {
             hud_box(
                 ctx,
                 &mut self.hud_icons.bitmap,
@@ -5147,19 +6405,6 @@ impl eframe::App for PlayApp {
                 Align2::LEFT_TOP,
                 vec2(8.0 / ui_scale, 8.0 / ui_scale),
                 &status,
-                14.0 / ui_scale,
-                150,
-                6.0 / ui_scale,
-                true,
-            );
-
-            hud_box(
-                ctx,
-                &mut self.hud_icons.bitmap,
-                "cascade-hud-help",
-                Align2::CENTER_BOTTOM,
-                vec2(0.0, -8.0 / ui_scale),
-                "WASD move | Space jump/fly-up | Shift sneak/fly-down | F fly (creative) | G gamemode | LMB break | RMB place/eat-hold | MMB pick-block (creative) | 1-9/scroll select | E inventory | Q drop | Esc pause menu",
                 14.0 / ui_scale,
                 150,
                 6.0 / ui_scale,
@@ -5191,22 +6436,63 @@ impl eframe::App for PlayApp {
         // before the cursor-hide word below. XP has no source in
         // this slice yet (level 0). Selected slots past 9 (bricks +
         // foods, scroll-only) clamp to the last HUD slot.
+        let creative = self.gamemode == GameMode::Creative;
+        let mut hotbar = hud_hotbar_rows(&self.inventory);
+        for row in hotbar.iter_mut() {
+            if let Some((id, count)) = row {
+                *count = crate::hud::creative_display_count(*count, *id, creative);
+            }
+        }
+        let mut hotbar_damage = [0u16; 9];
+        for (slot, damage) in hotbar_damage.iter_mut().enumerate() {
+            if let Some(stack) = self.inventory.slots.get(slot).and_then(|s| s.as_ref()) {
+                *damage = stack.damage;
+            }
+        }
         let hud_state = crate::hud::HudState {
             health: self.health.health,
             hunger: self.food.food.clamp(0, 20) as u32,
             xp_level: 0,
             xp_progress: 0.0,
             selected_slot: self.inventory.selected.min(8),
-            hotbar: hud_hotbar_rows(&self.inventory),
+            hotbar,
+            hotbar_damage,
+            show_crosshair: self.captured
+                && !self.screens.is_open()
+                && self.hud_visibility.hud_visible()
+                && !self.hud_visibility.debug_visible(),
             poison: false,
-            // Vanilla hides hearts/hunger in Creative/Spectator.
+            // Vanilla hides hearts/hunger and the XP strip in
+            // Creative/Spectator.
             show_vitals: self.gamemode.hunger_affects(),
+            show_xp: self.gamemode.hunger_affects(),
         };
-        crate::hud::draw(ctx, &hud_state, &self.assets_root, &mut self.hud_icons);
+        crate::hud::draw_with_visibility(
+            ctx,
+            &hud_state,
+            self.hud_visibility,
+            &self.assets_root,
+            &mut self.hud_icons,
+        );
+        crate::hud::draw_chat(
+            ctx,
+            &mut self.chat,
+            &self.settings.chat,
+            &self.assets_root,
+            &mut self.hud_icons,
+            self.hud_visibility,
+        );
 
         // --- Pause/options screens (last, over everything) ----------
         if self.screens.is_open() && !opened_this_frame {
             let was_inventory = self.screens.screen() == UiScreen::Inventory;
+            let was_container = matches!(
+                self.screens.screen(),
+                UiScreen::CraftingTable
+                    | UiScreen::Chest
+                    | UiScreen::Furnace
+                    | UiScreen::ContainerStub
+            );
             let action = if was_inventory {
                 let crafting_result = inventory_crafting_result(&self.inventory);
                 let creative = self.gamemode == GameMode::Creative;
@@ -5254,6 +6540,8 @@ impl eframe::App for PlayApp {
                     None => {}
                 }
                 ui_action
+            } else if was_container && self.open_container.is_some() {
+                self.draw_open_container(ctx, digit)
             } else {
                 self.screens
                     .draw(ctx, &mut self.settings, &self.assets_root)
@@ -5272,6 +6560,11 @@ impl eframe::App for PlayApp {
                 }
                 Some(UiAction::Done) => {
                     self.save_settings_now();
+                    if was_container {
+                        // Container close: persist TE state, return
+                        // grid contents, stash cursor (inside).
+                        self.close_open_container();
+                    }
                     if was_inventory {
                         // Esc-close with a carried stack: stash it
                         // into the inventory (vanilla close rule);
@@ -5497,6 +6790,115 @@ mod tests {
         assert_eq!(parse_stream_jobs(Some("8".to_string())), 8);
         assert_eq!(parse_stream_jobs(Some("9".to_string())), 8);
         assert_eq!(parse_stream_jobs(Some("999".to_string())), 8);
+    }
+
+    #[test]
+    fn async_mesh_env_table() {
+        // Default (unset) and any value other than exact "0" enable
+        // the pool; only "0" (trimmed) selects the synchronous path.
+        assert!(parse_async_mesh_env(None));
+        assert!(parse_async_mesh_env(Some("")));
+        assert!(parse_async_mesh_env(Some("1")));
+        assert!(parse_async_mesh_env(Some("true")));
+        assert!(!parse_async_mesh_env(Some("0")));
+        assert!(!parse_async_mesh_env(Some(" 0 ")));
+    }
+
+    #[test]
+    fn mesh_workers_env_table() {
+        // Absent / zero / garbage -> 0 (pool default); positives
+        // clamp to the pool cap of 4.
+        assert_eq!(parse_mesh_workers_env(None), 0);
+        assert_eq!(parse_mesh_workers_env(Some("")), 0);
+        assert_eq!(parse_mesh_workers_env(Some("abc")), 0);
+        assert_eq!(parse_mesh_workers_env(Some("-1")), 0);
+        assert_eq!(parse_mesh_workers_env(Some("0")), 0);
+        assert_eq!(parse_mesh_workers_env(Some("1")), 1);
+        assert_eq!(parse_mesh_workers_env(Some("2")), 2);
+        assert_eq!(parse_mesh_workers_env(Some("4")), 4);
+        assert_eq!(parse_mesh_workers_env(Some("9")), 4);
+        assert_eq!(parse_mesh_workers_env(Some(" 3 ")), 3);
+    }
+
+    #[test]
+    fn stream_pump_budget_table() {
+        let budget = Duration::from_millis(8);
+        assert_eq!(STREAM_PUMP_BUDGET, budget);
+        // Always progress at least one job, however long it took.
+        assert!(!stream_pump_should_stop(
+            false,
+            0,
+            Duration::from_secs(60),
+            budget
+        ));
+        // Under budget after some jobs: keep going.
+        assert!(!stream_pump_should_stop(
+            false,
+            1,
+            Duration::from_millis(7),
+            budget
+        ));
+        // At or over budget after some jobs: stop.
+        assert!(stream_pump_should_stop(
+            false,
+            1,
+            Duration::from_millis(8),
+            budget
+        ));
+        assert!(stream_pump_should_stop(
+            false,
+            3,
+            Duration::from_millis(250),
+            budget
+        ));
+        // Legacy unlimited (`CASCADE_STREAM_JOBS=0`) never stops
+        // on time.
+        assert!(!stream_pump_should_stop(
+            true,
+            0,
+            Duration::from_secs(60),
+            budget
+        ));
+        assert!(!stream_pump_should_stop(
+            true,
+            502,
+            Duration::from_secs(60),
+            budget
+        ));
+    }
+
+    #[test]
+    fn async_mesh_result_token_staleness() {
+        let pos = cp(2, -1);
+        let key = MeshJobKey::column(pos);
+        let gen1 = GenerationToken { key, generation: 1 };
+        let gen2 = GenerationToken { key, generation: 2 };
+        let mut in_flight: BTreeMap<ChunkPos, GenerationToken> = BTreeMap::new();
+        // No entry (evicted before submission landed): reject.
+        assert!(!take_async_mesh_result(&mut in_flight, pos, gen1));
+        in_flight.insert(pos, gen1);
+        // An edit resubmits: the stored token bumps to gen2, so the
+        // pre-edit gen1 result arriving late is stale and must not
+        // disturb the gen2 entry.
+        in_flight.insert(pos, gen2);
+        assert!(!take_async_mesh_result(&mut in_flight, pos, gen1));
+        assert_eq!(in_flight.get(&pos), Some(&gen2));
+        // The current generation is accepted exactly once.
+        assert!(take_async_mesh_result(&mut in_flight, pos, gen2));
+        assert!(!take_async_mesh_result(&mut in_flight, pos, gen2));
+        // Eviction removes the entry: a later result for the
+        // evicted chunk cannot resurrect it.
+        in_flight.insert(pos, gen2);
+        in_flight.remove(&pos);
+        assert!(!take_async_mesh_result(&mut in_flight, pos, gen2));
+        // A section token never matches a column entry.
+        let section = GenerationToken {
+            key: MeshJobKey::section(pos, 3),
+            generation: 1,
+        };
+        in_flight.insert(pos, gen1);
+        assert!(!take_async_mesh_result(&mut in_flight, pos, section));
+        assert_eq!(in_flight.get(&pos), Some(&gen1));
     }
 
     #[test]
@@ -6464,6 +7866,252 @@ mod tests {
         assert_eq!(inventory_toggle_action(false, true, false, false), None);
         // Another screen open blocks opening.
         assert_eq!(inventory_toggle_action(false, true, true, true), None);
+    }
+
+    #[test]
+    fn use_dispatch_gui_blocks_open_sneak_places() {
+        use GuiBlockKind::*;
+        use UseDispatch::*;
+        // Plain use on a GUI block opens its screen.
+        assert_eq!(use_dispatch(58, false), Open(CraftingTable));
+        assert_eq!(use_dispatch(54, false), Open(Chest));
+        assert_eq!(use_dispatch(146, false), Open(TrappedChest));
+        assert_eq!(use_dispatch(130, false), Open(EnderChest));
+        assert_eq!(use_dispatch(61, false), Open(Furnace));
+        assert_eq!(use_dispatch(62, false), Open(Furnace));
+        for stub in [116u16, 117, 145, 138, 23, 158, 154] {
+            assert_eq!(use_dispatch(stub, false), Open(Stub), "block {stub}");
+        }
+        // Sneak bypasses activation (place instead) for every GUI block.
+        for gui in [
+            58u16, 54, 146, 130, 61, 62, 116, 117, 145, 138, 23, 158, 154,
+        ] {
+            assert_eq!(use_dispatch(gui, true), PassThrough, "block {gui}");
+        }
+        // Non-GUI blocks always pass through.
+        for plain in [0u16, 1, 2, 50, 64, 255] {
+            assert_eq!(use_dispatch(plain, false), PassThrough, "block {plain}");
+            assert_eq!(use_dispatch(plain, true), PassThrough, "block {plain}");
+        }
+    }
+
+    #[test]
+    fn container_click_pickup_merge_and_quickmove() {
+        let mut inv = Inventory::new();
+        let mut chest: Vec<Option<ItemStack>> = vec![None; 27];
+        // Pickup: move a stack player -> chest slot 0 -> cursor.
+        inv.slots[0] = Some(ItemStack::new(260, 5, 0));
+        apply_container_click(
+            &mut chest,
+            &mut inv,
+            ClickMode::Pickup,
+            0,
+            ContainerSlot::PlayerHotbar(0),
+            0,
+        );
+        assert_eq!(inv.cursor, Some(ItemStack::new(260, 5, 0)));
+        apply_container_click(
+            &mut chest,
+            &mut inv,
+            ClickMode::Pickup,
+            0,
+            ContainerSlot::Container(0),
+            0,
+        );
+        assert_eq!(chest[0], Some(ItemStack::new(260, 5, 0)));
+        assert_eq!(inv.cursor, None);
+        // Right-click place one more apple onto the stack.
+        inv.cursor = Some(ItemStack::new(260, 3, 0));
+        apply_container_click(
+            &mut chest,
+            &mut inv,
+            ClickMode::Pickup,
+            1,
+            ContainerSlot::Container(0),
+            0,
+        );
+        assert_eq!(chest[0], Some(ItemStack::new(260, 6, 0)));
+        assert_eq!(inv.cursor, Some(ItemStack::new(260, 2, 0)));
+        // Shift-click chest -> player (merge into first slot path).
+        inv.cursor = None;
+        apply_container_click(
+            &mut chest,
+            &mut inv,
+            ClickMode::QuickMove,
+            0,
+            ContainerSlot::Container(0),
+            0,
+        );
+        assert_eq!(chest[0], None);
+        assert_eq!(inv.slots[0], Some(ItemStack::new(260, 6, 0)));
+        // Shift-click player -> chest.
+        apply_container_click(
+            &mut chest,
+            &mut inv,
+            ClickMode::QuickMove,
+            0,
+            ContainerSlot::PlayerHotbar(0),
+            0,
+        );
+        assert_eq!(inv.slots[0], None);
+        assert_eq!(chest[0], Some(ItemStack::new(260, 6, 0)));
+        // Number-key swap with hotbar slot 1.
+        inv.slots[1] = Some(ItemStack::new(1, 1, 0));
+        apply_container_click(
+            &mut chest,
+            &mut inv,
+            ClickMode::SwapHotbar,
+            0,
+            ContainerSlot::Container(0),
+            1,
+        );
+        assert_eq!(chest[0], Some(ItemStack::new(1, 1, 0)));
+        assert_eq!(inv.slots[1], Some(ItemStack::new(260, 6, 0)));
+        // Outside click throws the cursor stack.
+        inv.cursor = Some(ItemStack::new(260, 2, 0));
+        let outcome = apply_container_click(
+            &mut chest,
+            &mut inv,
+            ClickMode::Pickup,
+            0,
+            ContainerSlot::Outside,
+            0,
+        );
+        assert_eq!(outcome, ClickOutcome::Thrown(ItemStack::new(260, 2, 0)));
+        assert_eq!(inv.cursor, None);
+    }
+
+    #[test]
+    fn container_click_right_pickup_half_and_incompatible_noop() {
+        let mut inv = Inventory::new();
+        let mut slots: Vec<Option<ItemStack>> = vec![None; 9];
+        slots[0] = Some(ItemStack::new(260, 5, 0));
+        // Right pickup takes ceil(5/2) = 3.
+        apply_container_click(
+            &mut slots,
+            &mut inv,
+            ClickMode::Pickup,
+            1,
+            ContainerSlot::Container(0),
+            0,
+        );
+        assert_eq!(inv.cursor, Some(ItemStack::new(260, 3, 0)));
+        assert_eq!(slots[0], Some(ItemStack::new(260, 2, 0)));
+        // Right-click with an incompatible cursor does nothing.
+        inv.cursor = Some(ItemStack::new(1, 4, 0));
+        apply_container_click(
+            &mut slots,
+            &mut inv,
+            ClickMode::Pickup,
+            1,
+            ContainerSlot::Container(0),
+            0,
+        );
+        assert_eq!(slots[0], Some(ItemStack::new(260, 2, 0)));
+        assert_eq!(inv.cursor, Some(ItemStack::new(1, 4, 0)));
+        // Left-click incompatible swaps.
+        apply_container_click(
+            &mut slots,
+            &mut inv,
+            ClickMode::Pickup,
+            0,
+            ContainerSlot::Container(0),
+            0,
+        );
+        assert_eq!(slots[0], Some(ItemStack::new(1, 4, 0)));
+        assert_eq!(inv.cursor, Some(ItemStack::new(260, 2, 0)));
+    }
+
+    #[test]
+    fn furnace_tick_cook_fuel_out_and_lit_flip() {
+        use mc189_sim::inventory::FurnaceState;
+        // Quartz ore (153) smelts to quartz (406); blaze powder burns.
+        assert_eq!(
+            mc189_sim::inventory::smelt_result(153, 0),
+            Some((406, 0, 1.0))
+        );
+        assert_eq!(mc189_sim::inventory::burn_time(377, 0), 1200);
+        assert_eq!(furnace_block_id(true), 62);
+        assert_eq!(furnace_block_id(false), 61);
+        let mut furnace = FurnaceState::new();
+        furnace.input = Some(ItemStack::new(15, 1, 0)); // iron ore
+        furnace.fuel = Some(ItemStack::new(377, 1, 0)); // blaze powder
+        furnace.tick();
+        // Lit on the first tick (fuel consumed, burn started).
+        assert!(furnace.is_burning());
+        assert_eq!(furnace_block_id(furnace.is_burning()), 62);
+        assert_eq!(furnace.fuel, None);
+        for _ in 0..199 {
+            furnace.tick();
+        }
+        // Cooked in 200 ticks total: iron ingot out, still lit.
+        assert_eq!(furnace.result, Some(ItemStack::new(265, 1, 0)));
+        assert_eq!(furnace.input, None);
+        assert!(furnace.is_burning());
+        // Fuel-out decay: burn the remainder with no input; the lit
+        // block flips back to 61 once the flame dies.
+        for _ in 0..1200 {
+            furnace.tick();
+        }
+        assert!(!furnace.is_burning());
+        assert_eq!(furnace_block_id(furnace.is_burning()), 61);
+    }
+
+    #[test]
+    fn te_store_chest_retains_across_close_reopen() {
+        use mc189_sim::tile_entities::{ChestState, TileEntityState};
+        use mc189_world::ChunkStorage;
+        let mut store = mc189_world::ChunkStore::new();
+        store.insert_chunk(mc189_world::Chunk::new(ChunkPos::new(0, 0)));
+        let pos = BlockPos::new(8, 64, 8);
+        let mut chest = ChestState::new();
+        chest.set_slot(0, Some(ItemStack::new(260, 3, 0)));
+        chest.set_slot(26, Some(ItemStack::new(15, 1, 0)));
+        store_te_state(&mut store, pos, &TileEntityState::Chest(Box::new(chest)));
+        // Reopen: load back through the same path the GUI uses.
+        match load_te_state(&store, pos) {
+            Some(TileEntityState::Chest(loaded)) => {
+                assert_eq!(loaded.get_slot(0), Some(&ItemStack::new(260, 3, 0)));
+                assert_eq!(loaded.get_slot(26), Some(&ItemStack::new(15, 1, 0)));
+            }
+            other => panic!("expected chest TE, got {other:?}"),
+        }
+        // Furnace TE round-trip through the store as well.
+        let mut furnace = mc189_sim::inventory::FurnaceState::new();
+        furnace.input = Some(ItemStack::new(153, 1, 0));
+        furnace.burn_time_left = 42;
+        store_te_state(&mut store, pos, &TileEntityState::Furnace(furnace.clone()));
+        match load_te_state(&store, pos) {
+            Some(TileEntityState::Furnace(loaded)) => assert_eq!(loaded, furnace),
+            other => panic!("expected furnace TE, got {other:?}"),
+        }
+        clear_te_state(&mut store, pos);
+        assert!(load_te_state(&store, pos).is_none());
+    }
+
+    #[test]
+    fn player_2x2_crafting_result_and_take() {
+        let mut inv = Inventory::new();
+        inv.crafting[0] = Some(ItemStack::new(5, 2, 0));
+        inv.crafting[2] = Some(ItemStack::new(5, 1, 1));
+        assert_eq!(
+            inventory_crafting_result(&inv),
+            Some(ItemStack::new(280, 4, 0))
+        );
+        assert!(take_crafting_result(&mut inv));
+        assert_eq!(inv.cursor, Some(ItemStack::new(280, 4, 0)));
+        assert_eq!(inv.crafting[0], Some(ItemStack::new(5, 1, 0)));
+        assert_eq!(inv.crafting[2], None);
+        // One plank remains: vanilla crafts it into a wooden
+        // button (143), but the sticks on the cursor cannot merge
+        // with it, so the take is refused without consuming.
+        assert_eq!(
+            inventory_crafting_result(&inv),
+            Some(ItemStack::new(143, 1, 0))
+        );
+        assert!(!take_crafting_result(&mut inv));
+        assert_eq!(inv.crafting[0], Some(ItemStack::new(5, 1, 0)));
+        assert_eq!(inv.cursor, Some(ItemStack::new(280, 4, 0)));
     }
 
     #[test]

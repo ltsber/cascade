@@ -3486,6 +3486,32 @@ pub fn mesh_sections(
     out
 }
 
+/// Mesh all 16 sections of a column into separate outputs in one
+/// run, sharing the run's UV interning table and flat light cache.
+/// Element `sy` is exactly [`mesh_section`] for `section_y = sy`
+/// (same emission, culling and AO rules; border faces and AO read
+/// the full live world), and concatenating the elements in
+/// ascending order reproduces [`mesh_chunk_with_models`]' output
+/// per layer, so a renderer can store one buffer set per section
+/// with no extra meshing cost over the column path: the column
+/// run already processes the same <=16-tall chunks in the same
+/// order, only the output bucket differs.
+pub fn mesh_chunk_sections(
+    chunk: &Chunk,
+    nbrs: &dyn WorldAccess,
+    opts: &RenderOpts,
+    atlas: &AtlasIndex,
+    models: Option<&BlockModelSet>,
+) -> [MeshedChunk; 16] {
+    let mut m = Mesher::new_live(chunk, nbrs, opts, atlas, models);
+    let mut out: [MeshedChunk; 16] = std::array::from_fn(|_| MeshedChunk::empty());
+    for (section_y, section) in out.iter_mut().enumerate() {
+        let y0 = section_y as i32 * 16;
+        m.run_into(section, y0, y0 + 16);
+    }
+    out
+}
+
 /// Mesh the range recorded in an owned [`MesherSnapshot`] (see
 /// [`MesherSnapshot::capture_section`] /
 /// [`MesherSnapshot::capture_column`]) without consulting any live
@@ -5172,6 +5198,39 @@ mod tests {
             .map(|sy| mesh_section(&c, &world, sy, &opts, &atlas, Some(&set)))
             .collect();
         assert_eq!(concat_meshed(&parts), column);
+    }
+
+    #[test]
+    fn chunk_sections_concat_equals_column_and_each_section() {
+        let c = rich_chunk();
+        let world = VarWorld { chunk: c.clone() };
+        let atlas = model_atlas();
+        let opts = RenderOpts::default();
+        let column = mesh_chunk(&c, &world, &opts, &atlas);
+        let sections = mesh_chunk_sections(&c, &world, &opts, &atlas, None);
+        assert_eq!(concat_meshed(&sections), column);
+        for (sy, section) in sections.iter().enumerate() {
+            assert_eq!(
+                section,
+                &mesh_section(&c, &world, sy as u8, &opts, &atlas, None),
+                "section {sy}"
+            );
+        }
+        // Model path: one shared run, same concatenation contract.
+        let set = synthetic_model_set();
+        let mut mc = Chunk::new(ChunkPos::new(0, 0));
+        mc.set(8, 15, 8, BlockState::new(BlockId::new(44), 0))
+            .unwrap();
+        mc.set(9, 16, 8, BlockState::new(BlockId::new(44), 8))
+            .unwrap();
+        mc.set(8, 16, 9, BlockState::new(BlockId::new(53), 3))
+            .unwrap();
+        let mworld = VarWorld { chunk: mc.clone() };
+        let msected = mesh_chunk_sections(&mc, &mworld, &opts, &atlas, Some(&set));
+        assert_eq!(
+            concat_meshed(&msected),
+            mesh_chunk_with_models(&mc, &mworld, &opts, &atlas, Some(&set))
+        );
     }
 
     #[test]

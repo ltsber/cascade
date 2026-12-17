@@ -695,21 +695,10 @@ impl GuiScaleSetting {
 }
 
 /// Largest scale keeping the scaled size at least 320x240 (vanilla
-/// Auto rule; ceiling division like `mc189-gui::scaled_width`).
+/// Auto rule). Delegates to the single shared implementation in
+/// `mc189_gui::screens::gui_scale` (also used by `hud::gui_scale`).
 pub fn auto_gui_scale(framebuffer_w: u32, framebuffer_h: u32) -> u32 {
-    if framebuffer_w == 0 || framebuffer_h == 0 {
-        return 1;
-    }
-    let mut scale = 1u32;
-    loop {
-        let next = scale + 1;
-        if framebuffer_w.div_ceil(next) >= 320 && framebuffer_h.div_ceil(next) >= 240 {
-            scale = next;
-        } else {
-            break;
-        }
-    }
-    scale
+    mc189_gui::screens::gui_scale(framebuffer_w, framebuffer_h, 0, false)
 }
 
 /// Options difficulty (Hardcore is a world-type flag, not cycled here).
@@ -1446,6 +1435,18 @@ pub enum UiScreen {
     /// [`ScreensUi::draw_with_inventory`], which needs the live
     /// inventory the unified [`ScreensUi::draw`] cannot see.
     Inventory,
+    /// Crafting-table container (3x3). Drawn by
+    /// [`ScreensUi::draw_with_container`] (needs the open
+    /// container state the unified [`ScreensUi::draw`] cannot see).
+    CraftingTable,
+    /// Chest / trapped chest / ender chest container.
+    Chest,
+    /// Furnace container (input/fuel/result).
+    Furnace,
+    /// Dispatch-log stub container for GUI blocks whose screens
+    /// land in a later lane (enchanting, brewing, beacon, anvil,
+    /// dispenser/dropper, hopper).
+    ContainerStub,
 }
 
 /// Intent returned to the integrator. Navigation variants are
@@ -1515,6 +1516,16 @@ pub struct ScreensUi {
     inventory_bg_tried: bool,
     creative_bg: Option<TextureHandle>,
     creative_bg_tried: bool,
+    crafting_bg: Option<TextureHandle>,
+    crafting_bg_tried: bool,
+    chest_bg: Option<TextureHandle>,
+    chest_bg_tried: bool,
+    furnace_bg: Option<TextureHandle>,
+    furnace_bg_tried: bool,
+    dispenser_bg: Option<TextureHandle>,
+    dispenser_bg_tried: bool,
+    hopper_bg: Option<TextureHandle>,
+    hopper_bg_tried: bool,
     /// Creative-grid page (45 entries per page, wheel-scrolled).
     inv_creative_page: usize,
     // Runtime-loaded locale.
@@ -1550,6 +1561,16 @@ impl ScreensUi {
             inventory_bg_tried: false,
             creative_bg: None,
             creative_bg_tried: false,
+            crafting_bg: None,
+            crafting_bg_tried: false,
+            chest_bg: None,
+            chest_bg_tried: false,
+            furnace_bg: None,
+            furnace_bg_tried: false,
+            dispenser_bg: None,
+            dispenser_bg_tried: false,
+            hopper_bg: None,
+            hopper_bg_tried: false,
             inv_creative_page: 0,
             lang: LangMap::new("en_US"),
             lang_loaded_locale: String::new(),
@@ -1634,6 +1655,51 @@ impl ScreensUi {
                 "mc189-screens-creative",
                 assets_root,
                 "gui/container/creative_inventory/tab_items.png",
+            );
+        }
+        if !self.crafting_bg_tried {
+            self.crafting_bg_tried = true;
+            self.crafting_bg = load_texture_from(
+                ctx,
+                "mc189-screens-crafting-table",
+                assets_root,
+                "gui/container/crafting_table.png",
+            );
+        }
+        if !self.chest_bg_tried {
+            self.chest_bg_tried = true;
+            self.chest_bg = load_texture_from(
+                ctx,
+                "mc189-screens-chest",
+                assets_root,
+                "gui/container/generic_54.png",
+            );
+        }
+        if !self.furnace_bg_tried {
+            self.furnace_bg_tried = true;
+            self.furnace_bg = load_texture_from(
+                ctx,
+                "mc189-screens-furnace",
+                assets_root,
+                "gui/container/furnace.png",
+            );
+        }
+        if !self.dispenser_bg_tried {
+            self.dispenser_bg_tried = true;
+            self.dispenser_bg = load_texture_from(
+                ctx,
+                "mc189-screens-dispenser",
+                assets_root,
+                "gui/container/dispenser.png",
+            );
+        }
+        if !self.hopper_bg_tried {
+            self.hopper_bg_tried = true;
+            self.hopper_bg = load_texture_from(
+                ctx,
+                "mc189-screens-hopper",
+                assets_root,
+                "gui/container/hopper.png",
             );
         }
         if !self.lang_tried || self.lang_loaded_locale != locale {
@@ -3006,6 +3072,694 @@ impl ScreensUi {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Container screens (crafting table, chest family, furnace, stubs)
+// ---------------------------------------------------------------------------
+//
+// Geometry measured from the local-assets background textures
+// (`crafting_table.png`, `furnace.png`, `generic_54.png`,
+// `dispenser.png`, `hopper.png`; 256x256 sheets, slot interiors are
+// the 139-grey runs) and cross-checked against the reference
+// captures (03 crafting table, 04 chest, 05 furnace). Slot cells
+// here are the 18x18 pattern bounds (interior at +1), except the
+// crafting/furnace result slots whose texture graphics are 26x26
+// (interior 24x24, icon centred at +5). A single chest draws the
+// bottom 168px of `generic_54.png` (176x222 panel for 54 slots),
+// so its player-inventory rows sit 54px above their double-chest
+// texture positions.
+
+/// Which container panel a [`ScreensUi::draw_with_container`] draw
+/// uses. Stub kinds are dispatch-log screens for GUI blocks whose
+/// real screens land in a later lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContainerKind {
+    CraftingTable,
+    Chest,
+    EnderChest,
+    Furnace,
+    /// Dispenser/dropper-geometry stub (also used for the
+    /// enchanting/brewing/beacon/anvil stubs).
+    DispenserLike,
+    /// Hopper-geometry stub.
+    HopperLike,
+}
+
+/// Panel size (GUI px) per container kind.
+pub fn container_panel_size(kind: ContainerKind) -> (f32, f32) {
+    match kind {
+        ContainerKind::CraftingTable | ContainerKind::Furnace | ContainerKind::DispenserLike => {
+            (176.0, 166.0)
+        }
+        ContainerKind::Chest | ContainerKind::EnderChest => (176.0, 168.0),
+        ContainerKind::HopperLike => (176.0, 133.0),
+    }
+}
+
+/// Texture source rect in texels (x0, y0, x1, y1) for a container
+/// kind's background sheet.
+pub fn container_texture_uv(kind: ContainerKind) -> (f32, f32, f32, f32) {
+    match kind {
+        ContainerKind::Chest | ContainerKind::EnderChest => (0.0, 54.0, 176.0, 222.0),
+        ContainerKind::HopperLike => (0.0, 0.0, 176.0, 133.0),
+        _ => (0.0, 0.0, 176.0, 166.0),
+    }
+}
+
+/// One clickable/drawable container-screen slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContainerSlot {
+    /// Index into the container's own slot list.
+    Container(usize),
+    /// Crafting/furnace result slot (26x26 graphic).
+    Result,
+    /// Player main-inventory storage index (9..=35).
+    PlayerMain(usize),
+    /// Player hotbar storage index (0..=8).
+    PlayerHotbar(usize),
+    /// Outside the panel (drop the cursor stack).
+    Outside,
+}
+
+/// A container slot cell: slot identity plus its rect.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ContainerCell {
+    pub slot: ContainerSlot,
+    pub rect: Rect,
+}
+
+fn container_cell(base: Pos2, x: f32, y: f32, size: f32, slot: ContainerSlot) -> ContainerCell {
+    ContainerCell {
+        slot,
+        rect: Rect::from_min_size(pos2(base.x + x, base.y + y), vec2(size, size)),
+    }
+}
+
+fn player_container_cells(base: Pos2, main_y: f32, hotbar_y: f32, cells: &mut Vec<ContainerCell>) {
+    for i in 0..27 {
+        let (cx, cy) = (
+            7.0 + (i % 9) as f32 * INV_PITCH,
+            main_y + (i / 9) as f32 * INV_PITCH,
+        );
+        cells.push(container_cell(
+            base,
+            cx,
+            cy,
+            INV_PITCH,
+            ContainerSlot::PlayerMain(9 + i),
+        ));
+    }
+    for i in 0..9 {
+        cells.push(container_cell(
+            base,
+            7.0 + i as f32 * INV_PITCH,
+            hotbar_y,
+            INV_PITCH,
+            ContainerSlot::PlayerHotbar(i),
+        ));
+    }
+}
+
+/// Slot layout for a container panel whose top-left is `bg_min`
+/// (pure geometry; tested). Player rows: crafting/furnace/
+/// dispenser main y=83, hotbar y=141; chest (bottom-aligned in
+/// `generic_54.png`) main y=85, hotbar y=143; hopper main y=50,
+/// hotbar y=108.
+pub fn container_cells(kind: ContainerKind, bg_min: Pos2) -> Vec<ContainerCell> {
+    let mut cells = Vec::new();
+    let (main_y, hotbar_y) = match kind {
+        ContainerKind::Chest | ContainerKind::EnderChest => (85.0, 143.0),
+        ContainerKind::HopperLike => (50.0, 108.0),
+        _ => (83.0, 141.0),
+    };
+    match kind {
+        ContainerKind::CraftingTable => {
+            for i in 0..9 {
+                let (cx, cy) = (
+                    29.0 + (i % 3) as f32 * INV_PITCH,
+                    16.0 + (i / 3) as f32 * INV_PITCH,
+                );
+                cells.push(container_cell(
+                    bg_min,
+                    cx,
+                    cy,
+                    INV_PITCH,
+                    ContainerSlot::Container(i),
+                ));
+            }
+            cells.push(container_cell(
+                bg_min,
+                119.0,
+                30.0,
+                26.0,
+                ContainerSlot::Result,
+            ));
+        }
+        ContainerKind::Furnace => {
+            cells.push(container_cell(
+                bg_min,
+                55.0,
+                16.0,
+                INV_PITCH,
+                ContainerSlot::Container(0),
+            ));
+            cells.push(container_cell(
+                bg_min,
+                55.0,
+                52.0,
+                INV_PITCH,
+                ContainerSlot::Container(1),
+            ));
+            cells.push(container_cell(
+                bg_min,
+                111.0,
+                30.0,
+                26.0,
+                ContainerSlot::Result,
+            ));
+        }
+        ContainerKind::Chest | ContainerKind::EnderChest => {
+            for i in 0..27 {
+                let (cx, cy) = (
+                    7.0 + (i % 9) as f32 * INV_PITCH,
+                    17.0 + (i / 9) as f32 * INV_PITCH,
+                );
+                cells.push(container_cell(
+                    bg_min,
+                    cx,
+                    cy,
+                    INV_PITCH,
+                    ContainerSlot::Container(i),
+                ));
+            }
+        }
+        ContainerKind::DispenserLike => {
+            for i in 0..9 {
+                let (cx, cy) = (
+                    61.0 + (i % 3) as f32 * INV_PITCH,
+                    16.0 + (i / 3) as f32 * INV_PITCH,
+                );
+                cells.push(container_cell(
+                    bg_min,
+                    cx,
+                    cy,
+                    INV_PITCH,
+                    ContainerSlot::Container(i),
+                ));
+            }
+        }
+        ContainerKind::HopperLike => {
+            for i in 0..5 {
+                cells.push(container_cell(
+                    bg_min,
+                    43.0 + i as f32 * INV_PITCH,
+                    19.0,
+                    INV_PITCH,
+                    ContainerSlot::Container(i),
+                ));
+            }
+        }
+    }
+    player_container_cells(bg_min, main_y, hotbar_y, &mut cells);
+    cells
+}
+
+/// Window slot of the container cell containing `pos`, if any.
+pub fn container_slot_at(cells: &[ContainerCell], pos: Pos2) -> Option<ContainerSlot> {
+    cells.iter().find(|c| c.rect.contains(pos)).map(|c| c.slot)
+}
+
+/// Click intent returned by [`ScreensUi::draw_with_container`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum ContainerUiEvent {
+    /// Apply one sim click in container-slot coordinates.
+    Click {
+        mode: mc189_sim::inventory::ClickMode,
+        button: u8,
+        slot: ContainerSlot,
+        hotbar_key: u8,
+    },
+    /// Result slot clicked: take the result onto the cursor.
+    TakeResult,
+}
+
+/// Resolve one container-screen click (same precedence as
+/// [`inventory_click_intent`]: number-key swap, result/panel/
+/// outside click, middle clone).
+pub fn container_click_intent(
+    cells: &[ContainerCell],
+    bg_rect: Rect,
+    hotbar_key: Option<u8>,
+    frame: &InventoryPointerFrame,
+) -> Option<ContainerUiEvent> {
+    use mc189_sim::inventory::ClickMode;
+    let p = frame.pointer?;
+    let slot = container_slot_at(cells, p);
+    if let Some(key) = hotbar_key {
+        if let Some(slot) = slot {
+            return Some(ContainerUiEvent::Click {
+                mode: ClickMode::SwapHotbar,
+                button: 0,
+                slot,
+                hotbar_key: key,
+            });
+        }
+    }
+    let (pressed, button) = if frame.primary_pressed {
+        (true, 0u8)
+    } else if frame.secondary_pressed {
+        (true, 1u8)
+    } else {
+        (false, 0u8)
+    };
+    if pressed {
+        if slot == Some(ContainerSlot::Result) {
+            Some(ContainerUiEvent::TakeResult)
+        } else if let Some(slot) = slot {
+            let mode = if frame.shift {
+                ClickMode::QuickMove
+            } else {
+                ClickMode::Pickup
+            };
+            Some(ContainerUiEvent::Click {
+                mode,
+                button,
+                slot,
+                hotbar_key: 0,
+            })
+        } else if !bg_rect.contains(p) {
+            Some(ContainerUiEvent::Click {
+                mode: ClickMode::Pickup,
+                button,
+                slot: ContainerSlot::Outside,
+                hotbar_key: 0,
+            })
+        } else {
+            None
+        }
+    } else if frame.middle_pressed {
+        slot.map(|slot| ContainerUiEvent::Click {
+            mode: ClickMode::Clone,
+            button: 0,
+            slot,
+            hotbar_key: 0,
+        })
+    } else {
+        None
+    }
+}
+
+impl ScreensUi {
+    /// Draw a container screen (crafting/chest/furnace/stub) over
+    /// the live world and return at most one click intent.
+    /// `container_slots` holds the container's own slots (for a
+    /// furnace: input, fuel, result — the result cell draws from
+    /// `result`); `burn_progress`/`cook_progress` are the furnace
+    /// flame/arrow fractions (ignored for other kinds). Escape
+    /// closes via the returned `Done` action.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_with_container(
+        &mut self,
+        ctx: &Context,
+        settings: &mut GameSettings,
+        assets_root: &Path,
+        kind: ContainerKind,
+        title: &str,
+        container_slots: &[Option<mc189_sim::inventory::ItemStack>],
+        result: Option<&mc189_sim::inventory::ItemStack>,
+        inv: &mc189_sim::inventory::Inventory,
+        icons: &mut crate::hud::HudIcons,
+        hotbar_key: Option<u8>,
+        burn_progress: f32,
+        cook_progress: f32,
+    ) -> (Option<ContainerUiEvent>, Option<UiAction>) {
+        self.ensure_assets(ctx, assets_root, &settings.language.clone());
+        self.bitmap.ensure(ctx, assets_root, "mc189-screens-font");
+        let input = frame_input(ctx);
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.done_target();
+            return (None, Some(UiAction::Done));
+        }
+        let screen_rect = ctx.screen_rect();
+        let painter = ctx.layer_painter(LayerId::new(
+            Order::Foreground,
+            Id::new("mc189-container-ui"),
+        ));
+        let (bg_w, bg_h) = container_panel_size(kind);
+        let bg_min = centered_panel_min(screen_rect, bg_w, bg_h);
+        let bg_rect = Rect::from_min_size(bg_min, vec2(bg_w, bg_h));
+        let cells_layout = container_cells(kind, bg_min);
+        let pointer_frame = InventoryPointerFrame {
+            pointer: input.pointer,
+            primary_pressed: input.primary_pressed,
+            secondary_pressed: input.secondary_pressed,
+            middle_pressed: input.middle_pressed,
+            shift: input.shift,
+        };
+        let event = container_click_intent(&cells_layout, bg_rect, hotbar_key, &pointer_frame);
+        // --- panel background --------------------------------------
+        let bg_tex = match kind {
+            ContainerKind::CraftingTable => self.crafting_bg.clone(),
+            ContainerKind::Chest | ContainerKind::EnderChest => self.chest_bg.clone(),
+            ContainerKind::Furnace => self.furnace_bg.clone(),
+            ContainerKind::DispenserLike => self.dispenser_bg.clone(),
+            ContainerKind::HopperLike => self.hopper_bg.clone(),
+        };
+        match bg_tex {
+            Some(tex) => {
+                let (x0, y0, x1, y1) = container_texture_uv(kind);
+                let uv = Rect::from_min_max(
+                    pos2(
+                        x0 / tex.size_vec2().x.max(1.0),
+                        y0 / tex.size_vec2().y.max(1.0),
+                    ),
+                    pos2(
+                        x1 / tex.size_vec2().x.max(1.0),
+                        y1 / tex.size_vec2().y.max(1.0),
+                    ),
+                );
+                painter.image(tex.id(), bg_rect, uv, Color32::WHITE);
+            }
+            None => {
+                painter.rect_filled(bg_rect, Rounding::ZERO, Color32::from_rgb(198, 198, 198));
+                painter.rect_stroke(
+                    bg_rect,
+                    Rounding::ZERO,
+                    eframe::egui::Stroke::new(1.0_f32, Color32::BLACK),
+                );
+                for cell in &cells_layout {
+                    painter.rect_stroke(
+                        cell.rect,
+                        Rounding::ZERO,
+                        eframe::egui::Stroke::new(1.0_f32, Color32::from_rgb(85, 85, 85)),
+                    );
+                }
+            }
+        }
+        // Furnace flame/arrow overlays from the sprite strip at
+        // x=176 of furnace.png (flame 176,0 14x14; arrow 176,14
+        // 24x17), drawn proportionally to burn/cook progress.
+        if kind == ContainerKind::Furnace {
+            if let Some(tex) = self.furnace_bg.clone() {
+                let tex_w = tex.size_vec2().x.max(1.0);
+                let tex_h = tex.size_vec2().y.max(1.0);
+                let lit = (burn_progress.clamp(0.0, 1.0) * 14.0).round() as i32;
+                if lit > 0 {
+                    let dest = Rect::from_min_size(
+                        pos2(bg_min.x + 56.0, bg_min.y + 36.0 + (14 - lit) as f32),
+                        vec2(14.0, lit as f32),
+                    );
+                    let uv = Rect::from_min_max(
+                        pos2(176.0 / tex_w, (14 - lit) as f32 / tex_h),
+                        pos2(190.0 / tex_w, 14.0 / tex_h),
+                    );
+                    painter.image(tex.id(), dest, uv, Color32::WHITE);
+                }
+                let cooked = (cook_progress.clamp(0.0, 1.0) * 24.0).round() as i32;
+                if cooked > 0 {
+                    let dest = Rect::from_min_size(
+                        pos2(bg_min.x + 79.0, bg_min.y + 34.0),
+                        vec2(cooked as f32, 17.0),
+                    );
+                    let uv = Rect::from_min_max(
+                        pos2(176.0 / tex_w, 14.0 / tex_h),
+                        pos2((176 + cooked) as f32 / tex_w, 31.0 / tex_h),
+                    );
+                    painter.image(tex.id(), dest, uv, Color32::WHITE);
+                }
+            }
+        }
+        // --- titles --------------------------------------------------
+        let title_rgb = (63, 63, 63);
+        if kind == ContainerKind::Furnace {
+            shadowed_text(
+                &mut self.bitmap,
+                ctx,
+                &painter,
+                pos2(bg_min.x + bg_w / 2.0, bg_min.y + 10.0),
+                title,
+                title_rgb,
+            );
+        } else {
+            self.bitmap.draw_left_top(
+                ctx,
+                &painter,
+                bg_min.x + 8.0,
+                bg_min.y + 6.0,
+                1.0,
+                title,
+                title_rgb,
+                false,
+            );
+        }
+        if kind != ContainerKind::HopperLike {
+            let main_y = match kind {
+                ContainerKind::Chest | ContainerKind::EnderChest => 85.0,
+                _ => 83.0,
+            };
+            self.bitmap.draw_left_top(
+                ctx,
+                &painter,
+                bg_min.x + 8.0,
+                bg_min.y + main_y - 10.0,
+                1.0,
+                &self.lang.get("container.inventory"),
+                title_rgb,
+                false,
+            );
+        }
+        // --- stacks --------------------------------------------------
+        let stack_at = |slot: ContainerSlot| -> Option<mc189_sim::inventory::ItemStack> {
+            match slot {
+                ContainerSlot::Container(i) => container_slots.get(i).cloned().flatten(),
+                ContainerSlot::Result => result.cloned(),
+                ContainerSlot::PlayerMain(i) | ContainerSlot::PlayerHotbar(i) => {
+                    inv.slots.get(i).cloned().flatten()
+                }
+                ContainerSlot::Outside => None,
+            }
+        };
+        let mut hovered_stack: Option<mc189_sim::inventory::ItemStack> = None;
+        for cell in &cells_layout {
+            let Some(stack) = stack_at(cell.slot).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if input.pointer.is_some_and(|p| cell.rect.contains(p)) {
+                hovered_stack = Some(stack.clone());
+            }
+            let icon_rect = if cell.slot == ContainerSlot::Result {
+                Rect::from_min_size(
+                    pos2(cell.rect.min.x + 5.0, cell.rect.min.y + 5.0),
+                    vec2(16.0, 16.0),
+                )
+            } else {
+                rect_icon(cell.rect)
+            };
+            draw_inv_stack(
+                ctx,
+                &painter,
+                icon_rect,
+                &stack,
+                assets_root,
+                icons,
+                &mut self.bitmap,
+            );
+        }
+        if let Some(p) = input.pointer {
+            if let Some(cell) = cells_layout.iter().find(|c| c.rect.contains(p)) {
+                painter.rect_filled(cell.rect, Rounding::ZERO, Color32::from_white_alpha(70));
+            }
+        }
+        if let (Some(cursor), Some(p)) = (&inv.cursor, input.pointer) {
+            if !cursor.is_empty() {
+                let rect = Rect::from_min_size(pos2(p.x - 8.0, p.y - 8.0), vec2(16.0, 16.0));
+                draw_inv_stack(
+                    ctx,
+                    &painter,
+                    rect,
+                    cursor,
+                    assets_root,
+                    icons,
+                    &mut self.bitmap,
+                );
+            }
+        }
+        if let (Some(stack), Some(p)) = (hovered_stack, input.pointer) {
+            let name = self.stack_display_name(&stack);
+            let w = self.bitmap.width(&name) + 8.0;
+            let tip = Rect::from_min_size(pos2(p.x + 12.0, p.y + 12.0), vec2(w, 18.0));
+            painter.rect_filled(
+                tip,
+                Rounding::ZERO,
+                Color32::from_rgba_unmultiplied(16, 0, 16, 220),
+            );
+            self.bitmap.draw_left_top(
+                ctx,
+                &painter,
+                tip.min.x + 4.0,
+                tip.min.y + 5.0,
+                1.0,
+                &name,
+                (255, 255, 255),
+                false,
+            );
+        }
+        (event, None)
+    }
+}
+
+#[cfg(test)]
+mod container_geometry_tests {
+    use super::*;
+
+    fn rect_of(cells: &[ContainerCell], slot: ContainerSlot) -> Rect {
+        cells
+            .iter()
+            .find(|c| c.slot == slot)
+            .map(|c| c.rect)
+            .expect("cell present")
+    }
+
+    #[test]
+    fn crafting_layout_matches_texture() {
+        let cells = container_cells(ContainerKind::CraftingTable, Pos2::ZERO);
+        assert_eq!(
+            rect_of(&cells, ContainerSlot::Container(0)).min,
+            pos2(29.0, 16.0)
+        );
+        assert_eq!(
+            rect_of(&cells, ContainerSlot::Container(8)).min,
+            pos2(65.0, 52.0)
+        );
+        let result = rect_of(&cells, ContainerSlot::Result);
+        assert_eq!(result.min, pos2(119.0, 30.0));
+        assert_eq!(result.size(), vec2(26.0, 26.0));
+        assert_eq!(
+            rect_of(&cells, ContainerSlot::PlayerMain(9)).min,
+            pos2(7.0, 83.0)
+        );
+        assert_eq!(
+            rect_of(&cells, ContainerSlot::PlayerHotbar(8)).min,
+            pos2(151.0, 141.0)
+        );
+        assert_eq!(
+            container_panel_size(ContainerKind::CraftingTable),
+            (176.0, 166.0)
+        );
+    }
+
+    #[test]
+    fn furnace_and_chest_layouts_match_texture() {
+        let origin = Pos2::new(10.0, 20.0);
+        let furnace = container_cells(ContainerKind::Furnace, origin);
+        assert_eq!(
+            rect_of(&furnace, ContainerSlot::Container(0)).min,
+            pos2(65.0, 36.0)
+        );
+        assert_eq!(
+            rect_of(&furnace, ContainerSlot::Container(1)).min,
+            pos2(65.0, 72.0)
+        );
+        assert_eq!(
+            rect_of(&furnace, ContainerSlot::Result).min,
+            pos2(121.0, 50.0)
+        );
+        let chest = container_cells(ContainerKind::Chest, origin);
+        assert_eq!(
+            rect_of(&chest, ContainerSlot::Container(0)).min,
+            pos2(17.0, 37.0)
+        );
+        assert_eq!(
+            rect_of(&chest, ContainerSlot::Container(26)).min,
+            pos2(161.0, 73.0)
+        );
+        assert_eq!(
+            rect_of(&chest, ContainerSlot::PlayerMain(9)).min,
+            pos2(17.0, 105.0)
+        );
+        assert_eq!(
+            rect_of(&chest, ContainerSlot::PlayerHotbar(0)).min,
+            pos2(17.0, 163.0)
+        );
+        // Single chest panel samples the bottom of generic_54.
+        assert_eq!(
+            container_texture_uv(ContainerKind::Chest),
+            (0.0, 54.0, 176.0, 222.0)
+        );
+        assert_eq!(
+            container_panel_size(ContainerKind::EnderChest),
+            (176.0, 168.0)
+        );
+        // Hopper stub row is centred with five slots.
+        let hopper = container_cells(ContainerKind::HopperLike, Pos2::ZERO);
+        assert_eq!(
+            rect_of(&hopper, ContainerSlot::Container(0)).min,
+            pos2(43.0, 19.0)
+        );
+        assert_eq!(
+            rect_of(&hopper, ContainerSlot::Container(4)).min,
+            pos2(115.0, 19.0)
+        );
+        assert_eq!(
+            rect_of(&hopper, ContainerSlot::PlayerMain(9)).min,
+            pos2(7.0, 50.0)
+        );
+    }
+
+    #[test]
+    fn container_click_intent_rules() {
+        use mc189_sim::inventory::ClickMode;
+        let cells = container_cells(ContainerKind::CraftingTable, Pos2::ZERO);
+        let bg = Rect::from_min_size(Pos2::ZERO, vec2(176.0, 166.0));
+        let frame = |p: Pos2, primary: bool, shift: bool| InventoryPointerFrame {
+            pointer: Some(p),
+            primary_pressed: primary,
+            secondary_pressed: false,
+            middle_pressed: false,
+            shift,
+        };
+        // Result cell (crafting result centre ~131,43) -> TakeResult.
+        assert_eq!(
+            container_click_intent(&cells, bg, None, &frame(pos2(131.0, 43.0), true, false)),
+            Some(ContainerUiEvent::TakeResult)
+        );
+        // Shift-click a grid cell -> QuickMove.
+        assert_eq!(
+            container_click_intent(&cells, bg, None, &frame(pos2(38.0, 25.0), true, true)),
+            Some(ContainerUiEvent::Click {
+                mode: ClickMode::QuickMove,
+                button: 0,
+                slot: ContainerSlot::Container(0),
+                hotbar_key: 0,
+            })
+        );
+        // Number-key swap wins over pickup on a player slot.
+        assert_eq!(
+            container_click_intent(&cells, bg, Some(3), &frame(pos2(16.0, 150.0), true, false)),
+            Some(ContainerUiEvent::Click {
+                mode: ClickMode::SwapHotbar,
+                button: 0,
+                slot: ContainerSlot::PlayerHotbar(0),
+                hotbar_key: 3,
+            })
+        );
+        // Outside the panel -> Outside pickup (drop cursor).
+        assert_eq!(
+            container_click_intent(&cells, bg, None, &frame(pos2(300.0, 300.0), true, false)),
+            Some(ContainerUiEvent::Click {
+                mode: ClickMode::Pickup,
+                button: 0,
+                slot: ContainerSlot::Outside,
+                hotbar_key: 0,
+            })
+        );
+        // Panel background (arrow area, no cell) -> no event.
+        assert_eq!(
+            container_click_intent(&cells, bg, None, &frame(pos2(100.0, 43.0), true, false)),
+            None
+        );
+    }
+}
+
 /// Icon rect inside a slot cell (16x16 at +1,+1).
 fn rect_icon(cell: Rect) -> Rect {
     Rect::from_min_size(pos2(cell.min.x + 1.0, cell.min.y + 1.0), vec2(16.0, 16.0))
@@ -3118,6 +3872,10 @@ impl ScreensUi {
             // (it needs the live inventory); Escape/Done above still
             // applies if draw() is called directly.
             UiScreen::Inventory => None,
+            UiScreen::CraftingTable
+            | UiScreen::Chest
+            | UiScreen::Furnace
+            | UiScreen::ContainerStub => None,
         }
     }
 

@@ -48,19 +48,20 @@
 //! Vanilla coordinates (182x22 hotbar centred at the bottom, hearts/
 //! hunger row 39px above the bottom edge, XP bar 29px above it), scaled
 //! by [`gui_scale`] and converted to egui points via pixels-per-point.
-//! Vanilla "auto" picks the largest scale keeping a scaled height of
-//! 240 and width of 320; [`gui_scale`] is that rule simplified to
-//! `min(floor(h/240), floor(w/320))` clamped to `1..=8` (no user scale
-//! setting). At 1280x720 that gives 3, at 854x480 it gives 2, at
-//! 1920x1080 it gives 4 — physical proportions matching vanilla auto.
+//! Vanilla "auto" picks the largest scale keeping a scaled size of
+//! at least 320x240 under ceiling division; [`gui_scale`] delegates
+//! to `mc189_gui::screens::gui_scale` (the single shared rule, also
+//! used by `screens_ui::auto_gui_scale`). At 1280x712 that gives 2
+//! (ceil(712/3) = 238 < 240), at 1280x720 it gives 3, at 854x480 it
+//! gives 2, at 1920x1080 it gives 4.
 //!
 //! The only HUD text (hotbar stack counts, XP level number) draws
 //! with the vanilla bitmap font through
 //! [`crate::screens_ui::BitmapText`] at the same `unit` scale —
 //! glyphs 8 GUI px tall like every other screen — instead of egui's
-//! proportional font. There is no chat-line surface in this module
-//! (no chat renderer exists in the play slice yet); chat *settings*
-//! live on the options screens.
+//! proportional font. Chat lines/input draw through [`draw_chat`]
+//! (local echo only; no network yet) with the existing chat
+//! settings from `screens_ui`.
 //!
 //! # Integrator wiring (play.rs / main.rs, not done here)
 //!
@@ -82,17 +83,20 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
+use eframe::egui::epaint::Vertex;
 use eframe::egui::{
-    pos2, vec2, Color32, ColorImage, Context, Id, LayerId, Order, Painter, Pos2, Rect, Rounding,
-    Stroke, TextureHandle, TextureOptions, Vec2,
+    pos2, vec2, Color32, ColorImage, Context, Id, LayerId, Mesh, Order, PaintCallback, Painter,
+    Pos2, Rect, Rounding, Shape, Stroke, TextureHandle, TextureOptions, Vec2,
 };
+use eframe::glow::{self, HasContext};
 use mc189_core::{BlockId, BlockState, ItemId};
 use mc189_registry::VanillaRegistry;
 use mc189_render::atlas::decode_png;
 use mc189_render::mesher::{texture_name_for, FaceDir};
 
-use crate::screens_ui::BitmapText;
+use crate::screens_ui::{BitmapText, ChatSettings, ChatVisibility};
 
 // ---------------------------------------------------------------------------
 // Sprite rects (texels in the 256x256 sheets; see module evidence table)
@@ -172,12 +176,23 @@ pub struct HudState {
     pub selected_slot: usize,
     /// Hotbar stacks as `(item_id, count)`; `None` is an empty slot.
     pub hotbar: [Option<(u16, u32)>; 9],
+    /// Subtype/damage per hotbar slot (parallel to `hotbar`): selects
+    /// block-icon face textures (wool colour, planks species, ...).
+    pub hotbar_damage: [u16; 9],
+    /// Draw the invert-blend crosshair at the exact screen centre
+    /// (integrator sets this from mouse capture and the F1/F3 state).
+    pub show_crosshair: bool,
     /// Poisoned: hearts use the poison sprites instead of the normal ones.
     pub poison: bool,
     /// Show the hearts + hunger rows. Vanilla hides both vitals in
     /// Creative and Spectator; the integrator sets this from the
-    /// gamemode (`hunger_affects`). The hotbar/XP bar still draw.
+    /// gamemode (`hunger_affects`).
     pub show_vitals: bool,
+    /// Show the XP strip (background, foreground and level number).
+    /// Vanilla hides the whole strip in Creative and Spectator
+    /// (survival-only element alongside hearts/hunger); the
+    /// integrator sets this from the gamemode.
+    pub show_xp: bool,
 }
 
 impl HudState {
@@ -190,10 +205,62 @@ impl HudState {
             xp_progress: 0.0,
             selected_slot: 0,
             hotbar: [None; 9],
+            hotbar_damage: [0; 9],
+            show_crosshair: false,
             poison: false,
             show_vitals: true,
+            show_xp: true,
         }
     }
+
+    /// Whether the XP strip (including the level number) draws.
+    pub fn xp_visible(&self) -> bool {
+        self.show_xp
+    }
+}
+
+/// F1/F3 visibility toggles (pure). F1 hides the whole HUD; F3
+/// toggles the debug overlay (hidden by default).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HudVisibility {
+    /// F1: hide every HUD surface (hotbar, vitals, XP, crosshair,
+    /// chat lines, debug box).
+    pub hide_all: bool,
+    /// F3: show the debug overlay.
+    pub show_debug: bool,
+}
+
+impl HudVisibility {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Apply one frame's F1/F3 key presses (edges only).
+    pub fn apply_keys(&mut self, f1_pressed: bool, f3_pressed: bool) {
+        if f1_pressed {
+            self.hide_all = !self.hide_all;
+        }
+        if f3_pressed {
+            self.show_debug = !self.show_debug;
+        }
+    }
+
+    /// HUD surfaces draw unless F1 hid them.
+    pub fn hud_visible(&self) -> bool {
+        !self.hide_all
+    }
+
+    /// Debug box draws only under F3 and never under F1.
+    pub fn debug_visible(&self) -> bool {
+        self.show_debug && !self.hide_all
+    }
+}
+
+/// Whether a hotbar stack count is drawn: any count above 1, in
+/// every gamemode (finite/given stacks show their number; a
+/// count-1 stack never does).
+pub fn stack_count_visible(count: u32) -> bool {
+    count > 1
 }
 
 impl Default for HudState {
@@ -296,8 +363,11 @@ pub fn shake_offset(time_secs: f64, index: usize, unit: f32) -> f32 {
     step as f32 * unit
 }
 
-/// Vanilla "auto" GUI scale simplified: largest integer keeping scaled
-/// height >= 240 and width >= 320, clamped to `1..=8`. Physical pixels.
+/// Vanilla "auto" GUI scale: the single shared ceiling-division rule
+/// (`mc189_gui::screens::gui_scale`, setting 0 = Auto), also used by
+/// `screens_ui::auto_gui_scale` — largest integer whose scaled size
+/// stays at least 320x240. Physical pixels in, scale factor out.
+/// Invalid/non-positive sizes read as scale 1.
 pub fn gui_scale(screen_w_px: f32, screen_h_px: f32) -> f32 {
     if !screen_w_px.is_finite()
         || !screen_h_px.is_finite()
@@ -306,9 +376,45 @@ pub fn gui_scale(screen_w_px: f32, screen_h_px: f32) -> f32 {
     {
         return 1.0;
     }
-    let by_height = (screen_h_px / 240.0).floor();
-    let by_width = (screen_w_px / 320.0).floor();
-    by_height.min(by_width).clamp(1.0, 8.0)
+    mc189_gui::screens::gui_scale(
+        screen_w_px.round() as u32,
+        screen_h_px.round() as u32,
+        0,
+        false,
+    ) as f32
+}
+
+/// Block state for an item id + damage, when the id is a registered
+/// block (ids above the block table are items, never blocks; id 0
+/// is air, never a block item).
+pub fn block_state_for(item_id: u16, damage: u16) -> Option<BlockState> {
+    if item_id == 0 {
+        return None;
+    }
+    let block_id = u8::try_from(item_id).ok()?;
+    VanillaRegistry::block(BlockId::new(block_id))?;
+    Some(BlockState::new(
+        BlockId::new(block_id),
+        (damage & 0xF) as u8,
+    ))
+}
+
+/// Whether `item_id` is a registered block id (iso-cube icon eligible).
+pub fn is_block_item_id(item_id: u16) -> bool {
+    block_state_for(item_id, 0).is_some()
+}
+
+/// Hotbar count as displayed: Creative block stacks read as a full
+/// 64 stack (the `/give`-style stacks in the original Creative
+/// reference shot, where every occupied slot showed `64`); every
+/// other stack (survival blocks, all non-blocks incl. finite foods,
+/// empty slots) passes through unchanged.
+pub fn creative_display_count(count: u32, item_id: u16, creative: bool) -> u32 {
+    if creative && count > 0 && is_block_item_id(item_id) {
+        64
+    } else {
+        count
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -403,6 +509,86 @@ pub fn layout(screen: Rect, pixels_per_point: f32, selected_slot: usize) -> HudL
         xp_bar,
         xp_level_pos,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Crosshair geometry (pure) + iso block-icon geometry (pure)
+// ---------------------------------------------------------------------------
+
+/// Crosshair span in GUI pixels (9 GUI = 18 physical px at scale 2,
+/// as measured on the original 1280x712 capture).
+pub const CROSSHAIR_SPAN_GUI: f32 = 9.0;
+/// Crosshair arm thickness in GUI pixels (1 GUI = 2 physical px at
+/// scale 2).
+pub const CROSSHAIR_ARM_GUI: f32 = 1.0;
+
+/// Crosshair arms in GUI units relative to the centre: horizontal
+/// then vertical. Vanilla arms meet at the centre (no gap).
+pub fn crosshair_arms_gui() -> [Rect; 2] {
+    let half = CROSSHAIR_SPAN_GUI / 2.0;
+    let arm_half = CROSSHAIR_ARM_GUI / 2.0;
+    [
+        Rect::from_min_size(
+            pos2(-half, -arm_half),
+            vec2(CROSSHAIR_SPAN_GUI, CROSSHAIR_ARM_GUI),
+        ),
+        Rect::from_min_size(
+            pos2(-arm_half, -half),
+            vec2(CROSSHAIR_ARM_GUI, CROSSHAIR_SPAN_GUI),
+        ),
+    ]
+}
+
+/// Crosshair arms in points around `center` (`unit` points per GUI
+/// pixel, from [`HudLayout::unit`]). The centre is exact: arms are
+/// symmetric about `center`, so a half-pixel centre stays half.
+pub fn crosshair_arms(center: Pos2, unit: f32) -> [Rect; 2] {
+    let mut out = crosshair_arms_gui();
+    for rect in &mut out {
+        *rect = Rect::from_min_size(
+            pos2(center.x + rect.min.x * unit, center.y + rect.min.y * unit),
+            vec2(rect.width() * unit, rect.height() * unit),
+        );
+    }
+    out
+}
+
+/// One iso-cube face: four screen corners (in order), its mesher
+/// face direction and that direction's vanilla shade multiplier.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IsoFace {
+    pub corners: [Pos2; 4],
+    pub dir: FaceDir,
+    pub shade: f32,
+}
+
+/// Iso cube faces inside `rect` (the 16x16 GUI item rect): top
+/// rhombus (Up, fully lit), left face (West) and right face (South)
+/// with the mesher's directional shades (1.0 / 0.6 / 0.8).
+pub fn iso_cube_faces(rect: Rect) -> [IsoFace; 3] {
+    let at = |fx: f32, fy: f32| {
+        pos2(
+            rect.min.x + fx * rect.width(),
+            rect.min.y + fy * rect.height(),
+        )
+    };
+    [
+        IsoFace {
+            corners: [at(0.5, 0.0), at(1.0, 0.25), at(0.5, 0.5), at(0.0, 0.25)],
+            dir: FaceDir::Up,
+            shade: FaceDir::Up.shade(),
+        },
+        IsoFace {
+            corners: [at(0.0, 0.25), at(0.5, 0.5), at(0.5, 1.0), at(0.0, 1.0)],
+            dir: FaceDir::West,
+            shade: FaceDir::West.shade(),
+        },
+        IsoFace {
+            corners: [at(0.5, 0.5), at(1.0, 0.25), at(1.0, 1.0), at(0.5, 1.0)],
+            dir: FaceDir::South,
+            shade: FaceDir::South.shade(),
+        },
+    ]
 }
 
 // ---------------------------------------------------------------------------
@@ -509,8 +695,10 @@ pub struct HudIcons {
     icons_tried: bool,
     widgets: Option<TextureHandle>,
     widgets_tried: bool,
+    #[allow(dead_code)]
     items: HashMap<u16, Option<TextureHandle>>,
     stacks: HashMap<(u16, u16), Option<TextureHandle>>,
+    block_faces: HashMap<(u16, u16, FaceDir), Option<TextureHandle>>,
 }
 
 impl HudIcons {
@@ -539,6 +727,7 @@ impl HudIcons {
 
     /// Block/item icon for `item_id`, loaded on first ask (and cached,
     /// including misses). `None` means: no known texture for this id.
+    #[allow(dead_code)]
     pub fn item_texture(
         &mut self,
         ctx: &Context,
@@ -587,6 +776,39 @@ impl HudIcons {
             }
         }
         self.stacks.insert(key, loaded.clone());
+        loaded
+    }
+
+    /// One iso-cube face texture for a block stack, via the mesher's
+    /// per-face texture-name table. `None` (cached) when the block
+    /// has no texture for that face — the caller then falls back to
+    /// the flat side-face icon.
+    pub fn block_face_texture(
+        &mut self,
+        ctx: &Context,
+        assets_root: &Path,
+        item_id: u16,
+        damage: u16,
+        dir: FaceDir,
+    ) -> Option<TextureHandle> {
+        let key = (item_id, damage, dir);
+        if let Some(cached) = self.block_faces.get(&key) {
+            return cached.clone();
+        }
+        let loaded = block_state_for(item_id, damage).and_then(|state| {
+            let name = texture_name_for(state, dir);
+            if name == "missingno" {
+                None
+            } else {
+                load_texture_from(
+                    ctx,
+                    &format!("mc189-blockface-{item_id}-{damage}-{dir:?}"),
+                    assets_root,
+                    &format!("{name}.png"),
+                )
+            }
+        });
+        self.block_faces.insert(key, loaded.clone());
         loaded
     }
 }
@@ -677,9 +899,234 @@ fn shadowed_number(
     }
 }
 
+/// Draw a block stack as a shaded iso cube (top + two sides, mesher
+/// face textures) into `rect`. Returns `false` without drawing when
+/// the id is not a block or any face texture is missing, so the
+/// caller can fall back to the flat side-face icon.
+fn draw_block_icon_iso(
+    ctx: &Context,
+    painter: &Painter,
+    rect: Rect,
+    item_id: u16,
+    damage: u16,
+    assets_root: &Path,
+    icons: &mut HudIcons,
+) -> bool {
+    if block_state_for(item_id, damage).is_none() {
+        return false;
+    }
+    let faces = iso_cube_faces(rect);
+    let mut textures = [None, None, None];
+    for (slot, face) in textures.iter_mut().zip(faces.iter()) {
+        *slot = icons.block_face_texture(ctx, assets_root, item_id, damage, face.dir);
+        if slot.is_none() {
+            return false;
+        }
+    }
+    let uvs = [
+        pos2(0.0, 0.0),
+        pos2(1.0, 0.0),
+        pos2(1.0, 1.0),
+        pos2(0.0, 1.0),
+    ];
+    for (face, tex) in faces.iter().zip(textures.iter()) {
+        let Some(tex) = tex else { return false };
+        let shade = (face.shade.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let tint = Color32::from_rgb(shade, shade, shade);
+        let mesh = Mesh {
+            indices: vec![0, 1, 2, 0, 2, 3],
+            vertices: face
+                .corners
+                .iter()
+                .zip(uvs.iter())
+                .map(|(&pos, &uv)| Vertex {
+                    pos,
+                    uv,
+                    color: tint,
+                })
+                .collect(),
+            texture_id: tex.id(),
+        };
+        painter.add(Shape::Mesh(mesh));
+    }
+    true
+}
+
+/// Draw the crosshair with invert blending. egui 0.29 has no
+/// per-shape blend mode, so this registers a glow `PaintCallback`
+/// that draws the two arm quads with `ONE_MINUS_DST_COLOR, ZERO`
+/// (source white -> `1 - dst`, the vanilla invert result measured
+/// on the original capture); `egui_glow` restores its own state
+/// after every callback. If the tiny shader program ever fails to
+/// link, no crosshair is drawn and the failure is logged once.
+pub fn draw_crosshair(ctx: &Context, center: Pos2, unit: f32) {
+    let arms = crosshair_arms(center, unit);
+    let bounds = Rect::from_min_max(arms[0].min.min(arms[1].min), arms[0].max.max(arms[1].max));
+    let callback = eframe::egui_glow::CallbackFn::new(move |info, painter| {
+        draw_crosshair_gl(&info, painter, &arms);
+    });
+    let callback: Arc<dyn std::any::Any + Send + Sync> = Arc::new(callback);
+    let painter = ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("mc189-crosshair")));
+    painter.add(Shape::Callback(PaintCallback {
+        rect: bounds,
+        callback,
+    }));
+}
+
+struct CrosshairGl {
+    program: glow::Program,
+    vao: glow::VertexArray,
+    vbo: glow::Buffer,
+    attrib: u32,
+}
+
+static CROSSHAIR_GL: OnceLock<Mutex<(bool, Option<Arc<CrosshairGl>>)>> = OnceLock::new();
+
+fn crosshair_gl(gl: &glow::Context) -> Option<Arc<CrosshairGl>> {
+    let cell = CROSSHAIR_GL.get_or_init(|| Mutex::new((false, None)));
+    let Ok(mut guard) = cell.lock() else {
+        return None;
+    };
+    if !guard.0 {
+        guard.0 = true;
+        guard.1 = create_crosshair_gl(gl);
+    }
+    guard.1.clone()
+}
+
+fn create_crosshair_gl(gl: &glow::Context) -> Option<Arc<CrosshairGl>> {
+    // Safety: `gl` is egui_glow's live context during its paint pass.
+    unsafe {
+        let compile = |kind: u32, src: &str| -> Option<glow::Shader> {
+            let shader = gl.create_shader(kind).ok()?;
+            gl.shader_source(shader, src);
+            gl.compile_shader(shader);
+            if gl.get_shader_compile_status(shader) {
+                Some(shader)
+            } else {
+                eprintln!(
+                    "cascade-crosshair: shader compile failed: {}",
+                    gl.get_shader_info_log(shader)
+                );
+                gl.delete_shader(shader);
+                None
+            }
+        };
+        let vs = compile(
+            glow::VERTEX_SHADER,
+            "attribute vec2 a_pos;\nvoid main() { gl_Position = vec4(a_pos, 0.0, 1.0); }\n",
+        )?;
+        let fs = compile(
+            glow::FRAGMENT_SHADER,
+            "precision mediump float;\nvoid main() { gl_FragColor = vec4(1.0, 1.0, 1.0, 1.0); }\n",
+        )?;
+        let program = gl.create_program().ok()?;
+        gl.attach_shader(program, vs);
+        gl.attach_shader(program, fs);
+        gl.link_program(program);
+        let linked = gl.get_program_link_status(program);
+        gl.detach_shader(program, vs);
+        gl.detach_shader(program, fs);
+        gl.delete_shader(vs);
+        gl.delete_shader(fs);
+        if !linked {
+            eprintln!(
+                "cascade-crosshair: program link failed: {}",
+                gl.get_program_info_log(program)
+            );
+            gl.delete_program(program);
+            return None;
+        }
+        let attrib = gl.get_attrib_location(program, "a_pos")?;
+        let vao = gl.create_vertex_array().ok()?;
+        gl.bind_vertex_array(Some(vao));
+        let vbo = gl.create_buffer().ok()?;
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+        gl.vertex_attrib_pointer_f32(attrib, 2, glow::FLOAT, false, 8, 0);
+        gl.enable_vertex_attrib_array(attrib);
+        gl.bind_vertex_array(None);
+        gl.bind_buffer(glow::ARRAY_BUFFER, None);
+        Some(Arc::new(CrosshairGl {
+            program,
+            vao,
+            vbo,
+            attrib,
+        }))
+    }
+}
+
+fn draw_crosshair_gl(
+    info: &eframe::egui::PaintCallbackInfo,
+    painter: &eframe::egui_glow::Painter,
+    arms: &[Rect; 2],
+) {
+    let gl = painter.gl();
+    let Some(cg) = crosshair_gl(gl) else {
+        return;
+    };
+    let (sw, sh) = (
+        info.screen_size_px[0].max(1) as f32,
+        info.screen_size_px[1].max(1) as f32,
+    );
+    let ppp = info.pixels_per_point;
+    let ndc = |p: Pos2| [2.0 * (p.x * ppp) / sw - 1.0, 1.0 - 2.0 * (p.y * ppp) / sh];
+    let mut verts: Vec<f32> = Vec::with_capacity(24);
+    for arm in arms {
+        let (x0, y0) = (arm.min.x, arm.min.y);
+        let (x1, y1) = (arm.max.x, arm.max.y);
+        for p in [
+            pos2(x0, y0),
+            pos2(x1, y0),
+            pos2(x1, y1),
+            pos2(x0, y0),
+            pos2(x1, y1),
+            pos2(x0, y1),
+        ] {
+            verts.extend_from_slice(&ndc(p));
+        }
+    }
+    let bytes: Vec<u8> = verts.iter().flat_map(|v| v.to_le_bytes()).collect();
+    // Safety: live egui_glow context mid-paint; state is restored by
+    // egui_glow's `prepare_painting` after this callback returns.
+    unsafe {
+        gl.enable(glow::BLEND);
+        gl.blend_equation_separate(glow::FUNC_ADD, glow::FUNC_ADD);
+        gl.blend_func_separate(
+            glow::ONE_MINUS_DST_COLOR,
+            glow::ZERO,
+            glow::ONE_MINUS_DST_COLOR,
+            glow::ZERO,
+        );
+        gl.use_program(Some(cg.program));
+        gl.bind_vertex_array(Some(cg.vao));
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(cg.vbo));
+        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &bytes, glow::STREAM_DRAW);
+        gl.enable_vertex_attrib_array(cg.attrib);
+        gl.draw_arrays(glow::TRIANGLES, 0, 12);
+        gl.disable_vertex_attrib_array(cg.attrib);
+    }
+}
+
 /// Draw the full HUD for one frame. Cheap when assets are missing:
 /// every sprite falls back to a coloured rect of the same size/place.
+#[allow(dead_code)]
 pub fn draw(ctx: &Context, state: &HudState, assets_root: &Path, icons: &mut HudIcons) {
+    draw_with_visibility(ctx, state, HudVisibility::new(), assets_root, icons);
+}
+
+/// [`draw`] with F1/F3 visibility applied: F1 hides every surface
+/// (this HUD and the crosshair) and the debug box never shows
+/// under F1.
+pub fn draw_with_visibility(
+    ctx: &Context,
+    state: &HudState,
+    visibility: HudVisibility,
+    assets_root: &Path,
+    icons: &mut HudIcons,
+) {
+    if !visibility.hud_visible() {
+        return;
+    }
     let screen = ctx.screen_rect();
     let ppp = ctx.pixels_per_point();
     let time = ctx.input(|i| i.time);
@@ -704,7 +1151,7 @@ pub fn draw(ctx: &Context, state: &HudState, assets_root: &Path, icons: &mut Hud
     }
 
     // --- Item icons + counts ----------------------------------------------
-    for (slot_rect, stack) in lay.slots.iter().zip(state.hotbar.iter()) {
+    for (slot_index, (slot_rect, stack)) in lay.slots.iter().zip(state.hotbar.iter()).enumerate() {
         let Some((item_id, count)) = stack.filter(|&(id, c)| id != 0 && c > 0) else {
             continue;
         };
@@ -712,12 +1159,25 @@ pub fn draw(ctx: &Context, state: &HudState, assets_root: &Path, icons: &mut Hud
             slot_rect.min + vec2(2.0 * unit, 2.0 * unit),
             vec2(16.0 * unit, 16.0 * unit),
         );
-        // No known texture: count-only fallback (no icon drawn).
-        if let Some(tex) = icons.item_texture(ctx, assets_root, item_id) {
-            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-            painter.image(tex.id(), item_rect, uv, Color32::WHITE);
+        let damage = state.hotbar_damage[slot_index];
+        // Block stacks render as shaded iso cubes; anything else (or
+        // a block with a missing face texture) falls back to the flat
+        // meta-aware stack icon. No texture at all: count-only.
+        if !draw_block_icon_iso(
+            ctx,
+            &painter,
+            item_rect,
+            item_id,
+            damage,
+            assets_root,
+            icons,
+        ) {
+            if let Some(tex) = icons.stack_texture(ctx, assets_root, item_id, damage) {
+                let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                painter.image(tex.id(), item_rect, uv, Color32::WHITE);
+            }
         }
-        if count > 1 {
+        if stack_count_visible(count) {
             let pos = Pos2::new(item_rect.max.x - unit, item_rect.max.y - unit);
             shadowed_number(
                 icons,
@@ -804,58 +1264,345 @@ pub fn draw(ctx: &Context, state: &HudState, assets_root: &Path, icons: &mut Hud
         }
     } // show_vitals
 
-    // --- XP bar + level ------------------------------------------------------
-    draw_sprite(
-        &painter,
-        icons_tex.as_ref(),
-        XP_BAR_BG,
-        lay.xp_bar,
-        Color32::from_rgb(9, 16, 12),
-    );
-    let progress = if state.xp_progress.is_finite() {
-        state.xp_progress.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    if progress > 0.0 {
-        let fill = Rect::from_min_size(
-            lay.xp_bar.min,
-            Vec2::new(lay.xp_bar.width() * progress, lay.xp_bar.height()),
+    // --- Crosshair (behind the screens, above the world) --------------------
+    if state.show_crosshair {
+        draw_crosshair(ctx, screen.center(), unit);
+    }
+
+    // --- XP bar + level (survival-family only; hidden in Creative) ----------
+    if state.xp_visible() {
+        draw_sprite(
+            &painter,
+            icons_tex.as_ref(),
+            XP_BAR_BG,
+            lay.xp_bar,
+            Color32::from_rgb(9, 16, 12),
         );
-        match icons_tex.as_ref() {
-            Some(tex) => {
-                // Crop the foreground strip's UV to the filled fraction.
-                let size = tex.size_vec2();
-                let (sw, sh) = if size.x > 0.0 && size.y > 0.0 {
-                    (size.x, size.y)
-                } else {
-                    (SHEET_SIZE, SHEET_SIZE)
-                };
-                let uv = Rect::from_min_max(
-                    pos2(XP_BAR_FG.x as f32 / sw, XP_BAR_FG.y as f32 / sh),
-                    pos2(
-                        (XP_BAR_FG.x as f32 + XP_BAR_FG.w as f32 * progress) / sw,
-                        (XP_BAR_FG.y + XP_BAR_FG.h) as f32 / sh,
-                    ),
-                );
-                painter.image(tex.id(), fill, uv, Color32::WHITE);
-            }
-            None => {
-                painter.rect_filled(fill, Rounding::ZERO, Color32::from_rgb(128, 255, 32));
+        let progress = if state.xp_progress.is_finite() {
+            state.xp_progress.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if progress > 0.0 {
+            let fill = Rect::from_min_size(
+                lay.xp_bar.min,
+                Vec2::new(lay.xp_bar.width() * progress, lay.xp_bar.height()),
+            );
+            match icons_tex.as_ref() {
+                Some(tex) => {
+                    // Crop the foreground strip's UV to the filled fraction.
+                    let size = tex.size_vec2();
+                    let (sw, sh) = if size.x > 0.0 && size.y > 0.0 {
+                        (size.x, size.y)
+                    } else {
+                        (SHEET_SIZE, SHEET_SIZE)
+                    };
+                    let uv = Rect::from_min_max(
+                        pos2(XP_BAR_FG.x as f32 / sw, XP_BAR_FG.y as f32 / sh),
+                        pos2(
+                            (XP_BAR_FG.x as f32 + XP_BAR_FG.w as f32 * progress) / sw,
+                            (XP_BAR_FG.y + XP_BAR_FG.h) as f32 / sh,
+                        ),
+                    );
+                    painter.image(tex.id(), fill, uv, Color32::WHITE);
+                }
+                None => {
+                    painter.rect_filled(fill, Rounding::ZERO, Color32::from_rgb(128, 255, 32));
+                }
             }
         }
+        if state.xp_level > 0 {
+            shadowed_number(
+                icons,
+                ctx,
+                &painter,
+                lay.xp_level_pos,
+                false,
+                &state.xp_level.to_string(),
+                (0x80, 0xFF, 0x20),
+                unit,
+            );
+        }
+    } // xp_visible
+}
+
+// ---------------------------------------------------------------------------
+// Chat (minimal local surface: lines + T input, no network)
+// ---------------------------------------------------------------------------
+
+/// Seconds a chat line stays visible after the input closes
+/// (vanilla unfocused fade lifetime).
+pub const CHAT_LINE_LIFETIME_SECS: f64 = 10.0;
+
+/// One displayed chat line with its insertion time (egui seconds).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChatLine {
+    pub text: String,
+    pub born: f64,
+}
+
+/// Local chat state: displayed lines plus the open input field.
+/// Enter echoes the typed text as a local line (leading `/` kept,
+/// nothing is sent anywhere in this slice).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChatState {
+    lines: Vec<ChatLine>,
+    input: String,
+    open: bool,
+}
+
+impl ChatState {
+    pub fn new() -> Self {
+        Self::default()
     }
-    if state.xp_level > 0 {
-        shadowed_number(
-            icons,
+
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub fn input(&self) -> &str {
+        &self.input
+    }
+
+    pub fn lines(&self) -> &[ChatLine] {
+        &self.lines
+    }
+
+    /// Open the input field with `initial` text (e.g. `"/"`).
+    pub fn open_chat(&mut self, initial: &str) {
+        self.open = true;
+        self.input = initial.to_string();
+    }
+
+    pub fn close_chat(&mut self) {
+        self.open = false;
+    }
+
+    /// Append a line stamped `now`; empty text is dropped.
+    pub fn push_line(&mut self, text: impl Into<String>, now: f64) {
+        let text = text.into();
+        if !text.is_empty() {
+            self.lines.push(ChatLine { text, born: now });
+        }
+    }
+
+    /// Submit the input: echoes it as a line, clears and closes.
+    /// Returns the submitted text (`None` when nothing was typed).
+    pub fn submit(&mut self, now: f64) -> Option<String> {
+        let text = std::mem::take(&mut self.input);
+        self.open = false;
+        if text.is_empty() {
+            None
+        } else {
+            self.push_line(text.clone(), now);
+            Some(text)
+        }
+    }
+
+    /// Apply one frame of input-field keys/text (open state only;
+    /// caller passes the frame's edge flags). Returns submitted text.
+    pub fn apply_frame_input(
+        &mut self,
+        now: f64,
+        enter: bool,
+        escape: bool,
+        backspace: bool,
+        text_events: &[String],
+    ) -> Option<String> {
+        if !self.open {
+            return None;
+        }
+        if escape {
+            self.close_chat();
+            return None;
+        }
+        if backspace {
+            self.input.pop();
+        }
+        for text in text_events {
+            for ch in text.chars() {
+                if !ch.is_control() {
+                    self.input.push(ch);
+                }
+            }
+        }
+        if enter {
+            return self.submit(now);
+        }
+        None
+    }
+
+    /// Drop lines older than the unfocused lifetime (no-op while open).
+    pub fn prune(&mut self, now: f64) {
+        if self.open {
+            return;
+        }
+        self.lines
+            .retain(|line| now - line.born <= CHAT_LINE_LIFETIME_SECS);
+    }
+}
+
+/// Visible line count cap from the chat height settings: focused
+/// input shows more history than the unfocused HUD. Settings are
+/// normalised 0..=1 (vanilla slider fractions).
+pub fn chat_line_limit(settings: &ChatSettings, open: bool) -> usize {
+    let (base, span) = if open { (10.0, 10.0) } else { (5.0, 5.0) };
+    let height = if open {
+        settings.height_focused
+    } else {
+        settings.height_unfocused
+    };
+    let clamped = if height.is_finite() {
+        height.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    (base + span * clamped).round() as usize
+}
+
+/// Chat text width in GUI pixels from the width setting (vanilla
+/// slider: half-width at 0, full 320 GUI at 1).
+pub fn chat_width_gui(settings: &ChatSettings) -> f32 {
+    let width = if settings.width.is_finite() {
+        settings.width.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    320.0 * (0.5 + 0.5 * width)
+}
+
+/// Lines to display now: age-filtered while closed, capped to the
+/// most recent `chat_line_limit`; `Hidden` visibility shows none.
+pub fn visible_chat_lines<'a>(
+    chat: &'a ChatState,
+    settings: &ChatSettings,
+    now: f64,
+) -> Vec<&'a ChatLine> {
+    if settings.visibility == ChatVisibility::Hidden {
+        return Vec::new();
+    }
+    let limit = chat_line_limit(settings, chat.is_open());
+    let visible: Vec<&ChatLine> = chat
+        .lines
+        .iter()
+        .filter(|line| chat.is_open() || now - line.born <= CHAT_LINE_LIFETIME_SECS)
+        .collect();
+    let start = visible.len().saturating_sub(limit);
+    visible[start..].to_vec()
+}
+
+/// Draw chat lines (bottom-left, bitmap font) and, while open, the
+/// translucent input strip along the bottom. Also consumes this
+/// frame's text/key events for the input field. Local echo only.
+pub fn draw_chat(
+    ctx: &Context,
+    chat: &mut ChatState,
+    settings: &ChatSettings,
+    assets_root: &Path,
+    icons: &mut HudIcons,
+    visibility: HudVisibility,
+) {
+    let now = ctx.input(|i| i.time);
+    if chat.is_open() {
+        let (enter, escape, backspace, texts) = ctx.input(|i| {
+            let texts: Vec<String> = i
+                .events
+                .iter()
+                .filter_map(|e| match e {
+                    eframe::egui::Event::Text(text) => Some(text.clone()),
+                    _ => None,
+                })
+                .collect();
+            (
+                i.key_pressed(eframe::egui::Key::Enter),
+                i.key_pressed(eframe::egui::Key::Escape),
+                i.key_pressed(eframe::egui::Key::Backspace),
+                texts,
+            )
+        });
+        chat.apply_frame_input(now, enter, escape, backspace, &texts);
+    } else {
+        chat.prune(now);
+    }
+    if visibility.hide_all {
+        return;
+    }
+    let screen = ctx.screen_rect();
+    let lay = layout(screen, ctx.pixels_per_point(), 0);
+    let scale_factor = if settings.scale.is_finite() {
+        0.5 + 0.5 * settings.scale.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let unit = lay.unit * scale_factor;
+    let opacity = if settings.opacity.is_finite() {
+        settings.opacity.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    icons.bitmap.ensure(ctx, assets_root, "mc189-hud-font");
+    let painter = ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("mc189-chat")));
+    let width_gui = chat_width_gui(settings).min((screen.width() / unit.max(0.01)).max(1.0));
+
+    // Flatten wrapped display lines (oldest first).
+    let mut display: Vec<String> = Vec::new();
+    for line in visible_chat_lines(chat, settings, now) {
+        display.extend(icons.bitmap.wrap(&line.text, width_gui));
+    }
+    let strip_h = 10.0 * unit;
+    let bottom = if chat.is_open() {
+        screen.max.y - strip_h
+    } else {
+        screen.max.y
+    };
+    let line_alpha = ((if chat.is_open() { 160.0 } else { 96.0 }) * opacity) as u8;
+    for (i, text) in display.iter().enumerate() {
+        let y = bottom - ((display.len() - i) as f32) * 10.0 * unit;
+        let text_w = icons.bitmap.width(text) * unit;
+        let bg = Rect::from_min_size(
+            pos2(screen.min.x, y),
+            vec2(text_w + 4.0 * unit, 10.0 * unit),
+        );
+        painter.rect_filled(bg, Rounding::ZERO, Color32::from_black_alpha(line_alpha));
+        icons.bitmap.draw_left_top(
             ctx,
             &painter,
-            lay.xp_level_pos,
-            false,
-            &state.xp_level.to_string(),
-            (0x80, 0xFF, 0x20),
+            screen.min.x + 2.0 * unit,
+            y + unit,
             unit,
+            text,
+            (255, 255, 255),
+            true,
         );
+    }
+
+    if chat.is_open() {
+        let strip = Rect::from_min_size(
+            pos2(screen.min.x, screen.max.y - strip_h),
+            vec2(screen.width().min(width_gui * unit + 4.0 * unit), strip_h),
+        );
+        let strip_alpha = (160.0 * opacity) as u8;
+        painter.rect_filled(
+            strip,
+            Rounding::ZERO,
+            Color32::from_black_alpha(strip_alpha),
+        );
+        icons.bitmap.draw_left_top(
+            ctx,
+            &painter,
+            strip.min.x + 2.0 * unit,
+            strip.min.y + unit,
+            unit,
+            &chat.input,
+            (255, 255, 255),
+            true,
+        );
+        if now.fract() < 0.5 {
+            let caret_x = strip.min.x + (2.0 + icons.bitmap.width(&chat.input)) * unit;
+            let caret =
+                Rect::from_min_size(pos2(caret_x, strip.min.y + unit), vec2(unit, 8.0 * unit));
+            painter.rect_filled(caret, Rounding::ZERO, Color32::WHITE);
+        }
     }
 }
 
@@ -1185,5 +1932,197 @@ mod tests {
         assert_eq!(px(wpx, ww, 12, 34)[3], 0);
         let frame = colour_counts(wpx, ww, HOTBAR_FRAME);
         assert!(frame.get(&[39, 37, 5, 186]).copied().unwrap_or(0) >= 1000);
+    }
+
+    #[test]
+    fn xp_gate_defaults_on_and_hides_in_creative() {
+        assert!(HudState::new().xp_visible());
+        let creative = HudState {
+            show_xp: false,
+            ..HudState::new()
+        };
+        assert!(!creative.xp_visible());
+        assert!(creative.show_vitals);
+    }
+
+    #[test]
+    fn crosshair_geometry_exact_centre() {
+        let [h, v] = crosshair_arms_gui();
+        assert!(close(h.min.x, -4.5) && close(h.max.x, 4.5));
+        assert!(close(h.min.y, -0.5) && close(h.max.y, 0.5));
+        assert!(close(v.min.x, -0.5) && close(v.max.x, 0.5));
+        assert!(close(v.min.y, -4.5) && close(v.max.y, 4.5));
+        // At unit 2 (scale 2, 1 point per GUI px at ppp 2): the
+        // measured 18x18 span with 2px arms, centred exactly on a
+        // half-pixel centre like the 1280x712 original capture.
+        let center = pos2(640.5, 356.5);
+        let [h, v] = crosshair_arms(center, 2.0);
+        assert!(close(h.width(), 18.0) && close(h.height(), 2.0));
+        assert!(close(v.width(), 2.0) && close(v.height(), 18.0));
+        assert!(close(h.center().x, 640.5) && close(h.center().y, 356.5));
+        assert!(close(v.center().x, 640.5) && close(v.center().y, 356.5));
+    }
+
+    #[test]
+    fn gui_scale_table_vanilla_ceil_div() {
+        assert_eq!(gui_scale(1280.0, 712.0), 2.0);
+        assert_eq!(gui_scale(1280.0, 719.0), 3.0);
+        assert_eq!(gui_scale(1280.0, 720.0), 3.0);
+        assert_eq!(gui_scale(854.0, 480.0), 2.0);
+        assert_eq!(gui_scale(1920.0, 1080.0), 4.0);
+        assert_eq!(gui_scale(320.0, 240.0), 1.0);
+        assert_eq!(gui_scale(800.0, 600.0), 2.0);
+        assert_eq!(gui_scale(0.0, 0.0), 1.0);
+        assert_eq!(gui_scale(f32::NAN, 720.0), 1.0);
+        assert_eq!(gui_scale(-5.0, 720.0), 1.0);
+        // One shared rule: hud and screens_ui agree everywhere.
+        for (w, h) in [
+            (1280u32, 712u32),
+            (1280, 720),
+            (854, 480),
+            (1920, 1080),
+            (320, 240),
+            (800, 600),
+            (427, 240),
+        ] {
+            assert_eq!(
+                gui_scale(w as f32, h as f32),
+                crate::screens_ui::auto_gui_scale(w, h) as f32,
+                "{w}x{h}"
+            );
+        }
+    }
+
+    #[test]
+    fn f1_f3_toggles() {
+        let mut vis = HudVisibility::new();
+        assert!(!vis.hide_all && !vis.show_debug);
+        assert!(vis.hud_visible());
+        assert!(!vis.debug_visible());
+        vis.apply_keys(false, true);
+        assert!(vis.debug_visible());
+        vis.apply_keys(false, true);
+        assert!(!vis.debug_visible());
+        vis.apply_keys(false, true);
+        vis.apply_keys(true, false);
+        assert!(!vis.hud_visible());
+        assert!(!vis.debug_visible());
+        vis.apply_keys(true, false);
+        assert!(vis.hud_visible());
+        assert!(vis.debug_visible());
+        vis.apply_keys(false, false);
+        assert!(vis.debug_visible());
+    }
+
+    #[test]
+    fn stack_counts_and_creative_display() {
+        assert!(!stack_count_visible(0));
+        assert!(!stack_count_visible(1));
+        assert!(stack_count_visible(2));
+        assert!(stack_count_visible(64));
+        // Creative blocks read as full 64 stacks (orig09 /give).
+        assert_eq!(creative_display_count(1, 1, true), 64);
+        assert_eq!(creative_display_count(3, 45, true), 64);
+        // Survival blocks and creative non-blocks pass through.
+        assert_eq!(creative_display_count(1, 1, false), 1);
+        assert_eq!(creative_display_count(3, 297, true), 3);
+        assert_eq!(creative_display_count(1, 260, true), 1);
+        assert_eq!(creative_display_count(0, 1, true), 0);
+        assert!(is_block_item_id(1));
+        assert!(is_block_item_id(20));
+        assert!(!is_block_item_id(260));
+        assert!(!is_block_item_id(0));
+        assert!(!is_block_item_id(9999));
+    }
+
+    #[test]
+    fn iso_cube_faces_geometry_and_shades() {
+        let rect = Rect::from_min_size(pos2(10.0, 20.0), vec2(16.0, 16.0));
+        let faces = iso_cube_faces(rect);
+        assert_eq!(faces[0].dir, FaceDir::Up);
+        assert_eq!(faces[1].dir, FaceDir::West);
+        assert_eq!(faces[2].dir, FaceDir::South);
+        assert!(close(faces[0].shade, 1.0));
+        assert!(close(faces[1].shade, 0.6));
+        assert!(close(faces[2].shade, 0.8));
+        // Top vertex at top-centre; every corner inside the rect.
+        assert!(close(faces[0].corners[0].x, 18.0));
+        assert!(close(faces[0].corners[0].y, 20.0));
+        for face in &faces {
+            for corner in &face.corners {
+                assert!(rect.contains(*corner), "{corner:?} outside {rect:?}");
+            }
+        }
+        // Shared centre vertex where the three faces meet.
+        assert_eq!(faces[0].corners[2], faces[1].corners[1]);
+        assert_eq!(faces[0].corners[2], faces[2].corners[0]);
+    }
+
+    #[test]
+    fn chat_state_echo_submit_and_prune() {
+        let mut chat = ChatState::new();
+        assert!(!chat.is_open());
+        chat.open_chat("");
+        let typed = vec!["hello".to_string()];
+        assert_eq!(
+            chat.apply_frame_input(1.0, false, false, false, &typed),
+            None
+        );
+        assert_eq!(chat.input(), "hello");
+        chat.apply_frame_input(1.0, false, false, true, &[]);
+        assert_eq!(chat.input(), "hell");
+        let submitted = chat.apply_frame_input(2.0, true, false, false, &[]);
+        assert_eq!(submitted.as_deref(), Some("hell"));
+        assert!(!chat.is_open());
+        assert_eq!(chat.lines().len(), 1);
+        assert_eq!(chat.lines()[0].text, "hell");
+        // Escape cancels without echoing.
+        chat.open_chat("/time");
+        chat.apply_frame_input(3.0, false, true, false, &[]);
+        assert!(!chat.is_open());
+        assert_eq!(chat.lines().len(), 1);
+        // Aged lines prune once closed; fresh lines stay.
+        chat.push_line("old", 0.0);
+        chat.push_line("fresh", 100.0);
+        chat.prune(100.0);
+        assert!(chat
+            .lines()
+            .iter()
+            .all(|l| l.text != "old" || l.born > 90.0));
+        // While open, pruning is suspended.
+        chat.open_chat("");
+        let before = chat.lines().len();
+        chat.prune(1_000.0);
+        assert_eq!(chat.lines().len(), before);
+    }
+
+    #[test]
+    fn chat_visibility_and_limits() {
+        let mut settings = ChatSettings::default();
+        assert_eq!(chat_line_limit(&settings, true), 20);
+        assert_eq!(chat_line_limit(&settings, false), 10);
+        settings.height_focused = 0.0;
+        settings.height_unfocused = 0.0;
+        assert_eq!(chat_line_limit(&settings, true), 10);
+        assert_eq!(chat_line_limit(&settings, false), 5);
+        assert!(close(chat_width_gui(&ChatSettings::default()), 320.0));
+
+        let mut chat = ChatState::new();
+        for i in 0..25 {
+            chat.push_line(format!("line{i}"), 50.0);
+        }
+        settings.height_unfocused = 1.0;
+        let visible = visible_chat_lines(&chat, &settings, 50.0);
+        assert_eq!(visible.len(), 10);
+        assert_eq!(visible[0].text, "line15");
+        // Aged past the lifetime: nothing shows while closed.
+        assert!(visible_chat_lines(&chat, &settings, 61.0).is_empty());
+        // Open input ignores age.
+        chat.open_chat("");
+        settings.height_focused = 1.0;
+        assert_eq!(visible_chat_lines(&chat, &settings, 61.0).len(), 20);
+        // Hidden visibility suppresses everything.
+        settings.visibility = ChatVisibility::Hidden;
+        assert!(visible_chat_lines(&chat, &settings, 61.0).is_empty());
     }
 }

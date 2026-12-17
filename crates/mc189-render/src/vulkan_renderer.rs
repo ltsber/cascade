@@ -1736,7 +1736,7 @@ impl Renderer for VulkanRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mc189_core::{BiomeId, BlockPos, BlockState};
+    use mc189_core::{BiomeId, BlockId, BlockPos, BlockState};
 
     fn read_f32(bytes: &[u8], offset: usize) -> f32 {
         f32::from_le_bytes([
@@ -1976,7 +1976,9 @@ mod tests {
 
     /// Headless smoke: when a Vulkan adapter exists on this machine,
     /// build a renderer, upload atlas/lightmap, record and submit a
-    /// quad frame plus a clear-only frame. When no adapter exists the
+    /// quad frame, a clear-only frame, an empty prepared chunk, and a
+    /// non-empty prepared chunk with Translucent/Gui immediate draws.
+    /// When no adapter exists the
     /// test passes via the documented fallback error (asserted, not
     /// silently skipped — the `NoVulkanAdapter` arm is the point).
     #[test]
@@ -2058,11 +2060,36 @@ mod tests {
         renderer.draw_chunk(ChunkPos::new(0, 0));
         renderer.present();
         assert_eq!(renderer.frames_presented(), 3);
+        // Non-empty prepared chunk: persistent GPU layer buffers are
+        // uploaded by prepare_chunk and resolved at submit time via
+        // the RecordedDraw::Prepared path. One stone block meshes to
+        // Solid quads even against the default (missingno) atlas.
+        let mut stone_chunk = Chunk::new(ChunkPos::new(0, 0));
+        stone_chunk
+            .set(8, 10, 8, BlockState::new(BlockId::new(1), 0))
+            .expect("set stone block");
+        renderer
+            .prepare_chunk(&stone_chunk, &EmptyWorld, RenderOpts::default())
+            .expect("prepare_chunk on stone chunk");
+        assert!(
+            renderer
+                .chunk_mesh(ChunkPos::new(0, 0), RenderLayer::Solid)
+                .is_some_and(|m| !m.is_empty()),
+            "stone chunk must have a non-empty Solid mesh"
+        );
+        // Same frame also exercises the Translucent and Gui pipelines
+        // (blend/depth states) through immediate draws.
+        renderer.begin_frame(&Camera::default(), &Environment::default());
+        renderer.draw_chunk(ChunkPos::new(0, 0));
+        renderer.draw_mesh(&quad, RenderLayer::Translucent);
+        renderer.draw_mesh(&quad, RenderLayer::Gui);
+        renderer.present();
+        assert_eq!(renderer.frames_presented(), 4);
         // Destroy is inert afterwards (no panic, draws dropped).
         renderer.destroy();
         renderer.begin_frame(&Camera::default(), &Environment::default());
         renderer.draw_mesh(&quad, RenderLayer::Solid);
         renderer.present();
-        assert_eq!(renderer.frames_presented(), 3);
+        assert_eq!(renderer.frames_presented(), 4);
     }
 }

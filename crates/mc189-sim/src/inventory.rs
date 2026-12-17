@@ -1004,6 +1004,7 @@ pub const FUEL_BURN_TICKS: &[(u16, i32, u32)] = &[
     (327, -1, 20000), // lava bucket: 1000 s
     (173, -1, 16000), // coal block: 800 s
     (369, -1, 2400),  // blaze rod: 120 s
+    (377, -1, 1200),  // blaze powder: 60 s
     (263, -1, 1600),  // coal / charcoal: 80 s
     (5, -1, 300),     // planks: 15 s
     (17, -1, 300),    // log: 15 s
@@ -1049,6 +1050,8 @@ pub const SMELT_MAP: &[(u16, i32, u16, u16, f32)] = &[
     (423, -1, 424, 0, 0.35), // raw mutton -> cooked mutton
     (413, -1, 414, 0, 0.35), // raw rabbit -> cooked rabbit
     (349, 0, 349, 1, 0.35),  // raw fish (cod) -> cooked fish
+    (349, 1, 350, 1, 0.35),  // raw salmon -> cooked salmon
+    (153, -1, 406, 0, 1.0),  // nether quartz ore -> quartz
     (392, -1, 393, 0, 0.35), // potato -> baked potato
 ];
 
@@ -1581,7 +1584,7 @@ mod tests {
         assert_eq!(smelt_result(12, 0), Some((20, 0, 0.1)));
         assert_eq!(smelt_result(17, 1), Some((263, 1, 0.15)));
         assert_eq!(smelt_result(1, 0), Some((4, 0, 0.1)));
-        assert_eq!(smelt_result(349, 1), None);
+        assert_eq!(smelt_result(349, 1), Some((350, 1, 0.35)));
     }
 
     #[test]

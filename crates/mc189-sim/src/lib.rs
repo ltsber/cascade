@@ -22,6 +22,7 @@ pub mod animal_spawn;
 pub mod animals;
 pub mod breaking;
 pub mod collision;
+pub mod crafting;
 pub mod entities;
 pub mod fluids;
 pub mod gamemode;

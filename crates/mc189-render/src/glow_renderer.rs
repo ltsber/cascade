@@ -17,6 +17,21 @@
 //!   `MeshedChunk` per layer; [`GlowRenderer::draw_chunk`] then only
 //!   binds + draws. Re-`prepare_chunk` / `remove_chunk` /
 //!   [`GlowRenderer::destroy`] delete the old GPU buffers.
+//! - Chunk columns are stored per 16^3 section (16 sections per
+//!   column, own VAO/VBO/EBO per non-empty section layer) since the
+//!   section-rendering change; empty sections allocate no GPU
+//!   buffers and emit no draws. A column-concatenated CPU mesh is
+//!   maintained alongside the sections (section meshes are spliced
+//!   into it at upload), so [`GlowRenderer::chunk_meshes`] keeps
+//!   returning exactly the column mesh the old storage returned —
+//!   per-section concatenation is bit-identical to the column mesh
+//!   (see `mesher::mesh_chunk_sections`). [`Renderer::prepare_chunk`]
+//!   delegates to the per-section path; `CASCADE_SECTION_RENDER=0`
+//!   restores the single-buffer-per-layer column storage for that
+//!   entry point (explicit per-section uploads are unaffected).
+//!   A mesh uploaded whole via [`GlowRenderer::upload_meshed_chunk`]
+//!   has no section split, so it is stored in the column form and
+//!   drawn exactly as before.
 //! - `RenderLayer::Entity` draws sample the entity atlas (uploaded
 //!   via `set_entity_atlas`: `NEAREST`, no mipmaps) on TEXTURE0 when
 //!   one is set, else the block atlas; no shader change. Texture
@@ -30,7 +45,11 @@
 //! - Prepared chunk columns are frustum-culled against planes
 //!   extracted from the view-projection matrix in `begin_frame`
 //!   (padded column AABB, fail-open on degenerate input); all
-//!   layers of a culled column are skipped together.
+//!   layers of a culled column are skipped together. Columns
+//!   stored per section are culled per section instead (padded
+//!   section AABB, same fail-open rules): a section outside the
+//!   frustum draws none of its layers, a column draws only its
+//!   visible sections.
 //!   `CASCADE_FRUSTUM_CULL=0` disables the test.
 //!   [`GlowRenderer::draw_meshes`] batches same-layer immediate
 //!   meshes into one scratch-buffer draw with rebased indices.
@@ -257,6 +276,8 @@ fn link_program(
 /// Serialize vertices field-by-field into zero-filled 32-byte records.
 /// (Field-wise, not a raw struct copy: implicit tail padding in
 /// `Vertex` is never read, and every uploaded byte is deterministic.)
+/// Test-only reference for the append-into writer production uses.
+#[cfg(test)]
 fn serialize_vertices(vertices: &[Vertex]) -> Vec<u8> {
     let mut out = Vec::with_capacity(vertices.len() * 32);
     write_vertices_into(&mut out, vertices);
@@ -290,6 +311,7 @@ fn write_vertices_into(out: &mut Vec<u8>, vertices: &[Vertex]) {
     }
 }
 
+#[cfg(test)]
 fn serialize_indices(indices: &[u32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(indices.len() * 4);
     write_indices_into(&mut out, indices, 0);
@@ -548,6 +570,23 @@ fn column_aabb(pos: ChunkPos) -> ([f32; 3], [f32; 3]) {
     )
 }
 
+/// Sections per chunk column (16^3 each, y 0..256).
+const SECTION_COUNT: usize = 16;
+
+/// Block-space AABB of one 16^3 section of a column
+/// (`section_y * 16 .. +16` in y), grown by the same 1-block
+/// margin as [`column_aabb`]. `section_y` must be < 16.
+fn section_aabb(pos: ChunkPos, section_y: u8) -> ([f32; 3], [f32; 3]) {
+    const MARGIN: f32 = 1.0;
+    let x0 = pos.x as f32 * 16.0;
+    let y0 = section_y as f32 * 16.0;
+    let z0 = pos.z as f32 * 16.0;
+    (
+        [x0 - MARGIN, y0 - MARGIN, z0 - MARGIN],
+        [x0 + 16.0 + MARGIN, y0 + 16.0 + MARGIN, z0 + 16.0 + MARGIN],
+    )
+}
+
 /// One persistent GPU layer buffer set. The VAO captures the VBO/EBO
 /// bindings and attribute pointers, so drawing needs no `buffer_data`
 /// and no per-draw attrib setup. The handle fields are plain GL
@@ -569,6 +608,282 @@ struct GpuLayer {
 struct PreparedGpu {
     meshed: MeshedChunk,
     layers: [Option<GpuLayer>; 4],
+}
+
+/// Where one section layer's vertices/indices sit inside the
+/// matching layer of a [`PreparedSections`] column concatenation:
+/// `[vert_start, vert_start + vert_len)` and
+/// `[idx_start, idx_start + idx_len)`. Indices stored in the
+/// concatenation are rebased by `vert_start` (column-global), so
+/// the section's own mesh is recovered by slicing and subtracting
+/// `vert_start` (see [`reconstruct_section_layer`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SectionLayerRange {
+    vert_start: u32,
+    vert_len: u32,
+    idx_start: u32,
+    idx_len: u32,
+}
+
+impl SectionLayerRange {
+    /// Non-empty in the [`Mesh::is_empty`] sense (both parts
+    /// present); empty ranges draw nothing.
+    fn is_non_empty(self) -> bool {
+        self.vert_len > 0 && self.idx_len > 0
+    }
+}
+
+/// Persistent GPU buffers plus concatenation ranges for one 16^3
+/// section. `layers[i]` is `Some` iff that section layer was
+/// non-empty (and the upload succeeded) at upload time; `None`
+/// layers with a non-empty range fall back to the immediate
+/// `draw_mesh` path, reconstructed from the concatenation.
+struct PreparedSection {
+    layers: [Option<GpuLayer>; 4],
+    ranges: [SectionLayerRange; 4],
+}
+
+/// Per-section storage for one prepared column: up to 16 sections
+/// with their own GPU buffers, plus `concat`, the column mesh
+/// built by splicing each section's meshes in ascending section
+/// order (indices rebased). `concat` is exactly the meshed column
+/// when all 16 sections are present, and the concatenation of the
+/// present sections otherwise, which keeps
+/// [`GlowRenderer::chunk_meshes`] returning the same column view
+/// the single-buffer storage returned.
+struct PreparedSections {
+    sections: [Option<PreparedSection>; SECTION_COUNT],
+    concat: MeshedChunk,
+}
+
+impl PreparedSections {
+    fn new() -> Self {
+        Self {
+            sections: std::array::from_fn(|_| None),
+            concat: MeshedChunk::empty(),
+        }
+    }
+
+    /// Sections currently stored (present, empty or not; absent
+    /// sections are the ones never uploaded).
+    fn present_count(&self) -> usize {
+        self.sections.iter().filter(|s| s.is_some()).count()
+    }
+
+    /// Persistent GPU layer buffer sets held across all sections
+    /// (one per `Some` slot; each owns a VAO/VBO/EBO triple).
+    fn gpu_layer_count(&self) -> usize {
+        self.sections
+            .iter()
+            .filter_map(|s| s.as_ref())
+            .map(|s| s.layers.iter().filter(|l| l.is_some()).count())
+            .sum()
+    }
+
+    /// Layer slots the delete traversal visits for this entry:
+    /// present sections x 4. The delete path iterates exactly
+    /// these slots.
+    #[cfg(test)]
+    fn slot_count(&self) -> usize {
+        self.present_count() * 4
+    }
+
+    fn has_section(&self, section_y: usize) -> bool {
+        self.sections.get(section_y).is_some_and(|s| s.is_some())
+    }
+
+    /// Vertex/index insertion point for an absent section: the end
+    /// of the last present section below it (per layer), which is
+    /// also the start of the next present section above it when
+    /// one exists. `(0, 0)` when no lower section is present.
+    fn insertion_point(&self, section_y: usize, layer_idx: usize) -> (u32, u32) {
+        let mut point = (0u32, 0u32);
+        for sec in self.sections[..section_y].iter().flatten() {
+            let r = sec.ranges[layer_idx];
+            point = (r.vert_start + r.vert_len, r.idx_start + r.idx_len);
+        }
+        point
+    }
+
+    /// Store `meshed` as section `section_y` (replacing any
+    /// previous section mesh there; its GPU slots must already
+    /// have been released by the caller, who passes the new
+    /// slots in `layers`): splice the section's layer meshes
+    /// into `concat` at the section's ranges, shifting later
+    /// sections' ranges and rebasing their stored indices, then
+    /// record the new ranges. Out-of-order and repeated uploads
+    /// keep `concat` equal to the concatenation of the present
+    /// section meshes in ascending order.
+    fn insert_section(
+        &mut self,
+        section_y: usize,
+        meshed: &MeshedChunk,
+        layers: [Option<GpuLayer>; 4],
+    ) {
+        debug_assert!(section_y < SECTION_COUNT);
+        let mut new_ranges = [SectionLayerRange::default(); 4];
+        for (idx, layer) in CHUNK_LAYERS.iter().enumerate() {
+            let new_mesh = meshed.layer(*layer);
+            let (vert_start, idx_start, old_vert_len, old_idx_len) = match &self.sections[section_y]
+            {
+                Some(sec) => {
+                    let r = sec.ranges[idx];
+                    (r.vert_start, r.idx_start, r.vert_len, r.idx_len)
+                }
+                None => {
+                    let (v, i) = self.insertion_point(section_y, idx);
+                    (v, i, 0, 0)
+                }
+            };
+            let delta_vert = new_mesh.vertices.len() as i64 - old_vert_len as i64;
+            let delta_idx = new_mesh.indices.len() as i64 - old_idx_len as i64;
+            // Ranges of later present sections in this layer,
+            // captured before the splice moves their data.
+            let later: Vec<(usize, SectionLayerRange)> = (section_y + 1..SECTION_COUNT)
+                .filter_map(|s| self.sections[s].as_ref().map(|sec| (s, sec.ranges[idx])))
+                .collect();
+            {
+                let concat_mesh = self.concat.layer_mut(*layer);
+                let v_range = vert_start as usize..(vert_start + old_vert_len) as usize;
+                concat_mesh
+                    .vertices
+                    .splice(v_range, new_mesh.vertices.iter().copied());
+                let i_range = idx_start as usize..(idx_start + old_idx_len) as usize;
+                concat_mesh
+                    .indices
+                    .splice(i_range, new_mesh.indices.iter().map(|&ix| ix + vert_start));
+            }
+            if delta_vert != 0 || delta_idx != 0 {
+                if delta_vert != 0 {
+                    // Stored indices of later sections are
+                    // column-global; shift them by the vertex
+                    // delta at their new positions.
+                    let concat_mesh = self.concat.layer_mut(*layer);
+                    for &(_, r) in &later {
+                        let start = (r.idx_start as i64 + delta_idx) as usize;
+                        let end = start + r.idx_len as usize;
+                        for ix in &mut concat_mesh.indices[start..end] {
+                            *ix = (*ix as i64 + delta_vert) as u32;
+                        }
+                    }
+                }
+                for (s, r) in &later {
+                    let range = &mut self.sections[*s].as_mut().expect("present").ranges[idx];
+                    range.vert_start = (r.vert_start as i64 + delta_vert) as u32;
+                    range.idx_start = (r.idx_start as i64 + delta_idx) as u32;
+                }
+            }
+            new_ranges[idx] = SectionLayerRange {
+                vert_start,
+                vert_len: new_mesh.vertices.len() as u32,
+                idx_start,
+                idx_len: new_mesh.indices.len() as u32,
+            };
+        }
+        self.sections[section_y] = Some(PreparedSection {
+            layers,
+            ranges: new_ranges,
+        });
+    }
+
+    /// The section's own mesh for `layer`, reconstructed from
+    /// `concat` (owned; `Some(empty)` for a present-but-empty
+    /// section layer, `None` only when the section is absent).
+    fn section_mesh(&self, section_y: usize, layer: RenderLayer) -> Option<Mesh> {
+        let sec = self.sections.get(section_y)?.as_ref()?;
+        let range = sec.ranges[chunk_layer_index(layer)];
+        Some(reconstruct_section_layer(self.concat.layer(layer), range))
+    }
+}
+
+/// Recover one section layer's mesh from the column concatenation
+/// slice `range` in `concat_layer` (indices rebased back to
+/// section-local). Panics-free on the ranges `insert_section`
+/// maintains; out-of-range input yields clamped/empty output via
+/// `get` instead of a panic on externally crafted ranges.
+fn reconstruct_section_layer(concat_layer: &Mesh, range: SectionLayerRange) -> Mesh {
+    let v_start = range.vert_start as usize;
+    let v_end = v_start + range.vert_len as usize;
+    let i_start = range.idx_start as usize;
+    let i_end = i_start + range.idx_len as usize;
+    let vertices: Vec<Vertex> = concat_layer
+        .vertices
+        .get(v_start..v_end)
+        .map(|s| s.to_vec())
+        .unwrap_or_default();
+    let indices: Vec<u32> = concat_layer
+        .indices
+        .get(i_start..i_end)
+        .map(|s| {
+            s.iter()
+                .map(|&ix| ix.saturating_sub(range.vert_start))
+                .collect()
+        })
+        .unwrap_or_default();
+    Mesh::new(vertices, indices)
+}
+
+/// What one prepared entry holds: a whole-column mesh uploaded as
+/// one (`upload_meshed_chunk`, drawn exactly as the single-buffer
+/// storage always drew it), or per-section meshes with their own
+/// buffers (`prepare_chunk` delegation and the section upload
+/// entry points).
+enum PreparedEntry {
+    Column(PreparedGpu),
+    Sections(Box<PreparedSections>),
+}
+
+impl PreparedEntry {
+    /// Column-concatenated CPU mesh (the stored column mesh, or
+    /// the sections' concatenation).
+    fn meshed(&self) -> &MeshedChunk {
+        match self {
+            PreparedEntry::Column(p) => &p.meshed,
+            PreparedEntry::Sections(s) => &s.concat,
+        }
+    }
+
+    /// Persistent GPU layer buffer sets held (VAO/VBO/EBO triples).
+    fn gpu_layer_count(&self) -> usize {
+        match self {
+            PreparedEntry::Column(p) => p.layers.iter().filter(|l| l.is_some()).count(),
+            PreparedEntry::Sections(s) => s.gpu_layer_count(),
+        }
+    }
+
+    /// Layer slots the delete traversal visits for this entry
+    /// (column: 4; sections: present sections x 4).
+    #[cfg(test)]
+    fn slot_count(&self) -> usize {
+        match self {
+            PreparedEntry::Column(_) => 4,
+            PreparedEntry::Sections(s) => s.slot_count(),
+        }
+    }
+
+    /// Stored per-section entries (0 for a column entry, which
+    /// has no section split).
+    fn section_count(&self) -> usize {
+        match self {
+            PreparedEntry::Column(_) => 0,
+            PreparedEntry::Sections(s) => s.present_count(),
+        }
+    }
+
+    fn has_section(&self, section_y: u8) -> bool {
+        match self {
+            PreparedEntry::Column(_) => false,
+            PreparedEntry::Sections(s) => s.has_section(section_y as usize),
+        }
+    }
+
+    /// One section layer's mesh (column entries have no sections).
+    fn section_mesh(&self, section_y: u8, layer: RenderLayer) -> Option<Mesh> {
+        match self {
+            PreparedEntry::Column(_) => None,
+            PreparedEntry::Sections(s) => s.section_mesh(section_y as usize, layer),
+        }
+    }
 }
 
 /// Which draw path one chunk layer takes in a draw plan.
@@ -638,6 +953,62 @@ fn build_chunk_layer_plan(
         .collect()
 }
 
+/// Whether section `section_y` would draw anything for any of
+/// `layers` (a GPU layer present, or a non-empty range): the
+/// per-section analogue of a non-empty column layer. Absent
+/// sections and present-but-empty sections have no geometry.
+fn section_has_geometry(
+    prepared: &PreparedSections,
+    section_y: usize,
+    layers: &[RenderLayer],
+) -> bool {
+    let Some(sec) = prepared.sections.get(section_y).and_then(|s| s.as_ref()) else {
+        return false;
+    };
+    layers.iter().any(|&layer| {
+        let idx = chunk_layer_index(layer);
+        sec.layers[idx].is_some() || sec.ranges[idx].is_non_empty()
+    })
+}
+
+/// Assemble the ordered draw plan for `layers` from per-section
+/// storage: layer-major (the order `layers` lists), sections
+/// ascending within each layer, invisible sections (per
+/// `section_visible`) and empty/absent sections skipped. With
+/// every populated section visible this submits the same
+/// triangles in the same order as the column plan from
+/// [`build_chunk_layer_plan`] on the concatenation — the only
+/// difference is one draw call per populated section layer
+/// instead of one per layer — and each invisible section
+/// removes exactly its draws.
+fn build_section_layer_plan(
+    prepared: &PreparedSections,
+    layers: &[RenderLayer],
+    section_visible: &[bool; SECTION_COUNT],
+) -> Vec<(RenderLayer, u8, ChunkLayerDraw)> {
+    let mut plan = Vec::new();
+    for &layer in layers {
+        let idx = chunk_layer_index(layer);
+        for (sy, slot) in prepared.sections.iter().enumerate() {
+            if !section_visible[sy] {
+                continue;
+            }
+            let Some(sec) = slot.as_ref() else {
+                continue;
+            };
+            if let Some(gpu) = sec.layers[idx] {
+                plan.push((layer, sy as u8, ChunkLayerDraw::Gpu(gpu)));
+            } else if sec.ranges[idx].is_non_empty() {
+                let mesh = reconstruct_section_layer(prepared.concat.layer(layer), sec.ranges[idx]);
+                if !mesh.is_empty() {
+                    plan.push((layer, sy as u8, ChunkLayerDraw::Fallback(mesh)));
+                }
+            }
+        }
+    }
+    plan
+}
+
 /// Glow-backed [`Renderer`]. See module docs for the v1 scope and the
 /// GL-context lifetime contract.
 pub struct GlowRenderer {
@@ -697,7 +1068,11 @@ pub struct GlowRenderer {
     /// Set via [`Self::set_block_models`] alongside
     /// [`Self::set_atlas_index`]; no global singleton by design.
     block_models: Option<BlockModelSet>,
-    prepared: HashMap<ChunkPos, PreparedGpu>,
+    prepared: HashMap<ChunkPos, PreparedEntry>,
+    /// `CASCADE_SECTION_RENDER=0` keeps `prepare_chunk` on the
+    /// single-buffer column storage; explicit per-section uploads
+    /// are stored per section regardless. Read once at construction.
+    section_render_enabled: bool,
     handles: HashMap<ChunkPos, ChunkMeshHandle>,
     next_handle: u64,
     /// Per-frame GL state cache (see [`GlStateCache`]); `RefCell`
@@ -722,6 +1097,10 @@ pub struct GlowRenderer {
     /// log line (see `present`).
     frustum_tested: u64,
     frustum_culled: u64,
+    /// Per-section cull counters (same window). Only sections
+    /// with geometry in the drawn layers are tested.
+    section_frustum_tested: u64,
+    section_frustum_culled: u64,
     /// `CASCADE_STATS_LOG=1` or `CASCADE_FPS_LOG=1`: emit a
     /// `cascade-stats:` line every 120 presents.
     stats_enabled: bool,
@@ -898,6 +1277,9 @@ impl GlowRenderer {
             atlas_index: AtlasIndex::default(),
             block_models: None,
             prepared: HashMap::new(),
+            section_render_enabled: env_feature_enabled(
+                std::env::var("CASCADE_SECTION_RENDER").ok().as_deref(),
+            ),
             handles: HashMap::new(),
             next_handle: 0,
             state_cache: RefCell::new(GlStateCache::default()),
@@ -912,6 +1294,8 @@ impl GlowRenderer {
             ),
             frustum_tested: 0,
             frustum_culled: 0,
+            section_frustum_tested: 0,
+            section_frustum_culled: 0,
             stats_enabled: std::env::var("CASCADE_STATS_LOG").is_ok_and(|v| v == "1")
                 || std::env::var("CASCADE_FPS_LOG").is_ok_and(|v| v == "1"),
             stats_frames: 0,
@@ -974,15 +1358,212 @@ impl GlowRenderer {
         self.block_models.as_ref()
     }
 
-    /// CPU-side per-layer meshes stored for `pos`.
+    /// CPU-side per-layer meshes stored for `pos`: for a
+    /// per-section column, the concatenation of the present
+    /// sections in ascending order (exactly the column mesh when
+    /// all 16 sections are present).
     pub fn chunk_meshes(&self, pos: ChunkPos) -> Option<&MeshedChunk> {
-        self.prepared.get(&pos).map(|p| &p.meshed)
+        self.prepared.get(&pos).map(|p| p.meshed())
     }
 
     /// CPU-side mesh stored for `pos` in `layer` (`Entity`/`Gui` alias
     /// `Solid` via `MeshedChunk::layer`, matching the mesher).
     pub fn chunk_mesh(&self, pos: ChunkPos, layer: RenderLayer) -> Option<&Mesh> {
-        self.prepared.get(&pos).map(|p| p.meshed.layer(layer))
+        self.prepared.get(&pos).map(|p| p.meshed().layer(layer))
+    }
+
+    /// Whether `prepare_chunk` delegates to per-section storage
+    /// (`CASCADE_SECTION_RENDER` unset/anything but `"0"`).
+    pub fn section_render_enabled(&self) -> bool {
+        self.section_render_enabled
+    }
+
+    /// Whether section `section_y` (0..16) of `pos` is stored
+    /// (present-but-empty counts; column-stored columns and
+    /// absent sections do not).
+    pub fn has_section(&self, pos: ChunkPos, section_y: u8) -> bool {
+        self.prepared
+            .get(&pos)
+            .is_some_and(|e| e.has_section(section_y))
+    }
+
+    /// Number of stored sections for `pos` (0 for column-stored
+    /// or absent columns).
+    pub fn section_count(&self, pos: ChunkPos) -> usize {
+        self.prepared.get(&pos).map_or(0, |e| e.section_count())
+    }
+
+    /// One section layer's mesh for `pos`, reconstructed from the
+    /// column concatenation (owned). `Some(empty)` for a
+    /// present-but-empty section layer; `None` when the section
+    /// is absent, the column is column-stored, or `section_y`
+    /// is >= 16.
+    pub fn chunk_section_mesh(
+        &self,
+        pos: ChunkPos,
+        section_y: u8,
+        layer: RenderLayer,
+    ) -> Option<Mesh> {
+        if section_y as usize >= SECTION_COUNT {
+            return None;
+        }
+        self.prepared.get(&pos)?.section_mesh(section_y, layer)
+    }
+
+    /// Persistent GPU layer buffer sets currently held across all
+    /// prepared columns (each set is one VAO/VBO/EBO triple;
+    /// empty layers hold none). Returns to its previous value
+    /// when columns are removed, the leak check for eviction.
+    pub fn gpu_layer_count(&self) -> usize {
+        self.prepared.values().map(|e| e.gpu_layer_count()).sum()
+    }
+
+    /// Upload an already-meshed chunk column for `pos`: allocate a
+    /// fresh handle (skipping 0 on wrap), release any previous GPU
+    /// buffers for `pos`, upload each non-empty layer when a program
+    /// is live, and store the CPU-side mesh. This is the post-mesh
+    /// half of `prepare_chunk`, split out so a mesh produced off the
+    /// caller thread can be uploaded unchanged on the caller thread.
+    pub fn upload_meshed_chunk(&mut self, pos: ChunkPos, meshed: MeshedChunk) -> ChunkMeshHandle {
+        let handle = self.alloc_handle();
+        if let Some(mut old) = self.prepared.remove(&pos) {
+            self.delete_prepared_entry(&mut old);
+        }
+        let layers = self.upload_gpu_layers_for(&meshed);
+        // Destroyed (`program` None): keep the CPU mesh exactly as
+        // `prepare_chunk` did, with no GPU buffers and no GL calls.
+        self.prepared
+            .insert(pos, PreparedEntry::Column(PreparedGpu { meshed, layers }));
+        self.handles.insert(pos, handle);
+        handle
+    }
+
+    /// Allocate the next handle (monotonic, skipping 0 on wrap).
+    fn alloc_handle(&mut self) -> ChunkMeshHandle {
+        self.next_handle = self.next_handle.wrapping_add(1);
+        if self.next_handle == 0 {
+            self.next_handle = 1; // 0 is INVALID; skip on wrap
+        }
+        ChunkMeshHandle::new(self.next_handle)
+    }
+
+    /// Upload every non-empty layer of `meshed` (all `None` with
+    /// no GL calls when destroyed, `program` `None`).
+    fn upload_gpu_layers_for(&mut self, meshed: &MeshedChunk) -> [Option<GpuLayer>; 4] {
+        let mut layers: [Option<GpuLayer>; 4] = [None, None, None, None];
+        if self.program.is_some() {
+            for layer in CHUNK_LAYERS {
+                let idx = chunk_layer_index(layer);
+                layers[idx] = self.upload_gpu_layer(meshed.layer(layer));
+            }
+        }
+        layers
+    }
+
+    /// Store one section mesh for `pos` without allocating a
+    /// handle: release the previous section's GPU buffers (a
+    /// column-stored entry is released whole and replaced by
+    /// per-section storage; other sections of a per-section
+    /// entry are kept), upload the new section's layers, and
+    /// splice its CPU mesh into the column concatenation.
+    fn store_section(&mut self, pos: ChunkPos, section_y: usize, meshed: MeshedChunk) {
+        let mut sections: Box<PreparedSections> = match self.prepared.remove(&pos) {
+            Some(PreparedEntry::Sections(s)) => s,
+            Some(mut entry) => {
+                self.delete_prepared_entry(&mut entry);
+                Box::new(PreparedSections::new())
+            }
+            None => Box::new(PreparedSections::new()),
+        };
+        if let Some(old) = sections.sections[section_y].as_mut() {
+            for slot in old.layers.iter_mut() {
+                self.delete_gpu_layer(slot);
+            }
+        }
+        let layers = self.upload_gpu_layers_for(&meshed);
+        sections.insert_section(section_y, &meshed, layers);
+        self.prepared.insert(pos, PreparedEntry::Sections(sections));
+    }
+
+    /// Upload an already-meshed single section for `pos`
+    /// (`section_y` 0..16, the post-mesh half of
+    /// [`Self::prepare_section`]): release the section's previous
+    /// GPU buffers, upload each non-empty layer, splice the CPU
+    /// mesh into the column concatenation, and return a fresh
+    /// handle (also recorded for `pos`). Other sections of the
+    /// column are kept. `section_y` >= 16 changes nothing and
+    /// returns the current handle (or `INVALID`).
+    pub fn upload_meshed_section(
+        &mut self,
+        pos: ChunkPos,
+        section_y: u8,
+        meshed_section: MeshedChunk,
+    ) -> ChunkMeshHandle {
+        if section_y as usize >= SECTION_COUNT {
+            return self.chunk_handle(pos).unwrap_or(ChunkMeshHandle::INVALID);
+        }
+        let handle = self.alloc_handle();
+        self.store_section(pos, section_y as usize, meshed_section);
+        self.handles.insert(pos, handle);
+        handle
+    }
+
+    /// Upload entry point named for the section of a column:
+    /// identical to [`Self::upload_meshed_section`].
+    pub fn prepare_chunk_section(
+        &mut self,
+        pos: ChunkPos,
+        section_y: u8,
+        meshed_section: MeshedChunk,
+    ) -> ChunkMeshHandle {
+        self.upload_meshed_section(pos, section_y, meshed_section)
+    }
+
+    /// Upload all 16 sections of a column at once (one fresh
+    /// handle for the column): each section replaces its previous
+    /// buffers independently. The batch form of
+    /// [`Self::upload_meshed_section`],
+    /// [`Renderer::prepare_chunk`]: the sections' concatenation
+    /// is the column mesh.
+    pub fn upload_meshed_sections(
+        &mut self,
+        pos: ChunkPos,
+        sections: [MeshedChunk; SECTION_COUNT],
+    ) -> ChunkMeshHandle {
+        let handle = self.alloc_handle();
+        for (sy, meshed) in sections.into_iter().enumerate() {
+            self.store_section(pos, sy, meshed);
+        }
+        self.handles.insert(pos, handle);
+        handle
+    }
+
+    /// Mesh and upload one section of `chunk`, mirroring
+    /// [`Renderer::prepare_chunk`]'s signature plus `section_y`:
+    /// `mesher::mesh_section` on this thread, then
+    /// [`Self::upload_meshed_section`] (one fresh handle).
+    /// `section_y` >= 16 is an error and stores nothing.
+    pub fn prepare_section(
+        &mut self,
+        chunk: &Chunk,
+        nbrs: &dyn WorldAccess,
+        section_y: u8,
+        opts: RenderOpts,
+    ) -> Result<ChunkMeshHandle, RenderError> {
+        if section_y as usize >= SECTION_COUNT {
+            return Err(RenderError::Gl(format!(
+                "section_y {section_y} out of range (0..{SECTION_COUNT})"
+            )));
+        }
+        let meshed = mesher::mesh_section(
+            chunk,
+            nbrs,
+            section_y,
+            &opts,
+            &self.atlas_index,
+            self.block_models.as_ref(),
+        );
+        Ok(self.upload_meshed_section(chunk.pos, section_y, meshed))
     }
 
     /// Texture to bind on TEXTURE0 for a draw of `layer`, per
@@ -1087,7 +1668,28 @@ impl GlowRenderer {
         visible
     }
 
+    /// Frustum test for one populated section (fail-open, same
+    /// rules as [`Self::column_visible`]): padded section AABB,
+    /// section cull counters updated.
+    fn section_visible(&mut self, pos: ChunkPos, section_y: u8) -> bool {
+        if !self.frustum_culling_enabled {
+            return true;
+        }
+        let Some(planes) = self.frustum else {
+            return true;
+        };
+        self.section_frustum_tested += 1;
+        let (min, max) = section_aabb(pos, section_y);
+        let visible = aabb_intersects_frustum(&planes, min, max);
+        if !visible {
+            self.section_frustum_culled += 1;
+        }
+        visible
+    }
+
     /// Columns culled since construction / the last stats log.
+    /// For per-section columns this counts calls in which every
+    /// populated section was culled.
     pub fn frustum_culled_columns(&self) -> u64 {
         self.frustum_culled
     }
@@ -1095,6 +1697,17 @@ impl GlowRenderer {
     /// Column tests since construction / the last stats log.
     pub fn frustum_tested_columns(&self) -> u64 {
         self.frustum_tested
+    }
+
+    /// Sections culled since construction / the last stats log.
+    pub fn frustum_culled_sections(&self) -> u64 {
+        self.section_frustum_culled
+    }
+
+    /// Section tests since construction / the last stats log
+    /// (populated sections only).
+    pub fn frustum_tested_sections(&self) -> u64 {
+        self.section_frustum_tested
     }
 
     /// Draw the opaque layers for every column in `positions` in
@@ -1257,14 +1870,68 @@ impl GlowRenderer {
     /// interleaves between GPU layers exactly where it sits in
     /// `layers` instead of being deferred behind all of them.
     fn draw_chunk_layers(&mut self, pos: ChunkPos, layers: &[RenderLayer]) {
-        if !self.column_visible(pos) {
-            return;
+        enum Kind {
+            Missing,
+            Column,
+            Sections,
         }
-        let plan = {
-            let Some(prepared) = self.prepared.get(&pos) else {
-                return;
-            };
-            build_chunk_layer_plan(prepared, layers)
+        let kind = match self.prepared.get(&pos) {
+            None => Kind::Missing,
+            Some(PreparedEntry::Column(_)) => Kind::Column,
+            Some(PreparedEntry::Sections(_)) => Kind::Sections,
+        };
+        let plan: Vec<(RenderLayer, ChunkLayerDraw)> = match kind {
+            // Legacy behaviour: the column test (and its counters)
+            // runs even when nothing is stored for `pos`.
+            Kind::Missing => {
+                self.column_visible(pos);
+                Vec::new()
+            }
+            Kind::Column => {
+                if !self.column_visible(pos) {
+                    return;
+                }
+                let Some(PreparedEntry::Column(prepared)) = self.prepared.get(&pos) else {
+                    return;
+                };
+                build_chunk_layer_plan(prepared, layers)
+            }
+            Kind::Sections => {
+                let (geo_flags, has_geo) = {
+                    let Some(PreparedEntry::Sections(prepared)) = self.prepared.get(&pos) else {
+                        return;
+                    };
+                    let mut flags = [false; SECTION_COUNT];
+                    for (sy, flag) in flags.iter_mut().enumerate() {
+                        *flag = section_has_geometry(prepared, sy, layers);
+                    }
+                    (flags, flags.iter().any(|f| *f))
+                };
+                let culling_active = self.frustum_culling_enabled && self.frustum.is_some();
+                if culling_active {
+                    self.frustum_tested += 1;
+                }
+                let mut visible = [false; SECTION_COUNT];
+                for (sy, flag) in visible.iter_mut().enumerate() {
+                    if geo_flags[sy] {
+                        *flag = if culling_active {
+                            self.section_visible(pos, sy as u8)
+                        } else {
+                            true
+                        };
+                    }
+                }
+                if culling_active && has_geo && !visible.iter().any(|v| *v) {
+                    self.frustum_culled += 1;
+                }
+                let Some(PreparedEntry::Sections(prepared)) = self.prepared.get(&pos) else {
+                    return;
+                };
+                build_section_layer_plan(prepared, layers, &visible)
+                    .into_iter()
+                    .map(|(layer, _sy, draw)| (layer, draw))
+                    .collect()
+            }
         };
         for (layer, draw) in &plan {
             match draw {
@@ -1275,15 +1942,25 @@ impl GlowRenderer {
     }
 
     /// Upload one layer mesh into a fresh persistent VAO/VBO/EBO
-    /// (`STATIC_DRAW`). Returns `None` for an empty mesh or if any GL
-    /// object creation fails (partially created objects are deleted),
-    /// leaving the caller to fall back to the immediate path.
-    fn upload_gpu_layer(&self, mesh: &Mesh) -> Option<GpuLayer> {
+    /// (`STATIC_DRAW`), staging the serialized bytes in the reused
+    /// scratch buffers (cleared per upload, capacity retained;
+    /// bytes identical to the allocating serialization: same
+    /// field-wise writer, vertex base 0). Returns `None` for an
+    /// empty mesh or if any GL object creation fails (partially
+    /// created objects are deleted), leaving the caller to fall
+    /// back to the immediate path.
+    fn upload_gpu_layer(&mut self, mesh: &Mesh) -> Option<GpuLayer> {
         if mesh.is_empty() {
             return None;
         }
-        let vertex_bytes = serialize_vertices(&mesh.vertices);
-        let index_bytes = serialize_indices(&mesh.indices);
+        self.scratch_vert_bytes.clear();
+        self.scratch_idx_bytes.clear();
+        append_mesh_to_scratch(
+            &mut self.scratch_vert_bytes,
+            &mut self.scratch_idx_bytes,
+            mesh,
+            0,
+        );
         // Safety: live context; the new objects belong to it and are
         // returned to `self` (or deleted on failure below).
         unsafe {
@@ -1306,9 +1983,17 @@ impl GlowRenderer {
             };
             gl.bind_vertex_array(Some(vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &vertex_bytes, glow::STATIC_DRAW);
+            gl.buffer_data_u8_slice(
+                glow::ARRAY_BUFFER,
+                &self.scratch_vert_bytes,
+                glow::STATIC_DRAW,
+            );
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
-            gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, &index_bytes, glow::STATIC_DRAW);
+            gl.buffer_data_u8_slice(
+                glow::ELEMENT_ARRAY_BUFFER,
+                &self.scratch_idx_bytes,
+                glow::STATIC_DRAW,
+            );
             // Same attribute layout as the scratch VAO in `new`;
             // capturing it per-VAO is what makes draws upload-free.
             if let Some(loc) = self.a_pos {
@@ -1394,6 +2079,25 @@ impl GlowRenderer {
         }
     }
 
+    /// Delete every GPU buffer set held by one prepared entry:
+    /// the column's four layer slots, or every present section's
+    /// four layer slots in per-section storage. This is the
+    /// single traversal behind re-prepare, `remove_chunk`
+    /// (eviction) and `destroy`, so no section buffer outlives
+    /// its entry.
+    fn delete_prepared_entry(&self, entry: &mut PreparedEntry) {
+        match entry {
+            PreparedEntry::Column(prepared) => self.delete_prepared_gpu(prepared),
+            PreparedEntry::Sections(sections) => {
+                for sec in sections.sections.iter_mut().flatten() {
+                    for slot in sec.layers.iter_mut() {
+                        self.delete_gpu_layer(slot);
+                    }
+                }
+            }
+        }
+    }
+
     /// Effective environment most recently applied by `begin_frame`
     /// (day fog derived from a finite `fog_end` anchor).
     pub fn environment(&self) -> &Environment {
@@ -1416,7 +2120,7 @@ impl GlowRenderer {
         // fight the `values_mut` borrow; restored right after.
         let mut prepared_map = std::mem::take(&mut self.prepared);
         for prepared in prepared_map.values_mut() {
-            self.delete_prepared_gpu(prepared);
+            self.delete_prepared_entry(prepared);
         }
         self.prepared = prepared_map;
         // Safety: caller contract is "context still alive" (see above).
@@ -1747,12 +2451,25 @@ impl Renderer for GlowRenderer {
         nbrs: &dyn WorldAccess,
         opts: RenderOpts,
     ) -> Result<ChunkMeshHandle, RenderError> {
-        // Mesher buckets per layer (MeshedChunk); stored CPU-side and
-        // uploaded once per non-empty layer into persistent GPU
-        // buffers. The atlas UV index comes from `set_atlas_index`
-        // and the block models from `set_block_models` (trait has no
-        // such params); `None` models = placeholder path, identical
-        // to the old `mesh_chunk` call (which delegates with `None`).
+        // The atlas UV index comes from `set_atlas_index` and the
+        // block models from `set_block_models` (trait has no such
+        // params); `None` models = placeholder path, identical to
+        // the old `mesh_chunk` call (which delegates with `None`).
+        // Per-section storage (default): one shared mesher run
+        // produces the 16 section meshes whose concatenation is
+        // the column mesh, uploaded as per-section buffers.
+        // `CASCADE_SECTION_RENDER=0` keeps the single-buffer
+        // column storage below.
+        if self.section_render_enabled {
+            let sections = mesher::mesh_chunk_sections(
+                chunk,
+                nbrs,
+                &opts,
+                &self.atlas_index,
+                self.block_models.as_ref(),
+            );
+            return Ok(self.upload_meshed_sections(chunk.pos, sections));
+        }
         let meshed = mesher::mesh_chunk_with_models(
             chunk,
             nbrs,
@@ -1760,35 +2477,12 @@ impl Renderer for GlowRenderer {
             &self.atlas_index,
             self.block_models.as_ref(),
         );
-        self.next_handle = self.next_handle.wrapping_add(1);
-        if self.next_handle == 0 {
-            self.next_handle = 1; // 0 is INVALID; skip on wrap
-        }
-        let handle = ChunkMeshHandle::new(self.next_handle);
-        // Re-preparing a position replaces its mesh: release the old
-        // GPU buffers before uploading the new ones.
-        if let Some(mut old) = self.prepared.remove(&chunk.pos) {
-            self.delete_prepared_gpu(&mut old);
-        }
-        let mut layers: [Option<GpuLayer>; 4] = [None, None, None, None];
-        if self.program.is_some() {
-            for layer in CHUNK_LAYERS {
-                let idx = chunk_layer_index(layer);
-                layers[idx] = self.upload_gpu_layer(meshed.layer(layer));
-            }
-        }
-        // Destroyed (`program` None): keep the CPU mesh exactly as
-        // before, with no GPU buffers and no GL calls; `draw_chunk`
-        // falls back to `draw_mesh`, itself a no-op when destroyed.
-        self.prepared
-            .insert(chunk.pos, PreparedGpu { meshed, layers });
-        self.handles.insert(chunk.pos, handle);
-        Ok(handle)
+        Ok(self.upload_meshed_chunk(chunk.pos, meshed))
     }
 
     fn remove_chunk(&mut self, pos: ChunkPos) {
         if let Some(mut prepared) = self.prepared.remove(&pos) {
-            self.delete_prepared_gpu(&mut prepared);
+            self.delete_prepared_entry(&mut prepared);
         }
         self.handles.remove(&pos);
     }
@@ -1929,11 +2623,16 @@ impl Renderer for GlowRenderer {
             if self.stats_frames >= 120 {
                 self.stats_frames = 0;
                 eprintln!(
-                    "cascade-stats: frustum tested={} culled={} frames=120",
-                    self.frustum_tested, self.frustum_culled
+                    "cascade-stats: frustum tested={} culled={} sections_tested={} sections_culled={} frames=120",
+                    self.frustum_tested,
+                    self.frustum_culled,
+                    self.section_frustum_tested,
+                    self.section_frustum_culled
                 );
                 self.frustum_tested = 0;
                 self.frustum_culled = 0;
+                self.section_frustum_tested = 0;
+                self.section_frustum_culled = 0;
             }
         }
     }
@@ -2454,6 +3153,460 @@ mod tests {
                 crate::DAY_SKY_ZENITH[2],
             ][c];
             assert_eq!(color_at(8, 0)[c], (want * 255.0).round() as u8);
+        }
+    }
+
+    fn section_test_mesh(nverts: usize, xbase: f32) -> Mesh {
+        let vertices = (0..nverts)
+            .map(|i| {
+                Vertex::new(
+                    [xbase + i as f32, 0.0, 0.0],
+                    [9, 9, 9, 9],
+                    [0, 0],
+                    [15, 15],
+                    [0, 0, 0],
+                )
+            })
+            .collect::<Vec<_>>();
+        let indices = (0..nverts).map(|i| i as u32).collect();
+        Mesh::new(vertices, indices)
+    }
+
+    fn section_test_meshed(solid_n: usize, translucent_n: usize, tag: f32) -> MeshedChunk {
+        MeshedChunk {
+            solid: section_test_mesh(solid_n, tag),
+            translucent: section_test_mesh(translucent_n, tag + 100.0),
+            ..MeshedChunk::empty()
+        }
+    }
+
+    /// Reference concatenation of present sections (ascending,
+    /// indices rebased), computed independently of the splice.
+    fn section_ref_concat(present: &[Option<MeshedChunk>; SECTION_COUNT]) -> MeshedChunk {
+        let mut out = MeshedChunk::empty();
+        for part in present.iter().flatten() {
+            for layer in CHUNK_LAYERS {
+                let m = part.layer(layer);
+                let base = out.layer_mut(layer).vertices.len() as u32;
+                out.layer_mut(layer).vertices.extend_from_slice(&m.vertices);
+                out.layer_mut(layer)
+                    .indices
+                    .extend(m.indices.iter().map(|i| base + i));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn section_splice_concat_and_reconstruction() {
+        let mut prepared = PreparedSections::new();
+        let mut reference: [Option<MeshedChunk>; SECTION_COUNT] = std::array::from_fn(|_| None);
+        let ops: [(usize, MeshedChunk); 6] = [
+            (5, section_test_meshed(4, 3, 50.0)),
+            (2, section_test_meshed(2, 0, 20.0)),
+            (15, section_test_meshed(1, 1, 150.0)),
+            (0, MeshedChunk::empty()),
+            (2, section_test_meshed(7, 2, 21.0)), // replace sy2
+            (5, MeshedChunk::empty()),            // replace sy5 with empty
+        ];
+        for (sy, meshed) in &ops {
+            prepared.insert_section(*sy, meshed, [None, None, None, None]);
+            reference[*sy] = Some(meshed.clone());
+            assert_eq!(
+                prepared.concat,
+                section_ref_concat(&reference),
+                "concat after inserting section {sy}"
+            );
+            for (s, part) in reference.iter().enumerate() {
+                let Some(part) = part else { continue };
+                assert!(prepared.has_section(s), "has_section {s}");
+                for layer in CHUNK_LAYERS {
+                    assert_eq!(
+                        prepared.section_mesh(s, layer),
+                        Some(part.layer(layer).clone()),
+                        "section {s} layer {layer:?} reconstruction"
+                    );
+                }
+            }
+            assert_eq!(
+                prepared.present_count(),
+                reference.iter().filter(|p| p.is_some()).count()
+            );
+            assert_eq!(prepared.slot_count(), prepared.present_count() * 4);
+            assert_eq!(
+                prepared.gpu_layer_count(),
+                0,
+                "no GPU slots in pure storage"
+            );
+        }
+        // Absent sections stay absent.
+        assert!(!prepared.has_section(1));
+        assert_eq!(prepared.section_mesh(1, RenderLayer::Solid), None);
+    }
+
+    #[test]
+    fn section_plan_layer_major_parity_and_culling_reduction() {
+        let mut prepared = PreparedSections::new();
+        prepared.insert_section(
+            1,
+            &section_test_meshed(3, 2, 10.0),
+            [None, None, None, None],
+        );
+        prepared.insert_section(
+            3,
+            &section_test_meshed(4, 0, 30.0),
+            [None, None, None, None],
+        );
+        prepared.insert_section(4, &MeshedChunk::empty(), [None, None, None, None]);
+
+        let all_visible = [true; SECTION_COUNT];
+        let plan = build_section_layer_plan(&prepared, &CHUNK_LAYERS, &all_visible);
+        // Layer-major, sections ascending; the present-but-empty
+        // sy4 section emits no draws.
+        let shape: Vec<(RenderLayer, u8)> = plan.iter().map(|(l, sy, _)| (*l, *sy)).collect();
+        assert_eq!(
+            shape,
+            vec![
+                (RenderLayer::Solid, 1),
+                (RenderLayer::Solid, 3),
+                (RenderLayer::Translucent, 1),
+            ]
+        );
+        assert!(plan
+            .iter()
+            .all(|(_, _, d)| matches!(d, ChunkLayerDraw::Fallback(_))));
+
+        // Parity with the column plan over the concatenation: same
+        // layers, same total index count, and joining each
+        // layer's section fallbacks (rebased) reproduces the
+        // column layer mesh exactly (same triangles, same order).
+        let column = PreparedGpu {
+            meshed: prepared.concat.clone(),
+            layers: [None, None, None, None],
+        };
+        let column_plan = build_chunk_layer_plan(&column, &CHUNK_LAYERS);
+        assert_eq!(column_plan.len(), 2, "one draw per non-empty column layer");
+        for layer in CHUNK_LAYERS {
+            let mut joined = Mesh::empty();
+            for (l, _, draw) in &plan {
+                if *l != layer {
+                    continue;
+                }
+                let ChunkLayerDraw::Fallback(m) = draw else {
+                    panic!("expected fallback draw");
+                };
+                let base = joined.vertices.len() as u32;
+                joined.vertices.extend_from_slice(&m.vertices);
+                joined.indices.extend(m.indices.iter().map(|i| base + i));
+            }
+            assert_eq!(joined, prepared.concat.layer(layer).clone(), "{layer:?}");
+        }
+        let total_indices = |p: &[(RenderLayer, ChunkLayerDraw)]| {
+            p.iter()
+                .map(|(_, d)| match d {
+                    ChunkLayerDraw::Fallback(m) => m.indices.len(),
+                    ChunkLayerDraw::Gpu(_) => 0,
+                })
+                .sum::<usize>()
+        };
+        let section_indices: usize = plan
+            .iter()
+            .map(|(_, _, d)| match d {
+                ChunkLayerDraw::Fallback(m) => m.indices.len(),
+                ChunkLayerDraw::Gpu(_) => 0,
+            })
+            .sum();
+        assert_eq!(section_indices, total_indices(&column_plan));
+
+        // Culling sy1 removes exactly its two section-layer draws
+        // (3 -> 1); culling everything removes all draws, where
+        // the column plan still submits its 2 draws whenever the
+        // column AABB intersects.
+        let mut visible = all_visible;
+        visible[1] = false;
+        let culled = build_section_layer_plan(&prepared, &CHUNK_LAYERS, &visible);
+        assert_eq!(culled.len(), 1);
+        assert_eq!(culled[0].0, RenderLayer::Solid);
+        assert_eq!(culled[0].1, 3);
+        let none_visible =
+            build_section_layer_plan(&prepared, &CHUNK_LAYERS, &[false; SECTION_COUNT]);
+        assert!(none_visible.is_empty());
+
+        // Opaque subset pass plans only opaque layers.
+        let opaque = build_section_layer_plan(&prepared, &OPAQUE_CHUNK_LAYERS, &all_visible);
+        assert_eq!(opaque.len(), 2);
+        assert!(opaque
+            .iter()
+            .all(|(l, _, _)| *l != RenderLayer::Translucent));
+
+        // Geometry flags: sy1/sy3 have geometry, sy4 (present,
+        // empty) and absent sy2 do not.
+        assert!(section_has_geometry(&prepared, 1, &CHUNK_LAYERS));
+        assert!(section_has_geometry(&prepared, 3, &[RenderLayer::Solid]));
+        assert!(!section_has_geometry(
+            &prepared,
+            3,
+            &[RenderLayer::Translucent]
+        ));
+        assert!(!section_has_geometry(&prepared, 4, &CHUNK_LAYERS));
+        assert!(!section_has_geometry(&prepared, 2, &CHUNK_LAYERS));
+    }
+
+    #[test]
+    fn section_aabb_values_and_frustum_vs_column() {
+        let (min, max) = section_aabb(ChunkPos::new(1, -2), 3);
+        assert_eq!(min, [15.0, 47.0, -33.0]);
+        assert_eq!(max, [33.0, 65.0, -15.0]);
+        let (min, max) = section_aabb(ChunkPos::new(0, 0), 0);
+        assert_eq!(min, [-1.0, -1.0, -1.0]);
+        assert_eq!(max, [17.0, 17.0, 17.0]);
+
+        let cam = Camera::default();
+        let planes = extract_frustum(&cam.view_projection_matrix(1.0)).expect("frustum extracts");
+        let section_visible = |pos: ChunkPos, sy: u8| {
+            let (min, max) = section_aabb(pos, sy);
+            aabb_intersects_frustum(&planes, min, max)
+        };
+        // Camera column, lowest section: visible.
+        assert!(section_visible(ChunkPos::new(0, 0), 0));
+        // Top section of the camera column sits above the 45-degree
+        // top plane, while the full column AABB still intersects
+        // (its lower reaches are in view): per-section culling
+        // removes draws the column test submits.
+        assert!(!section_visible(ChunkPos::new(0, 0), 15));
+        let (cmin, cmax) = column_aabb(ChunkPos::new(0, 0));
+        assert!(aabb_intersects_frustum(&planes, cmin, cmax));
+    }
+
+    #[test]
+    fn prepared_entry_accounting() {
+        let column = PreparedEntry::Column(PreparedGpu {
+            meshed: section_test_meshed(2, 1, 0.0),
+            layers: [None, None, None, None],
+        });
+        assert_eq!(column.section_count(), 0);
+        assert!(!column.has_section(0));
+        assert_eq!(column.section_mesh(0, RenderLayer::Solid), None);
+        assert_eq!(column.slot_count(), 4);
+        assert_eq!(column.gpu_layer_count(), 0);
+        assert_eq!(column.meshed(), &section_test_meshed(2, 1, 0.0));
+
+        let empty = MeshedChunk::empty();
+        let mut sections = PreparedSections::new();
+        sections.insert_section(0, &empty, [None, None, None, None]);
+        sections.insert_section(
+            7,
+            &section_test_meshed(3, 0, 70.0),
+            [None, None, None, None],
+        );
+        let entry = PreparedEntry::Sections(Box::new(sections));
+        assert_eq!(entry.section_count(), 2);
+        assert!(entry.has_section(0), "present-but-empty counts as stored");
+        assert!(!entry.has_section(1));
+        assert_eq!(
+            entry.section_mesh(0, RenderLayer::Solid),
+            Some(Mesh::empty())
+        );
+        assert_eq!(entry.section_mesh(1, RenderLayer::Solid), None);
+        assert_eq!(entry.slot_count(), 8);
+        assert_eq!(entry.gpu_layer_count(), 0);
+        assert_eq!(entry.meshed().solid.vertices.len(), 3);
+    }
+
+    struct TerrainMeasureWorld {
+        chunk: Chunk,
+    }
+
+    impl WorldAccess for TerrainMeasureWorld {
+        fn block(&self, pos: mc189_core::BlockPos) -> mc189_core::BlockState {
+            // Procedural terrain everywhere (same height formula as
+            // the meshed chunk), so border faces below the surface
+            // are culled against solid neighbours as loaded terrain
+            // would, instead of emitting against stub air.
+            if !(0..256).contains(&pos.y) {
+                return mc189_core::BlockState::AIR;
+            }
+            let h = 62 + (pos.x * 3 + pos.z).rem_euclid(7);
+            let id = if pos.y < h - 3 {
+                1
+            } else if pos.y < h - 1 {
+                3
+            } else if pos.y == h - 1 {
+                let lx = pos.x & 15;
+                let lz = pos.z & 15;
+                if pos.chunk_pos() == self.chunk.pos && lx >= 12 && lz >= 12 {
+                    8
+                } else {
+                    2
+                }
+            } else {
+                return mc189_core::BlockState::AIR;
+            };
+            mc189_core::BlockState::new(mc189_core::BlockId::new(id), 0)
+        }
+        fn biome(&self, _x: i32, _z: i32) -> mc189_core::BiomeId {
+            mc189_core::BiomeId(1)
+        }
+        fn sky_light(&self, _pos: mc189_core::BlockPos) -> u8 {
+            15
+        }
+        fn block_light(&self, _pos: mc189_core::BlockPos) -> u8 {
+            0
+        }
+        fn is_chunk_loaded(&self, pos: ChunkPos) -> bool {
+            pos == self.chunk.pos
+        }
+        fn chunk_if_loaded(&self, pos: ChunkPos) -> Option<&Chunk> {
+            if pos == self.chunk.pos {
+                Some(&self.chunk)
+            } else {
+                None
+            }
+        }
+        fn height_at(&self, _x: i32, _z: i32) -> u16 {
+            0
+        }
+    }
+
+    #[test]
+    fn section_draw_counts_on_terrain_chunk() {
+        use mc189_core::{BlockId, BlockState};
+        let mut chunk = Chunk::new(ChunkPos::new(0, 0));
+        for x in 0..16u8 {
+            for z in 0..16u8 {
+                let h = 62 + ((x as usize * 3 + z as usize) % 7) as u16;
+                for y in 0..h.saturating_sub(3) {
+                    chunk
+                        .set(x, y, z, BlockState::new(BlockId::new(1), 0))
+                        .unwrap();
+                }
+                for y in h.saturating_sub(3)..h.saturating_sub(1) {
+                    chunk
+                        .set(x, y, z, BlockState::new(BlockId::new(3), 0))
+                        .unwrap();
+                }
+                chunk
+                    .set(x, h - 1, z, BlockState::new(BlockId::new(2), 0))
+                    .unwrap();
+                if x >= 12 && z >= 12 {
+                    chunk
+                        .set(x, h - 1, z, BlockState::new(BlockId::new(8), 0))
+                        .unwrap();
+                }
+            }
+        }
+        let world = TerrainMeasureWorld {
+            chunk: chunk.clone(),
+        };
+        let opts = RenderOpts::default();
+        let atlas = AtlasIndex::default();
+        let sections = mesher::mesh_chunk_sections(&chunk, &world, &opts, &atlas, None);
+        let column_mesh = mesher::mesh_chunk_with_models(&chunk, &world, &opts, &atlas, None);
+        let mut prepared = PreparedSections::new();
+        for (sy, meshed) in sections.iter().enumerate() {
+            prepared.insert_section(sy, meshed, [None, None, None, None]);
+        }
+        assert_eq!(prepared.concat, column_mesh, "section concatenation parity");
+        let populated: Vec<u8> = (0..SECTION_COUNT as u8)
+            .filter(|&sy| section_has_geometry(&prepared, sy as usize, &CHUNK_LAYERS))
+            .collect();
+        assert!(!populated.is_empty(), "terrain chunk must mesh");
+        eprintln!(
+            "section-measure: populated_sections={populated:?} column_indices={}",
+            CHUNK_LAYERS
+                .iter()
+                .map(|&l| column_mesh.layer(l).indices.len())
+                .sum::<usize>()
+        );
+        let poses: [(&str, Camera); 5] = [
+            (
+                "surface-horizon",
+                Camera {
+                    pos: [8.0, 66.0, 8.0],
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    fov: 90.0,
+                },
+            ),
+            (
+                "approach-horizon",
+                Camera {
+                    pos: [8.0, 66.0, -20.0],
+                    yaw: 0.0,
+                    pitch: 0.0,
+                    fov: 90.0,
+                },
+            ),
+            (
+                "pitch+60",
+                Camera {
+                    pos: [8.0, 66.0, -20.0],
+                    yaw: 0.0,
+                    pitch: 60.0,
+                    fov: 90.0,
+                },
+            ),
+            (
+                "pitch-60",
+                Camera {
+                    pos: [8.0, 66.0, -20.0],
+                    yaw: 0.0,
+                    pitch: -60.0,
+                    fov: 90.0,
+                },
+            ),
+            (
+                "looking-away",
+                Camera {
+                    pos: [8.0, 66.0, -20.0],
+                    yaw: 180.0,
+                    pitch: 0.0,
+                    fov: 90.0,
+                },
+            ),
+        ];
+        for (name, cam) in &poses {
+            let planes =
+                extract_frustum(&cam.view_projection_matrix(1.0)).expect("pose frustum extracts");
+            let (cmin, cmax) = column_aabb(ChunkPos::new(0, 0));
+            let column_visible = aabb_intersects_frustum(&planes, cmin, cmax);
+            let column_indices: usize = if column_visible {
+                CHUNK_LAYERS
+                    .iter()
+                    .map(|&l| column_mesh.layer(l).indices.len())
+                    .sum()
+            } else {
+                0
+            };
+            let column_draws = if column_visible {
+                CHUNK_LAYERS
+                    .iter()
+                    .filter(|&&l| !column_mesh.layer(l).is_empty())
+                    .count()
+            } else {
+                0
+            };
+            let mut visible = [false; SECTION_COUNT];
+            for (sy, flag) in visible.iter_mut().enumerate() {
+                let (smin, smax) = section_aabb(ChunkPos::new(0, 0), sy as u8);
+                *flag = aabb_intersects_frustum(&planes, smin, smax);
+            }
+            let plan = build_section_layer_plan(&prepared, &CHUNK_LAYERS, &visible);
+            let section_indices: usize = plan
+                .iter()
+                .map(|(_, _, d)| match d {
+                    ChunkLayerDraw::Fallback(m) => m.indices.len(),
+                    ChunkLayerDraw::Gpu(_) => 0,
+                })
+                .sum();
+            eprintln!(
+                "section-measure: pose={name} column_visible={column_visible} column_draws={column_draws} column_indices={column_indices} section_draws={} section_indices={section_indices}",
+                plan.len()
+            );
+            assert!(
+                section_indices <= column_indices,
+                "pose {name}: section indices never exceed column submission"
+            );
         }
     }
 }
