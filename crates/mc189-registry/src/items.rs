@@ -851,7 +851,7 @@ mod tests {
         // Armor/tools anchors.
         assert!(by_id(310).has_damage); // diamond helmet
         assert!(by_id(293).has_damage); // diamond hoe
-        assert!(!by_id(298).has_damage == false);
+        assert!(by_id(298).has_damage);
         assert!(by_id(261).has_damage); // bow
     }
 

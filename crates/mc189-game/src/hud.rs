@@ -1360,10 +1360,12 @@ impl ChatState {
         self.open
     }
 
+    #[allow(dead_code)] // exercised by tests below
     pub fn input(&self) -> &str {
         &self.input
     }
 
+    #[allow(dead_code)] // exercised by tests below
     pub fn lines(&self) -> &[ChatLine] {
         &self.lines
     }

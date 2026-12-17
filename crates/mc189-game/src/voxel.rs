@@ -139,10 +139,9 @@ impl VoxelWorld {
             for dx in -1..=1i32 {
                 if dx != 0 || dz != 0 {
                     let npos = ChunkPos::new(pos.x.wrapping_add(dx), pos.z.wrapping_add(dz));
-                    if !self.base_cache.contains_key(&npos) {
-                        let base = gen.generate_chunk(npos);
-                        self.base_cache.insert(npos, base);
-                    }
+                    self.base_cache
+                        .entry(npos)
+                        .or_insert_with(|| gen.generate_chunk(npos));
                 }
             }
         }
@@ -207,6 +206,7 @@ impl VoxelWorld {
     /// GUI/persistence layer, in the order their chests were rolled
     /// during `load_chunk`. Entries for an unloaded chunk are
     /// dropped by [`VoxelWorld::unload_chunk`].
+    #[allow(dead_code)] // consumed by the chest GUI layer (pending)
     pub fn pending_structure_loot(&self) -> &[PendingChestLoot] {
         &self.structure_loot
     }
@@ -1452,10 +1452,9 @@ mod tests {
                     && b.z >= bz
                     && b.z < bz + 16
                     && (0..256).contains(&b.y)
+                    && world.block(BlockPos::new(b.x, b.y, b.z)) == b.state
                 {
-                    if world.block(BlockPos::new(b.x, b.y, b.z)) == b.state {
-                        matches += 1;
-                    }
+                    matches += 1;
                 }
             }
             assert!(

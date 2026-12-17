@@ -829,7 +829,7 @@ fn reconstruct_section_layer(concat_layer: &Mesh, range: SectionLayerRange) -> M
 /// buffers (`prepare_chunk` delegation and the section upload
 /// entry points).
 enum PreparedEntry {
-    Column(PreparedGpu),
+    Column(Box<PreparedGpu>),
     Sections(Box<PreparedSections>),
 }
 
@@ -1432,8 +1432,10 @@ impl GlowRenderer {
         let layers = self.upload_gpu_layers_for(&meshed);
         // Destroyed (`program` None): keep the CPU mesh exactly as
         // `prepare_chunk` did, with no GPU buffers and no GL calls.
-        self.prepared
-            .insert(pos, PreparedEntry::Column(PreparedGpu { meshed, layers }));
+        self.prepared.insert(
+            pos,
+            PreparedEntry::Column(Box::new(PreparedGpu { meshed, layers })),
+        );
         self.handles.insert(pos, handle);
         handle
     }
@@ -3380,10 +3382,10 @@ mod tests {
 
     #[test]
     fn prepared_entry_accounting() {
-        let column = PreparedEntry::Column(PreparedGpu {
+        let column = PreparedEntry::Column(Box::new(PreparedGpu {
             meshed: section_test_meshed(2, 1, 0.0),
             layers: [None, None, None, None],
-        });
+        }));
         assert_eq!(column.section_count(), 0);
         assert!(!column.has_section(0));
         assert_eq!(column.section_mesh(0, RenderLayer::Solid), None);

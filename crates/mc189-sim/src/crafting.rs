@@ -354,7 +354,8 @@ fn build_recipes() -> Vec<CraftRecipe> {
     // -- Per-wood-type recipes (result varies by type) ---------------
     // (plank damage, log (id, damage), stairs block, door item,
     //  fence block, fence-gate block)
-    let woods: [(u16, (u16, u16), u16, u16, u16, u16); 6] = [
+    type WoodRow = (u16, (u16, u16), u16, u16, u16, u16);
+    let woods: [WoodRow; 6] = [
         (0, (17, 0), 53, 324, 85, 107),    // oak
         (1, (17, 1), 134, 427, 188, 183),  // spruce
         (2, (17, 2), 135, 428, 189, 184),  // birch

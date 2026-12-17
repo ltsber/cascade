@@ -2570,30 +2570,20 @@ pub fn inventory_survival_cells(bg_min: Pos2) -> Vec<InventorySlotCell> {
             87.0 + (i % 2) as f32 * INV_PITCH,
             25.0 + (i / 2) as f32 * INV_PITCH,
         );
-        cells.push(inv_cell(bg_min, cx, cy, 1 + i as i32));
+        cells.push(inv_cell(bg_min, cx, cy, 1 + i));
     }
     for i in 0..4 {
-        cells.push(inv_cell(
-            bg_min,
-            7.0,
-            7.0 + i as f32 * INV_PITCH,
-            5 + i as i32,
-        ));
+        cells.push(inv_cell(bg_min, 7.0, 7.0 + i as f32 * INV_PITCH, 5 + i));
     }
     for i in 0..27 {
         let (cx, cy) = (
             7.0 + (i % 9) as f32 * INV_PITCH,
             83.0 + (i / 9) as f32 * INV_PITCH,
         );
-        cells.push(inv_cell(bg_min, cx, cy, 9 + i as i32));
+        cells.push(inv_cell(bg_min, cx, cy, 9 + i));
     }
     for i in 0..9 {
-        cells.push(inv_cell(
-            bg_min,
-            7.0 + i as f32 * INV_PITCH,
-            141.0,
-            36 + i as i32,
-        ));
+        cells.push(inv_cell(bg_min, 7.0 + i as f32 * INV_PITCH, 141.0, 36 + i));
     }
     cells
 }
@@ -2609,15 +2599,10 @@ pub fn inventory_creative_cells(bg_min: Pos2) -> Vec<InventorySlotCell> {
             8.0 + (i % 9) as f32 * INV_PITCH,
             17.0 + (i / 9) as f32 * INV_PITCH,
         );
-        cells.push(inv_cell(bg_min, cx, cy, -1000 - i as i32));
+        cells.push(inv_cell(bg_min, cx, cy, -1000 - i));
     }
     for i in 0..9 {
-        cells.push(inv_cell(
-            bg_min,
-            8.0 + i as f32 * INV_PITCH,
-            111.0,
-            36 + i as i32,
-        ));
+        cells.push(inv_cell(bg_min, 8.0 + i as f32 * INV_PITCH, 111.0, 36 + i));
     }
     cells
 }
@@ -2931,7 +2916,7 @@ impl ScreensUi {
                 bg_min.x + 98.0,
                 bg_min.y + 6.0,
                 1.0,
-                &self.lang.get("container.crafting"),
+                self.lang.get("container.crafting"),
                 (63, 63, 63),
                 false,
             );
@@ -3522,7 +3507,7 @@ impl ScreensUi {
                 bg_min.x + 8.0,
                 bg_min.y + main_y - 10.0,
                 1.0,
-                &self.lang.get("container.inventory"),
+                self.lang.get("container.inventory"),
                 title_rgb,
                 false,
             );

@@ -287,7 +287,7 @@ fn inventory_crafting_result(inv: &Inventory) -> Option<ItemStack> {
 /// Take the 2x2 crafting result onto the cursor, consuming one
 /// ingredient from every nonempty grid cell on success.
 fn take_crafting_result(inv: &mut Inventory) -> bool {
-    let mut grid: Vec<Option<ItemStack>> = inv.crafting.iter().cloned().collect();
+    let mut grid: Vec<Option<ItemStack>> = inv.crafting.to_vec();
     let max_stack =
         mc189_sim::crafting::crafting_result(&grid, 2, 2).map_or(64, |r| max_stack_for_id(r.id));
     if mc189_sim::crafting::take_crafting_result(&mut grid, 2, 2, &mut inv.cursor, max_stack)
@@ -295,8 +295,8 @@ fn take_crafting_result(inv: &mut Inventory) -> bool {
     {
         return false;
     }
-    for i in 0..4 {
-        inv.crafting[i] = grid[i].clone();
+    for (dst, src) in inv.crafting.iter_mut().zip(&grid) {
+        *dst = src.clone();
     }
     true
 }
@@ -483,7 +483,7 @@ fn pickup_slot(
         // place one item; incompatible stacks do nothing.
         match (slot.clone(), cursor.clone()) {
             (Some(mut existing), None) => {
-                let take = (existing.count + 1) / 2;
+                let take = existing.count.div_ceil(2);
                 existing.count -= take;
                 *cursor = Some(ItemStack {
                     count: take,
@@ -626,18 +626,18 @@ fn apply_container_click(
 enum OpenContainer {
     Crafting {
         pos: BlockPos,
-        grid: [Option<ItemStack>; 9],
+        grid: Box<[Option<ItemStack>; 9]>,
     },
     Chest {
         pos: BlockPos,
         state: Box<mc189_sim::tile_entities::ChestState>,
     },
     Ender {
-        state: mc189_sim::tile_entities::ChestState,
+        state: Box<mc189_sim::tile_entities::ChestState>,
     },
     Furnace {
         pos: BlockPos,
-        state: mc189_sim::inventory::FurnaceState,
+        state: Box<mc189_sim::inventory::FurnaceState>,
     },
     Stub {
         pos: BlockPos,
@@ -4517,7 +4517,7 @@ impl PlayApp {
                 UiScreen::CraftingTable,
                 OpenContainer::Crafting {
                     pos,
-                    grid: std::array::from_fn(|_| None),
+                    grid: Box::new(std::array::from_fn(|_| None)),
                 },
             ),
             GuiBlockKind::Chest | GuiBlockKind::TrappedChest => {
@@ -4537,7 +4537,7 @@ impl PlayApp {
             GuiBlockKind::EnderChest => (
                 UiScreen::Chest,
                 OpenContainer::Ender {
-                    state: self.ender_chest.clone(),
+                    state: Box::new(self.ender_chest.clone()),
                 },
             ),
             GuiBlockKind::Furnace => {
@@ -4545,7 +4545,13 @@ impl PlayApp {
                     Some(TileEntityState::Furnace(f)) => f,
                     _ => mc189_sim::inventory::FurnaceState::new(),
                 };
-                (UiScreen::Furnace, OpenContainer::Furnace { pos, state })
+                (
+                    UiScreen::Furnace,
+                    OpenContainer::Furnace {
+                        pos,
+                        state: Box::new(state),
+                    },
+                )
             }
             GuiBlockKind::Stub => {
                 let title = block_display_name(block_id, 0);
@@ -4609,7 +4615,7 @@ impl PlayApp {
                 eprintln!("cascade-gui: close chest pos={pos:?}");
             }
             OpenContainer::Ender { state } => {
-                self.ender_chest = state.clone();
+                self.ender_chest = (**state).clone();
                 eprintln!("cascade-gui: close ender chest (personal store synced)");
             }
             OpenContainer::Furnace { pos, state } => {
@@ -4617,7 +4623,7 @@ impl PlayApp {
                     store_te_state(
                         &mut self.world.store,
                         *pos,
-                        &TileEntityState::Furnace(state.clone()),
+                        &TileEntityState::Furnace((**state).clone()),
                     );
                 } else {
                     clear_te_state(&mut self.world.store, *pos);
@@ -4641,23 +4647,23 @@ impl PlayApp {
     fn writeback_open_te(&mut self) {
         use mc189_sim::tile_entities::{ChestState, TileEntityState};
         enum Wb {
-            Te(BlockPos, TileEntityState),
-            Ender(ChestState),
+            Te(BlockPos, Box<TileEntityState>),
+            Ender(Box<ChestState>),
             None,
         }
         let wb = match &self.open_container {
             Some(OpenContainer::Chest { pos, state }) => {
-                Wb::Te(*pos, TileEntityState::Chest(state.clone()))
+                Wb::Te(*pos, Box::new(TileEntityState::Chest(state.clone())))
             }
             Some(OpenContainer::Furnace { pos, state }) => {
-                Wb::Te(*pos, TileEntityState::Furnace(state.clone()))
+                Wb::Te(*pos, Box::new(TileEntityState::Furnace((**state).clone())))
             }
-            Some(OpenContainer::Ender { state }) => Wb::Ender(state.clone()),
+            Some(OpenContainer::Ender { state }) => Wb::Ender(Box::new((**state).clone())),
             _ => Wb::None,
         };
         match wb {
             Wb::Te(pos, state) => store_te_state(&mut self.world.store, pos, &state),
-            Wb::Ender(state) => self.ender_chest = state,
+            Wb::Ender(state) => self.ender_chest = *state,
             Wb::None => {}
         }
     }
@@ -4736,7 +4742,7 @@ impl PlayApp {
                 let before_result = state.result.as_ref().map_or(0, |s| u32::from(s.count));
                 state.tick();
                 let after_result = state.result.as_ref().map_or(0, |s| u32::from(s.count));
-                Some((*pos, state.clone(), before_result, after_result))
+                Some((*pos, (**state).clone(), before_result, after_result))
             }
             _ => None,
         };
@@ -6005,11 +6011,11 @@ impl eframe::App for PlayApp {
                     "cascade-animals: interact id={animal_id} item={held:?} sneak={sneak} outcome={outcome:?} {note}"
                 );
             }
-        } else if use_pressed && can_act && gui_open_kind.is_some() {
+        } else if let Some((pos, kind)) = gui_open_kind {
             // Block activation wins over place/eat (sneak already
             // filtered out by the dispatch): open the container
             // screen instead of placing against the GUI block.
-            let (pos, kind) = gui_open_kind.expect("branch guarded by gui_open_kind");
+            // (`gui_open_kind` already incorporates the press/gate.)
             if mc189_sim::survival::cancel_eating(&mut self.eating) {
                 self.hand.eating = false;
             }
@@ -6438,10 +6444,8 @@ impl eframe::App for PlayApp {
         // foods, scroll-only) clamp to the last HUD slot.
         let creative = self.gamemode == GameMode::Creative;
         let mut hotbar = hud_hotbar_rows(&self.inventory);
-        for row in hotbar.iter_mut() {
-            if let Some((id, count)) = row {
-                *count = crate::hud::creative_display_count(*count, *id, creative);
-            }
+        for (id, count) in hotbar.iter_mut().flatten() {
+            *count = crate::hud::creative_display_count(*count, *id, creative);
         }
         let mut hotbar_damage = [0u16; 9];
         for (slot, damage) in hotbar_damage.iter_mut().enumerate() {
@@ -6532,11 +6536,12 @@ impl eframe::App for PlayApp {
                     Some(crate::screens_ui::InventoryUiEvent::CreativeGive(stack)) => {
                         give_creative_stack(&mut self.inventory, stack);
                     }
-                    Some(crate::screens_ui::InventoryUiEvent::TakeResult) => {
-                        if take_crafting_result(&mut self.inventory) {
-                            eprintln!("cascade-crafting: took 2x2 result onto cursor");
-                        }
+                    Some(crate::screens_ui::InventoryUiEvent::TakeResult)
+                        if take_crafting_result(&mut self.inventory) =>
+                    {
+                        eprintln!("cascade-crafting: took 2x2 result onto cursor");
                     }
+                    Some(crate::screens_ui::InventoryUiEvent::TakeResult) => {}
                     None => {}
                 }
                 ui_action
