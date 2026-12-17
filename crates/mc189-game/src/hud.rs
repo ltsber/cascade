@@ -1081,7 +1081,11 @@ fn create_crosshair_gl(gl: &glow::Context) -> Option<Arc<CrosshairGl>> {
         )?;
         let fs = compile(
             glow::FRAGMENT_SHADER,
-            "precision mediump float;\nvoid main() { gl_FragColor = vec4(1.0, 1.0, 1.0, 1.0); }\n",
+            // No `precision` statement: the egui_glow context is
+            // desktop GL, where the ES precision statement is a
+            // syntax error (live-verified: compile failed, logged
+            // once, no crosshair drawn).
+            "void main() { gl_FragColor = vec4(1.0, 1.0, 1.0, 1.0); }\n",
         )?;
         let program = gl.create_program().ok()?;
         gl.attach_shader(program, vs);
@@ -1160,6 +1164,11 @@ fn draw_crosshair_gl(
             glow::ONE_MINUS_DST_COLOR,
             glow::ZERO,
         );
+        // egui_glow sets the viewport to this callback's rect before
+        // invoking us; our vertices are full-screen NDC, so restore
+        // the full viewport first (`prepare_painting` resets state
+        // again after the callback returns).
+        gl.viewport(0, 0, sw as i32, sh as i32);
         gl.use_program(Some(cg.program));
         gl.bind_vertex_array(Some(cg.vao));
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(cg.vbo));

@@ -23,6 +23,7 @@ pub mod animals;
 pub mod breaking;
 pub mod collision;
 pub mod crafting;
+pub mod drop_store;
 pub mod entities;
 pub mod fluids;
 pub mod gamemode;

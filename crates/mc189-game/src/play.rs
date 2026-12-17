@@ -2503,6 +2503,14 @@ fn block_intersects_player(player: &PlayerBody, pos: BlockPos) -> bool {
     (0..3).all(|i| bmin[i] < max[i] && min[i] < bmin[i] + 1.0)
 }
 
+/// Placement target predicate (KD#33): air or any fluid cell (water
+/// 8/9, lava 10/11) is replaceable, so placing against a fluid cell
+/// replaces it (vanilla replaceable behaviour for the raycast that
+/// passes through fluids).
+fn placement_cell_ok(state: BlockState) -> bool {
+    state.is_air() || (8..=11).contains(&state.id().get())
+}
+
 // ---------------------------------------------------------------------------
 // Atlas loading (real assets, with procedural fallback)
 // ---------------------------------------------------------------------------
@@ -5587,7 +5595,9 @@ impl eframe::App for PlayApp {
             inventory_open_now,
             inv_pressed,
             self.captured,
-            any_other_screen,
+            // Chat input counts as an open screen here: typing `e`
+            // into the chat must not open the inventory over it.
+            any_other_screen || self.chat.is_open(),
         ) {
             InventoryToggle::Open => {
                 if mc189_sim::survival::cancel_eating(&mut self.eating) {
@@ -5618,6 +5628,7 @@ impl eframe::App for PlayApp {
         // E also closes an open container screen (vanilla closes
         // the current GUI on the inventory key), writing state back.
         if inv_pressed
+            && !self.chat.is_open()
             && self.open_container.is_some()
             && matches!(
                 self.screens.screen(),
@@ -6099,7 +6110,7 @@ impl eframe::App for PlayApp {
                     if block_id != 0
                         && (0..256).contains(&target.y)
                         && self.world.is_loaded(target.chunk_pos())
-                        && self.world.block(target).is_air()
+                        && placement_cell_ok(self.world.block(target))
                         && !block_intersects_player(&self.player, target)
                         && self
                             .world
@@ -6966,7 +6977,10 @@ mod tests {
         // loaded+meshed -> reprepare (old mesh stays drawable),
         // loaded+unmeshed -> first prepare, unloaded -> nothing
         // (it re-queues on regeneration, never strand it here).
-        assert_eq!(mesh_requeue_target(true, true), Some(MeshRequeue::Reprepare));
+        assert_eq!(
+            mesh_requeue_target(true, true),
+            Some(MeshRequeue::Reprepare)
+        );
         assert_eq!(mesh_requeue_target(true, false), Some(MeshRequeue::Prepare));
         assert_eq!(mesh_requeue_target(false, true), None);
         assert_eq!(mesh_requeue_target(false, false), None);
@@ -9506,5 +9520,19 @@ mod tests {
         assert_eq!(ids, vec![live, live], "stale id dropped, live kept");
         prune_animal_ids(&mut ids, &animals);
         assert_eq!(ids, vec![live, live]);
+    }
+
+    #[test]
+    fn placement_cell_ok_air_and_fluids() {
+        assert!(placement_cell_ok(BlockState::AIR));
+        for id in [8u8, 9, 10, 11] {
+            assert!(
+                placement_cell_ok(BlockState::new(BlockId(id), 0)),
+                "fluid id {id}"
+            );
+        }
+        assert!(placement_cell_ok(BlockState::new(BlockId(8), 3)));
+        assert!(!placement_cell_ok(BlockState::new(BlockId(1), 0)));
+        assert!(!placement_cell_ok(BlockState::new(BlockId(7), 0)));
     }
 }

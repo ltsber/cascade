@@ -291,37 +291,77 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Decode Java modified UTF-8 (as used by NBT strings): standard UTF-8
-/// except NUL is encoded as 0xC0 0x80 and supplementary characters arrive
-/// as surrogate pairs. The NUL special case is handled; surrogate pairs
-/// are passed through the standard decoder best-effort (1.8.9 save names
-/// are overwhelmingly ASCII).
+/// Decode Java modified UTF-8 (as used by NBT strings) one encoded
+/// character at a time: 1-byte ASCII; 2-byte BMP including the
+/// modified NUL pair `0xC0 0x80`; 3-byte BMP; and supplementary
+/// scalars encoded as a high+low UTF-16 surrogate pair (each three
+/// bytes). Lone surrogates are rejected because Rust `String` cannot
+/// hold them (Java's `DataInput.readUTF` can, as a `char`); truncated
+/// sequences, standard 4-byte UTF-8, and overlong forms other than
+/// the NUL pair are rejected too.
 fn decode_modified_utf8(raw: &[u8]) -> Result<String, Error> {
-    // Fast path: valid UTF-8 goes straight to an owned `String` — no
-    // intermediate `Vec<u8>`, no scan for the modified-NUL pair. The pair
-    // `[0xC0, 0x80]` is invalid standard UTF-8, so it can never appear in
-    // the `Ok` branch; a raw NUL byte is valid UTF-8 and decodes to the
-    // same `'\0'` char the slow path below would produce. Anything invalid
-    // falls through to the slow path unchanged (same accept/reject result).
-    if let Ok(s) = std::str::from_utf8(raw) {
-        return Ok(s.to_owned());
-    }
     let mut out = String::with_capacity(raw.len());
-    let mut i = 0;
+    let mut i = 0usize;
     while i < raw.len() {
-        let b = raw[i];
-        if b == 0xC0 && i + 1 < raw.len() && raw[i + 1] == 0x80 {
-            out.push('\0');
-            i += 2;
-        } else if b < 0x80 {
-            out.push(b as char);
+        let b0 = raw[i];
+        if b0 < 0x80 {
+            out.push(b0 as char);
             i += 1;
+        } else if (0xC0..=0xDF).contains(&b0) {
+            let b1 = *raw.get(i + 1).ok_or(Error::InvalidUtf8)?;
+            if b0 == 0xC0 {
+                if b1 != 0x80 {
+                    return Err(Error::InvalidUtf8);
+                }
+                out.push('\0');
+            } else {
+                if b0 < 0xC2 || (b1 & 0xC0) != 0x80 {
+                    return Err(Error::InvalidUtf8);
+                }
+                let cp = (u32::from(b0 & 0x1F) << 6) | u32::from(b1 & 0x3F);
+                let ch = char::from_u32(cp).ok_or(Error::InvalidUtf8)?;
+                out.push(ch);
+            }
+            i += 2;
+        } else if (0xE0..=0xEF).contains(&b0) {
+            let b1 = *raw.get(i + 1).ok_or(Error::InvalidUtf8)?;
+            let b2 = *raw.get(i + 2).ok_or(Error::InvalidUtf8)?;
+            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 {
+                return Err(Error::InvalidUtf8);
+            }
+            let cp =
+                (u32::from(b0 & 0x0F) << 12) | (u32::from(b1 & 0x3F) << 6) | u32::from(b2 & 0x3F);
+            if cp < 0x800 {
+                return Err(Error::InvalidUtf8);
+            }
+            i += 3;
+            if (0xD800..=0xDBFF).contains(&cp) {
+                let c0 = *raw.get(i).ok_or(Error::InvalidUtf8)?;
+                let c1 = *raw.get(i + 1).ok_or(Error::InvalidUtf8)?;
+                let c2 = *raw.get(i + 2).ok_or(Error::InvalidUtf8)?;
+                if !(0xE0..=0xEF).contains(&c0) || (c1 & 0xC0) != 0x80 || (c2 & 0xC0) != 0x80 {
+                    return Err(Error::InvalidUtf8);
+                }
+                let low = (u32::from(c0 & 0x0F) << 12)
+                    | (u32::from(c1 & 0x3F) << 6)
+                    | u32::from(c2 & 0x3F);
+                if !(0xDC00..=0xDFFF).contains(&low) {
+                    return Err(Error::InvalidUtf8);
+                }
+                let scalar = 0x1_0000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
+                let ch = char::from_u32(scalar).ok_or(Error::InvalidUtf8)?;
+                out.push(ch);
+                i += 3;
+            } else if (0xDC00..=0xDFFF).contains(&cp) {
+                return Err(Error::InvalidUtf8);
+            } else {
+                let ch = char::from_u32(cp).ok_or(Error::InvalidUtf8)?;
+                out.push(ch);
+            }
         } else {
-            // Fall back: decode one UTF-8 char starting here.
-            let s = std::str::from_utf8(&raw[i..]).map_err(|_| Error::InvalidUtf8)?;
-            let ch = s.chars().next().ok_or(Error::InvalidUtf8)?;
-            out.push(ch);
-            i += ch.len_utf8();
+            // Continuation byte at a character boundary, a 4-byte
+            // UTF-8 lead, or 0xF8..=0xFF: never modified UTF-8.
+            return Err(Error::InvalidUtf8);
         }
     }
     Ok(out)
@@ -514,5 +554,66 @@ mod tests {
             0x0A, 0x00, 0x01, b'r', 0x07, 0x00, 0x01, b'b', 0xFF, 0xFF, 0xFF, 0xFF,
         ];
         assert_eq!(parse_root(bytes), Err(Error::InvalidLength(-1)));
+    }
+
+    #[test]
+    fn modified_utf8_per_char_decoder_pins() {
+        // ASCII regression (including both allowed NUL encodings).
+        assert_eq!(decode_modified_utf8(b"hello"), Ok("hello".into()));
+        assert_eq!(decode_modified_utf8(b""), Ok(String::new()));
+        assert_eq!(decode_modified_utf8(&[0x00]), Ok("\0".into()));
+        assert_eq!(decode_modified_utf8(&[0xC0, 0x80]), Ok("\0".into()));
+        // 2-byte and 3-byte BMP.
+        assert_eq!(decode_modified_utf8(&[0xC3, 0xA9]), Ok("é".into()));
+        assert_eq!(decode_modified_utf8(&[0xE2, 0x82, 0xAC]), Ok("€".into()));
+        // Multibyte before the modified NUL pair in one string.
+        assert_eq!(
+            decode_modified_utf8(&[0xC3, 0xA9, 0xC0, 0x80, b'z']),
+            Ok("é\0z".into())
+        );
+        // Supplementary scalar U+1F600 as encoded D83D DE00 surrogate
+        // pair (ED A0 BD ED B8 80).
+        assert_eq!(
+            decode_modified_utf8(&[0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80]),
+            Ok("\u{1F600}".into())
+        );
+        // Lone surrogates: high alone, low alone, high+high.
+        assert_eq!(
+            decode_modified_utf8(&[0xED, 0xA0, 0xBD]),
+            Err(Error::InvalidUtf8)
+        );
+        assert_eq!(
+            decode_modified_utf8(&[0xED, 0xB8, 0x80]),
+            Err(Error::InvalidUtf8)
+        );
+        assert_eq!(
+            decode_modified_utf8(&[0xED, 0xA0, 0xBD, 0xED, 0xA0, 0xBD]),
+            Err(Error::InvalidUtf8)
+        );
+        // Truncated sequences.
+        assert_eq!(decode_modified_utf8(&[0xC0]), Err(Error::InvalidUtf8));
+        assert_eq!(decode_modified_utf8(&[0xC3]), Err(Error::InvalidUtf8));
+        assert_eq!(decode_modified_utf8(&[0xE2, 0x82]), Err(Error::InvalidUtf8));
+        assert_eq!(
+            decode_modified_utf8(&[0xED, 0xA0, 0xBD, 0xED, 0xB8]),
+            Err(Error::InvalidUtf8)
+        );
+        // Overlong outside the NUL pair, and 4-byte standard UTF-8.
+        assert_eq!(decode_modified_utf8(&[0xC0, 0x81]), Err(Error::InvalidUtf8));
+        assert_eq!(decode_modified_utf8(&[0xC1, 0xBF]), Err(Error::InvalidUtf8));
+        assert_eq!(
+            decode_modified_utf8(&[0xE0, 0x80, 0xAF]),
+            Err(Error::InvalidUtf8)
+        );
+        assert_eq!(
+            decode_modified_utf8(&[0xF0, 0x9F, 0x98, 0x80]),
+            Err(Error::InvalidUtf8)
+        );
+        // Multibyte + NUL survives the full NBT string wire round-trip.
+        let root = Tag::Str("é\0z".into());
+        let bytes = write_root("", &root).unwrap();
+        let (_, back, consumed) = parse_root(&bytes).unwrap();
+        assert_eq!(consumed, bytes.len());
+        assert_eq!(back, root);
     }
 }

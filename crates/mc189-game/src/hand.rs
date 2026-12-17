@@ -50,8 +50,9 @@ use std::collections::BTreeMap;
 /// `EntityLivingBase.swing` uses a 6-tick swing-progress cycle
 /// (MEDIUM confidence on the constant, HIGH on the feel).
 pub const SWING_DURATION_TICKS: f32 = 6.0;
-/// Peak arm pitch during a swing, radians (~66 degrees).
-pub const SWING_MAX_ANGLE: f32 = 1.15;
+/// Peak arm pitch during a swing, radians (~57 degrees;
+/// retuned from 1.15 so the swing peak clears near plane 0.1).
+pub const SWING_MAX_ANGLE: f32 = 1.0;
 /// Atlas sprite name registered for the copied steve arm region.
 pub const ARM_TEXTURE_NAME: &str = "entity/steve_arm";
 
@@ -1214,13 +1215,15 @@ mod tests {
 
     #[test]
     fn hand_forward_extent_guard() {
-        // Min forward extent (distance from
-        // the eye plane along camera forward to the closest hand/item
-        // vertex, from the real builder) must stay > 0.40 at idle/eat
-        // and > 0.0 at swing peak. The swing-peak item reaches only
-        // ~0.06, below Camera::NEAR (0.1) — the documented
-        // pre-existing near-clip — so its gate is being in front of
-        // the eye plane at all, not clearing NEAR.
+        // KD#34: min forward extent (distance from the eye plane
+        // along camera forward to the closest hand/item vertex,
+        // from the real builder) must stay > 0.40 at idle/eat and
+        // exceed Camera::NEAR (0.10) at swing peak and over the
+        // whole swing curve. Before the retune the swing peak/curve
+        // reached only 0.0607 (below NEAR); lowering SWING_MAX_ANGLE
+        // 1.15 -> 1.00 raises it to 0.1509 while idle/eat stay at
+        // their measured baselines (idle item 0.7219/hand 0.4864,
+        // eat item 0.5683/hand 0.4815), pinned within +/-0.05.
         let atlas = test_atlas();
         let eye = [8.5, 65.62, 8.5];
         let eye_f: V3 = [eye[0] as f32, eye[1] as f32, eye[2] as f32];
@@ -1255,20 +1258,24 @@ mod tests {
         let eat_item = min_forward(&eat, false);
         let eat_hand = min_forward(&eat, true);
         assert!(
-            idle_item > 0.40,
-            "idle item min-forward {idle_item:.4} (hand {idle_hand:.4}) <= 0.40"
+            idle_item > 0.40 && (idle_item - 0.7219).abs() <= 0.05,
+            "KD#34 idle item min-forward {idle_item:.4} (hand {idle_hand:.4}) \
+             outside 0.40/0.7219 +/- 0.05"
         );
         assert!(
-            idle_hand > 0.40,
-            "idle hand min-forward {idle_hand:.4} (item {idle_item:.4}) <= 0.40"
+            idle_hand > 0.40 && (idle_hand - 0.4864).abs() <= 0.05,
+            "KD#34 idle hand min-forward {idle_hand:.4} (item {idle_item:.4}) \
+             outside 0.40/0.4864 +/- 0.05"
         );
         assert!(
-            eat_item > 0.40,
-            "eat item min-forward {eat_item:.4} (hand {eat_hand:.4}) <= 0.40"
+            eat_item > 0.40 && (eat_item - 0.5683).abs() <= 0.05,
+            "KD#34 eat item min-forward {eat_item:.4} (hand {eat_hand:.4}) \
+             outside 0.40/0.5683 +/- 0.05"
         );
         assert!(
-            eat_hand > 0.40,
-            "eat hand min-forward {eat_hand:.4} (item {eat_item:.4}) <= 0.40"
+            eat_hand > 0.40 && (eat_hand - 0.4815).abs() <= 0.05,
+            "KD#34 eat hand min-forward {eat_hand:.4} (item {eat_item:.4}) \
+             outside 0.40/0.4815 +/- 0.05"
         );
 
         // Full swing curve, sampled; the peak is p = 0.5.
@@ -1289,19 +1296,22 @@ mod tests {
         let swing_peak_item = min_forward(&peak, false);
         let swing_peak_hand = min_forward(&peak, true);
         assert!(
-            swing_peak_item > 0.0,
-            "swing-peak item min-forward {swing_peak_item:.4} (hand {swing_peak_hand:.4}, \
-             curve min {swing_curve_min:.4} at t={swing_curve_min_t:.2}) <= 0.0"
+            swing_peak_item > 0.10,
+            "KD#34 swing-peak item min-forward {swing_peak_item:.4} (before 0.0607, \
+             after 0.1509; hand {swing_peak_hand:.4}, curve min {swing_curve_min:.4} \
+             at t={swing_curve_min_t:.2}) <= NEAR 0.10"
         );
         assert!(
-            swing_peak_hand > 0.0,
-            "swing-peak hand min-forward {swing_peak_hand:.4} (item {swing_peak_item:.4}, \
-             curve min {swing_curve_min:.4} at t={swing_curve_min_t:.2}) <= 0.0"
+            swing_peak_hand > 0.10,
+            "KD#34 swing-peak hand min-forward {swing_peak_hand:.4} (before 0.0607, \
+             after 0.1509; item {swing_peak_item:.4}, curve min {swing_curve_min:.4} \
+             at t={swing_curve_min_t:.2}) <= NEAR 0.10"
         );
         assert!(
-            swing_curve_min > 0.0,
-            "swing curve min-forward {swing_curve_min:.4} at t={swing_curve_min_t:.2} \
-             (peak item {swing_peak_item:.4}, hand {swing_peak_hand:.4}) <= 0.0"
+            swing_curve_min > 0.10,
+            "KD#34 swing curve min-forward {swing_curve_min:.4} at t={swing_curve_min_t:.2} \
+             (before 0.0607, after 0.1509; peak item {swing_peak_item:.4}, \
+             hand {swing_peak_hand:.4}) <= NEAR 0.10"
         );
     }
 

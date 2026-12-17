@@ -113,6 +113,7 @@
 //!   (the goal owns all velocity).
 
 use crate::collision::{has_collision, move_entity_with_cursor, SectionCursor};
+use crate::drop_store::DropStore;
 use crate::entities::{can_despawn, dist, AiContext, AiScheduler, Entity, MUTEX_MOVE};
 use crate::player::{
     BlockWorld, PlayerBody, GRAVITY_DRAG, GRAVITY_PER_TICK, JUMP_VELOCITY, LIQUID_GRAVITY_PER_TICK,
@@ -295,14 +296,14 @@ pub const ITEM_MUSHROOM_STEW: u16 = 282;
 /// a chicken lay.
 pub const ITEM_EGG: u16 = 344;
 /// Ticks a freshly laid egg record waits before it can be picked up
-/// (vanilla item-entity pickup delay candidate).
-pub const EGG_PICKUP_DELAY_TICKS: u32 = 10;
-/// Ticks a dropped-item record lives before it expires (vanilla
-/// item despawn candidate, 5 minutes).
-pub const DROPPED_ITEM_DESPAWN_TICKS: u32 = 6000;
-/// 3D distance (blocks, inclusive) within which
-/// [`AnimalWorld::collect_dropped_items`] picks a record up.
-pub const DROPPED_ITEM_PICKUP_RADIUS: f64 = 1.0;
+/// (alias of [`crate::drop_store::DROP_PICKUP_DELAY`]).
+pub const EGG_PICKUP_DELAY_TICKS: u32 = crate::drop_store::DROP_PICKUP_DELAY;
+/// Ticks a dropped-item record lives before it expires (alias of
+/// [`crate::drop_store::DROP_DESPAWN_TICKS`], 5 minutes).
+pub const DROPPED_ITEM_DESPAWN_TICKS: u32 = crate::drop_store::DROP_DESPAWN_TICKS;
+/// Horizontal pickup radius (blocks, inclusive) for dropped eggs
+/// (alias of [`crate::drop_store::DROP_PICKUP_RADIUS`]).
+pub const DROPPED_ITEM_PICKUP_RADIUS: f64 = crate::drop_store::DROP_PICKUP_RADIUS;
 /// Void guard line: an airborne animal strictly below this y is
 /// removed silently after the bridge move (no ground exists below
 /// the 1.8.9 build height; see module docs).
@@ -1127,28 +1128,14 @@ pub struct PendingBlockChange {
     pub state: BlockState,
 }
 
-/// One dropped-item record: the sim-side stand-in for a
-/// vanilla item entity (materialising `EntityKind::Item` wire
-/// entities is the caller's job). Recorded when a chicken lays an
-/// egg; aged every [`AnimalWorld::tick`]; collected (and removed)
-/// by [`AnimalWorld::collect_dropped_items`]; expires when
-/// `despawn_ticks_left` reaches 0. `id` is a record-local counter
-/// (separate namespace from animal ids — no animal id-sequence or
-/// RNG-stream effect).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct DroppedItem {
-    pub id: u32,
-    /// Feet-centre position the item was laid at (blocks).
-    pub pos: [f64; 3],
-    /// Raw 1.8.9 item id (egg = [`ITEM_EGG`]).
-    pub item: u16,
-    /// Stack count (always 1 for laid eggs today).
-    pub count: u8,
-    /// Ticks until pickup is allowed (counts down to 0).
-    pub pickup_delay_ticks: u32,
-    /// Ticks until the record expires (counts down to 0 → removed).
-    pub despawn_ticks_left: u32,
-}
+/// One dropped-item record (alias of the shared drop store entity).
+/// Laid eggs live in the animal world's [`DropStore`]: spawned with
+/// [`DropStore::spawn_egg`] when a chicken lays, ticked (gravity,
+/// ground rest, delay/despawn countdown) at the start of
+/// [`AnimalWorld::tick_with_input`], and collected through
+/// [`AnimalWorld::collect_dropped_items`] /
+/// [`AnimalWorld::collect_dropped_items_with`].
+pub type DroppedItem = crate::drop_store::DropEntity;
 
 /// Per-tick player input for the bridge. `tick` is the
 /// `sneaking: false` shorthand. Appended `walk_bounds`;
@@ -1210,10 +1197,9 @@ pub struct AnimalWorld {
     /// [`AnimalWorld::take_pending_block_changes`]; grows by at
     /// most one entry per graze completion per tick while undrained.
     pending_block_changes: Vec<PendingBlockChange>,
-    /// Live dropped-item records (laid eggs). Aged in
-    /// `tick_with_input`; removed on pickup-collection or expiry.
-    dropped_items: Vec<DroppedItem>,
-    next_dropped_item_id: u32,
+    /// Shared world drop store: laid eggs live here alongside any
+    /// other item entities the caller routes through the same store.
+    drop_store: DropStore,
     /// Section spatial index: section → entity ids (insertion order
     /// within a section is an implementation detail; every query
     /// reduces by `(dist, spawn index)` explicitly). Rebuilt from
@@ -1249,8 +1235,7 @@ impl AnimalWorld {
             tick_count: 0,
             pending_events: Vec::new(),
             pending_block_changes: Vec::new(),
-            dropped_items: Vec::new(),
-            next_dropped_item_id: 1,
+            drop_store: DropStore::new(),
             section_index: FastMap::default(),
             section_of: FastMap::default(),
             id_to_idx: vec![u32::MAX],
@@ -1441,22 +1426,31 @@ impl AnimalWorld {
         }
         let mut events = std::mem::take(&mut self.pending_events);
 
-        // Dropped-item aging (records laid on earlier
-        // ticks; this tick's lays start ageing next tick). No RNG.
-        for item in &mut self.dropped_items {
-            item.pickup_delay_ticks = item.pickup_delay_ticks.saturating_sub(1);
-            item.despawn_ticks_left = item.despawn_ticks_left.saturating_sub(1);
+        // Dropped-item tick (records laid on earlier ticks; this
+        // tick's lays start ageing next tick): physics, ground rest,
+        // pickup-delay/despawn countdown, despawn removal. No RNG.
+        {
+            let drop_store = &mut self.drop_store;
+            let ground_y = |x: f64, z: f64| -> Option<f64> {
+                let bx = x.floor() as i32;
+                let bz = z.floor() as i32;
+                for y in (0..=255_i32).rev() {
+                    let state = world.block_at(bx, y, bz);
+                    if !state.is_air() && !matches!(state.id().get(), 8..=11) {
+                        return Some(y as f64 + 1.0);
+                    }
+                }
+                None
+            };
+            drop_store.tick(&ground_y);
         }
-        self.dropped_items
-            .retain(|item| item.despawn_ticks_left > 0);
 
         // Disjoint-borrow split: scheduler/entity (in `animals`) and the
         // shared RNG stream evolve together per animal.
         let animals = &mut self.animals;
         let rng = &mut self.rng;
         let pending_block_changes = &mut self.pending_block_changes;
-        let dropped_items = &mut self.dropped_items;
-        let next_dropped_item_id = &mut self.next_dropped_item_id;
+        let drop_store = &mut self.drop_store;
         let section_index = &mut self.section_index;
         let section_of = &mut self.section_of;
         let id_to_idx = &mut self.id_to_idx;
@@ -1880,19 +1874,11 @@ impl AnimalWorld {
                             id,
                             pos: state.entity.pos,
                         });
-                        // Record the laid egg as a dropped
-                        // item (callers collect it via
-                        // `collect_dropped_items`; no RNG draws).
-                        let item_id = *next_dropped_item_id;
-                        *next_dropped_item_id = next_dropped_item_id.wrapping_add(1);
-                        dropped_items.push(DroppedItem {
-                            id: item_id,
-                            pos: state.entity.pos,
-                            item: ITEM_EGG,
-                            count: 1,
-                            pickup_delay_ticks: EGG_PICKUP_DELAY_TICKS,
-                            despawn_ticks_left: DROPPED_ITEM_DESPAWN_TICKS,
-                        });
+                        // Route the laid egg through the shared drop
+                        // store (deterministic velocity, zero RNG
+                        // draws; callers collect via
+                        // `collect_dropped_items_with`).
+                        drop_store.spawn_egg(state.entity.pos);
                         state.egg_timer =
                             EGG_TIMER_BASE + rng.next_int_bound(EGG_TIMER_BOUND) as u32;
                     }
@@ -2180,33 +2166,33 @@ impl AnimalWorld {
         std::mem::take(&mut self.pending_block_changes)
     }
 
-    /// Live dropped-item records (laid eggs), in lay
-    /// order. Aged by every tick; see [`DroppedItem`].
+    /// Live dropped-item records (laid eggs plus any other drops in
+    /// the shared store), in id order. Ticked by every
+    /// `tick_with_input`; see [`DroppedItem`].
     pub fn dropped_items(&self) -> &[DroppedItem] {
-        &self.dropped_items
+        self.drop_store.entities()
     }
 
-    /// Collect every pickup-ready dropped item within
-    /// [`DROPPED_ITEM_PICKUP_RADIUS`] of `player_pos` (3D, inclusive),
-    /// removing them from the world and returning the collected
-    /// records. Items still in their pickup delay, or
-    /// out of radius, stay. The caller credits the inventory
-    /// (play.rs pickup hook — integrator's); no RNG draws.
+    /// Collect every pickup-ready dropped item within pickup range of
+    /// `player_pos` (horizontal [`DROPPED_ITEM_PICKUP_RADIUS`],
+    /// `|Δy| <= 1.0`, inclusive), removing them from the world and
+    /// returning the collected records. Items still in pickup delay
+    /// or out of range stay. Caller credits unconditionally here;
+    /// use [`AnimalWorld::collect_dropped_items_with`] to refuse
+    /// uncreditable items without destroying them. No RNG draws.
     pub fn collect_dropped_items(&mut self, player_pos: [f64; 3]) -> Vec<DroppedItem> {
-        let mut picked = Vec::new();
-        let mut i = 0usize;
-        while i < self.dropped_items.len() {
-            let item = self.dropped_items[i];
-            if item.pickup_delay_ticks == 0
-                && dist(item.pos, player_pos) <= DROPPED_ITEM_PICKUP_RADIUS
-            {
-                picked.push(item);
-                self.dropped_items.remove(i);
-            } else {
-                i += 1;
-            }
-        }
-        picked
+        self.drop_store.collect(player_pos, &|_| true)
+    }
+
+    /// Collect through the shared store with a credit closure: only
+    /// the items `credit` accepts are taken; zero credit leaves the
+    /// entity in place, partial credit decrements the stack.
+    pub fn collect_dropped_items_with(
+        &mut self,
+        player_pos: [f64; 3],
+        credit: impl FnMut(&DroppedItem) -> u32,
+    ) -> Vec<DroppedItem> {
+        self.drop_store.collect_with(player_pos, credit)
     }
 
     /// Right-click interaction (precedence, first match
@@ -3319,7 +3305,7 @@ mod tests {
         debug_set_egg_timer(w.get_mut(id).unwrap(), 1);
         w.tick(&world, PLAYER_NEAR, None);
         assert_eq!(w.dropped_items().len(), 1);
-        w.dropped_items[0].despawn_ticks_left = 2;
+        w.drop_store.entities_mut()[0].despawn_ticks_left = 2;
         tick_n(&mut w, &world, 2);
         assert!(w.dropped_items().is_empty(), "expired record removed");
     }

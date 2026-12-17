@@ -1327,11 +1327,21 @@ pub fn total_points_for_level(level: u32) -> u32 {
     }
 }
 
+/// First level at which [`total_points_for_level`] saturates to
+/// `u32::MAX` in its f32-to-u32 cast: for `L >= 32` the polynomial is
+/// `(9L^2 - 325L + 4440)/2`, which crosses the `u32` ceiling
+/// (`2^32 - 1`) near `L = sqrt(2*(2^32 - 1)/9) ~= 30893`; under the
+/// f32 evaluation it first casts to `u32::MAX` at `L = 30913`
+/// (30912 still yields 4,294,961,920). Bounding the search here
+/// keeps results below the threshold bit-identical to the unbounded
+/// loop and makes `level_for_points(u32::MAX)` terminate at the cap.
+const MAX_XP_LEVEL: u32 = 30_913;
+
 /// Inverse of [`total_points_for_level`]: the level reached with
 /// `total` points and progress (`0.0..1.0`) toward the next level.
 pub fn level_for_points(total: u32) -> (u32, f32) {
     let mut level = 0u32;
-    while total_points_for_level(level + 1) <= total {
+    while level < MAX_XP_LEVEL && total_points_for_level(level + 1) <= total {
         level += 1;
     }
     let into_level = total - total_points_for_level(level);
@@ -1953,6 +1963,26 @@ mod tests {
         for l in [0u32, 1, 15, 16, 17, 30, 31, 50, 100] {
             assert_eq!(level_for_points(total_points_for_level(l)), (l, 0.0));
         }
+    }
+
+    #[test]
+    fn xp_level_for_points_saturates_at_cap() {
+        // Saturation boundary: level 30912 is still finite/unsaturated,
+        // level 30913 is the first cast to u32::MAX.
+        assert_eq!(total_points_for_level(30_912), 4_294_961_920);
+        assert_eq!(total_points_for_level(30_913), u32::MAX);
+
+        let (level, progress) = level_for_points(u32::MAX);
+        assert_eq!(level, 30_913);
+        assert!(progress >= 0.0, "progress {progress}");
+        assert_eq!(progress, 0.0);
+
+        // Just below saturation the unbounded search's result is
+        // preserved bit-for-bit: level 30912 with 5374 points into it.
+        let below = level_for_points(u32::MAX - 1);
+        assert_eq!(below.0, 30_912);
+        assert!(close(below.1, 5374.0 / 278_050.0));
+        assert_eq!(level_for_points(4_294_961_920), (30_912, 0.0));
     }
 
     #[test]
