@@ -47,39 +47,39 @@
 //!
 //! Vanilla coordinates (182x22 hotbar centred at the bottom, hearts/
 //! hunger row 39px above the bottom edge, XP bar 29px above it), scaled
-//! by [`gui_scale`] and converted to egui points via pixels-per-point.
-//! Vanilla "auto" picks the largest scale keeping a scaled size of
-//! at least 320x240 under ceiling division; [`gui_scale`] delegates
-//! to `mc189_gui::screens::gui_scale` (the single shared rule, also
-//! used by `screens_ui::auto_gui_scale`). At 1280x712 that gives 2
+//! by [`gui_scale_for_setting`] and converted to egui points via
+//! pixels-per-point. Vanilla "auto" picks the largest scale keeping a
+//! scaled size of at least 320x240 under ceiling division; both
+//! [`gui_scale`] (auto) and [`gui_scale_for_setting`] delegate to
+//! `mc189_gui::screens::gui_scale` (the single shared rule, also
+//! used by `screens_ui::auto_gui_scale`). At 1280x712 auto gives 2
 //! (ceil(712/3) = 238 < 240), at 1280x720 it gives 3, at 854x480 it
-//! gives 2, at 1920x1080 it gives 4.
+//! gives 2, at 1920x1080 it gives 4. Literal settings (1/2/3) pass
+//! through, matching `GuiScaleSetting::effective` in `screens_ui`.
 //!
 //! The only HUD text (hotbar stack counts, XP level number) draws
 //! with the vanilla bitmap font through
 //! [`crate::screens_ui::BitmapText`] at the same `unit` scale —
 //! glyphs 8 GUI px tall like every other screen — instead of egui's
-//! proportional font. Chat lines/input draw through [`draw_chat`]
-//! (local echo only; no network yet) with the existing chat
-//! settings from `screens_ui`.
+//! proportional font. Stack counts are the inventory counts: any
+//! count above 1 draws (a Creative give stack carries its real
+//! max-stack count, so full stacks read `64` like the original
+//! `/give` reference shot), count 1 never does. Block stacks draw
+//! as shaded iso cubes (top + two sides) when the mesher face table
+//! has a texture for every visible face (see [`iso_icon_eligible`]);
+//! other items and texture-less blocks fall back to flat icons.
+//! Chat lines/input draw through [`draw_chat`] (local echo only; no
+//! network yet) with the existing chat settings from `screens_ui`.
 //!
-//! # Integrator wiring (play.rs / main.rs, not done here)
+//! # Wiring (play.rs)
 //!
-//! 1. `main.rs`: add `mod hud;` next to `mod play;`.
-//! 2. `PlayApp`: add `hud_icons: crate::hud::HudIcons` (init
-//!    `HudIcons::new()`) and the assets root already used by
-//!    `load_atlas` (`CASCADE_ASSETS` or `local-assets/vanilla-1.8.9`,
-//!    thread it through or recompute the same candidate list).
-//! 3. In `update`, after the GL present / crosshair block (egui paints
-//!    last), before or after the `hud_box` debug boxes:
-//!    `crate::hud::draw(ctx, &hud_state, &assets_root, &mut self.hud_icons);`
-//! 4. Fill [`HudState`] cheaply: `health` from the player's
-//!    `mc189_sim::survival::HealthState.health`, `hunger` from
-//!    `FoodState.food.clamp(0, 20) as u32`, `xp_level`/`xp_progress`
-//!    from `level_for_points(total_xp)`, `selected_slot` from
-//!    `self.selected.min(8)`, `hotbar[i]` from the first 9 `HOTBAR`
-//!    entries as `Some((id as u16, 1))` (or the real inventory stack
-//!    count when one exists), `poison` from the poison potion effect.
+//! `PlayApp` owns a [`HudIcons`], a [`HudVisibility`] (F1 = hide all,
+//! F3 = debug box, default off) and a [`ChatState`]; each frame it
+//! builds a [`HudState`] from the sim (health, food, the inventory's
+//! first 9 slots with their real counts and damage, the gamemode
+//! gates `show_vitals`/`show_xp` = `hunger_affects()`, and the GUI
+//! scale setting) and calls [`draw_with_visibility`] + [`draw_chat`]
+//! after the GL present.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -193,6 +193,11 @@ pub struct HudState {
     /// (survival-only element alongside hearts/hunger); the
     /// integrator sets this from the gamemode.
     pub show_xp: bool,
+    /// GUI scale setting, raw 0..=3 (0 = Auto), as in
+    /// `screens_ui::GuiScaleSetting::raw`. Resolved through the one
+    /// shared rule by [`gui_scale_for_setting`] so the HUD matches
+    /// the egui zoom the screens use.
+    pub gui_scale_setting: u8,
 }
 
 impl HudState {
@@ -210,6 +215,7 @@ impl HudState {
             poison: false,
             show_vitals: true,
             show_xp: true,
+            gui_scale_setting: 0,
         }
     }
 
@@ -368,6 +374,7 @@ pub fn shake_offset(time_secs: f64, index: usize, unit: f32) -> f32 {
 /// `screens_ui::auto_gui_scale` — largest integer whose scaled size
 /// stays at least 320x240. Physical pixels in, scale factor out.
 /// Invalid/non-positive sizes read as scale 1.
+#[allow(dead_code)] // Auto entry point; live code uses gui_scale_for_setting
 pub fn gui_scale(screen_w_px: f32, screen_h_px: f32) -> f32 {
     if !screen_w_px.is_finite()
         || !screen_h_px.is_finite()
@@ -380,6 +387,33 @@ pub fn gui_scale(screen_w_px: f32, screen_h_px: f32) -> f32 {
         screen_w_px.round() as u32,
         screen_h_px.round() as u32,
         0,
+        false,
+    ) as f32
+}
+
+/// Effective GUI scale for a raw setting (0 = Auto, 1/2/3 literal;
+/// values above 3 clamp to Large, mirroring
+/// `GuiScaleSetting::from_raw`). The one shared rule behind
+/// [`gui_scale`] and `screens_ui::GuiScaleSetting::effective`.
+/// Invalid/non-positive sizes read as scale 1 (auto) resp. the
+/// literal setting.
+pub fn gui_scale_for_setting(screen_w_px: f32, screen_h_px: f32, setting: u8) -> f32 {
+    let setting = setting.min(3);
+    if !screen_w_px.is_finite()
+        || !screen_h_px.is_finite()
+        || screen_w_px <= 0.0
+        || screen_h_px <= 0.0
+    {
+        return if setting == 0 {
+            1.0
+        } else {
+            f32::from(setting)
+        };
+    }
+    mc189_gui::screens::gui_scale(
+        screen_w_px.round() as u32,
+        screen_h_px.round() as u32,
+        setting,
         false,
     ) as f32
 }
@@ -399,22 +433,18 @@ pub fn block_state_for(item_id: u16, damage: u16) -> Option<BlockState> {
     ))
 }
 
-/// Whether `item_id` is a registered block id (iso-cube icon eligible).
-pub fn is_block_item_id(item_id: u16) -> bool {
-    block_state_for(item_id, 0).is_some()
-}
-
-/// Hotbar count as displayed: Creative block stacks read as a full
-/// 64 stack (the `/give`-style stacks in the original Creative
-/// reference shot, where every occupied slot showed `64`); every
-/// other stack (survival blocks, all non-blocks incl. finite foods,
-/// empty slots) passes through unchanged.
-pub fn creative_display_count(count: u32, item_id: u16, creative: bool) -> u32 {
-    if creative && count > 0 && is_block_item_id(item_id) {
-        64
-    } else {
-        count
-    }
+/// Whether `item_id` + `damage` can draw as a shaded iso cube:
+/// the id is a registered block and the mesher's face table names
+/// a real texture (not `missingno`) for the top and both visible
+/// sides. Blocks failing this (e.g. barrier, ender chest) and all
+/// non-block items use the flat stack icon instead.
+pub fn iso_icon_eligible(item_id: u16, damage: u16) -> bool {
+    let Some(state) = block_state_for(item_id, damage) else {
+        return false;
+    };
+    [FaceDir::Up, FaceDir::West, FaceDir::South]
+        .iter()
+        .all(|&dir| texture_name_for(state, dir) != "missingno")
 }
 
 // ---------------------------------------------------------------------------
@@ -439,10 +469,26 @@ pub struct HudLayout {
     pub xp_level_pos: Pos2,
 }
 
-/// Compute the HUD layout inside `screen` (egui points). All vanilla
-/// sizes are multiplied by `scale / pixels_per_point`, so the HUD
-/// occupies the same *physical* fraction as vanilla at that GUI scale.
+/// Compute the HUD layout inside `screen` (egui points) at Auto GUI
+/// scale. All vanilla sizes are multiplied by
+/// `scale / pixels_per_point`, so the HUD occupies the same
+/// *physical* fraction as vanilla at that GUI scale.
+#[allow(dead_code)] // Auto entry point; live code uses layout_with_setting
 pub fn layout(screen: Rect, pixels_per_point: f32, selected_slot: usize) -> HudLayout {
+    layout_with_setting(screen, pixels_per_point, selected_slot, 0)
+}
+
+/// [`layout`] with an explicit raw GUI scale setting (0 = Auto,
+/// 1/2/3 literal), resolved by [`gui_scale_for_setting`] against
+/// the physical framebuffer size (`screen` points times
+/// `pixels_per_point`, which in egui includes the zoom factor, so
+/// the physical size is zoom-invariant).
+pub fn layout_with_setting(
+    screen: Rect,
+    pixels_per_point: f32,
+    selected_slot: usize,
+    gui_scale_setting: u8,
+) -> HudLayout {
     let ppp = if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
         pixels_per_point
     } else {
@@ -450,7 +496,7 @@ pub fn layout(screen: Rect, pixels_per_point: f32, selected_slot: usize) -> HudL
     };
     let phys_w = screen.width() * ppp;
     let phys_h = screen.height() * ppp;
-    let scale = gui_scale(phys_w, phys_h);
+    let scale = gui_scale_for_setting(phys_w, phys_h, gui_scale_setting);
     let unit = scale / ppp;
     let scaled_w = phys_w / scale;
     let scaled_h = phys_h / scale;
@@ -614,11 +660,11 @@ fn item_sprite_stem_override(item_id: u16) -> Option<&'static str> {
     })
 }
 
-/// Legacy numeric item id -> texture path under `textures/`, for the
-/// block ids `play.rs` puts in the hotbar plus a few common items.
-/// Block icons use the side face texture (vanilla renders a small 3D
-/// cube; a flat side texture is the documented 2D fallback). Unknown
-/// ids return `None` and draw count-only (no icon).
+/// Legacy numeric item id -> texture path under `textures/`, for a
+/// few common items. Block stacks draw as iso cubes first (see
+/// [`iso_icon_eligible`]); this table is the flat fallback for the
+/// ids listed here, with [`stack_texture_relpaths`] resolving the
+/// rest. Unknown ids return `None` and draw count-only (no icon).
 pub fn item_texture_relpath(item_id: u16) -> Option<&'static str> {
     Some(match item_id {
         1 => "blocks/stone.png",
@@ -821,12 +867,25 @@ pub fn stack_texture_relpaths(item_id: u16, damage: u16) -> Vec<String> {
         return out;
     }
     if let Ok(block_id) = u8::try_from(item_id) {
-        let name = texture_name_for(
-            BlockState::new(BlockId(block_id), (damage & 0xF) as u8),
+        // Flat fallback (iso-ineligible blocks, or a missing face
+        // file): every distinct face texture, side first. Blocks
+        // whose whole face row is `missingno` (barrier, ender
+        // chest) stay count-only.
+        let state = BlockState::new(BlockId(block_id), (damage & 0xF) as u8);
+        for dir in [
             FaceDir::East,
-        );
-        if name != "missingno" {
-            out.push(format!("{name}.png"));
+            FaceDir::Up,
+            FaceDir::West,
+            FaceDir::South,
+            FaceDir::Down,
+        ] {
+            let name = texture_name_for(state, dir);
+            if name != "missingno" {
+                let rel = format!("{name}.png");
+                if !out.contains(&rel) {
+                    out.push(rel);
+                }
+            }
         }
         return out;
     }
@@ -912,7 +971,7 @@ fn draw_block_icon_iso(
     assets_root: &Path,
     icons: &mut HudIcons,
 ) -> bool {
-    if block_state_for(item_id, damage).is_none() {
+    if !iso_icon_eligible(item_id, damage) {
         return false;
     }
     let faces = iso_cube_faces(rect);
@@ -952,13 +1011,17 @@ fn draw_block_icon_iso(
     true
 }
 
-/// Draw the crosshair with invert blending. egui 0.29 has no
-/// per-shape blend mode, so this registers a glow `PaintCallback`
-/// that draws the two arm quads with `ONE_MINUS_DST_COLOR, ZERO`
-/// (source white -> `1 - dst`, the vanilla invert result measured
-/// on the original capture); `egui_glow` restores its own state
-/// after every callback. If the tiny shader program ever fails to
-/// link, no crosshair is drawn and the failure is logged once.
+/// Draw the crosshair with invert blending. egui/epaint/egui_glow
+/// 0.29.1 export no `BlendMode` type and shapes carry no blend mode
+/// (checked in the registry sources), so this registers a glow
+/// `PaintCallback` that draws the two arm quads with
+/// `ONE_MINUS_DST_COLOR, ZERO` (source white -> `1 - dst`, the
+/// vanilla invert result measured on the original capture);
+/// `egui_glow` restores its own state after every callback.
+/// Fallback: if the tiny shader program ever fails to compile or
+/// link, the failure is logged once and no crosshair is drawn —
+/// a plain white egui crosshair would be invisible over bright
+/// blocks, which is the failure the invert blend exists to avoid.
 pub fn draw_crosshair(ctx: &Context, center: Pos2, unit: f32) {
     let arms = crosshair_arms(center, unit);
     let bounds = Rect::from_min_max(arms[0].min.min(arms[1].min), arms[0].max.max(arms[1].max));
@@ -1130,7 +1193,7 @@ pub fn draw_with_visibility(
     let screen = ctx.screen_rect();
     let ppp = ctx.pixels_per_point();
     let time = ctx.input(|i| i.time);
-    let lay = layout(screen, ppp, state.selected_slot);
+    let lay = layout_with_setting(screen, ppp, state.selected_slot, state.gui_scale_setting);
     let unit = lay.unit;
     let painter = ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("mc189-hud")));
 
@@ -1349,6 +1412,10 @@ pub struct ChatState {
     lines: Vec<ChatLine>,
     input: String,
     open: bool,
+    /// The frame the input was opened on: that frame's text event
+    /// is the opening key itself (`t`, or `/` when prefilled) and
+    /// must not be appended to the fresh input.
+    freshly_opened: bool,
 }
 
 impl ChatState {
@@ -1373,11 +1440,23 @@ impl ChatState {
     /// Open the input field with `initial` text (e.g. `"/"`).
     pub fn open_chat(&mut self, initial: &str) {
         self.open = true;
+        self.freshly_opened = true;
         self.input = initial.to_string();
     }
 
     pub fn close_chat(&mut self) {
         self.open = false;
+        self.freshly_opened = false;
+    }
+
+    /// Take the opened-this-frame marker: `true` exactly once per
+    /// [`Self::open_chat`]. The frame renderer uses it to drop the
+    /// opening key's text event instead of typing it into the
+    /// fresh input.
+    pub fn take_freshly_opened(&mut self) -> bool {
+        let fresh = self.freshly_opened;
+        self.freshly_opened = false;
+        fresh
     }
 
     /// Append a line stamped `now`; empty text is dropped.
@@ -1393,6 +1472,7 @@ impl ChatState {
     pub fn submit(&mut self, now: f64) -> Option<String> {
         let text = std::mem::take(&mut self.input);
         self.open = false;
+        self.freshly_opened = false;
         if text.is_empty() {
             None
         } else {
@@ -1503,6 +1583,7 @@ pub fn draw_chat(
     assets_root: &Path,
     icons: &mut HudIcons,
     visibility: HudVisibility,
+    gui_scale_setting: u8,
 ) {
     let now = ctx.input(|i| i.time);
     if chat.is_open() {
@@ -1522,7 +1603,14 @@ pub fn draw_chat(
                 texts,
             )
         });
-        chat.apply_frame_input(now, enter, escape, backspace, &texts);
+        // On the opening frame the text events are the opening key
+        // itself (`t`, or the `/` already prefilled): drop them.
+        let texts: &[String] = if chat.take_freshly_opened() {
+            &[]
+        } else {
+            &texts
+        };
+        chat.apply_frame_input(now, enter, escape, backspace, texts);
     } else {
         chat.prune(now);
     }
@@ -1530,7 +1618,7 @@ pub fn draw_chat(
         return;
     }
     let screen = ctx.screen_rect();
-    let lay = layout(screen, ctx.pixels_per_point(), 0);
+    let lay = layout_with_setting(screen, ctx.pixels_per_point(), 0, gui_scale_setting);
     let scale_factor = if settings.scale.is_finite() {
         0.5 + 0.5 * settings.scale.clamp(0.0, 1.0)
     } else {
@@ -1842,7 +1930,10 @@ mod tests {
     fn stack_relpaths_blocks_items_and_misses() {
         // Blocks resolve through the mesher table at the stack meta.
         assert_eq!(stack_texture_relpaths(1, 0), vec!["blocks/stone.png"]);
-        assert_eq!(stack_texture_relpaths(2, 0), vec!["blocks/grass_side.png"]);
+        // Flat fallback is side-first, then the other distinct faces.
+        let grass = stack_texture_relpaths(2, 0);
+        assert_eq!(grass[0], "blocks/grass_side.png");
+        assert!(grass.contains(&"blocks/grass_top.png".to_string()));
         assert_eq!(
             stack_texture_relpaths(35, 14),
             vec!["blocks/wool_colored_red.png"]
@@ -2017,24 +2108,63 @@ mod tests {
     }
 
     #[test]
-    fn stack_counts_and_creative_display() {
+    fn stack_counts_follow_inventory_counts() {
+        // Counts above 1 draw in every gamemode; 0/1 never do. The
+        // number is the inventory count itself: a give stack of 64
+        // (the original Creative reference shot) reads `64`, a
+        // count-1 stack reads nothing — no gamemode rewriting.
         assert!(!stack_count_visible(0));
         assert!(!stack_count_visible(1));
         assert!(stack_count_visible(2));
         assert!(stack_count_visible(64));
-        // Creative blocks read as full 64 stacks (orig09 /give).
-        assert_eq!(creative_display_count(1, 1, true), 64);
-        assert_eq!(creative_display_count(3, 45, true), 64);
-        // Survival blocks and creative non-blocks pass through.
-        assert_eq!(creative_display_count(1, 1, false), 1);
-        assert_eq!(creative_display_count(3, 297, true), 3);
-        assert_eq!(creative_display_count(1, 260, true), 1);
-        assert_eq!(creative_display_count(0, 1, true), 0);
-        assert!(is_block_item_id(1));
-        assert!(is_block_item_id(20));
-        assert!(!is_block_item_id(260));
-        assert!(!is_block_item_id(0));
-        assert!(!is_block_item_id(9999));
+        // Block detection behind iso eligibility / flat fallbacks.
+        assert!(block_state_for(1, 0).is_some());
+        assert!(block_state_for(20, 0).is_some());
+        assert!(block_state_for(260, 0).is_none());
+        assert!(block_state_for(0, 0).is_none());
+        assert!(block_state_for(9999, 0).is_none());
+    }
+
+    #[test]
+    fn gui_scale_for_setting_table_and_layout() {
+        // Auto follows the shared ceil-div rule.
+        assert_eq!(gui_scale_for_setting(1280.0, 712.0, 0), 2.0);
+        assert_eq!(gui_scale_for_setting(1280.0, 720.0, 0), 3.0);
+        // Literal settings pass through at any size (clamped to 3),
+        // matching GuiScaleSetting::effective.
+        assert_eq!(gui_scale_for_setting(1280.0, 720.0, 1), 1.0);
+        assert_eq!(gui_scale_for_setting(1280.0, 720.0, 2), 2.0);
+        assert_eq!(gui_scale_for_setting(320.0, 240.0, 3), 3.0);
+        assert_eq!(gui_scale_for_setting(1280.0, 720.0, 99), 3.0);
+        assert_eq!(gui_scale_for_setting(0.0, 0.0, 0), 1.0);
+        assert_eq!(gui_scale_for_setting(0.0, 0.0, 2), 2.0);
+        assert_eq!(gui_scale_for_setting(f32::NAN, 720.0, 0), 1.0);
+        // Layout honours the setting: Small at 1280x720 is scale 1.
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let small = layout_with_setting(screen, 1.0, 0, 1);
+        assert_eq!(small.scale, 1.0);
+        assert!(close(small.unit, 1.0));
+        assert!(close(small.hotbar.width(), 182.0));
+        // Auto at the same size is scale 3; HudState default is Auto.
+        assert_eq!(layout_with_setting(screen, 1.0, 0, 0).scale, 3.0);
+        assert_eq!(HudState::new().gui_scale_setting, 0);
+    }
+
+    #[test]
+    fn iso_icon_eligibility_table() {
+        // Registered blocks whose mesher face table names textures
+        // for the top and both visible sides draw iso cubes.
+        assert!(iso_icon_eligible(1, 0)); // stone
+        assert!(iso_icon_eligible(2, 0)); // grass (top/sides differ)
+        assert!(iso_icon_eligible(5, 1)); // spruce planks
+        assert!(iso_icon_eligible(35, 14)); // red wool
+        assert!(iso_icon_eligible(17, 0)); // oak log
+                                           // Texture-less blocks and non-blocks fall back flat.
+        assert!(!iso_icon_eligible(166, 0)); // barrier: missingno
+        assert!(!iso_icon_eligible(130, 0)); // ender chest: missingno
+        assert!(!iso_icon_eligible(260, 0)); // apple: not a block
+        assert!(!iso_icon_eligible(0, 0));
+        assert!(!iso_icon_eligible(9999, 0));
     }
 
     #[test]
@@ -2096,6 +2226,28 @@ mod tests {
         let before = chat.lines().len();
         chat.prune(1_000.0);
         assert_eq!(chat.lines().len(), before);
+    }
+
+    #[test]
+    fn chat_opening_frame_marker_fires_once() {
+        let mut chat = ChatState::new();
+        assert!(!chat.take_freshly_opened());
+        // Opening with T: the frame's `t` text event is dropped by
+        // the renderer (see draw_chat); the marker fires once.
+        chat.open_chat("");
+        assert!(chat.take_freshly_opened());
+        assert!(!chat.take_freshly_opened());
+        // Opening with `/` prefilled: same one-shot marker.
+        chat.close_chat();
+        assert!(!chat.take_freshly_opened());
+        chat.open_chat("/");
+        assert_eq!(chat.input(), "/");
+        assert!(chat.take_freshly_opened());
+        assert!(!chat.take_freshly_opened());
+        // Submit clears a still-pending marker.
+        chat.open_chat("hi");
+        chat.submit(0.0);
+        assert!(!chat.take_freshly_opened());
     }
 
     #[test]

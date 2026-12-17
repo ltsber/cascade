@@ -3051,6 +3051,28 @@ fn take_async_mesh_result(
     }
 }
 
+/// Which mesh queue a chunk whose async result can never land
+/// (pool generation moved on, or its job was lost inside the pool)
+/// must be requeued on: a loaded chunk with a drawable mesh needs a
+/// reprepare (the old mesh stays up meanwhile), a loaded unmeshed
+/// chunk needs a first prepare, and an unloaded chunk needs
+/// nothing (it re-queues when regenerated).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MeshRequeue {
+    Prepare,
+    Reprepare,
+}
+
+fn mesh_requeue_target(loaded: bool, has_mesh: bool) -> Option<MeshRequeue> {
+    if !loaded {
+        None
+    } else if has_mesh {
+        Some(MeshRequeue::Reprepare)
+    } else {
+        Some(MeshRequeue::Prepare)
+    }
+}
+
 /// `CASCADE_VSYNC` env override parse: `"0"` -> `Some(false)`,
 /// `"1"` -> `Some(true)`, anything else/absent -> `None` (the
 /// persisted setting decides; see [`native_vsync_enabled`]).
@@ -3979,6 +4001,26 @@ impl PlayApp {
                 .as_ref()
                 .is_some_and(|pool| !pool.is_current(token))
             {
+                // The in-flight entry was already taken above, so
+                // dropping this result here would strand the chunk
+                // (loaded, unmeshed, queued nowhere) until a centre
+                // change rebuilds the queues. Requeue it instead:
+                // today this spot is defensive only (the pool's
+                // poll already filters stale tokens and every
+                // invalidation removes the in-flight entry), but a
+                // token that ever reaches it must converge.
+                match mesh_requeue_target(
+                    self.world.is_loaded(pos),
+                    self.renderer.chunk_meshes(pos).is_some(),
+                ) {
+                    Some(MeshRequeue::Reprepare) => {
+                        push_unique_sorted(&mut self.pending_reprepare, pos, self.stream_center)
+                    }
+                    Some(MeshRequeue::Prepare) => {
+                        push_unique_sorted(&mut self.pending_prepare, pos, self.stream_center)
+                    }
+                    None => false,
+                };
                 continue;
             }
             if !self.world.is_loaded(pos) {
@@ -4010,14 +4052,18 @@ impl PlayApp {
                 lost
             );
             for pos in lost {
-                if !self.world.is_loaded(pos) {
-                    continue;
-                }
-                if self.renderer.chunk_meshes(pos).is_some() {
-                    push_unique_sorted(&mut self.pending_reprepare, pos, self.stream_center);
-                } else {
-                    push_unique_sorted(&mut self.pending_prepare, pos, self.stream_center);
-                }
+                match mesh_requeue_target(
+                    self.world.is_loaded(pos),
+                    self.renderer.chunk_meshes(pos).is_some(),
+                ) {
+                    Some(MeshRequeue::Reprepare) => {
+                        push_unique_sorted(&mut self.pending_reprepare, pos, self.stream_center)
+                    }
+                    Some(MeshRequeue::Prepare) => {
+                        push_unique_sorted(&mut self.pending_prepare, pos, self.stream_center)
+                    }
+                    None => false,
+                };
             }
         }
         uploaded
@@ -6205,6 +6251,14 @@ impl eframe::App for PlayApp {
             }
         }
 
+        // Graphics/smooth/mipmap toggles from settings (mutated by
+        // last frame's screens draw) re-prepare all prepared chunks.
+        // Applied BEFORE the settled check below: on an opts-change
+        // frame the reprepares it queues (async pool) must count as
+        // pending, or a spurious settled line fires on the old
+        // meshes moments before the new ones are even submitted.
+        self.apply_render_opts_change();
+
         // Settled edge (with cumulative totals): emit
         // once when the queues transition non-empty -> empty. Checked
         // after edits too, since `prepare_chunk_now` can dequeue the
@@ -6253,10 +6307,6 @@ impl eframe::App for PlayApp {
             }
         }
         self.stream_was_pending = pending_now;
-
-        // Graphics/smooth/mipmap toggles from settings (mutated by
-        // last frame's screens draw) re-prepare all prepared chunks.
-        self.apply_render_opts_change();
 
         let cam = Camera {
             pos: self.player.eye_pos(),
@@ -6422,7 +6472,11 @@ impl eframe::App for PlayApp {
         // suppressed — it would cover the centred specimen in
         // harness captures (input is ignored in pose mode, so the
         // prompt has no purpose there).
-        if !self.captured && !self.screens.is_open() && self.pose_shot.is_none() {
+        if !self.captured
+            && !self.screens.is_open()
+            && self.pose_shot.is_none()
+            && self.hud_visibility.hud_visible()
+        {
             hud_box(
                 ctx,
                 &mut self.hud_icons.bitmap,
@@ -6442,11 +6496,9 @@ impl eframe::App for PlayApp {
         // before the cursor-hide word below. XP has no source in
         // this slice yet (level 0). Selected slots past 9 (bricks +
         // foods, scroll-only) clamp to the last HUD slot.
-        let creative = self.gamemode == GameMode::Creative;
-        let mut hotbar = hud_hotbar_rows(&self.inventory);
-        for (id, count) in hotbar.iter_mut().flatten() {
-            *count = crate::hud::creative_display_count(*count, *id, creative);
-        }
+        // Counts are the inventory counts (hud.rs hides <= 1); a
+        // Creative give stack carries its real max-stack count.
+        let hotbar = hud_hotbar_rows(&self.inventory);
         let mut hotbar_damage = [0u16; 9];
         for (slot, damage) in hotbar_damage.iter_mut().enumerate() {
             if let Some(stack) = self.inventory.slots.get(slot).and_then(|s| s.as_ref()) {
@@ -6470,6 +6522,7 @@ impl eframe::App for PlayApp {
             // Creative/Spectator.
             show_vitals: self.gamemode.hunger_affects(),
             show_xp: self.gamemode.hunger_affects(),
+            gui_scale_setting: self.settings.gui_scale.raw(),
         };
         crate::hud::draw_with_visibility(
             ctx,
@@ -6485,6 +6538,7 @@ impl eframe::App for PlayApp {
             &self.assets_root,
             &mut self.hud_icons,
             self.hud_visibility,
+            self.settings.gui_scale.raw(),
         );
 
         // --- Pause/options screens (last, over everything) ----------
@@ -6904,6 +6958,18 @@ mod tests {
         in_flight.insert(pos, gen1);
         assert!(!take_async_mesh_result(&mut in_flight, pos, section));
         assert_eq!(in_flight.get(&pos), Some(&gen1));
+    }
+
+    #[test]
+    fn mesh_requeue_target_table() {
+        // A chunk whose async result can never land must converge:
+        // loaded+meshed -> reprepare (old mesh stays drawable),
+        // loaded+unmeshed -> first prepare, unloaded -> nothing
+        // (it re-queues on regeneration, never strand it here).
+        assert_eq!(mesh_requeue_target(true, true), Some(MeshRequeue::Reprepare));
+        assert_eq!(mesh_requeue_target(true, false), Some(MeshRequeue::Prepare));
+        assert_eq!(mesh_requeue_target(false, true), None);
+        assert_eq!(mesh_requeue_target(false, false), None);
     }
 
     #[test]
