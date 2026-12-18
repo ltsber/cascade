@@ -3886,12 +3886,16 @@ impl PlayApp {
             .unwrap_or(GameMode::Creative);
         let stream_radius = effective_stream_radius(settings.render_distance);
         // World tick: valid CASCADE_TIME override > saved sidecar tick
-        // > the tick-1000 morning default (see
+        // > level.dat DayTime > the tick-1000 morning default (see
         // `starting_world_time_with_saved`); the startup lightmap uses
         // the quantized bucket for that tick's sun brightness.
         let cascade_time_raw = std::env::var("CASCADE_TIME").ok();
         let cascade_override = parse_cascade_time(cascade_time_raw.as_deref());
-        let saved_world_time = saved_player.as_ref().map(|s| s.world_time);
+        let saved_world_time = saved_player.as_ref().map(|s| s.world_time).or_else(|| {
+            world
+                .save_session()
+                .map(|s| s.level().day_time.max(0) as u64)
+        });
         let world_time =
             starting_world_time_with_saved(cascade_time_raw.as_deref(), saved_world_time);
         if let Some(raw) = &cascade_time_raw {

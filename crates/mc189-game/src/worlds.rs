@@ -791,7 +791,7 @@ pub fn save_world_with(
     session.level.player = Some(player_nbt(player));
     let saved_time = i64::try_from(player.world_time).unwrap_or(i64::MAX);
     session.level.time = saved_time;
-    session.level.day_time = saved_time;
+    session.level.day_time = (player.world_time % 24_000) as i64;
     session.save_level(now_ms)?;
     session.save_player_sidecar(player)?;
     Ok(written)

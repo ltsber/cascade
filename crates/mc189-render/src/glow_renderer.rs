@@ -85,7 +85,9 @@
 
 use crate::atlas::AtlasIndex;
 use crate::block_models::BlockModelSet;
-use crate::mesher::{self, MeshedChunk};
+use crate::mesher::{
+    self, vis_face_offset, vis_opposite_face, MeshedChunk, SectionOcclusion, VIS_ALL_FACES,
+};
 use crate::{
     day_fog_range_for_end, sky_state, AtlasImage, Camera, Chunk, ChunkMeshHandle, ChunkPos,
     Environment, Lightmap16, Mesh, RenderError, RenderLayer, RenderOpts, Renderer, Vertex,
@@ -93,7 +95,7 @@ use crate::{
 };
 use eframe::glow::{self, HasContext};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Vertex record layout offsets (see `Vertex` in lib.rs, 32-byte stride).
@@ -1045,6 +1047,11 @@ impl SectionLayerRange {
 struct PreparedSection {
     layers: [Option<GpuLayer>; 4],
     ranges: [SectionLayerRange; 4],
+    /// Opaque occupancy / directional visibility graph captured by the
+    /// mesher for this section; `None` (hand-built or legacy meshes,
+    /// or a column-form upload) fails open: the section is never
+    /// occlusion-culled and acts as transparent in the flood.
+    occlusion: Option<SectionOcclusion>,
 }
 
 /// Per-section storage for one prepared column: up to 16 sections
@@ -1187,6 +1194,7 @@ impl PreparedSections {
         self.sections[section_y] = Some(PreparedSection {
             layers,
             ranges: new_ranges,
+            occlusion: meshed.occlusion,
         });
     }
 
@@ -1540,10 +1548,265 @@ pub struct GlowRenderer {
     /// with geometry in the drawn layers are tested.
     section_frustum_tested: u64,
     section_frustum_culled: u64,
+    /// `CASCADE_OCCLUSION=0` disables graph occlusion culling
+    /// (frustum-only path). Read once at construction.
+    occlusion_enabled: bool,
+    /// Section containing the camera (`floor(cam_pos / 16)`), from the
+    /// latest `begin_frame`; `None` before the first frame.
+    camera_section: Option<[i32; 3]>,
+    /// Lazily computed per-frame occlusion flood result (invalidated
+    /// in `begin_frame` and on any prepared-map mutation).
+    occlusion_frame: OcclusionFrame,
+    /// Sections checked against / culled by the occlusion graph since
+    /// construction or the last stats log line (same window).
+    occlusion_tested: u64,
+    occlusion_culled: u64,
     /// `CASCADE_STATS_LOG=1` or `CASCADE_FPS_LOG=1`: emit a
     /// `cascade-stats:` line every 120 presents.
     stats_enabled: bool,
     stats_frames: u32,
+}
+
+/// Per-frame occlusion flood state. `Pending` means the graph has not
+/// been evaluated for this frame's camera yet; `FailOpen` means the
+/// graph is unusable/disabled and every section stays visible;
+/// `Visible` holds, per prepared column, the bitmask of section rows
+/// reached by the flood (unreached sections with known occupancy are
+/// occluded).
+enum OcclusionFrame {
+    Pending,
+    FailOpen,
+    Visible(HashMap<ChunkPos, u16>),
+}
+
+/// Camera eye to section coordinate: `floor(world / 16)` on each axis.
+fn camera_section_coord(pos: [f64; 3]) -> [i32; 3] {
+    let axis = |v: f64| {
+        if v.is_finite() {
+            (v / 16.0).floor() as i32
+        } else {
+            0
+        }
+    };
+    [axis(pos[0]), axis(pos[1]), axis(pos[2])]
+}
+
+/// Apply the per-frame occlusion flood to one column's sections.
+///
+/// Returns `(culled, tested, culled_count)`: `culled[sy]` is true
+/// only for a section that has geometry in the requested layers,
+/// passed the frustum test, carries valid occupancy metadata, and
+/// was not reached by the flood. Disabled occlusion, a pending/fail-
+/// open frame, or unknown metadata returns no culls (fail-open).
+fn occlusion_cull_flags(
+    occlusion_enabled: bool,
+    frame: &OcclusionFrame,
+    pos: ChunkPos,
+    geo_flags: &[bool; SECTION_COUNT],
+    frustum_visible: &[bool; SECTION_COUNT],
+    occlusion_known: &[bool; SECTION_COUNT],
+) -> ([bool; SECTION_COUNT], u64, u64) {
+    let mut culled = [false; SECTION_COUNT];
+    if !occlusion_enabled {
+        return (culled, 0, 0);
+    }
+    let OcclusionFrame::Visible(map) = frame else {
+        return (culled, 0, 0);
+    };
+    let bits = map.get(&pos).copied().unwrap_or(0);
+    let mut tested = 0u64;
+    let mut culled_count = 0u64;
+    for sy in 0..SECTION_COUNT {
+        if !geo_flags[sy] || !frustum_visible[sy] || !occlusion_known[sy] {
+            continue;
+        }
+        tested += 1;
+        if bits & (1u16 << sy) == 0 {
+            culled[sy] = true;
+            culled_count += 1;
+        }
+    }
+    (culled, tested, culled_count)
+}
+
+/// Build the per-frame occlusion visibility map from prepared sections.
+///
+/// `known` maps section coordinates to occupancy/graph data; sections
+/// present in the renderer but without occupancy data (or column-form
+/// entries) go into `unknown_visible` and are seeded visible and
+/// transparent. Coordinates absent from both are treated as empty air
+/// (transparent) so missing/unloaded sections never block the flood.
+/// Returns `None` when the bounded flood volume is too large (fail
+/// open: caller keeps every section visible). The camera section and
+/// its 3×3×3 neighbourhood are always seeded visible, mirroring
+/// Sodium's nearby-section seeding, so geometry at a section boundary
+/// never pops.
+fn flood_section_visibility(
+    known: &HashMap<[i32; 3], &SectionOcclusion>,
+    unknown_visible: &HashSet<[i32; 3]>,
+    camera_section: [i32; 3],
+    min: [i32; 3],
+    max: [i32; 3],
+) -> Option<HashSet<[i32; 3]>> {
+    const MAX_FLOOD_VOLUME: i64 = 200_000;
+    let dims = [
+        i64::from(max[0]) - i64::from(min[0]) + 1,
+        i64::from(max[1]) - i64::from(min[1]) + 1,
+        i64::from(max[2]) - i64::from(min[2]) + 1,
+    ];
+    if dims.iter().any(|&d| d <= 0) {
+        return Some(HashSet::new());
+    }
+    if dims[0].saturating_mul(dims[1]).saturating_mul(dims[2]) > MAX_FLOOD_VOLUME {
+        return None;
+    }
+    let in_bounds = |c: [i32; 3]| (0..3).all(|axis| c[axis] >= min[axis] && c[axis] <= max[axis]);
+    let mut reached: HashMap<[i32; 3], u8> = HashMap::new();
+    let mut queue: std::collections::VecDeque<[i32; 3]> = std::collections::VecDeque::new();
+    let seed = |c: [i32; 3],
+                reached: &mut HashMap<[i32; 3], u8>,
+                queue: &mut std::collections::VecDeque<[i32; 3]>| {
+        if !in_bounds(c) {
+            return;
+        }
+        let entry = reached.entry(c).or_insert(0);
+        let new_bits = VIS_ALL_FACES & !*entry;
+        if new_bits != 0 {
+            *entry |= new_bits;
+            queue.push_back(c);
+        }
+    };
+    for dy in -1..=1 {
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                seed(
+                    [
+                        camera_section[0] + dx,
+                        camera_section[1] + dy,
+                        camera_section[2] + dz,
+                    ],
+                    &mut reached,
+                    &mut queue,
+                );
+            }
+        }
+    }
+    for &c in unknown_visible {
+        seed(c, &mut reached, &mut queue);
+    }
+    while let Some(coord) = queue.pop_front() {
+        let incoming = reached.get(&coord).copied().unwrap_or(0);
+        let exits = if unknown_visible.contains(&coord) {
+            VIS_ALL_FACES
+        } else {
+            match known.get(&coord) {
+                Some(occ) => occ.exit_mask(incoming),
+                // Missing/empty section: transparent, fail-open.
+                None => VIS_ALL_FACES,
+            }
+        };
+        let mut dirs = exits & VIS_ALL_FACES;
+        while dirs != 0 {
+            let dir = dirs.trailing_zeros() as usize;
+            dirs &= dirs - 1;
+            let off = vis_face_offset(dir);
+            let neighbor = [coord[0] + off[0], coord[1] + off[1], coord[2] + off[2]];
+            if !in_bounds(neighbor) {
+                continue;
+            }
+            let entry_bit = 1u8 << vis_opposite_face(dir);
+            let slot = reached.entry(neighbor).or_insert(0);
+            if *slot & entry_bit == 0 {
+                *slot |= entry_bit;
+                queue.push_back(neighbor);
+            }
+        }
+    }
+    Some(reached.into_keys().collect())
+}
+
+/// Build the renderer's frame occlusion map from `prepared`, matching
+/// the visibility flood to section coordinates. Returns `None` when
+/// the flood cannot run within its bounded volume (fail open).
+fn build_occlusion_frame(
+    prepared: &HashMap<ChunkPos, PreparedEntry>,
+    camera_section: [i32; 3],
+) -> Option<HashMap<ChunkPos, u16>> {
+    if prepared.is_empty() {
+        return Some(HashMap::new());
+    }
+    // Camera outside the world-height section range: fail open (the
+    // flood has no meaningful in-world origin; Sodium's
+    // `initOutsideWorldHeight` likewise marks everything visible).
+    if !(0..=15).contains(&camera_section[1]) {
+        return None;
+    }
+    let (mut min_cx, mut max_cx) = (i32::MAX, i32::MIN);
+    let (mut min_cz, mut max_cz) = (i32::MAX, i32::MIN);
+    let (mut min_sy, mut max_sy) = (i32::MAX, i32::MIN);
+    for (&pos, entry) in prepared {
+        min_cx = min_cx.min(pos.x);
+        max_cx = max_cx.max(pos.x);
+        min_cz = min_cz.min(pos.z);
+        max_cz = max_cz.max(pos.z);
+        match entry {
+            PreparedEntry::Column(_) => {
+                min_sy = min_sy.min(0);
+                max_sy = max_sy.max(15);
+            }
+            PreparedEntry::Sections(sections) => {
+                for (sy, slot) in sections.sections.iter().enumerate() {
+                    if slot.is_some() {
+                        min_sy = min_sy.min(sy as i32);
+                        max_sy = max_sy.max(sy as i32);
+                    }
+                }
+            }
+        }
+    }
+    if min_sy > max_sy {
+        min_sy = 0;
+        max_sy = 0;
+    }
+    let mut min = [min_cx - 1, (min_sy - 1).max(0), min_cz - 1];
+    let mut max = [max_cx + 1, (max_sy + 1).min(15), max_cz + 1];
+    for axis in 0..3 {
+        min[axis] = min[axis].min(camera_section[axis]);
+        max[axis] = max[axis].max(camera_section[axis]);
+    }
+    let mut known: HashMap<[i32; 3], &SectionOcclusion> = HashMap::new();
+    let mut unknown_visible: HashSet<[i32; 3]> = HashSet::new();
+    for (&pos, entry) in prepared {
+        if let PreparedEntry::Sections(sections) = entry {
+            for (sy, slot) in sections.sections.iter().enumerate() {
+                let Some(section) = slot.as_ref() else {
+                    continue;
+                };
+                let coord = [pos.x, sy as i32, pos.z];
+                match section.occlusion.as_ref() {
+                    Some(occ) => {
+                        known.insert(coord, occ);
+                    }
+                    None => {
+                        unknown_visible.insert(coord);
+                    }
+                }
+            }
+        }
+    }
+    let reached = flood_section_visibility(&known, &unknown_visible, camera_section, min, max)?;
+    let mut visible: HashMap<ChunkPos, u16> = HashMap::new();
+    for coord in reached {
+        if !(0..=15).contains(&coord[1]) {
+            continue;
+        }
+        let pos = ChunkPos::new(coord[0], coord[2]);
+        if !prepared.contains_key(&pos) {
+            continue;
+        }
+        *visible.entry(pos).or_insert(0) |= 1u16 << (coord[1] as u32);
+    }
+    Some(visible)
 }
 
 impl GlowRenderer {
@@ -1818,6 +2081,13 @@ impl GlowRenderer {
             frustum_culled: 0,
             section_frustum_tested: 0,
             section_frustum_culled: 0,
+            occlusion_enabled: env_feature_enabled(
+                std::env::var("CASCADE_OCCLUSION").ok().as_deref(),
+            ),
+            camera_section: None,
+            occlusion_frame: OcclusionFrame::Pending,
+            occlusion_tested: 0,
+            occlusion_culled: 0,
             stats_enabled: std::env::var("CASCADE_STATS_LOG").is_ok_and(|v| v == "1")
                 || std::env::var("CASCADE_FPS_LOG").is_ok_and(|v| v == "1"),
             stats_frames: 0,
@@ -1987,6 +2257,7 @@ impl GlowRenderer {
             PreparedEntry::Column(Box::new(PreparedGpu { meshed, layers })),
         );
         self.handles.insert(pos, handle);
+        self.occlusion_frame = OcclusionFrame::Pending;
         handle
     }
 
@@ -2099,6 +2370,7 @@ impl GlowRenderer {
         }
         self.prepared.insert(pos, PreparedEntry::Sections(sections));
         self.handles.insert(pos, handle);
+        self.occlusion_frame = OcclusionFrame::Pending;
         handle
     }
 
@@ -2132,6 +2404,7 @@ impl GlowRenderer {
         }
         self.prepared.insert(pos, PreparedEntry::Sections(stored));
         self.handles.insert(pos, handle);
+        self.occlusion_frame = OcclusionFrame::Pending;
         handle
     }
 
@@ -2282,6 +2555,41 @@ impl GlowRenderer {
             self.section_frustum_culled += 1;
         }
         visible
+    }
+
+    /// Compute the per-frame occlusion flood once on first use
+    /// (`&mut self` because it caches the result). Fail-open (`FailOpen`)
+    /// when occlusion is disabled, there is no live frustum/camera
+    /// section yet, or the bounded flood volume is too large.
+    fn ensure_occlusion_frame(&mut self) {
+        if !matches!(self.occlusion_frame, OcclusionFrame::Pending) {
+            return;
+        }
+        let Some(camera_section) = self.camera_section else {
+            self.occlusion_frame = OcclusionFrame::FailOpen;
+            return;
+        };
+        if self.frustum.is_none() {
+            self.occlusion_frame = OcclusionFrame::FailOpen;
+            return;
+        }
+        self.occlusion_frame = match build_occlusion_frame(&self.prepared, camera_section) {
+            Some(visible) => OcclusionFrame::Visible(visible),
+            None => OcclusionFrame::FailOpen,
+        };
+    }
+
+    /// Sections tested by the occlusion flood since construction /
+    /// the last stats log line (frustum-visible populated sections
+    /// with known occupancy).
+    pub fn occlusion_tested_sections(&self) -> u64 {
+        self.occlusion_tested
+    }
+
+    /// Sections culled by the occlusion flood since construction /
+    /// the last stats log line.
+    pub fn occlusion_culled_sections(&self) -> u64 {
+        self.occlusion_culled
     }
 
     /// Columns culled since construction / the last stats log.
@@ -2494,15 +2802,19 @@ impl GlowRenderer {
                 build_chunk_layer_plan(prepared, layers)
             }
             Kind::Sections => {
-                let (geo_flags, has_geo) = {
+                let (geo_flags, has_geo, occlusion_known) = {
                     let Some(PreparedEntry::Sections(prepared)) = self.prepared.get(&pos) else {
                         return;
                     };
                     let mut flags = [false; SECTION_COUNT];
+                    let mut known = [false; SECTION_COUNT];
                     for (sy, flag) in flags.iter_mut().enumerate() {
                         *flag = section_has_geometry(prepared, sy, layers);
+                        known[sy] = prepared.sections[sy]
+                            .as_ref()
+                            .is_some_and(|sec| sec.occlusion.is_some());
                     }
-                    (flags, flags.iter().any(|f| *f))
+                    (flags, flags.iter().any(|f| *f), known)
                 };
                 let culling_active = self.frustum_culling_enabled && self.frustum.is_some();
                 if culling_active {
@@ -2533,6 +2845,29 @@ impl GlowRenderer {
                     };
                     if culled {
                         self.frustum_culled += 1;
+                    }
+                }
+                // Section graph occlusion pass: only sections that
+                // passed the frustum and carry occupancy metadata are
+                // tested; missing metadata fails open. This runs after
+                // the frustum counters so those still describe the
+                // frustum-only result (`CASCADE_OCCLUSION=0`).
+                if self.occlusion_enabled && self.frustum.is_some() {
+                    self.ensure_occlusion_frame();
+                }
+                let (occlusion_culled_flags, tested, culled) = occlusion_cull_flags(
+                    self.occlusion_enabled && self.frustum.is_some(),
+                    &self.occlusion_frame,
+                    pos,
+                    &geo_flags,
+                    &visible,
+                    &occlusion_known,
+                );
+                self.occlusion_tested += tested;
+                self.occlusion_culled += culled;
+                for sy in 0..SECTION_COUNT {
+                    if occlusion_culled_flags[sy] {
+                        visible[sy] = false;
                     }
                 }
                 let Some(PreparedEntry::Sections(prepared)) = self.prepared.get(&pos) else {
@@ -3143,6 +3478,7 @@ impl Renderer for GlowRenderer {
     fn remove_chunk(&mut self, pos: ChunkPos) {
         if let Some(mut prepared) = self.prepared.remove(&pos) {
             self.delete_prepared_entry(&mut prepared);
+            self.occlusion_frame = OcclusionFrame::Pending;
         }
         self.handles.remove(&pos);
     }
@@ -3180,6 +3516,8 @@ impl Renderer for GlowRenderer {
         // Planes for column culling this frame (None = degenerate
         // matrix, culling fails open for the whole frame).
         self.frustum = extract_frustum(&vp);
+        self.camera_section = Some(camera_section_coord(cam.pos));
+        self.occlusion_frame = OcclusionFrame::Pending;
         let cam_pos = [
             finite_f32(cam.pos[0]),
             finite_f32(cam.pos[1]),
@@ -3408,16 +3746,20 @@ impl Renderer for GlowRenderer {
             if self.stats_frames >= 120 {
                 self.stats_frames = 0;
                 eprintln!(
-                    "cascade-stats: frustum tested={} culled={} sections_tested={} sections_culled={} frames=120",
+                    "cascade-stats: frustum tested={} culled={} sections_tested={} sections_culled={} occlusion_tested={} occlusion_culled={} frames=120",
                     self.frustum_tested,
                     self.frustum_culled,
                     self.section_frustum_tested,
-                    self.section_frustum_culled
+                    self.section_frustum_culled,
+                    self.occlusion_tested,
+                    self.occlusion_culled
                 );
                 self.frustum_tested = 0;
                 self.frustum_culled = 0;
                 self.section_frustum_tested = 0;
                 self.section_frustum_culled = 0;
+                self.occlusion_tested = 0;
+                self.occlusion_culled = 0;
             }
         }
     }
@@ -3489,6 +3831,7 @@ mod tests {
             cutout_mipped: mk(2),
             cutout: mk(3),
             translucent: mk(4),
+            occlusion: None,
         };
         // CHUNK_LAYERS covers each mesher bucket once, in order, and
         // chunk_layer_index agrees with MeshedChunk::layer for it —
@@ -3833,6 +4176,7 @@ mod tests {
                 cutout_mipped: Mesh::empty(),
                 cutout: cutout.clone(),
                 translucent: Mesh::empty(),
+                occlusion: None,
             },
             layers: [None, None, None, None],
         };
@@ -4550,5 +4894,306 @@ mod tests {
                 "pose {name}: section indices never exceed column submission"
             );
         }
+    }
+
+    fn occlusion_test_column(sections: &[(u8, Option<SectionOcclusion>)]) -> PreparedEntry {
+        let mut prepared = PreparedSections::new();
+        for &(sy, occlusion) in sections {
+            let mut meshed = section_test_meshed(2, 0, f32::from(sy));
+            meshed.occlusion = occlusion;
+            prepared.insert_section(sy as usize, &meshed, [None; 4]);
+        }
+        PreparedEntry::Sections(Box::new(prepared))
+    }
+
+    fn opaque_section() -> SectionOcclusion {
+        SectionOcclusion::from_opaque_mask(|_, _, _| true)
+    }
+
+    /// Camera column at chunk (0,0) sy1, sealed opaque shell around
+    /// target section [2,1,0] (column (2,0) sy1), optional opening on
+    /// the camera-facing (-X) side.
+    fn occlusion_box_fixture(
+        open_left: bool,
+        target_occlusion: Option<SectionOcclusion>,
+        shell_occlusion: SectionOcclusion,
+    ) -> HashMap<ChunkPos, PreparedEntry> {
+        let air = SectionOcclusion::all_air();
+        let mut prepared = HashMap::new();
+        prepared.insert(
+            ChunkPos::new(0, 0),
+            occlusion_test_column(&[(1, Some(air))]),
+        );
+        if !open_left {
+            prepared.insert(
+                ChunkPos::new(1, 0),
+                occlusion_test_column(&[(1, Some(shell_occlusion))]),
+            );
+        }
+        prepared.insert(
+            ChunkPos::new(2, -1),
+            occlusion_test_column(&[(1, Some(shell_occlusion))]),
+        );
+        prepared.insert(
+            ChunkPos::new(2, 1),
+            occlusion_test_column(&[(1, Some(shell_occlusion))]),
+        );
+        prepared.insert(
+            ChunkPos::new(3, 0),
+            occlusion_test_column(&[(1, Some(shell_occlusion))]),
+        );
+        prepared.insert(
+            ChunkPos::new(2, 0),
+            occlusion_test_column(&[
+                (0, Some(shell_occlusion)),
+                (1, target_occlusion),
+                (2, Some(shell_occlusion)),
+            ]),
+        );
+        prepared
+    }
+
+    fn target_bit(map: &HashMap<ChunkPos, u16>, col: ChunkPos, sy: u32) -> bool {
+        map.get(&col).copied().unwrap_or(0) & (1u16 << sy) != 0
+    }
+
+    #[test]
+    fn occlusion_flood_enclosed_u_shape_camera_inside_and_all_air() {
+        let opaque = opaque_section();
+        let target_col = ChunkPos::new(2, 0);
+        let camera = [0, 1, 0];
+
+        // Fully enclosed target section (its own occupancy opaque, all
+        // six face neighbours opaque): culled by the graph flood.
+        let prepared = occlusion_box_fixture(false, Some(opaque), opaque);
+        let map = build_occlusion_frame(&prepared, camera).expect("bounded flood");
+        assert!(
+            target_bit(&map, ChunkPos::new(0, 0), 1),
+            "camera section visible"
+        );
+        assert!(
+            target_bit(&map, ChunkPos::new(1, 0), 1),
+            "front shell wall visible"
+        );
+        assert!(
+            !target_bit(&map, target_col, 1),
+            "enclosed target must be occluded (culled)"
+        );
+        assert!(
+            target_bit(&map, ChunkPos::new(2, 0), 0),
+            "lower shell section visible"
+        );
+        assert!(
+            target_bit(&map, ChunkPos::new(2, 0), 2),
+            "upper shell section visible"
+        );
+
+        // U-shape opening on the camera side: the interior target is
+        // reachable through the open (-X) face and stays visible.
+        let opened = occlusion_box_fixture(true, Some(opaque), opaque);
+        let map = build_occlusion_frame(&opened, camera).expect("bounded flood");
+        assert!(
+            target_bit(&map, target_col, 1),
+            "U-shape leak: target reached through opening"
+        );
+
+        // Camera inside the target section (even though opaque and
+        // boxed): seeded visible, never pops.
+        let inside = build_occlusion_frame(&prepared, [2, 1, 0]).expect("bounded flood");
+        assert!(
+            target_bit(&inside, target_col, 1),
+            "camera-inside section must be visible"
+        );
+
+        // All-air world: every prepared section stays visible.
+        let air = SectionOcclusion::all_air();
+        let all_air = occlusion_box_fixture(false, Some(air), air);
+        let map = build_occlusion_frame(&all_air, camera).expect("bounded flood");
+        for (&pos, entry) in &all_air {
+            let PreparedEntry::Sections(secs) = entry else {
+                unreachable!()
+            };
+            for (sy, slot) in secs.sections.iter().enumerate() {
+                if slot.is_some() {
+                    assert!(
+                        target_bit(&map, pos, sy as u32),
+                        "all-air column {pos:?} sy{sy} visible"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn occlusion_flood_fails_open_without_metadata_or_inside_bounds() {
+        let opaque = opaque_section();
+        let air = SectionOcclusion::all_air();
+        let camera = [0, 1, 0];
+        let target_col = ChunkPos::new(2, 0);
+
+        // Missing occupancy metadata on the target section: seeded
+        // visible and transparent (never culled).
+        let missing_target = occlusion_box_fixture(false, None, opaque);
+        let map = build_occlusion_frame(&missing_target, camera).expect("bounded flood");
+        assert!(
+            target_bit(&map, target_col, 1),
+            "unknown target metadata fails open"
+        );
+
+        // Missing metadata on a wall section: treated as transparent,
+        // so the target behind it is still reached/visible.
+        let mut missing_wall = occlusion_box_fixture(false, Some(opaque), opaque);
+        if let Some(PreparedEntry::Sections(secs)) = missing_wall.get_mut(&ChunkPos::new(1, 0)) {
+            secs.sections[1].as_mut().unwrap().occlusion = None;
+        }
+        let map = build_occlusion_frame(&missing_wall, camera).expect("bounded flood");
+        assert!(
+            target_bit(&map, target_col, 1),
+            "unknown wall metadata fails open"
+        );
+
+        // Camera above/below the build-height section range: fail open.
+        let prepared = occlusion_box_fixture(false, Some(opaque), opaque);
+        assert!(build_occlusion_frame(&prepared, [0, 16, 0]).is_none());
+        assert!(build_occlusion_frame(&prepared, [0, -1, 0]).is_none());
+
+        // Flood bbox too large to bound: fail open instead of exploring.
+        let mut far = HashMap::new();
+        far.insert(
+            ChunkPos::new(0, 0),
+            occlusion_test_column(&[(1, Some(air))]),
+        );
+        far.insert(
+            ChunkPos::new(300, 300),
+            occlusion_test_column(&[(1, Some(air))]),
+        );
+        assert!(
+            build_occlusion_frame(&far, camera).is_none(),
+            "oversized flood volume fails open"
+        );
+
+        // Unprepared/missing sections between camera and target are
+        // treated as transparent air: removing the shell exposes the
+        // target rather than hiding it.
+        let mut sparse = HashMap::new();
+        sparse.insert(
+            ChunkPos::new(0, 0),
+            occlusion_test_column(&[(1, Some(air))]),
+        );
+        sparse.insert(target_col, occlusion_test_column(&[(1, Some(opaque))]));
+        let map = build_occlusion_frame(&sparse, camera).expect("bounded flood");
+        assert!(
+            target_bit(&map, target_col, 1),
+            "missing neighbours never block the flood"
+        );
+    }
+
+    #[test]
+    fn occlusion_flags_and_kill_switch_remove_only_unreached_draws() {
+        let opaque = opaque_section();
+        let camera = [0, 1, 0];
+        let target_col = ChunkPos::new(2, 0);
+        let prepared = occlusion_box_fixture(false, Some(opaque), opaque);
+        let map = build_occlusion_frame(&prepared, camera).expect("bounded flood");
+        let Some(PreparedEntry::Sections(target_ps)) = prepared.get(&target_col) else {
+            panic!("target column stored as sections");
+        };
+        let geo: [bool; SECTION_COUNT] =
+            std::array::from_fn(|sy| section_has_geometry(target_ps, sy, &OPAQUE_CHUNK_LAYERS));
+        assert_eq!([geo[0], geo[1], geo[2]], [true, true, true]);
+        let known: [bool; SECTION_COUNT] = std::array::from_fn(|sy| {
+            target_ps.sections[sy]
+                .as_ref()
+                .is_some_and(|s| s.occlusion.is_some())
+        });
+        let frustum_visible = [true; SECTION_COUNT];
+        let frame = OcclusionFrame::Visible(map);
+
+        let (culled, tested, culled_count) =
+            occlusion_cull_flags(true, &frame, target_col, &geo, &frustum_visible, &known);
+        assert_eq!(tested, 3);
+        assert_eq!(culled_count, 1);
+        assert!(
+            !culled[0] && culled[1] && !culled[2],
+            "only enclosed sy1 culled"
+        );
+
+        let mut section_visible = [true; SECTION_COUNT];
+        for sy in 0..SECTION_COUNT {
+            if culled[sy] {
+                section_visible[sy] = false;
+            }
+        }
+        let plan_occ = build_section_layer_plan(target_ps, &OPAQUE_CHUNK_LAYERS, &section_visible);
+        let plan_full = build_section_layer_plan(target_ps, &OPAQUE_CHUNK_LAYERS, &frustum_visible);
+        assert!(plan_full.iter().any(|(_, sy, _)| *sy == 1));
+        assert!(!plan_occ.iter().any(|(_, sy, _)| *sy == 1));
+        assert_eq!(
+            plan_full.len() - plan_occ.len(),
+            1,
+            "one draw removed (Solid sy1)"
+        );
+        let indices = |plan: &[(RenderLayer, u8, ChunkLayerDraw)]| -> usize {
+            plan.iter()
+                .map(|(_, _, d)| match d {
+                    ChunkLayerDraw::Fallback(m) => m.indices.len(),
+                    ChunkLayerDraw::Gpu(_) => 0,
+                })
+                .sum()
+        };
+        assert!(indices(&plan_occ) < indices(&plan_full));
+
+        // `CASCADE_OCCLUSION=0`: occlusion pass contributes nothing,
+        // leaving the exact frustum-only visible mask/draw plan.
+        let (culled_off, tested_off, count_off) =
+            occlusion_cull_flags(false, &frame, target_col, &geo, &frustum_visible, &known);
+        assert_eq!((tested_off, count_off), (0, 0));
+        assert_eq!(culled_off, [false; SECTION_COUNT]);
+        let mut visible_off = frustum_visible;
+        for sy in 0..SECTION_COUNT {
+            if culled_off[sy] {
+                visible_off[sy] = false;
+            }
+        }
+        let plan_off = build_section_layer_plan(target_ps, &OPAQUE_CHUNK_LAYERS, &visible_off);
+        let shape = |p: &[(RenderLayer, u8, ChunkLayerDraw)]| -> Vec<(RenderLayer, u8)> {
+            p.iter().map(|(l, sy, _)| (*l, *sy)).collect()
+        };
+        assert_eq!(shape(&plan_off), shape(&plan_full));
+        assert_eq!(indices(&plan_off), indices(&plan_full));
+
+        // Fail-open frame (e.g. oversized graph) and missing metadata:
+        // no section is culled or tested.
+        let (culled_fail, tested_fail, count_fail) = occlusion_cull_flags(
+            true,
+            &OcclusionFrame::FailOpen,
+            target_col,
+            &geo,
+            &frustum_visible,
+            &known,
+        );
+        assert_eq!((tested_fail, count_fail), (0, 0));
+        assert_eq!(culled_fail, [false; SECTION_COUNT]);
+        let mut unknown = known;
+        unknown[1] = false;
+        let (culled_unknown, tested_unknown, count_unknown) = occlusion_cull_flags(
+            true,
+            &OcclusionFrame::Visible(build_occlusion_frame(&prepared, camera).unwrap()),
+            target_col,
+            &geo,
+            &frustum_visible,
+            &unknown,
+        );
+        assert!(!culled_unknown[1], "unknown metadata never culls");
+        assert_eq!(tested_unknown, 2);
+        assert_eq!(count_unknown, 0, "sy0/sy2 reached, sy1 untested");
+
+        // Frustum-culled sections are not occlusion-tested.
+        let mut in_frustum = frustum_visible;
+        in_frustum[2] = false;
+        let (_, tested_frustum, count_frustum) =
+            occlusion_cull_flags(true, &frame, target_col, &geo, &in_frustum, &known);
+        assert_eq!(tested_frustum, 2);
+        assert_eq!(count_frustum, 1);
     }
 }

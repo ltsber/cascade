@@ -39,7 +39,11 @@
 //! * `MeshedChunk { solid, cutout_mipped, cutout, translucent }` holds
 //!   one `crate::Mesh` per render layer, because the landed
 //!   `crate::Mesh { vertices, indices }` has no layer field and the
-//!   glow backend draws one layer per `draw_mesh` call. Central must
+//!   glow backend draws one layer per `draw_mesh` call. Section
+//!   meshes also carry optional `occlusion: Option<SectionOcclusion>`
+//!   side metadata (occupancy + directional vis graph) excluded from
+//!   mesh equality; column meshes leave it `None` (fail-open).
+//!   Central must
 //!   adapt `glow_renderer.rs::prepare_chunk` (currently
 //!   `mesher::mesh_chunk(chunk, nbrs, &opts) -> Mesh`) to call this
 //!   signature and store/upload per layer. A compatibility helper,
@@ -150,17 +154,216 @@ use mc189_world::{Chunk, WorldAccess};
 use std::collections::HashMap;
 
 // ---------------------------------------------------------------------------
-// Output buckets
+// Section occlusion metadata
 // ---------------------------------------------------------------------------
 
+/// Number of section faces used by [`SectionOcclusion`]'s directional
+/// visibility graph: `[-X, +X, -Y, +Y, -Z, +Z]`.
+pub const VIS_FACE_COUNT: usize = 6;
+
+/// All six face-direction bits set.
+pub const VIS_ALL_FACES: u8 = 0b11_1111;
+
+/// Offset of the neighbouring section across face `face` (see
+/// [`VIS_FACE_COUNT`] for the face order).
+#[inline]
+pub fn vis_face_offset(face: usize) -> [i32; 3] {
+    const OFFSETS: [[i32; 3]; VIS_FACE_COUNT] = [
+        [-1, 0, 0],
+        [1, 0, 0],
+        [0, -1, 0],
+        [0, 1, 0],
+        [0, 0, -1],
+        [0, 0, 1],
+    ];
+    OFFSETS[face]
+}
+
+/// The face a path exits the neighbour through when it crossed from
+/// `face` on the other section: opposite faces are paired `0,1`,
+/// `2,3`, `4,5`, so the opposite is `face ^ 1`.
+#[inline]
+pub fn vis_opposite_face(face: usize) -> usize {
+    face ^ 1
+}
+
+fn section_bits_get(bits: &[u64; 64], index: usize) -> bool {
+    (bits[index >> 6] >> (index & 63)) & 1 != 0
+}
+
+fn section_bits_set(bits: &mut [u64; 64], index: usize) {
+    bits[index >> 6] |= 1u64 << (index & 63);
+}
+
+/// Per-section opaque occupancy plus its 6×6 directional visibility
+/// matrix, computed at mesh time from the same opacity predicate the
+/// mesher uses for face culling (`is_opaque_cube_opts`, including the
+/// fast-vs-fancy leaves rule).
+///
+/// `occupancy` is a 4096-bit bitmap in `y * 256 + z * 16 + x` order.
+/// `vis` packs one 6-bit row per entry face `from`: bit `from * 6 + to`
+/// is set when an air cell on face `from` is connected through
+/// non-opaque cells of this section to an air cell on face `to`
+/// (rays can enter through `from` and leave through `to`). A fully
+/// opaque section has `vis == 0`; an all-air section has every row
+/// set. The renderer's occlusion flood uses these rows and treats a
+/// reached section as visible even when its own `vis` is zero (an
+/// opaque wall reached from open air is still the visible geometry).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SectionOcclusion {
+    pub occupancy: [u64; 64],
+    pub vis: u64,
+}
+
+impl SectionOcclusion {
+    /// All-air section: no opaque cells and full face-to-face
+    /// visibility.
+    pub fn all_air() -> Self {
+        Self {
+            occupancy: [0u64; 64],
+            vis: (1u64 << (VIS_FACE_COUNT * VIS_FACE_COUNT)) - 1,
+        }
+    }
+
+    /// Build occupancy from a per-cell opacity predicate (local
+    /// section coordinates `0..16` on each axis) and derive the
+    /// directional visibility matrix by flood-filling each connected
+    /// component of non-opaque cells once.
+    pub fn from_opaque_mask(mut opaque: impl FnMut(u8, u8, u8) -> bool) -> Self {
+        let mut occupancy = [0u64; 64];
+        for y in 0..16u8 {
+            for z in 0..16u8 {
+                for x in 0..16u8 {
+                    if opaque(x, y, z) {
+                        let i = y as usize * 256 + z as usize * 16 + x as usize;
+                        section_bits_set(&mut occupancy, i);
+                    }
+                }
+            }
+        }
+        Self::from_occupancy(occupancy)
+    }
+
+    /// Derive the directional visibility matrix from an existing
+    /// 4096-bit occupancy bitmap.
+    pub fn from_occupancy(occupancy: [u64; 64]) -> Self {
+        if occupancy == [0u64; 64] {
+            return Self::all_air();
+        }
+        let mut visited = [0u64; 64];
+        let mut queue: Vec<u16> = Vec::new();
+        let mut vis = 0u64;
+        for start in 0..4096usize {
+            if section_bits_get(&occupancy, start) || section_bits_get(&visited, start) {
+                continue;
+            }
+            queue.clear();
+            queue.push(start as u16);
+            section_bits_set(&mut visited, start);
+            let mut touch = 0u8;
+            let mut head = 0usize;
+            while head < queue.len() {
+                let cell = queue[head] as usize;
+                head += 1;
+                let x = cell & 15;
+                let z = (cell >> 4) & 15;
+                let y = (cell >> 8) & 15;
+                if x == 0 {
+                    touch |= 1 << 0;
+                }
+                if x == 15 {
+                    touch |= 1 << 1;
+                }
+                if y == 0 {
+                    touch |= 1 << 2;
+                }
+                if y == 15 {
+                    touch |= 1 << 3;
+                }
+                if z == 0 {
+                    touch |= 1 << 4;
+                }
+                if z == 15 {
+                    touch |= 1 << 5;
+                }
+                // Six face neighbours inside the 16^3 grid.
+                let deltas: [[i32; 3]; 6] = [
+                    [-1, 0, 0],
+                    [1, 0, 0],
+                    [0, -1, 0],
+                    [0, 1, 0],
+                    [0, 0, -1],
+                    [0, 0, 1],
+                ];
+                for delta in deltas {
+                    let nx = x as i32 + delta[0];
+                    let ny = y as i32 + delta[1];
+                    let nz = z as i32 + delta[2];
+                    if !(0..16).contains(&nx) || !(0..16).contains(&ny) || !(0..16).contains(&nz) {
+                        continue;
+                    }
+                    let ni = (ny as usize) * 256 + (nz as usize) * 16 + nx as usize;
+                    if !section_bits_get(&occupancy, ni) && !section_bits_get(&visited, ni) {
+                        section_bits_set(&mut visited, ni);
+                        queue.push(ni as u16);
+                    }
+                }
+            }
+            let mut faces = touch;
+            while faces != 0 {
+                let from = faces.trailing_zeros() as usize;
+                faces &= faces - 1;
+                vis |= (touch as u64) << (from * VIS_FACE_COUNT);
+            }
+        }
+        Self { occupancy, vis }
+    }
+
+    /// Whether local cell `(x, y, z)` is opaque.
+    pub fn opaque_at(&self, x: u8, y: u8, z: u8) -> bool {
+        let i = y as usize * 256 + z as usize * 16 + x as usize;
+        section_bits_get(&self.occupancy, i)
+    }
+
+    /// Union of the visibility rows of every incoming face bit in
+    /// `incoming`: the set of exit faces reachable from any of them.
+    pub fn exit_mask(&self, incoming: u8) -> u8 {
+        let mut exits = 0u8;
+        let mut faces = incoming & VIS_ALL_FACES;
+        while faces != 0 {
+            let from = faces.trailing_zeros() as usize;
+            faces &= faces - 1;
+            exits |= ((self.vis >> (from * VIS_FACE_COUNT)) & VIS_ALL_FACES as u64) as u8;
+        }
+        exits
+    }
+}
+
 /// All layer buckets produced for one chunk by [`mesh_chunk`].
-/// Each field is a `crate::Mesh` (world-space vertices).
-#[derive(Debug, Clone, Default, PartialEq)]
+/// Each field is a `crate::Mesh` (world-space vertices). `occlusion`
+/// carries section occlusion metadata for single-section meshes
+/// (`None` for column concatenations and hand-built meshes); it is
+/// side metadata and excluded from mesh equality.
+#[derive(Debug, Clone, Default)]
 pub struct MeshedChunk {
     pub solid: Mesh,
     pub cutout_mipped: Mesh,
     pub cutout: Mesh,
     pub translucent: Mesh,
+    /// Occlusion metadata for a single-section mesh. `None` when the
+    /// mesh covers a whole column or was not produced by a section
+    /// entry point; the renderer treats `None` occupancy as unknown
+    /// and fails open.
+    pub occlusion: Option<SectionOcclusion>,
+}
+
+impl PartialEq for MeshedChunk {
+    fn eq(&self, other: &Self) -> bool {
+        self.solid == other.solid
+            && self.cutout_mipped == other.cutout_mipped
+            && self.cutout == other.cutout
+            && self.translucent == other.translucent
+    }
 }
 
 impl MeshedChunk {
@@ -3454,6 +3657,34 @@ impl<'a> Mesher<'a> {
     }
 }
 
+/// Opaque occupancy of one live chunk section under the mesher's own
+/// opacity rule (the exact predicate face culling uses).
+fn live_section_occlusion(chunk: &Chunk, section_y: u8, opts: &RenderOpts) -> SectionOcclusion {
+    let Some(section) = chunk.section(section_y) else {
+        return SectionOcclusion::all_air();
+    };
+    if section.is_all_air() {
+        return SectionOcclusion::all_air();
+    }
+    SectionOcclusion::from_opaque_mask(|x, y, z| {
+        is_opaque_cube_opts(section.get_block(x, y, z), opts)
+    })
+}
+
+/// Opaque occupancy of one section-sized [`MesherSnapshot`] under the
+/// same opacity rule. Caller guarantees `mesh_size == [16, 16, 16]`.
+fn snapshot_section_occlusion(snap: &MesherSnapshot, opts: &RenderOpts) -> SectionOcclusion {
+    let base = snap.mesh_origin;
+    SectionOcclusion::from_opaque_mask(|x, y, z| {
+        let state = snap.block_at(BlockPos::new(
+            base[0] + i32::from(x),
+            base[1] + i32::from(y),
+            base[2] + i32::from(z),
+        ));
+        is_opaque_cube_opts(state, opts)
+    })
+}
+
 /// Mesh one chunk into the four render-layer buckets.
 ///
 /// Iterates local `0..16 x 0..256 x 0..16`, culls cube faces against
@@ -3516,6 +3747,7 @@ pub fn mesh_section(
     let mut out = MeshedChunk::empty();
     let y0 = section_y as i32 * 16;
     m.run_into(&mut out, y0, y0 + 16);
+    out.occlusion = Some(live_section_occlusion(chunk, section_y, opts));
     out
 }
 
@@ -3562,6 +3794,7 @@ pub fn mesh_chunk_sections(
     for (section_y, section) in out.iter_mut().enumerate() {
         let y0 = section_y as i32 * 16;
         m.run_into(section, y0, y0 + 16);
+        section.occlusion = Some(live_section_occlusion(chunk, section_y as u8, opts));
     }
     out
 }
@@ -3585,6 +3818,9 @@ pub fn mesh_section_snapshot(
     let mut out = MeshedChunk::empty();
     let y0 = snap.mesh_origin[1];
     m.run_into(&mut out, y0, y0 + snap.mesh_size[1] as i32);
+    if snap.mesh_size == [16, 16, 16] {
+        out.occlusion = Some(snapshot_section_occlusion(snap, opts));
+    }
     out
 }
 
@@ -5431,6 +5667,130 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn section_occlusion_visibility_matrix_directional() {
+        assert_eq!(
+            SectionOcclusion::all_air().exit_mask(VIS_ALL_FACES),
+            VIS_ALL_FACES
+        );
+        let solid = SectionOcclusion::from_opaque_mask(|_, _, _| true);
+        assert_eq!(solid.vis, 0);
+        assert_eq!(solid.exit_mask(VIS_ALL_FACES), 0);
+        assert_eq!(solid.occupancy, [u64::MAX; 64]);
+        assert_eq!(SectionOcclusion::from_occupancy(solid.occupancy), solid);
+
+        // A wall on x == 8 splits the section: -X and +X are not
+        // visible from one another, while each side still connects
+        // to the four side faces.
+        let wall = SectionOcclusion::from_opaque_mask(|x, _, _| x == 8);
+        let from_minus_x = wall.exit_mask(1 << 0);
+        assert_eq!(
+            from_minus_x & (1 << 1),
+            0,
+            "-X cannot reach +X through wall"
+        );
+        assert_ne!(from_minus_x & (1 << 0), 0);
+        assert_eq!(from_minus_x & (0b1111 << 2), 0b1111 << 2);
+        let from_plus_x = wall.exit_mask(1 << 1);
+        assert_eq!(from_plus_x & (1 << 0), 0);
+        assert_ne!(from_plus_x & (1 << 1), 0);
+
+        // A one-cell doorway at (8, 0, 0) reconnects the two sides.
+        let door = SectionOcclusion::from_opaque_mask(|x, y, z| x == 8 && !(y == 0 && z == 0));
+        assert_ne!(door.exit_mask(1 << 0) & (1 << 1), 0);
+        assert!(door.opaque_at(8, 1, 1));
+        assert!(!door.opaque_at(8, 0, 0));
+        // Rows for a component include the reverse direction too
+        // (connectivity is symmetric).
+        assert_ne!(door.exit_mask(1 << 1) & (1 << 0), 0);
+    }
+
+    #[test]
+    fn section_occlusion_metadata_matches_mesher_opacity_and_snapshots() {
+        let atlas = model_atlas();
+        // All-air section still records occupancy metadata (all air).
+        let empty_chunk = Chunk::new(ChunkPos::new(0, 0));
+        let empty_world = VarWorld {
+            chunk: empty_chunk.clone(),
+        };
+        let fancy = RenderOpts::default();
+        let air_mesh = mesh_section(&empty_chunk, &empty_world, 0, &fancy, &atlas, None);
+        assert_eq!(air_mesh.occlusion, Some(SectionOcclusion::all_air()));
+        let air_snap = MesherSnapshot::capture_section(&empty_chunk, &empty_world, 0);
+        let air_snap_mesh = mesh_section_snapshot(&air_snap, &fancy, &atlas, None);
+        assert_eq!(air_snap_mesh.occlusion, air_mesh.occlusion);
+
+        // Fancy leaves are not opaque; fast leaves are, matching
+        // is_opaque_cube_opts / mesher face culling.
+        let mut leaves = Chunk::new(ChunkPos::new(0, 0));
+        leaves
+            .set(8, 3, 8, BlockState::new(BlockId::new(18), 0))
+            .unwrap();
+        let leaves_world = VarWorld {
+            chunk: leaves.clone(),
+        };
+        let fast = RenderOpts {
+            graphics: GraphicsMode::Fast,
+            ..RenderOpts::default()
+        };
+        let fancy_occ = mesh_section(&leaves, &leaves_world, 0, &fancy, &atlas, None)
+            .occlusion
+            .unwrap();
+        let fast_occ = mesh_section(&leaves, &leaves_world, 0, &fast, &atlas, None)
+            .occlusion
+            .unwrap();
+        assert!(!fancy_occ.opaque_at(8, 3, 8));
+        assert_eq!(fancy_occ.occupancy, [0u64; 64]);
+        assert!(fast_occ.opaque_at(8, 3, 8));
+        assert_eq!(
+            fast_occ
+                .occupancy
+                .iter()
+                .map(|w| w.count_ones())
+                .sum::<u32>(),
+            1
+        );
+
+        // Non-trivial sections: metadata equals the bitmap built from
+        // the mesher's own opacity predicate, for live, snapshot and
+        // batched section entry points; the column path leaves it None.
+        let c = rich_chunk();
+        let world = VarWorld { chunk: c.clone() };
+        for sy in 0..2u8 {
+            for opts in [fancy, fast] {
+                let live = mesh_section(&c, &world, sy, &opts, &atlas, None);
+                let mut expected = [0u64; 64];
+                for y in 0..16u8 {
+                    for z in 0..16u8 {
+                        for x in 0..16u8 {
+                            let state = c.get(x, u16::from(sy) * 16 + u16::from(y), z);
+                            if is_opaque_cube_opts(state, &opts) {
+                                section_bits_set(
+                                    &mut expected,
+                                    y as usize * 256 + z as usize * 16 + x as usize,
+                                );
+                            }
+                        }
+                    }
+                }
+                let occ = live.occlusion.expect("section metadata present");
+                assert_eq!(occ.occupancy, expected, "sy={sy} opacity parity");
+                assert_eq!(occ, SectionOcclusion::from_occupancy(expected));
+                let snap = MesherSnapshot::capture_section(&c, &world, sy);
+                let snap_out = mesh_section_snapshot(&snap, &opts, &atlas, None);
+                assert_eq!(snap_out.occlusion, Some(occ));
+                // Concatenation equality ignores side metadata (PartialEq).
+                assert_eq!(snap_out, live);
+            }
+        }
+        let batch = mesh_chunk_sections(&c, &world, &fancy, &atlas, None);
+        for sy in 0..16u8 {
+            let per = mesh_section(&c, &world, sy, &fancy, &atlas, None);
+            assert_eq!(batch[sy as usize].occlusion, per.occlusion, "batch sy={sy}");
+        }
+        assert!(mesh_chunk(&c, &world, &fancy, &atlas).occlusion.is_none());
     }
 
     #[test]
