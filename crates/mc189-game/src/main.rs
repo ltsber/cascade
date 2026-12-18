@@ -399,21 +399,11 @@ fn startup_command(first_arg: Option<&str>) -> StartupCommand {
     }
 }
 
-/// Show the title screen; Singleplayer from the menu launches
-/// the playable window on the selected/created world save, Quit
-/// exits 0.
+/// Show the title screen in the single-window root app;
+/// Singleplayer swaps to the playable state in the same window,
+/// Quit exits 0.
 fn run_title() -> i32 {
-    match title::run() {
-        Ok(title::TitleOutcome::Quit) => 0,
-        Ok(title::TitleOutcome::LaunchSingleplayer(launch)) => match launch.open_session() {
-            Ok(session) => play::run_with_save(session),
-            Err(e) => {
-                eprintln!("cascade: cannot open world {}: {e}", launch.dir.display());
-                1
-            }
-        },
-        Err(code) => code,
-    }
+    play::run_title_root()
 }
 
 /// `--help` and its `-h` alias (exact spellings only).

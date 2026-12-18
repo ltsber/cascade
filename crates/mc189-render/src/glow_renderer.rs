@@ -1319,6 +1319,12 @@ impl GlowRenderer {
         Self::new(gl)
     }
 
+    /// Create on an already-created glow context (single-window
+    /// app-state swaps construct renderers mid-session).
+    pub fn new_with_context(gl: Arc<glow::Context>) -> Result<Self, RenderError> {
+        Self::new(gl)
+    }
+
     /// The underlying glow context (same `Arc` eframe handed out).
     pub fn gl(&self) -> &Arc<glow::Context> {
         &self.gl

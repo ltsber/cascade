@@ -663,7 +663,7 @@ struct GlyphItem {
     color: (u8, u8, u8),
 }
 
-struct TitleApp {
+pub(crate) struct TitleApp {
     outcome: Arc<Mutex<TitleOutcome>>,
     start: Instant,
     screen: TitleScreen,
@@ -687,6 +687,8 @@ struct TitleApp {
     last_zoom: f32,
     cursor_sent: bool,
     finished: bool,
+    embedded: bool,
+    pending_outcome: Option<TitleOutcome>,
     /// World chosen for the loading screen (Play / Create).
     pending_launch: Option<SingleplayerLaunch>,
     /// World-select list (refreshed from the saves root on entry).
@@ -710,13 +712,25 @@ impl TitleApp {
         cc: &eframe::CreationContext<'_>,
         outcome: Arc<Mutex<TitleOutcome>>,
     ) -> Result<TitleApp, mc189_render::RenderError> {
-        let ctx = &cc.egui_ctx;
+        let gl = cc
+            .gl
+            .clone()
+            .ok_or(mc189_render::RenderError::NoGlContext)?;
+        Self::new_with_context(&cc.egui_ctx, gl, outcome, false)
+    }
+
+    pub(crate) fn new_with_context(
+        ctx: &eframe::egui::Context,
+        gl: Arc<eframe::glow::Context>,
+        outcome: Arc<Mutex<TitleOutcome>>,
+        embedded: bool,
+    ) -> Result<TitleApp, mc189_render::RenderError> {
         // Wake the first frame on X11 (same lever as play.rs).
         ctx.request_repaint();
         ctx.send_viewport_cmd(ViewportCommand::CursorGrab(CursorGrab::None));
         ctx.send_viewport_cmd(ViewportCommand::CursorVisible(true));
 
-        let mut renderer = GlowRenderer::new_from_eframe(cc)?;
+        let mut renderer = GlowRenderer::new_with_context(gl)?;
         let assets_root = resolve_assets_root();
         if assets_root.is_none() {
             eprintln!(
@@ -820,6 +834,8 @@ impl TitleApp {
             last_zoom: 1.0,
             cursor_sent: true,
             finished: false,
+            embedded,
+            pending_outcome: None,
         })
     }
 
@@ -844,10 +860,33 @@ impl TitleApp {
             "cascade title: finish screen={:?} outcome={outcome:?}",
             self.screen
         );
+        if self.embedded {
+            // Single-window root swaps state on pending_outcome;
+            // never close the shared window from inside the title.
+            self.pending_outcome = Some(outcome);
+            return;
+        }
         if let Ok(mut slot) = self.outcome.lock() {
             *slot = outcome;
         }
         ctx.send_viewport_cmd(ViewportCommand::Close);
+    }
+
+    /// Embedded-mode outcome for the root app to consume (also
+    /// re-publishes into the shared slot for the standalone path).
+    pub(crate) fn take_finished_outcome(&mut self) -> Option<TitleOutcome> {
+        self.pending_outcome.take()
+    }
+
+    /// Release the title renderer's GL objects (state swap).
+    pub(crate) fn destroy_renderer(&mut self) {
+        if let Some(renderer) = &mut self.renderer {
+            renderer.destroy();
+        }
+    }
+
+    pub(crate) fn is_finished(&self) -> bool {
+        self.finished
     }
 
     /// GUI-scale geometry for this frame: (scale, scaled_w,
