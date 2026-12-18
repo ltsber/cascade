@@ -888,10 +888,12 @@ fn parse_cascade_time(raw: Option<&str>) -> Option<u64> {
     }
 }
 
-/// Start world tick: the `CASCADE_TIME` override when valid, else
-/// [`DEFAULT_WORLD_TIME`].
-fn starting_world_time(raw: Option<&str>) -> u64 {
-    parse_cascade_time(raw).unwrap_or(DEFAULT_WORLD_TIME)
+/// Start world tick: a valid `CASCADE_TIME` override wins, else
+/// the saved sidecar tick, else [`DEFAULT_WORLD_TIME`].
+fn starting_world_time_with_saved(raw: Option<&str>, saved: Option<u64>) -> u64 {
+    parse_cascade_time(raw)
+        .or(saved)
+        .unwrap_or(DEFAULT_WORLD_TIME)
 }
 
 /// Advance the world tick (unbounded on purpose: the moon phase
@@ -928,7 +930,7 @@ fn settings_path_from_home(home: Option<&str>) -> PathBuf {
     }
 }
 
-fn default_settings_path() -> PathBuf {
+pub(crate) fn default_settings_path() -> PathBuf {
     settings_path_from_home(std::env::var("HOME").ok().as_deref())
 }
 
@@ -1288,7 +1290,7 @@ fn settings_from_file(f: &SettingsFile) -> (GameSettings, Option<GameMode>) {
 /// Load settings from `primary`, falling back to
 /// `./cascade-settings.json` when the primary is missing/invalid
 /// and the fallback differs. Returns defaults on any failure.
-fn load_settings(primary: &Path) -> (GameSettings, Option<GameMode>) {
+pub(crate) fn load_settings(primary: &Path) -> (GameSettings, Option<GameMode>) {
     let fallback = PathBuf::from("cascade-settings.json");
     let mut candidates = vec![primary.to_path_buf()];
     if fallback != primary {
@@ -1308,7 +1310,23 @@ fn load_settings(primary: &Path) -> (GameSettings, Option<GameMode>) {
 /// Save settings to `primary` (creating parent dirs); on failure
 /// fall back to `./cascade-settings.json`. Returns true on success.
 fn save_settings_file(primary: &Path, settings: &GameSettings, gamemode: GameMode) -> bool {
-    let text = match serde_json::to_string_pretty(&settings_to_file(settings, gamemode)) {
+    write_settings_file(primary, &settings_to_file(settings, gamemode))
+}
+
+/// Save title-screen settings while preserving an absent persisted
+/// gamemode (not forcing the play default to Survival).
+pub(crate) fn save_title_settings(
+    primary: &Path,
+    settings: &GameSettings,
+    gamemode: Option<GameMode>,
+) -> bool {
+    let mut file = settings_to_file(settings, gamemode.unwrap_or_default());
+    file.gamemode = gamemode.map(|g| g.id());
+    write_settings_file(primary, &file)
+}
+
+fn write_settings_file(primary: &Path, file: &SettingsFile) -> bool {
+    let text = match serde_json::to_string_pretty(file) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("cascade play: settings serialize failed: {e}");
@@ -2103,6 +2121,7 @@ struct PoseShot {
     baby: bool,
     pose: PoseKind,
     yaw_deg: f32,
+    pitch_deg: f32,
     exit_ticks: u64,
     /// Forced player feet position (centre column surface; the eye
     /// sits 1.62 above it — see the forcing site in `update`).
@@ -2159,6 +2178,15 @@ fn parse_pose_shot_token(raw: &str) -> Option<(AnimalKind, &'static str, bool)> 
 /// `CASCADE_POSE_YAW_DEG=<f32>` parse: trimmed decimal;
 /// absent, garbage or non-finite input yields 0.0 (facing south).
 fn parse_pose_yaw_deg(raw: Option<&str>) -> f32 {
+    raw.and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
+}
+
+/// `CASCADE_POSE_PITCH_DEG=<f32>` parse: trimmed decimal in the
+/// Minecraft pitch convention (+90 looks down, -90 looks straight
+/// up); absent, garbage or non-finite input yields 0.0.
+fn parse_pose_pitch_deg(raw: Option<&str>) -> f32 {
     raw.and_then(|v| v.trim().parse::<f32>().ok())
         .filter(|v| v.is_finite())
         .unwrap_or(0.0)
@@ -3857,18 +3885,27 @@ impl PlayApp {
             .or(persisted_gamemode)
             .unwrap_or(GameMode::Creative);
         let stream_radius = effective_stream_radius(settings.render_distance);
-        // World tick: CASCADE_TIME override or the tick-1000 morning
-        // default (see `starting_world_time`); the startup lightmap
-        // uses the quantized bucket for that tick's sun brightness.
+        // World tick: valid CASCADE_TIME override > saved sidecar tick
+        // > the tick-1000 morning default (see
+        // `starting_world_time_with_saved`); the startup lightmap uses
+        // the quantized bucket for that tick's sun brightness.
         let cascade_time_raw = std::env::var("CASCADE_TIME").ok();
-        let world_time = starting_world_time(cascade_time_raw.as_deref());
+        let cascade_override = parse_cascade_time(cascade_time_raw.as_deref());
+        let saved_world_time = saved_player.as_ref().map(|s| s.world_time);
+        let world_time =
+            starting_world_time_with_saved(cascade_time_raw.as_deref(), saved_world_time);
         if let Some(raw) = &cascade_time_raw {
-            if parse_cascade_time(Some(raw)).is_some() {
-                eprintln!("cascade-daycycle: CASCADE_TIME={raw} start world_time={world_time}");
+            if let Some(t) = cascade_override {
+                eprintln!("cascade-daycycle: CASCADE_TIME={raw} start world_time={t}");
             } else {
                 eprintln!(
                     "cascade-daycycle: ignoring invalid CASCADE_TIME={raw:?} (expected 0..=24000, default {DEFAULT_WORLD_TIME})"
                 );
+            }
+        }
+        if cascade_override.is_none() {
+            if let Some(saved) = saved_world_time {
+                eprintln!("cascade-daycycle: restored world_time={saved} from save sidecar");
             }
         }
         let start_lightmap_bucket = lightmap_bucket(sky_state(world_time).sun_brightness);
@@ -3932,6 +3969,8 @@ impl PlayApp {
         };
         let pose_kind = PoseKind::parse(std::env::var("CASCADE_POSE").ok().as_deref());
         let pose_yaw = parse_pose_yaw_deg(std::env::var("CASCADE_POSE_YAW_DEG").ok().as_deref());
+        let pose_pitch =
+            parse_pose_pitch_deg(std::env::var("CASCADE_POSE_PITCH_DEG").ok().as_deref());
         let pose_exit_ticks = parse_pose_exit_ticks(
             std::env::var("CASCADE_POSE_SHOT_EXIT_TICKS")
                 .ok()
@@ -4088,6 +4127,7 @@ impl PlayApp {
                 baby,
                 pose: pose_kind,
                 yaw_deg: pose_yaw,
+                pitch_deg: pose_pitch,
                 exit_ticks: pose_exit_ticks,
                 player_pos: [8.5, surface_y(&world, 8.5, 8.5), 8.5],
                 spawn_pos,
@@ -4706,6 +4746,7 @@ impl PlayApp {
             &self.inventory,
             i32::from(self.gamemode.id()),
             self.health.health,
+            self.world_time,
         );
         match self.world.save_to_session(&snap) {
             Ok(written) => {
@@ -6328,7 +6369,7 @@ impl eframe::App for PlayApp {
         if let Some(shot) = &self.pose_shot {
             self.player.pos = shot.player_pos;
             self.player.yaw = 0.0;
-            self.player.pitch = 0.0;
+            self.player.pitch = shot.pitch_deg.to_radians();
             self.player.vel = [0.0, 0.0, 0.0];
         }
         let forward = if screens_active || pose_active {
@@ -8107,6 +8148,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn title_settings_save_keeps_brightness_and_absent_gamemode() {
+        let dir = std::env::temp_dir().join("cascade-title-settings-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("settings.json");
+        let mut settings = GameSettings::default();
+        settings.brightness = 0.9;
+        assert!(save_title_settings(&path, &settings, None));
+        let (loaded, gamemode) = load_settings(&path);
+        assert_eq!(loaded.brightness, 0.9);
+        assert_eq!(gamemode, None);
+        assert!(save_title_settings(
+            &path,
+            &settings,
+            Some(GameMode::Creative)
+        ));
+        let (loaded, gamemode) = load_settings(&path);
+        assert_eq!(loaded.brightness, 0.9);
+        assert_eq!(gamemode, Some(GameMode::Creative));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[allow(clippy::field_reassign_with_default)]
     #[test]
     fn settings_file_roundtrip_retains_binds_and_clamps() {
@@ -9165,10 +9228,21 @@ mod tests {
             assert_eq!(parse_cascade_time(Some(bad)), None, "{bad:?}");
         }
         // Default start is the tick-1000 morning plateau.
-        assert_eq!(starting_world_time(None), 1000);
-        assert_eq!(starting_world_time(Some("junk")), 1000);
-        assert_eq!(starting_world_time(Some("18000")), 18000);
+        assert_eq!(starting_world_time_with_saved(None, None), 1000);
+        assert_eq!(starting_world_time_with_saved(Some("junk"), None), 1000);
+        assert_eq!(starting_world_time_with_saved(Some("18000"), None), 18000);
         assert_eq!(DEFAULT_WORLD_TIME, 1000);
+        // Restore precedence: valid env > saved sidecar > default.
+        assert_eq!(starting_world_time_with_saved(None, Some(43210)), 43210);
+        assert_eq!(
+            starting_world_time_with_saved(Some("6000"), Some(43210)),
+            6000
+        );
+        assert_eq!(
+            starting_world_time_with_saved(Some("junk"), Some(43210)),
+            43210
+        );
+        assert_eq!(starting_world_time_with_saved(None, Some(0)), 0);
     }
 
     #[test]
@@ -9200,6 +9274,15 @@ mod tests {
         let night = lightmap_bucket(sky_state(18000).sun_brightness);
         assert_eq!(night, 3);
         assert!(lightmap_regen_needed(bucket, 0.5, night, 0.5));
+        // A brightness-only option move regenerates a different
+        // lightmap at the same sky bucket.
+        let sky = quantized_sky_brightness(bucket);
+        let dark = Lightmap16::generate(sky, 0.0);
+        let mid = Lightmap16::generate(sky, 0.5);
+        let bright = Lightmap16::generate(sky, 1.0);
+        assert_ne!(dark.texels, mid.texels);
+        assert_ne!(mid.texels, bright.texels);
+        assert_eq!(dark.texels, Lightmap16::generate(sky, 0.0).texels);
     }
 
     #[test]
@@ -10360,6 +10443,13 @@ mod tests {
         assert_eq!(fmt_pose_yaw(0.0), "0");
         assert_eq!(fmt_pose_yaw(-0.0), "0");
         assert_eq!(fmt_pose_yaw(45.5), "45.5");
+        // Pitch: decimal in Minecraft convention (+down, -up).
+        assert_eq!(parse_pose_pitch_deg(Some("-90")), -90.0);
+        assert_eq!(parse_pose_pitch_deg(Some(" 12.5 ")), 12.5);
+        assert_eq!(parse_pose_pitch_deg(Some("junk")), 0.0);
+        assert_eq!(parse_pose_pitch_deg(Some("inf")), 0.0);
+        assert_eq!(parse_pose_pitch_deg(Some("NaN")), 0.0);
+        assert_eq!(parse_pose_pitch_deg(None), 0.0);
         // Exit ticks: default 40, 0 = never, garbage ⇒ default.
         assert_eq!(parse_pose_exit_ticks(None), 40);
         assert_eq!(parse_pose_exit_ticks(Some("0")), 0);

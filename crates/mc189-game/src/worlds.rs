@@ -19,8 +19,11 @@
 //! Player sidecar (`cascade-player.json`, format 1): a JSON object
 //! with `format`, `pos` ([x, y, z] feet-centre doubles), `yaw` /
 //! `pitch` (radians), `game_type` (0 survival, 1 creative,
-//! 2 adventure, 3 spectator), `health`, `selected` (hotbar index),
-//! `slots` (36 entries), `armor` (4), `crafting` (4) and `cursor`.
+//! 2 adventure, 3 spectator), `health`, `world_time` (unbounded
+//! world tick; old sidecars without it default to 1000), `selected`
+//! (hotbar index), `slots` (36 entries), `armor` (4), `crafting` (4)
+//! and `cursor`. `level.dat` `Time`/`DayTime` are synced to the same
+//! `world_time` on save.
 //! A stack entry is `null` or
 //! `{"id":u16,"count":u8,"damage":u16,"tag_hex":string|null}` where
 //! `tag_hex` is the lowercase hex of the stack's NBT tag written by
@@ -457,6 +460,8 @@ pub struct PlayerSnapshot {
     pub game_type: i32,
     #[serde(default = "default_health")]
     pub health: f32,
+    #[serde(default = "default_world_time")]
+    pub world_time: u64,
     #[serde(default)]
     pub selected: usize,
     #[serde(default)]
@@ -477,6 +482,10 @@ fn default_health() -> f32 {
     20.0
 }
 
+fn default_world_time() -> u64 {
+    1000
+}
+
 impl PlayerSnapshot {
     /// Snapshot the live player body + inventory.
     pub fn from_player(
@@ -484,6 +493,7 @@ impl PlayerSnapshot {
         inventory: &Inventory,
         game_type: i32,
         health: f32,
+        world_time: u64,
     ) -> PlayerSnapshot {
         PlayerSnapshot {
             format: 1,
@@ -492,6 +502,7 @@ impl PlayerSnapshot {
             pitch: body.pitch,
             game_type,
             health,
+            world_time,
             selected: inventory.selected,
             slots: snap_slots(&inventory.slots),
             armor: snap_slots(&inventory.armor),
@@ -778,6 +789,9 @@ pub fn save_world_with(
     let written = session.write_chunks(&refs)?;
     session.level.game_type = player.game_type;
     session.level.player = Some(player_nbt(player));
+    let saved_time = i64::try_from(player.world_time).unwrap_or(i64::MAX);
+    session.level.time = saved_time;
+    session.level.day_time = saved_time;
     session.save_level(now_ms)?;
     session.save_player_sidecar(player)?;
     Ok(written)
@@ -1009,11 +1023,18 @@ mod tests {
         inv.armor[0] = Some(ItemStack::new(301, 1, 5));
         inv.selected = 0;
         let body = PlayerBody::new([8.5, 72.5, -3.25]);
-        let snap = PlayerSnapshot::from_player(&body, &inv, 1, 18.0);
+        let snap = PlayerSnapshot::from_player(&body, &inv, 1, 18.0, 43210);
         let text = snap.to_json();
         let back = PlayerSnapshot::from_json(&text).expect("sidecar parses");
         assert_eq!(back, snap);
         assert_eq!(back.format, 1);
+        assert_eq!(back.world_time, 43210);
+        // Old sidecars without `world_time` restore the tick-1000 morning.
+        let legacy = PlayerSnapshot::from_json(
+            "{\"format\":1,\"pos\":[1.0,2.0,3.0],\"yaw\":0.0,\"pitch\":0.0}",
+        )
+        .expect("legacy sidecar parses");
+        assert_eq!(legacy.world_time, 1000);
         let inv2 = back.inventory();
         assert_eq!(inv2.slots, inv.slots);
         assert_eq!(inv2.armor, inv.armor);
@@ -1074,7 +1095,8 @@ mod tests {
 
         let mut inv = Inventory::new();
         inv.slots[0] = Some(ItemStack::new(1, 1, 0));
-        let snap = PlayerSnapshot::from_player(&PlayerBody::new([8.5, 72.5, 8.5]), &inv, 1, 20.0);
+        let snap =
+            PlayerSnapshot::from_player(&PlayerBody::new([8.5, 72.5, 8.5]), &inv, 1, 20.0, 18000);
         let written = world.save_to_session(&snap).unwrap();
         assert_eq!(written, 1);
         assert!(!world.is_dirty());
@@ -1083,9 +1105,12 @@ mod tests {
         // region before generating.
         let session2 = SaveSession::open(&root.join("Persist Test")).unwrap();
         assert!(session2.level().last_played > 1_700_000_000_000);
+        assert_eq!(session2.level().time, 18000);
+        assert_eq!(session2.level().day_time, 18000);
         let restored = session2.player_snapshot().expect("sidecar written");
         assert_eq!(restored.pos, [8.5, 72.5, 8.5]);
         assert_eq!(restored.game_type, 1);
+        assert_eq!(restored.world_time, 18000);
 
         let mut world2 = crate::voxel::VoxelWorld::new();
         world2.bind_save(session2);

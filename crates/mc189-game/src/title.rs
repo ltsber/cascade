@@ -41,6 +41,7 @@ use mc189_gui::font::{Font, GlyphPage};
 use mc189_gui::screens::{gui_scale, scaled_dimensions, GuiAction, GuiWidget, MainMenu};
 use mc189_gui::splash::{find_splashes_file, load_splashes, SplashPicker};
 use mc189_render::{Camera, Environment, GlowRenderer, Lightmap16, RenderLayer, Renderer};
+use mc189_sim::gamemode::GameMode;
 
 use crate::panorama::PanoramaFaces;
 use crate::panorama_gl::{
@@ -678,6 +679,10 @@ pub(crate) struct TitleApp {
     /// `Random.nextFloat() < 1e-4` check in the constructor).
     minceraft: bool,
     settings: GameSettings,
+    settings_path: PathBuf,
+    settings_gamemode: Option<GameMode>,
+    last_saved_settings: GameSettings,
+    lightmap_brightness: f32,
     screens: ScreensUi,
     last_zoom: f32,
     cursor_sent: bool,
@@ -722,6 +727,9 @@ impl TitleApp {
                  panorama/logo/font will be missing"
             );
         }
+        let settings_path = crate::play::default_settings_path();
+        let (settings, settings_gamemode) = crate::play::load_settings(&settings_path);
+        let lightmap_brightness = settings.brightness;
 
         // Panorama cube (fallback: dirt tiles in the egui pass).
         let mut panorama = None;
@@ -730,7 +738,7 @@ impl TitleApp {
                 Ok(faces) => {
                     let packed = pack(&faces);
                     renderer.set_atlas(&packed.image);
-                    renderer.set_lightmap(&Lightmap16::generate(1.0, 1.0));
+                    renderer.set_lightmap(&Lightmap16::generate(1.0, lightmap_brightness));
                     panorama = Some(panorama_meshes(&packed, 10.0).to_vec());
                 }
                 Err(e) => eprintln!("cascade title: panorama unavailable, dirt fallback ({e})"),
@@ -813,7 +821,11 @@ impl TitleApp {
             lang,
             menu: MainMenu::new(splash),
             minceraft,
-            settings: GameSettings::new(),
+            last_saved_settings: settings.clone(),
+            settings,
+            settings_path,
+            settings_gamemode,
+            lightmap_brightness,
             screens: ScreensUi::new(),
             last_zoom: 1.0,
             cursor_sent: true,
@@ -2329,6 +2341,22 @@ impl eframe::App for TitleApp {
             self.cursor_sent = true;
         }
         ctx.set_cursor_icon(CursorIcon::Default);
+
+        if self.settings.brightness.to_bits() != self.lightmap_brightness.to_bits() {
+            self.lightmap_brightness = self.settings.brightness;
+            if let Some(renderer) = self.renderer.as_mut() {
+                renderer.set_lightmap(&Lightmap16::generate(1.0, self.lightmap_brightness));
+            }
+        }
+        if self.settings != self.last_saved_settings
+            && crate::play::save_title_settings(
+                &self.settings_path,
+                &self.settings,
+                self.settings_gamemode,
+            )
+        {
+            self.last_saved_settings = self.settings.clone();
+        }
 
         let (scale, sw, sh, unit, fb_w, fb_h) = self.frame_geometry(ctx);
         let screen_min = ctx.screen_rect().min;
