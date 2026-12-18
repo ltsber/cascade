@@ -127,13 +127,13 @@
 //!   exact whenever a grounded sneak move actually has support (the edge
 //!   guard keeps it there); already-overhanging or ladder edge cases stay
 //!   approximations.
-//! Not modelled (no hook in `Input`/`PlayerBody` today): Depth Strider
-//! enchantment, jump boost potion, food/sprint eligibility checks
-//! (caller passes `Input::sprint`), use-item 0.2F input scaling, cobweb
-//! (`isInWeb`), and lava fire timer. Lava `isInLava` is detected from
-//! block ids 10/11; water from 8/9 (falling back to `BlockWorld::is_liquid`
-//! for exotic liquids). `smoothCamera` (F8) is not a runtime setting in
-//! this client, so look is the vanilla unsmoothed branch.
+//! - Not modelled (no hook in `Input`/`PlayerBody` today): Depth Strider
+//!   enchantment, jump boost potion, food/sprint eligibility checks
+//!   (caller passes `Input::sprint`), use-item 0.2F input scaling, cobweb
+//!   (`isInWeb`), and lava fire timer. Lava `isInLava` is detected from
+//!   block ids 10/11; water from 8/9 (falling back to `BlockWorld::is_liquid`
+//!   for exotic liquids). `smoothCamera` (F8) is not a runtime setting in
+//!   this client, so look is the vanilla unsmoothed branch.
 
 use mc189_core::BlockState;
 use std::sync::OnceLock;
