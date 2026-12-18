@@ -7,12 +7,13 @@
 [![Latest release](https://img.shields.io/github/v/release/ltsber/cascade?style=flat-square)](https://github.com/ltsber/cascade/releases)
 [![Downloads](https://img.shields.io/github/downloads/ltsber/cascade/total?style=flat-square)](https://github.com/ltsber/cascade/releases)
 
-**Minecraft Java Edition 1.8.9, reimplemented from scratch in Rust — no Java at runtime.**
+**Minecraft Java Edition 1.8.9, rebuilt in Rust no Java at runtime.**
 
-Cascade aims for exact compatibility with the original 1.8.9 client: identical
-world generation for a given seed, vanilla movement and block physics,
-Protocol 47 multiplayer, and Anvil saves the original can read. It's a
-singleplayer-playable work in progress, not a finished product — see
+This project aims for exact compatibility with the original 1.8.9 client: identical
+world generation for a given seed, vanilla movement and block physics and multiplayer.
+It's not playable yet and is in progress 
+
+
 [Status](#status) for what's implemented and what isn't yet.
 
 | | |
@@ -23,7 +24,7 @@ singleplayer-playable work in progress, not a finished product — see
 ## Quick start
 
 You need your own copy of Minecraft Java Edition 1.8.9 (any launcher you
-already use). Cascade ships no Mojang files; it prepares assets locally from
+already use). Cascade ships no Mojang code; it prepares assets locally from
 your installation and reads them at runtime.
 
 ```bash
@@ -49,32 +50,25 @@ command line: `./target/release/cascade --play --seed 42 --gamemode survival`.
 
 ## What's implemented
 
-- **World**: generated terrain with flowing water, chunk streaming with
-  distance-based eviction, sky-light fill and relighting on block edits.
-- **Blocks**: all 198 block IDs (0–197) with vanilla properties — hardness,
-  blast resistance, harvest tools, drops — encoded in Rust. Rendering uses
-  the real 1.8.9 blockstate/model JSON (340 blockstates, 1080 models):
-  slabs, stairs, fences and torches get their actual shapes, with per-face
-  textures, tintindex and cullface rules.
-- **Gameplay**: first-person movement (walk/sprint/sneak/swim/fly), timed
-  block breaking with crack overlay and particles (stone by hand takes
-  150 ticks, as in the original), block placing, eating, hearts/hunger HUD.
+- **World**: world spawn matches with an 100% whilebiome match is 36%.
+
+- **Blocks**: all 198 block (0–197)
+
+- fully built in rust.
+  Rendering uses the real 1.8.9 blockstate and model so slabs, stairs, fences and torches get their actual shapes instead of place holder.
+- **Gameplay**: first-person movement (walk/sprint/sneak/swim/fly).
 - **Animals**: pig, sheep, cow, chicken, rabbit, horse family, wolf, ocelot,
-  squid, bat and mooshroom with models, AI goals, breeding, taming,
+  squid, bat and mooshroom etc with models, AI goals, breeding, taming,
   milking/shearing, and natural spawning.
-- **Exact primitives**: bit-exact `java.util.Random` streams (including the
-  `nextInt(1)` draw behaviour), wrapping arithmetic, and the GenLayer biome
-  pipeline rebuilt to match the original's layer graph.
+
 
 ## Status
 
-Under active development. Singleplayer creative/survival is playable;
+Under active development. Singleplayer creative/survival.
 world generation is being fitted stage by stage against the original
 (biomes and noise construction match for tested seeds; terrain density,
-caves, decoration and structures are next). Multiplayer currently covers
-server status ping and offline-mode login; audio and mod support are
-planned. Expect rough edges — nothing is marked compatible without
-differential testing against the original game.
+caves, decoration and structures are next).
+Expect rough edges — nothing is marked compatible without testing against the original game.
 
 **Legal:** Cascade contains no Mojang code, textures, sounds or worlds, and
 CI enforces this over both the tree and the full git history
