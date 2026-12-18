@@ -4,11 +4,16 @@
 //! decompile (`EntityLivingBase.onLivingUpdate`, `moveEntityWithHeading`,
 //! `jump`, `EntityPlayer.onLivingUpdate`, `EntityPlayer.moveEntityWithHeading`,
 //! `EntityPlayerSP.onLivingUpdate`, `Entity.moveEntity`, `moveFlying`,
-//! `Entity.handleWaterMovement`, `Entity.isInLava`,
+//! `Entity.getLookVec`, `Entity.handleWaterMovement`, `Entity.isInLava`,
 //! `Entity.isOffsetPositionInLiquid`, `World.handleMaterialAcceleration`,
-//! `World.isMaterialInBB`, `World.isAnyLiquid`). Field values are float
-//! (`f32`) wherever the Java source computes in `float`, and `f64`
-//! wherever it computes/stores `double` (motionX/Y/Z, position).
+//! `World.isMaterialInBB`, `World.isAnyLiquid`, `MathHelper.sin/cos`).
+//! Field values are float (`f32`) wherever the Java source computes in
+//! `float`, and `f64` wherever it computes/stores `double`
+//! (motionX/Y/Z, position). Trigonometry uses the vanilla 65536-entry
+//! `MathHelper.SIN_TABLE` (lazily built as f32 from the same f64
+//! `Math.sin` formula, so it is bit-identical to the JVM table on this
+//! platform for all 65536 entries); `moveFlying`, the sprint jump boost,
+//! `forward_xz` and `look_dir` all index that table as 1.8.9 does.
 //!
 //! Conventions (read before integrating — other modules depend on these):
 //! - [`PlayerBody::pos`] is the **feet centre** in block units (`[x, y, z]`,
@@ -83,8 +88,15 @@
 //!      `motionY -= 0.02`, same 0.3 boost;
 //! 5. `moveEntity` semantics implemented around `collision::move_entity_sneak`:
 //!    clamped X/Z components zeroed, any vertical clamp zeroes `motionY`
-//!    (`Block.onLanded` default), then ladder boost / gravity / friction as
-//!    above.
+//!    (`Block.onLanded` default), `on_ground = collided_vertically && d4
+//!    < 0.0D` from the entry vertical delta `d4` (`Entity.moveEntity`'s
+//!    exact `isCollidedVertically = d4 != y; onGround =
+//!    isCollidedVertically && d4 < 0.0D`), then ladder boost / gravity /
+//!    friction as above. Sneak edge truncation is enabled only when
+//!    `on_ground` was true at tick start (vanilla `Entity.moveEntity`'s
+//!    `flag = this.onGround && this.isSneaking() && instanceof
+//!    EntityPlayer`; `collision.rs` additionally requires grounded after
+//!    its Y phase).
 //!
 //! Confidence: HIGH for all constants and order (verbatim MCP values
 //! listed with each constant; integration tick order confirmed against
@@ -105,7 +117,16 @@
 //!   position delta comparison (the collision module is shared and does
 //!   not expose per-axis flags). Sneak edge truncation can look like an
 //!   axis clamp here; the resulting velocity is zeroed one tick early
-//!   while the position is unchanged.
+//!   while the position is unchanged. `collision.rs`'s `standing_on_solid`
+//!   reports onGround for zero-Y contact; the player tick overrides
+//!   `on_ground` with the exact vanilla `d4 < 0` formula after the move
+//!   (direct `move_entity` callers keep the contact contract).
+//! - `collision.rs` sneak edge truncation internally requires grounded
+//!   after its Y phase; the vanilla tick also uses tick-start `onGround`.
+//!   `tick_impl` passes `sneak && on_ground_at_tick_start`, which is
+//!   exact whenever a grounded sneak move actually has support (the edge
+//!   guard keeps it there); already-overhanging or ladder edge cases stay
+//!   approximations.
 //! Not modelled (no hook in `Input`/`PlayerBody` today): Depth Strider
 //! enchantment, jump boost potion, food/sprint eligibility checks
 //! (caller passes `Input::sprint`), use-item 0.2F input scaling, cobweb
@@ -460,18 +481,28 @@ impl PlayerBody {
         (min, max)
     }
 
-    /// Horizontal forward unit vector `(-sin(yaw), cos(yaw))` in `(x, z)`.
+    /// Horizontal forward vector `(-sin(yaw), cos(yaw))` in `(x, z)`,
+    /// using the vanilla `MathHelper.SIN_TABLE` values (the same f32
+    /// components `Entity.moveFlying` adds for pure forward input).
     pub fn forward_xz(&self) -> [f64; 2] {
-        let (sin, cos) = f64::from(self.yaw).sin_cos();
-        [-sin, cos]
+        [f64::from(-mc_sin(self.yaw)), f64::from(mc_cos(self.yaw))]
     }
 
-    /// Full look direction (unit), MC pitch sign (positive pitch = down):
-    /// `(-sin(yaw)·cos(pitch), -sin(pitch), cos(yaw)·cos(pitch))`.
+    /// Full look direction from vanilla `Entity.getLookVec` (MC pitch
+    /// sign, positive pitch = down): `getLookVec` computes
+    /// `f = cos(-yaw - π)`, `f1 = sin(-yaw - π)`,
+    /// `f2 = -cos(-pitch)`, `f3 = sin(-pitch)` in f32 via `MathHelper`
+    /// table lookups, then `(f1·f2, f3, f·f2)`. With the table identities
+    /// this equals `(-sin(yaw)·cos(pitch), -sin(pitch),
+    /// cos(yaw)·cos(pitch))`, quantised by the 16-bit table exactly as
+    /// in 1.8.9 (including the ~1e-16 residual at axis-aligned yaw).
     pub fn look_dir(&self) -> [f64; 3] {
-        let (sin_yaw, cos_yaw) = f64::from(self.yaw).sin_cos();
-        let (sin_pitch, cos_pitch) = f64::from(self.pitch).sin_cos();
-        [-sin_yaw * cos_pitch, -sin_pitch, cos_yaw * cos_pitch]
+        let yaw_arg = -self.yaw - std::f32::consts::PI;
+        let f = mc_cos(yaw_arg);
+        let f1 = mc_sin(yaw_arg);
+        let f2 = -mc_cos(-self.pitch);
+        let f3 = mc_sin(-self.pitch);
+        [f64::from(f1 * f2), f64::from(f3), f64::from(f * f2)]
     }
 
     /// Yaw converted to Minecraft protocol degrees (0 = south,
@@ -586,6 +617,11 @@ impl PlayerBody {
         let old_y = old_pos[1];
         let pre_travel_vy = motion[1];
         let mut store_zero_vy_on_ground = false;
+        // Vanilla `Entity.moveEntity`: `flag = this.onGround &&
+        // this.isSneaking() && this instanceof EntityPlayer` is read
+        // from the tick-start onGround field (before the move updates
+        // it). Gate the collision helper's edge truncation with it.
+        let sneak_edge = sneak && self.on_ground;
 
         // -- 4. Travel: branch selection (vanilla nested if/else) ----------
         if !in_water || flying {
@@ -619,7 +655,7 @@ impl PlayerBody {
                     }
                 }
 
-                move_and_apply_clamps(self, world, sneak, &mut motion, old_pos);
+                move_and_apply_clamps(self, world, sneak_edge, &mut motion, old_pos);
 
                 let ladder_boost = self.collided_horizontally && is_on_ladder(self, world);
                 if ladder_boost {
@@ -643,7 +679,7 @@ impl PlayerBody {
             } else {
                 // -- lava branch -------------------------------------------------
                 move_flying(&mut motion, move_strafe, move_forward, 0.02_f32, self.yaw);
-                move_and_apply_clamps(self, world, sneak, &mut motion, old_pos);
+                move_and_apply_clamps(self, world, sneak_edge, &mut motion, old_pos);
                 motion[0] *= LAVA_DRAG;
                 motion[1] *= LAVA_DRAG;
                 motion[2] *= LAVA_DRAG;
@@ -668,7 +704,7 @@ impl PlayerBody {
             let f1: f32 = 0.8_f32;
             let f2: f32 = 0.02_f32;
             move_flying(&mut motion, move_strafe, move_forward, f2, self.yaw);
-            move_and_apply_clamps(self, world, sneak, &mut motion, old_pos);
+            move_and_apply_clamps(self, world, sneak_edge, &mut motion, old_pos);
             motion[0] *= f64::from(f1);
             motion[1] *= 0.800000011920929;
             motion[2] *= f64::from(f1);
@@ -800,7 +836,7 @@ fn mc_cos(v: f32) -> f32 {
 fn move_and_apply_clamps(
     body: &mut PlayerBody,
     world: &dyn BlockWorld,
-    sneak: bool,
+    sneak_edge: bool,
     motion: &mut [f64; 3],
     old_pos: [f64; 3],
 ) {
@@ -817,7 +853,7 @@ fn move_and_apply_clamps(
     // gravity, landing, descending in flight) is.
     let d4 = motion[1];
     body.vel = *motion;
-    crate::collision::move_entity_sneak(body, world, sneak);
+    crate::collision::move_entity_sneak(body, world, sneak_edge);
     let moved_x = body.pos[0] - old_pos[0];
     let moved_z = body.pos[2] - old_pos[2];
     let clamped_x = body.collided_horizontally && (moved_x - motion[0]).abs() > 1e-7;
@@ -1104,6 +1140,53 @@ mod tests {
         let dm90 = (-90.0_f32).to_radians();
         assert_eq!(mc_sin(dm90), -1.0);
         assert_eq!(mc_cos(dm90), 0.0);
+    }
+
+    #[test]
+    fn look_dir_and_forward_match_vanilla_get_look_vec() {
+        // Java 1.8.9 `Entity.getLookVec` reference bits:
+        // MathHelper.sin/cos table lookups in f32, widened to double.
+        let at = |bits: u32| f64::from(f32::from_bits(bits));
+        let mut body = PlayerBody::new([0.0, 64.0, 0.0]);
+
+        body.set_yaw_degrees(0.0);
+        body.pitch = 0.0;
+        let look = body.look_dir();
+        assert_eq!(look[0].to_bits(), at(0xa50d_3132).to_bits());
+        assert_eq!(look[1].to_bits(), 0.0_f64.to_bits());
+        assert_eq!(look[2].to_bits(), 1.0_f64.to_bits());
+        assert_eq!(body.forward_xz(), [0.0, 1.0]);
+
+        body.set_yaw_degrees(30.0);
+        let look = body.look_dir();
+        assert_eq!(look[0].to_bits(), at(0xbeff_fc5f).to_bits());
+        assert_eq!(look[1].to_bits(), 0.0_f64.to_bits());
+        assert_eq!(look[2].to_bits(), at(0x3f5d_b4e3).to_bits());
+        assert_eq!(
+            body.forward_xz(),
+            [at(0xbeff_fc5f), at(0x3f5d_b4e3)]
+        );
+
+        body.set_yaw_degrees(90.0);
+        let look = body.look_dir();
+        assert_eq!(look[0], -1.0);
+        assert_eq!(look[1], 0.0);
+        assert_eq!(look[2].to_bits(), at(0xa50d_3132).to_bits());
+        assert_eq!(body.forward_xz(), [-1.0, at(0x250d_3132)]);
+
+        body.set_yaw_degrees(-90.0);
+        let look = body.look_dir();
+        assert_eq!(look[0], 1.0);
+        assert_eq!(look[1], 0.0);
+        assert_eq!(look[2].to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(body.forward_xz(), [1.0, 0.0]);
+
+        body.set_yaw_degrees(30.0);
+        body.pitch = 15.0_f32.to_radians();
+        let look = body.look_dir();
+        assert_eq!(look[0].to_bits(), at(0xbef7_42de).to_bits());
+        assert_eq!(look[1].to_bits(), at(0xbe84_7bd6).to_bits());
+        assert_eq!(look[2].to_bits(), at(0x3f56_2679).to_bits());
     }
 
     #[test]
@@ -1928,6 +2011,47 @@ mod tests {
             "never exited onto shore: final pos {:?}, on_ground {}",
             body.pos, body.on_ground
         );
+    }
+
+    #[test]
+    fn sneak_edge_truncation_requires_tick_start_on_ground() {
+        // Fresh spawn flush at the east edge of a platform (top y=64,
+        // block x=1 spans [1, 2], body centre 1.7 has maxX = 2.0).
+        // Vanilla `Entity.moveEntity`'s sneak flag reads the tick-start
+        // onGround field, which is false on the first tick after spawn
+        // (d4 = 0 ⇒ onGround false). The sneak move is therefore not
+        // edge-truncated yet: the body advances by the full air-control
+        // sneak acceleration (0.3 * 0.98F input, f5 = 0.02).
+        struct EdgeWorld;
+        impl BlockWorld for EdgeWorld {
+            fn block_at(&self, x: i32, y: i32, _z: i32) -> BlockState {
+                if y == 63 && x <= 1 {
+                    BlockState::new(BlockId(1), 0)
+                } else {
+                    BlockState::AIR
+                }
+            }
+        }
+        let world = EdgeWorld;
+        let mut body = PlayerBody::new([1.7, 64.0, 0.5]);
+        body.set_yaw_degrees(-90.0); // east (+x)
+        assert!(!body.on_ground);
+        body.tick(
+            &Input {
+                forward: 1.0,
+                sneak: true,
+                ..Input::IDLE
+            },
+            &world,
+        );
+        let expected_dx = f64::from((0.3_f32 * 0.98_f32) * 0.02_f32);
+        assert!(
+            (body.pos[0] - 1.7 - expected_dx).abs() < 1e-15,
+            "first-tick sneak dx {} expected untruncated {expected_dx}",
+            body.pos[0] - 1.7
+        );
+        assert_eq!(body.pos[1], 64.0);
+        assert!(!body.on_ground);
     }
 
     #[test]
