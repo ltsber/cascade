@@ -47,12 +47,13 @@ use mc189_java_math::JavaRandom;
 use mc189_registry::blocks::{
     DropMetaRule as RegistryDropMetaRule, HarvestTool as RegistryHarvestTool, BLOCK_PROPERTIES,
 };
-use mc189_render::atlas::AtlasIndex;
+use mc189_render::atlas::{decode_png, AtlasIndex, DecodedPng};
 use mc189_render::mesher::{texture_name_for, FaceDir, CUBE_FACES};
-use mc189_render::{Camera, Mesh, RenderLayer, Vertex};
+use mc189_render::{AtlasImage, Camera, Mesh, RenderLayer, Vertex};
 use mc189_sim::breaking::{
     BlockSurface, BreakingBlockInfo, DropMetaRule as SimDropMetaRule, DropSpec, ToolKind,
 };
+use std::path::{Path, PathBuf};
 
 // ---------------------------------------------------------------------------
 // Crack overlay
@@ -636,6 +637,522 @@ fn orthonormal_basis(right: [f32; 3], up: [f32; 3]) -> Option<([f32; 3], [f32; 3
     Some((right, [ortho[0] / ul, ortho[1] / ul, ortho[2] / ul]))
 }
 
+// ---------------------------------------------------------------------------
+// Crit particles (EntityCrit2FX / EntityParticleEmitter) + sprite injection
+// ---------------------------------------------------------------------------
+//
+// Vanilla 1.8.9 crits are emitted by an `EntityParticleEmitter`
+// attached to the victim for 3 ticks: each tick makes 16 rejection
+// samples `d in [-1,1]^3` (accepted when `d0^2+d1^2+d2^2 <= 1`, so
+// ~8.4 pass per tick, ~25 total), positioned inside the victim box
+// and launched with velocity `0.04 * (d0, d1+0.2, d2)` blocks/tick.
+// Each `EntityCrit2FX` particle has gray tint `g in [0.6,0.9]` (same
+// every channel; the magic variant scales to `(0.3g, 0.8g, g)`),
+// life `int(6 / (rand*0.8+0.6))` ticks (4..=10), and per tick:
+// `pos += vel; vel *= 0.7; vel.y -= 0.02; green *= 0.96; blue *= 0.9`.
+// Quad half-extent is `0.1 * particleScale` blocks (base scale 0.75).
+//
+// The sprites live in `particle/particles.png` (128x128 sheet):
+// CRIT is cell index 65 = pixel rect [8,32,8,8], CRIT_MAGIC index 66
+// = [16,32,8,8]. There is no particle atlas in this renderer, so the
+// two sprites are copied into free space of the entity atlas at load
+// ([`inject_crit_sprites`]) and drawn on [`CRIT_LAYER`]
+// (`RenderLayer::Entity`, NEAREST, alpha-test 0.5) with the tint as
+// vertex colour. When injection failed (no sheet / no free space)
+// the mesh builder emits nothing — never the `missingno` checker.
+
+/// Source pixel rect of the CRIT sprite in the 128px particle sheet.
+pub const CRIT_RECT_SRC: [u16; 4] = [8, 32, 8, 8];
+/// Source pixel rect of the CRIT_MAGIC sprite in the sheet.
+pub const CRIT_MAGIC_RECT_SRC: [u16; 4] = [16, 32, 8, 8];
+/// Entity-atlas sprite name for CRIT after injection.
+pub const CRIT_ATLAS_NAME: &str = "particle/crit";
+/// Entity-atlas sprite name for CRIT_MAGIC after injection.
+pub const CRIT_MAGIC_ATLAS_NAME: &str = "particle/crit_magic";
+/// Draw layer for crit particles (the entity atlas texture).
+pub const CRIT_LAYER: RenderLayer = RenderLayer::Entity;
+/// Emitter lifetime in ticks (spawn passes).
+pub const CRIT_EMITTER_TICKS: u32 = 3;
+/// Rejection samples per emitter pass.
+pub const CRIT_EMITTER_SAMPLES: usize = 16;
+/// Particles per death puff (approximation; see [`CritParticleSystem::spawn_puff`]).
+pub const PUFF_COUNT: usize = 20;
+
+const TICK_SECS_F: f32 = 0.05;
+
+/// First free `w`x`h` texel block in the atlas image (row-major scan,
+/// 1px safety gap around every registered rect). `None` when no
+/// block fits. Uses a prefix-sum occupancy grid, exact for any
+/// rect set in `index`.
+pub fn find_free_area(index: &AtlasIndex, aw: u32, ah: u32, w: u32, h: u32) -> Option<(u32, u32)> {
+    if aw == 0 || ah == 0 || w == 0 || h == 0 || w > aw || h > ah {
+        return None;
+    }
+    let (aw, ah, w, h) = (aw as usize, ah as usize, w as usize, h as usize);
+    let mut cells = vec![0u32; aw * ah];
+    for rect in index.rects.values() {
+        let x0 = (rect[0] as usize).saturating_sub(1);
+        let y0 = (rect[1] as usize).saturating_sub(1);
+        let x1 = ((rect[0] + rect[2]) as usize + 1).min(aw);
+        let y1 = ((rect[1] + rect[3]) as usize + 1).min(ah);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                cells[y * aw + x] = 1;
+            }
+        }
+    }
+    // Integral image: pref[(y+1)*(aw+1) + (x+1)] = occupied in [0,x]x[0,y].
+    let mut pref = vec![0u32; (aw + 1) * (ah + 1)];
+    for y in 0..ah {
+        let mut row_sum = 0u32;
+        for x in 0..aw {
+            row_sum += cells[y * aw + x];
+            pref[(y + 1) * (aw + 1) + x + 1] = pref[y * (aw + 1) + x + 1] + row_sum;
+        }
+    }
+    let occupied = |x: usize, y: usize| -> u32 {
+        let (x2, y2) = (x + w, y + h);
+        pref[y2 * (aw + 1) + x2] - pref[y * (aw + 1) + x2] - pref[y2 * (aw + 1) + x]
+            + pref[y * (aw + 1) + x]
+    };
+    for y in 0..=(ah - h) {
+        for x in 0..=(aw - w) {
+            if occupied(x, y) == 0 {
+                return Some((x as u32, y as u32));
+            }
+        }
+    }
+    None
+}
+
+fn copy_sheet_sprite(sheet: &DecodedPng, src: [u16; 4], image: &mut AtlasImage, dx: u32, dy: u32) {
+    let sw = sheet.width as usize;
+    let dw = image.width as usize;
+    for row in 0..src[3] as usize {
+        let s = ((src[1] as usize + row) * sw + src[0] as usize) * 4;
+        let d = ((dy as usize + row) * dw + dx as usize) * 4;
+        let n = src[2] as usize * 4;
+        image.pixels[d..d + n].copy_from_slice(&sheet.pixels[s..s + n]);
+    }
+}
+
+/// Copy the CRIT / CRIT_MAGIC sprites from a decoded particle sheet
+/// into free space of the entity atlas `image`, registering
+/// [`CRIT_ATLAS_NAME`] / [`CRIT_MAGIC_ATLAS_NAME`] in `index`.
+/// Returns false (no partial writes to `index`) when the sheet is
+/// too small, the image buffer is inconsistent, or no free 16x8
+/// block exists. Idempotent: already-registered names return true.
+pub fn inject_crit_sprites_from_sheet(
+    sheet: &DecodedPng,
+    image: &mut AtlasImage,
+    index: &mut AtlasIndex,
+) -> bool {
+    if sheet.width < 24 || sheet.height < 40 {
+        return false;
+    }
+    if image.width == 0
+        || image.height == 0
+        || image.pixels.len() != (image.width as usize) * (image.height as usize) * 4
+        || sheet.pixels.len() != (sheet.width as usize) * (sheet.height as usize) * 4
+    {
+        return false;
+    }
+    if index.get(CRIT_ATLAS_NAME).is_some() && index.get(CRIT_MAGIC_ATLAS_NAME).is_some() {
+        return true;
+    }
+    let Some((fx, fy)) = find_free_area(index, image.width, image.height, 16, 8) else {
+        return false;
+    };
+    copy_sheet_sprite(sheet, CRIT_RECT_SRC, image, fx, fy);
+    copy_sheet_sprite(sheet, CRIT_MAGIC_RECT_SRC, image, fx + 8, fy);
+    index
+        .rects
+        .insert(CRIT_ATLAS_NAME.to_string(), [fx as u16, fy as u16, 8, 8]);
+    index.rects.insert(
+        CRIT_MAGIC_ATLAS_NAME.to_string(),
+        [fx as u16 + 8, fy as u16, 8, 8],
+    );
+    true
+}
+
+fn find_particles_sheet(prepared: &Path) -> Option<PathBuf> {
+    let direct = [
+        prepared.join("assets/minecraft/textures/particle/particles.png"),
+        prepared.join("minecraft/textures/particle/particles.png"),
+        prepared.join("textures/particle/particles.png"),
+        prepared.join("particle/particles.png"),
+    ];
+    for p in &direct {
+        if p.is_file() {
+            return Some(p.clone());
+        }
+    }
+    for base in [prepared.to_path_buf(), prepared.join("assets")] {
+        let Ok(entries) = std::fs::read_dir(&base) else {
+            continue;
+        };
+        let mut dirs: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        dirs.sort();
+        for dir in dirs {
+            let p = dir.join("textures/particle/particles.png");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Locate `particle/particles.png` under a prepared-assets root (the
+/// same roots [`load_entity_atlas`] accepts), decode it, and inject
+/// the crit sprites (see [`inject_crit_sprites_from_sheet`]). False
+/// when the sheet is absent/undecodable or no atlas space is free.
+pub fn inject_crit_sprites(
+    prepared: &std::path::Path,
+    image: &mut AtlasImage,
+    index: &mut AtlasIndex,
+) -> bool {
+    let Some(path) = find_particles_sheet(prepared) else {
+        return false;
+    };
+    let Ok(bytes) = std::fs::read(&path) else {
+        return false;
+    };
+    let Ok(sheet) = decode_png(&bytes) else {
+        return false;
+    };
+    inject_crit_sprites_from_sheet(&sheet, image, index)
+}
+
+/// One crit particle. `vel` is blocks/tick (vanilla per-tick motion);
+/// `tint` decays per tick (green x0.96, blue x0.9). `scale` is the
+/// vanilla particle scale (0.75 base): quad half-extent in blocks is
+/// `0.1 * scale * scale_factor()`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CritParticle {
+    pub pos: [f32; 3],
+    pub vel: [f32; 3],
+    pub age_ticks: f32,
+    pub max_age_ticks: u32,
+    pub tint: [f32; 3],
+    pub magic: bool,
+    pub light: [u8; 2],
+    pub scale: f32,
+}
+
+impl CritParticle {
+    /// Render-scale multiplier: vanilla grows the quad by
+    /// `(age + partial) / maxAge * 32` clamped to 0..=1 (reached
+    /// within the first tick for lives of 4..=10 ticks).
+    pub fn scale_factor(&self) -> f32 {
+        ((self.age_ticks + 0.5) / (self.max_age_ticks.max(1) as f32) * 32.0).clamp(0.0, 1.0)
+    }
+
+    /// Vertex colour: tint x255, opaque (the sheet alpha carries
+    /// the star shape; the Entity layer alpha-tests at 0.5).
+    pub fn vertex_color(&self) -> [u8; 4] {
+        [
+            (self.tint[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (self.tint[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (self.tint[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+            255,
+        ]
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CritEmitter {
+    pos: [f32; 3],
+    width: f32,
+    height: f32,
+    light: [u8; 2],
+    magic: bool,
+    passes_left: u32,
+}
+
+/// Crit emitter/particle system on the vanilla 20 Hz tick clock.
+/// Owns a deterministic RNG (seeded by the caller). Emitters run
+/// for [`CRIT_EMITTER_TICKS`] passes (the first pass fires inside
+/// [`spawn_crit`](CritParticleSystem::spawn_crit), matching the
+/// vanilla emitter's construction-tick pass).
+pub struct CritParticleSystem {
+    particles: Vec<CritParticle>,
+    emitters: Vec<CritEmitter>,
+    rng: JavaRandom,
+    acc: f32,
+}
+
+impl CritParticleSystem {
+    pub fn new(seed: i64) -> Self {
+        Self {
+            particles: Vec::new(),
+            emitters: Vec::new(),
+            rng: JavaRandom::new(seed),
+            acc: 0.0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.particles.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.particles.is_empty()
+    }
+
+    /// Live particles (spawn order).
+    pub fn particles(&self) -> &[CritParticle] {
+        &self.particles
+    }
+
+    /// Queue a crit emitter on the victim box at feet-centre `pos`
+    /// (width/height in blocks) and fire its first pass now.
+    /// `magic` selects CRIT_MAGIC (enchantment crit) vs CRIT.
+    /// Returns the first pass's accepted count.
+    pub fn spawn_crit(
+        &mut self,
+        pos: [f32; 3],
+        width: f32,
+        height: f32,
+        light: [u8; 2],
+        magic: bool,
+    ) -> usize {
+        let emitter = CritEmitter {
+            pos,
+            width,
+            height,
+            light,
+            magic,
+            passes_left: CRIT_EMITTER_TICKS,
+        };
+        let n = self.run_pass(&emitter);
+        self.emitters.push(CritEmitter {
+            passes_left: CRIT_EMITTER_TICKS - 1,
+            ..emitter
+        });
+        n
+    }
+
+    /// Death puff approximation: [`PUFF_COUNT`] slow gray particles
+    /// (magic sprite, larger scale, 12..20 tick lives) sampled from
+    /// the victim box. Vanilla 1.8.9 death smoke has no sheet slot
+    /// in the derived spec, so the puff reuses the crit sprite
+    /// tinted gray — a documented visual approximation only; the
+    /// 20-tick death animation itself is not modelled.
+    pub fn spawn_puff(&mut self, pos: [f32; 3], width: f32, height: f32, light: [u8; 2]) -> usize {
+        let mut spawned = 0;
+        for _ in 0..PUFF_COUNT {
+            let Some(d) = self.sample_unit_ball() else {
+                break;
+            };
+            let gray = 0.55 + 0.25 * self.rng.next_float();
+            let max_age = 12 + (self.rng.next_float() * 8.0) as u32;
+            self.push(CritParticle {
+                pos: [
+                    pos[0] + d[0] * width * 0.5,
+                    pos[1] + height * 0.5 + d[1] * height * 0.5,
+                    pos[2] + d[2] * width * 0.5,
+                ],
+                vel: [d[0] * 0.05, d[1] * 0.05 + 0.02, d[2] * 0.05],
+                age_ticks: 0.0,
+                max_age_ticks: max_age,
+                tint: [gray, gray, gray],
+                magic: true,
+                light,
+                scale: 1.4,
+            });
+            spawned += 1;
+        }
+        spawned
+    }
+
+    fn push(&mut self, p: CritParticle) {
+        self.particles.push(p);
+        if self.particles.len() > MAX_PARTICLES {
+            let excess = self.particles.len() - MAX_PARTICLES;
+            self.particles.drain(..excess);
+        }
+    }
+
+    /// One rejection sample `d in [-1,1]^3` with `|d|^2 <= 1`
+    /// (64 tries, then `None` — vanishingly unlikely, puff-only path).
+    fn sample_unit_ball(&mut self) -> Option<[f32; 3]> {
+        for _ in 0..64 {
+            let d = [
+                self.rng.next_float() * 2.0 - 1.0,
+                self.rng.next_float() * 2.0 - 1.0,
+                self.rng.next_float() * 2.0 - 1.0,
+            ];
+            if d[0] * d[0] + d[1] * d[1] + d[2] * d[2] <= 1.0 {
+                return Some(d);
+            }
+        }
+        None
+    }
+
+    /// One emitter pass: [`CRIT_EMITTER_SAMPLES`] rejection samples.
+    fn run_pass(&mut self, e: &CritEmitter) -> usize {
+        let mut accepted = 0;
+        for _ in 0..CRIT_EMITTER_SAMPLES {
+            let d = [
+                self.rng.next_float() * 2.0 - 1.0,
+                self.rng.next_float() * 2.0 - 1.0,
+                self.rng.next_float() * 2.0 - 1.0,
+            ];
+            if d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > 1.0 {
+                continue;
+            }
+            let gray = 0.6 + 0.3 * self.rng.next_float();
+            let tint = if e.magic {
+                [gray * 0.3, gray * 0.8, gray]
+            } else {
+                [gray, gray, gray]
+            };
+            let max_age = (6.0 / (self.rng.next_float() * 0.8 + 0.6)) as u32;
+            self.push(CritParticle {
+                pos: [
+                    e.pos[0] + d[0] * e.width * 0.25,
+                    e.pos[1] + e.height * 0.5 + d[1] * e.height * 0.25,
+                    e.pos[2] + d[2] * e.width * 0.25,
+                ],
+                vel: [0.04 * d[0], 0.04 * (d[1] + 0.2), 0.04 * d[2]],
+                age_ticks: 0.0,
+                max_age_ticks: max_age.max(1),
+                tint,
+                magic: e.magic,
+                light: e.light,
+                scale: 0.75,
+            });
+            accepted += 1;
+        }
+        accepted
+    }
+
+    /// Advance by `dt` seconds in fixed 0.05 s tick substeps
+    /// (emitter passes and per-tick particle physics). Substeps cap
+    /// at 16 per call; leftover time is dropped.
+    pub fn update(&mut self, dt: f32) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        self.acc += dt;
+        let mut steps = 0;
+        while self.acc >= TICK_SECS_F && steps < 16 {
+            self.tick_step();
+            self.acc -= TICK_SECS_F;
+            steps += 1;
+        }
+        if steps == 16 {
+            self.acc = 0.0;
+        }
+    }
+
+    fn tick_step(&mut self) {
+        let mut i = 0;
+        while i < self.emitters.len() {
+            if self.emitters[i].passes_left == 0 {
+                self.emitters.remove(i);
+                continue;
+            }
+            let e = CritEmitter { ..self.emitters[i] };
+            self.emitters[i].passes_left -= 1;
+            if self.emitters[i].passes_left == 0 {
+                self.emitters.remove(i);
+            } else {
+                i += 1;
+            }
+            self.run_pass(&e);
+        }
+        for p in &mut self.particles {
+            p.pos = [
+                p.pos[0] + p.vel[0],
+                p.pos[1] + p.vel[1],
+                p.pos[2] + p.vel[2],
+            ];
+            p.vel = [p.vel[0] * 0.7, p.vel[1] * 0.7 - 0.02, p.vel[2] * 0.7];
+            p.tint[1] *= 0.96;
+            p.tint[2] *= 0.9;
+            p.age_ticks += 1.0;
+        }
+        self.particles
+            .retain(|p| p.age_ticks < p.max_age_ticks as f32);
+    }
+
+    /// Camera-facing billboard quads sampling the injected crit
+    /// sprites from the *entity* atlas `index`. Particles whose
+    /// sprite is absent are skipped (empty mesh when none injected).
+    pub fn build_mesh(&self, cam_right: [f32; 3], cam_up: [f32; 3], index: &AtlasIndex) -> Mesh {
+        if self.particles.is_empty() || index.width == 0 || index.height == 0 {
+            return Mesh::empty();
+        }
+        let Some((right, up)) = orthonormal_basis(cam_right, cam_up) else {
+            return Mesh::empty();
+        };
+        let crit_rect = index.get(CRIT_ATLAS_NAME);
+        let magic_rect = index.get(CRIT_MAGIC_ATLAS_NAME);
+        if crit_rect.is_none() && magic_rect.is_none() {
+            return Mesh::empty();
+        }
+        let normal = cross(right, up);
+        let normal_i8 = [
+            (normal[0].clamp(-1.0, 1.0) * 127.0).round() as i8,
+            (normal[1].clamp(-1.0, 1.0) * 127.0).round() as i8,
+            (normal[2].clamp(-1.0, 1.0) * 127.0).round() as i8,
+        ];
+        let mut mesh = Mesh::empty();
+        for p in &self.particles {
+            let Some(rect) = (if p.magic { magic_rect } else { crit_rect }) else {
+                continue;
+            };
+            let half = 0.1 * p.scale * p.scale_factor();
+            let color = p.vertex_color();
+            let base = mesh.vertices.len() as u32;
+            for (sr, su, cu, cv) in [
+                (-1.0f32, -1.0f32, 0.0f32, 0.0f32),
+                (1.0, -1.0, 1.0, 0.0),
+                (1.0, 1.0, 1.0, 1.0),
+                (-1.0, 1.0, 0.0, 1.0),
+            ] {
+                mesh.vertices.push(Vertex::new(
+                    [
+                        p.pos[0] + right[0] * sr * half + up[0] * su * half,
+                        p.pos[1] + right[1] * sr * half + up[1] * su * half,
+                        p.pos[2] + right[2] * sr * half + up[2] * su * half,
+                    ],
+                    color,
+                    uv_in_rect(rect, index.width, index.height, cu, cv),
+                    p.light,
+                    normal_i8,
+                ));
+            }
+            mesh.indices
+                .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+        mesh
+    }
+
+    /// [`build_mesh`](CritParticleSystem::build_mesh) with the basis
+    /// of a render [`Camera`] (degrees), via `hand::camera_basis`.
+    pub fn build_mesh_for_camera(&self, cam: &Camera, index: &AtlasIndex) -> Mesh {
+        let yaw = if cam.yaw.is_finite() {
+            cam.yaw.to_radians()
+        } else {
+            0.0
+        };
+        let pitch = if cam.pitch.is_finite() {
+            cam.pitch.to_radians()
+        } else {
+            0.0
+        };
+        let (right, up, _forward) = crate::hand::camera_basis(yaw, pitch);
+        self.build_mesh(right, up, index)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1179,5 +1696,357 @@ mod tests {
         let via_basis = sys.build_mesh([-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], &atlas);
         assert_eq!(via_cam.vertices.len(), via_basis.vertices.len());
         assert_eq!(via_cam.vertices, via_basis.vertices);
+    }
+
+    // --- Crit particles + sprite injection ---
+
+    fn crit_test_atlas() -> AtlasIndex {
+        let mut rects = BTreeMap::new();
+        rects.insert("particle/crit".to_string(), [16u16, 16, 8, 8]);
+        rects.insert("particle/crit_magic".to_string(), [24u16, 16, 8, 8]);
+        rects.insert("missingno".to_string(), [0u16, 0, 16, 16]);
+        AtlasIndex {
+            rects,
+            width: 64,
+            height: 64,
+            skipped: Vec::new(),
+        }
+    }
+
+    fn synthetic_sheet() -> DecodedPng {
+        let mut pixels = vec![0u8; 128 * 128 * 4];
+        let put = |pixels: &mut Vec<u8>, x: usize, y: usize, rgba: [u8; 4]| {
+            let i = (y * 128 + x) * 4;
+            pixels[i..i + 4].copy_from_slice(&rgba);
+        };
+        for y in 32..40 {
+            for x in 8..16 {
+                put(&mut pixels, x, y, [255, 255, 255, 255]);
+            }
+        }
+        put(&mut pixels, 8, 32, [206, 206, 206, 255]);
+        for y in 32..40 {
+            for x in 16..24 {
+                put(&mut pixels, x, y, [200, 210, 220, 255]);
+            }
+        }
+        DecodedPng {
+            width: 128,
+            height: 128,
+            pixels,
+        }
+    }
+
+    fn blank_atlas(w: u32, h: u32) -> AtlasImage {
+        AtlasImage {
+            width: w,
+            height: h,
+            pixels: vec![0u8; (w * h * 4) as usize],
+        }
+    }
+
+    fn pixel_at(img: &AtlasImage, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * img.width + x) * 4) as usize;
+        img.pixels[i..i + 4].try_into().unwrap()
+    }
+
+    #[test]
+    fn crit_constants_match_derived_sheet_rects() {
+        assert_eq!(CRIT_RECT_SRC, [8, 32, 8, 8]);
+        assert_eq!(CRIT_MAGIC_RECT_SRC, [16, 32, 8, 8]);
+        assert_eq!(CRIT_ATLAS_NAME, "particle/crit");
+        assert_eq!(CRIT_MAGIC_ATLAS_NAME, "particle/crit_magic");
+        assert_eq!(CRIT_LAYER, RenderLayer::Entity);
+        assert_eq!(CRIT_EMITTER_TICKS, 3);
+        assert_eq!(CRIT_EMITTER_SAMPLES, 16);
+    }
+
+    #[test]
+    fn inject_crit_sprites_copies_pixels_and_registers_rects() {
+        let sheet = synthetic_sheet();
+        let mut image = blank_atlas(64, 64);
+        let mut index = AtlasIndex {
+            rects: BTreeMap::from([("entity/pig/pig".to_string(), [0u16, 0, 16, 16])]),
+            width: 64,
+            height: 64,
+            skipped: Vec::new(),
+        };
+        assert!(inject_crit_sprites_from_sheet(
+            &sheet, &mut image, &mut index
+        ));
+        let crit = index.get(CRIT_ATLAS_NAME).expect("crit rect");
+        let magic = index.get(CRIT_MAGIC_ATLAS_NAME).expect("magic rect");
+        assert_eq!([crit[2], crit[3]], [8, 8]);
+        assert_eq!([magic[2], magic[3]], [8, 8]);
+        // No overlap with the pre-existing pig rect (with 1px gap).
+        let disjoint = |a: [u16; 4], b: [u16; 4]| {
+            a[0] + a[2] + 1 <= b[0]
+                || b[0] + b[2] + 1 <= a[0]
+                || a[1] + a[3] + 1 <= b[1]
+                || b[1] + b[3] + 1 <= a[1]
+        };
+        assert!(disjoint(crit, [0, 0, 16, 16]), "crit {crit:?} clear of pig");
+        assert!(
+            disjoint(magic, [0, 0, 16, 16]),
+            "magic {magic:?} clear of pig"
+        );
+        assert_eq!(
+            (magic[0], magic[1]),
+            (crit[0] + 8, crit[1]),
+            "sprites side by side, exactly adjacent"
+        );
+        // Pixels copied verbatim from the sheet rects.
+        assert_eq!(
+            pixel_at(&image, u32::from(crit[0]), u32::from(crit[1])),
+            [206, 206, 206, 255]
+        );
+        assert_eq!(
+            pixel_at(&image, u32::from(crit[0]) + 1, u32::from(crit[1])),
+            [255, 255, 255, 255]
+        );
+        assert_eq!(
+            pixel_at(&image, u32::from(magic[0]), u32::from(magic[1])),
+            [200, 210, 220, 255]
+        );
+        // Idempotent: a second call keeps the same rects.
+        let before = (crit, magic);
+        assert!(inject_crit_sprites_from_sheet(
+            &sheet, &mut image, &mut index
+        ));
+        assert_eq!(index.get(CRIT_ATLAS_NAME), Some(before.0));
+        assert_eq!(index.get(CRIT_MAGIC_ATLAS_NAME), Some(before.1));
+    }
+
+    #[test]
+    fn inject_crit_sprites_no_space_or_bad_sheet_fails_cleanly() {
+        let sheet = synthetic_sheet();
+        // Fully occupied 16x8 atlas: no free block.
+        let mut image = blank_atlas(16, 8);
+        let mut index = AtlasIndex {
+            rects: BTreeMap::from([("entity/pig/pig".to_string(), [0u16, 0, 16, 8])]),
+            width: 16,
+            height: 8,
+            skipped: Vec::new(),
+        };
+        assert!(!inject_crit_sprites_from_sheet(
+            &sheet, &mut image, &mut index
+        ));
+        assert!(
+            index.get(CRIT_ATLAS_NAME).is_none(),
+            "no partial registration"
+        );
+        // Undersized sheet.
+        let tiny = DecodedPng {
+            width: 16,
+            height: 16,
+            pixels: vec![0u8; 16 * 16 * 4],
+        };
+        let mut image2 = blank_atlas(64, 64);
+        let mut index2 = AtlasIndex::default();
+        index2.width = 64;
+        index2.height = 64;
+        assert!(!inject_crit_sprites_from_sheet(
+            &tiny,
+            &mut image2,
+            &mut index2
+        ));
+        assert!(index2.get(CRIT_ATLAS_NAME).is_none());
+    }
+
+    #[test]
+    fn crit_spawn_deterministic_counts_bounds_and_tint() {
+        let mut sys = CritParticleSystem::new(7);
+        let first = sys.spawn_crit([0.5, 64.0, 0.5], 0.9, 0.9, [3, 12], false);
+        assert!(first <= CRIT_EMITTER_SAMPLES, "pass count {first}");
+        assert_eq!(sys.len(), first);
+        let tint0 = sys.particles()[0].tint;
+        for p in sys.particles() {
+            assert!(
+                p.vel[0].abs() <= 0.04 && p.vel[2].abs() <= 0.04,
+                "horizontal vel {:?}",
+                p.vel
+            );
+            assert!(
+                (-0.032..=0.048).contains(&p.vel[1]),
+                "vertical vel {} (0.04*(d1+0.2))",
+                p.vel[1]
+            );
+            assert!(
+                (4..=10).contains(&p.max_age_ticks),
+                "life {}",
+                p.max_age_ticks
+            );
+            assert_eq!(p.tint[0], p.tint[1], "normal crit gray channels equal");
+            assert_eq!(p.tint[1], p.tint[2]);
+            assert!((0.6..=0.9).contains(&p.tint[0]), "gray {}", p.tint[0]);
+            // Spawn box: offsets bounded by width/4, height/4 around centre.
+            assert!(
+                (0.5 - 0.23..=0.5 + 0.23).contains(&p.pos[0]),
+                "spawn x {}",
+                p.pos[0]
+            );
+            assert!(
+                (64.0 + 0.45 - 0.23..=64.0 + 0.45 + 0.23).contains(&p.pos[1]),
+                "spawn y {}",
+                p.pos[1]
+            );
+            assert_eq!(p.light, [3, 12]);
+            assert!((p.scale_factor() - 1.0).abs() < 1e-6, "fresh scale factor");
+            assert_eq!(p.vertex_color()[3], 255);
+        }
+        // Two more emitter passes arrive over the next two ticks;
+        // nothing expires yet (min life 4 ticks).
+        sys.update(0.05);
+        sys.update(0.05);
+        assert!(sys.len() >= first, "passes only add");
+        assert!(
+            sys.len() <= 3 * CRIT_EMITTER_SAMPLES,
+            "3 passes max: {}",
+            sys.len()
+        );
+        // Tint decayed exactly one green/blue step per tick (2 ticks
+        // for particle 0): g *= 0.96^2, b *= 0.9^2, r unchanged.
+        if !sys.particles().is_empty() {
+            let t = sys.particles()[0].tint;
+            assert_near(t[0], tint0[0], 1e-6, "red undecayed");
+            assert_near(t[1], tint0[1] * 0.96 * 0.96, 1e-5, "green decay");
+            assert_near(t[2], tint0[2] * 0.9 * 0.9, 1e-5, "blue decay");
+        }
+        // Determinism.
+        let mut a = CritParticleSystem::new(99);
+        let mut b = CritParticleSystem::new(99);
+        a.spawn_crit([0.0, 64.0, 0.0], 0.9, 0.9, [15, 15], false);
+        b.spawn_crit([0.0, 64.0, 0.0], 0.9, 0.9, [15, 15], false);
+        a.update(0.1);
+        b.update(0.1);
+        assert_eq!(a.particles(), b.particles(), "same seed, same burst");
+        // Magic tint ratios: (0.3g, 0.8g, g).
+        let mut m = CritParticleSystem::new(5);
+        m.spawn_crit([0.0, 64.0, 0.0], 0.9, 0.9, [15, 15], true);
+        for p in m.particles() {
+            assert!(p.magic);
+            assert_near(p.tint[0] / p.tint[2], 0.3, 1e-6, "magic r/b");
+            assert_near(p.tint[1] / p.tint[2], 0.8, 1e-6, "magic g/b");
+        }
+    }
+
+    #[test]
+    fn crit_mesh_uvs_inside_rects_and_tint_channels() {
+        let atlas = crit_test_atlas();
+        let mut sys = CritParticleSystem::new(11);
+        sys.spawn_crit([0.5, 64.0, 0.5], 0.9, 0.9, [15, 15], false);
+        assert!(!sys.is_empty());
+        let mesh = sys.build_mesh([-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], &atlas);
+        assert_eq!(mesh.vertices.len(), sys.len() * 4);
+        assert_eq!(mesh.indices.len(), sys.len() * 6);
+        for v in &mesh.vertices {
+            let u = f32::from(v.uv[0]) / 65535.0;
+            let v_gl = f32::from(v.uv[1]) / 65535.0;
+            // CRIT rect texels x 16..24, y 16..24 of 64x64 (half-texel
+            // inset inside), GL v flipped.
+            assert!(
+                (15.0 / 64.0..=25.0 / 64.0).contains(&u),
+                "u {u} in crit band"
+            );
+            assert!(
+                (1.0 - 25.0 / 64.0..=1.0 - 15.0 / 64.0).contains(&v_gl),
+                "v {v_gl} in flipped crit band"
+            );
+            assert_eq!(v.color[0], v.color[1], "normal crit r==g");
+            assert_eq!(v.color[1], v.color[2], "normal crit g==b");
+            assert_eq!(v.color[3], 255);
+            assert_eq!(v.light, [15, 15]);
+        }
+        // Magic: r < g < b vertex colours, UVs in the magic band.
+        let mut m = CritParticleSystem::new(12);
+        m.spawn_crit([0.5, 64.0, 0.5], 0.9, 0.9, [15, 15], true);
+        let mm = m.build_mesh([-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], &atlas);
+        assert!(!mm.is_empty());
+        for v in &mm.vertices {
+            let u = f32::from(v.uv[0]) / 65535.0;
+            assert!(
+                (23.0 / 64.0..=33.0 / 64.0).contains(&u),
+                "u {u} in magic band"
+            );
+            assert!(
+                v.color[0] < v.color[1] && v.color[1] < v.color[2],
+                "magic tint {:?}",
+                v.color
+            );
+        }
+        // Missing sprites: empty mesh, never missingno.
+        let bare = AtlasIndex {
+            rects: BTreeMap::from([("missingno".to_string(), [0u16, 0, 16, 16])]),
+            width: 64,
+            height: 64,
+            skipped: Vec::new(),
+        };
+        assert!(sys
+            .build_mesh([-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], &bare)
+            .is_empty());
+        // Camera-basis path agrees with the explicit basis.
+        let cam = Camera {
+            pos: [0.5, 65.62, 0.5],
+            yaw: 0.0,
+            pitch: 0.0,
+            fov: 75.0,
+        };
+        assert_eq!(
+            sys.build_mesh_for_camera(&cam, &atlas).vertices,
+            sys.build_mesh([-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], &atlas)
+                .vertices
+        );
+    }
+
+    #[test]
+    fn puff_spawns_gray_magic_particles() {
+        let mut sys = CritParticleSystem::new(21);
+        let n = sys.spawn_puff([0.5, 64.0, 0.5], 0.9, 0.9, [15, 15]);
+        assert_eq!(n, PUFF_COUNT);
+        assert_eq!(sys.len(), PUFF_COUNT);
+        for p in sys.particles() {
+            assert!(p.magic, "puff uses the magic sprite");
+            assert_eq!(p.tint[0], p.tint[1], "gray puff");
+            assert_eq!(p.tint[1], p.tint[2]);
+            assert!(
+                (12..=19).contains(&p.max_age_ticks),
+                "puff life {}",
+                p.max_age_ticks
+            );
+            assert!(
+                p.vel[0].abs() <= 0.05 && p.vel[2].abs() <= 0.05,
+                "puff vel {:?}",
+                p.vel
+            );
+        }
+        // Deterministic per seed.
+        let mut again = CritParticleSystem::new(21);
+        again.spawn_puff([0.5, 64.0, 0.5], 0.9, 0.9, [15, 15]);
+        assert_eq!(again.particles(), sys.particles());
+    }
+
+    #[test]
+    fn real_particles_sheet_injects_into_entity_atlas() {
+        // Evidence test (skipped when the local tree is absent):
+        // the real vanilla sheet decodes and both sprites land in a
+        // free block of a blank entity atlas.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../local-assets/vanilla-1.8.9");
+        if !root
+            .join("assets/minecraft/textures/particle/particles.png")
+            .is_file()
+        {
+            return;
+        }
+        let mut image = blank_atlas(64, 64);
+        let mut index = AtlasIndex {
+            rects: BTreeMap::from([("entity/pig/pig".to_string(), [0u16, 0, 16, 16])]),
+            width: 64,
+            height: 64,
+            skipped: Vec::new(),
+        };
+        assert!(inject_crit_sprites(&root, &mut image, &mut index));
+        assert!(index.get(CRIT_ATLAS_NAME).is_some());
+        assert!(index.get(CRIT_MAGIC_ATLAS_NAME).is_some());
     }
 }

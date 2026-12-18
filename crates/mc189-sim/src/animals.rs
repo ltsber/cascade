@@ -113,6 +113,7 @@
 //!   (the goal owns all velocity).
 
 use crate::collision::{has_collision, move_entity_with_cursor, SectionCursor};
+use crate::combat::{hurt_window, knockback_velocity, sprint_knockback_velocity, HurtWindow};
 use crate::drop_store::DropStore;
 use crate::entities::{can_despawn, dist, AiContext, AiScheduler, Entity, MUTEX_MOVE};
 use crate::player::{
@@ -128,6 +129,12 @@ use std::collections::HashMap;
 pub const PANIC_WINDOW_TICKS: u32 = 30;
 /// Ticks the hurt flash (`hurt_ticks`) stays visible after a hurt.
 pub const HURT_FLASH_TICKS: u32 = 10;
+/// Ticks a landed player hit's knockback velocity overrides the goal
+/// velocity in the bridge move (step 3). Vanilla has no such timer
+/// (motion just persists); the window exists because the scheduler
+/// rewrites horizontal velocity every tick, so the knockback must be
+/// re-asserted — decaying with ground/air friction — until it fades.
+pub const KNOCKBACK_TICKS: u32 = 12;
 /// `walk_phase` advance per block of horizontal travel (step 5).
 pub const WALK_PHASE_PER_BLOCK: f64 = 5.2;
 /// `ahead_blocked` probe distance ahead of the feet centre (see module
@@ -909,6 +916,19 @@ pub struct AnimalState {
     /// Attacker position stored by the last [`AnimalWorld::hurt`];
     /// cleared when the panic window expires.
     pub attacker_pos: Option<[f64; 3]>,
+    /// Ticks left in the hurt-resistance window after a full-window
+    /// player hit (vanilla `hurtResistantTime`, max 20; counts down
+    /// per tick). See [`crate::combat::hurt_window`].
+    pub hurt_resistant_ticks: u32,
+    /// Damage of the last full-window player hit (the bar a stronger
+    /// in-window hit must beat; only the excess applies then).
+    pub last_damage: f32,
+    /// Ticks left of knockback-velocity override (see
+    /// [`KNOCKBACK_TICKS`]); zeroed when the knockback fades.
+    pub knockback_ticks: u32,
+    /// Knockback velocity re-asserted over goal velocity while
+    /// [`AnimalState::knockback_ticks`] runs, friction-decayed per tick.
+    pub knockback_vel: [f64; 3],
     /// Horizontal collision from the last bridge move (jump-assist input).
     pub collided_horizontally: bool,
     /// Vertical collision from the last bridge move.
@@ -1098,6 +1118,48 @@ pub enum InteractOutcome {
     // stays a mooshroom with no persistent state — repeatable).
     Stewed { consume: bool },
     MooshroomSheared { consume: bool },
+}
+
+/// One resolved player melee hit against an animal, ready for
+/// [`AnimalWorld::apply_player_hit`]. Damage/crit come from
+/// [`crate::combat`]; the animal side owns hurt resistance and
+/// knockback state.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayerHit {
+    /// Total damage after the crit multiplier and enchant bonus.
+    pub damage: f32,
+    /// Attacker feet-centre position (knockback direction source).
+    pub attacker_pos: [f64; 3],
+    /// Attacker yaw in radians (0 = +Z south) for sprint knockback.
+    pub attacker_yaw_rad: f32,
+    /// Total sprint-knockback level (0 = none; see
+    /// [`crate::combat::sprint_knockback_level`]).
+    pub sprint_knockback_level: i32,
+    /// Whether the crit predicate fired (drives crit particles in
+    /// the caller when the hit lands full-window).
+    pub crit: bool,
+}
+
+/// Outcome of [`AnimalWorld::apply_player_hit`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PlayerHitOutcome {
+    /// No such live animal (unknown id or already dead-pending).
+    Missing,
+    /// Blocked by the hurt-resistance window (not stronger than the
+    /// last full hit), or a non-positive/non-finite damage: no state
+    /// change, no event.
+    Blocked,
+    /// In-window stronger hit: only `applied` (the excess over
+    /// `last_damage`) was subtracted; no knockback.
+    Reduced { applied: f32, died: bool },
+    /// Full-window hit: `applied` damage, hurt flash, and knockback
+    /// velocity (plus the sprint extra when `sprint_knockback`).
+    Applied {
+        applied: f32,
+        knockback: bool,
+        sprint_knockback: bool,
+        died: bool,
+    },
 }
 
 /// Axis-aligned walk rectangle in world xz:
@@ -1294,6 +1356,10 @@ impl AnimalWorld {
             sheared: false,
             love_ticks: 0,
             attacker_pos: None,
+            hurt_resistant_ticks: 0,
+            last_damage: 0.0,
+            knockback_ticks: 0,
+            knockback_vel: [0.0; 3],
             collided_horizontally: false,
             collided_vertically: false,
             head_yaw_add: 0.0,
@@ -1374,6 +1440,82 @@ impl AnimalWorld {
         state.attacker_pos = attacker;
         self.pending_events.push(AnimalEvent::Hurt { id, amount });
         true
+    }
+
+    /// Apply one resolved player melee hit (see [`PlayerHit`]) with
+    /// the vanilla hurt-resistance window and knockback. Unlike
+    /// [`AnimalWorld::hurt`] (the unconditional bridge/void path),
+    /// this models `EntityLivingBase.attackEntityFrom` for a player
+    /// attacker: inside the resistance window only the excess over
+    /// `last_damage` applies and no knockback fires; a full-window
+    /// hit halves current motion, pushes away from the attacker, and
+    /// adds the sprint extra when `hit.sprint_knockback_level > 0`.
+    /// The knockback velocity is stored and re-asserted over goal
+    /// velocity for [`KNOCKBACK_TICKS`] ticks by the bridge move.
+    /// Death is processed by the next tick, as with `hurt`.
+    pub fn apply_player_hit(&mut self, id: u32, hit: &PlayerHit) -> PlayerHitOutcome {
+        let Some(idx) = self.idx_of_id(id) else {
+            return PlayerHitOutcome::Missing;
+        };
+        let state = &mut self.animals[idx];
+        if state.entity.health <= 0.0 {
+            return PlayerHitOutcome::Missing;
+        }
+        if !hit.damage.is_finite() || hit.damage <= 0.0 {
+            return PlayerHitOutcome::Blocked;
+        }
+        match hurt_window(state.hurt_resistant_ticks, hit.damage, state.last_damage) {
+            HurtWindow::Blocked => PlayerHitOutcome::Blocked,
+            HurtWindow::ExcessOnly(excess) => {
+                state.entity.health -= excess;
+                state.last_damage = hit.damage;
+                state.panic_ticks = PANIC_WINDOW_TICKS;
+                if matches!(state.params.kind, AnimalKind::Wolf | AnimalKind::Ocelot) {
+                    state.angry_ticks = ANGRY_TICKS;
+                }
+                state.attacker_pos = Some(hit.attacker_pos);
+                let died = state.entity.health <= 0.0;
+                self.pending_events
+                    .push(AnimalEvent::Hurt { id, amount: excess });
+                PlayerHitOutcome::Reduced {
+                    applied: excess,
+                    died,
+                }
+            }
+            HurtWindow::Full => {
+                state.entity.health -= hit.damage;
+                state.hurt_resistant_ticks = crate::combat::MAX_HURT_RESISTANT_TIME;
+                state.last_damage = hit.damage;
+                state.hurt_ticks = HURT_FLASH_TICKS;
+                state.panic_ticks = PANIC_WINDOW_TICKS;
+                if matches!(state.params.kind, AnimalKind::Wolf | AnimalKind::Ocelot) {
+                    state.angry_ticks = ANGRY_TICKS;
+                }
+                state.attacker_pos = Some(hit.attacker_pos);
+                let mut vel =
+                    knockback_velocity(state.entity.vel, hit.attacker_pos, state.entity.pos);
+                let sprint_knockback = hit.sprint_knockback_level > 0;
+                if sprint_knockback {
+                    let extra =
+                        sprint_knockback_velocity(hit.attacker_yaw_rad, hit.sprint_knockback_level);
+                    vel = [vel[0] + extra[0], vel[1] + extra[1], vel[2] + extra[2]];
+                }
+                state.entity.vel = vel;
+                state.knockback_vel = vel;
+                state.knockback_ticks = KNOCKBACK_TICKS;
+                let died = state.entity.health <= 0.0;
+                self.pending_events.push(AnimalEvent::Hurt {
+                    id,
+                    amount: hit.damage,
+                });
+                PlayerHitOutcome::Applied {
+                    applied: hit.damage,
+                    knockback: true,
+                    sprint_knockback,
+                    died,
+                }
+            }
+        }
     }
 
     /// Advance every animal one tick (see module docs for the bridge).
@@ -1743,6 +1885,13 @@ impl AnimalWorld {
             let mover = params.mover;
             {
                 let state = &mut animals[i];
+                // Landed player hits re-assert their knockback over
+                // whatever velocity the scheduler just wrote (goals
+                // own vel[0]/vel[2] each tick); sitting animals keep
+                // their zeroed velocity.
+                if state.knockback_ticks > 0 && !sitting {
+                    state.entity.vel = state.knockback_vel;
+                }
                 if mover != Mover::Flight && !in_water {
                     if state.jump_pending {
                         state.entity.vel[1] = JUMP_VELOCITY;
@@ -1794,6 +1943,27 @@ impl AnimalWorld {
                     }
                 }
 
+                // Knockback bookkeeping: decay the stored velocity
+                // with vanilla ground/air friction for the next tick,
+                // and clear the override once spent or faded out.
+                if state.knockback_ticks > 0 {
+                    state.knockback_ticks -= 1;
+                    let drag = if state.entity.on_ground { 0.91 } else { 0.98 };
+                    state.knockback_vel = [
+                        state.entity.vel[0] * drag,
+                        state.entity.vel[1],
+                        state.entity.vel[2] * drag,
+                    ];
+                    let hs = state.entity.vel[0] * state.entity.vel[0]
+                        + state.entity.vel[2] * state.entity.vel[2];
+                    if state.knockback_ticks == 0
+                        || (hs < 1.0e-4 && state.entity.vel[1] == 0.0 && state.entity.on_ground)
+                    {
+                        state.knockback_ticks = 0;
+                        state.knockback_vel = [0.0; 3];
+                    }
+                }
+
                 // -- Step 4: jump assist armed for next tick -------------
                 state.jump_pending = mover != Mover::Flight
                     && !in_water
@@ -1829,6 +1999,7 @@ impl AnimalWorld {
                 let state = &mut animals[i];
                 state.age_ticks = state.age_ticks.saturating_add(1);
                 state.hurt_ticks = state.hurt_ticks.saturating_sub(1);
+                state.hurt_resistant_ticks = state.hurt_resistant_ticks.saturating_sub(1);
                 if state.panic_ticks > 0 {
                     state.panic_ticks -= 1;
                     if state.panic_ticks == 0 {
@@ -3096,6 +3267,239 @@ mod tests {
         assert_eq!(w.len(), 0);
         assert!(w.get(id).is_none());
         assert!(!w.hurt(id, 1.0, None), "dead id no longer hurt-able");
+    }
+
+    #[test]
+    fn player_hit_knockback_and_sprint_vectors() {
+        use crate::animals::PlayerHit;
+        let world = FlatWorld;
+        // Plain hit from the east (+X): pushed west (-X), popped up.
+        let mut w = AnimalWorld::new(31);
+        let id = w.spawn(&PIG_PARAMS, [0.5, 64.0, 0.5], false);
+        tick_n(&mut w, &world, 3);
+        let out = w.apply_player_hit(
+            id,
+            &PlayerHit {
+                damage: 1.0,
+                attacker_pos: [2.5, 64.0, 0.5],
+                attacker_yaw_rad: 0.0,
+                sprint_knockback_level: 0,
+                crit: false,
+            },
+        );
+        assert_eq!(
+            out,
+            crate::animals::PlayerHitOutcome::Applied {
+                applied: 1.0,
+                knockback: true,
+                sprint_knockback: false,
+                died: false,
+            }
+        );
+        let a = w.get(id).unwrap();
+        assert!(
+            (a.entity.vel[0] + 0.4).abs() < 1e-9,
+            "vel {:?}",
+            a.entity.vel
+        );
+        assert!(
+            (a.entity.vel[1] - 0.4).abs() < 1e-9,
+            "vel {:?}",
+            a.entity.vel
+        );
+        assert!(a.entity.vel[2].abs() < 1e-9, "vel {:?}", a.entity.vel);
+        assert_eq!(a.knockback_vel, a.entity.vel);
+        assert_eq!(a.knockback_ticks, KNOCKBACK_TICKS);
+        assert_eq!(a.entity.health, 9.0);
+        assert_eq!(a.hurt_ticks, HURT_FLASH_TICKS);
+        assert_eq!(a.hurt_resistant_ticks, 20);
+
+        // Sprint hit from the south, yaw 0 (+Z): base KB pushes north
+        // (-0.4 z), sprint extra adds +0.5 z and +0.1 y (uncapped).
+        let mut w = AnimalWorld::new(32);
+        let id = w.spawn(&PIG_PARAMS, [0.5, 64.0, 0.5], false);
+        tick_n(&mut w, &world, 3);
+        let out = w.apply_player_hit(
+            id,
+            &PlayerHit {
+                damage: 1.0,
+                attacker_pos: [0.5, 64.0, 2.5],
+                attacker_yaw_rad: 0.0,
+                sprint_knockback_level: 1,
+                crit: false,
+            },
+        );
+        assert!(matches!(
+            out,
+            crate::animals::PlayerHitOutcome::Applied {
+                sprint_knockback: true,
+                ..
+            }
+        ));
+        let a = w.get(id).unwrap();
+        assert!(a.entity.vel[0].abs() < 1e-9, "vel {:?}", a.entity.vel);
+        assert!(
+            (a.entity.vel[1] - 0.5).abs() < 1e-9,
+            "vel {:?}",
+            a.entity.vel
+        );
+        assert!(
+            (a.entity.vel[2] - 0.1).abs() < 1e-9,
+            "vel {:?}",
+            a.entity.vel
+        );
+
+        // Unknown id and degenerate damage.
+        let hit = PlayerHit {
+            damage: 1.0,
+            attacker_pos: [0.5, 64.0, 2.5],
+            attacker_yaw_rad: 0.0,
+            sprint_knockback_level: 0,
+            crit: false,
+        };
+        assert_eq!(
+            w.apply_player_hit(9999, &hit),
+            crate::animals::PlayerHitOutcome::Missing
+        );
+        let mut bad = hit;
+        bad.damage = 0.0;
+        assert_eq!(
+            w.apply_player_hit(id, &bad),
+            crate::animals::PlayerHitOutcome::Blocked
+        );
+    }
+
+    #[test]
+    fn player_hit_hurt_resistance_and_knockback_persistence() {
+        use crate::animals::{PlayerHit, PlayerHitOutcome};
+        let world = FlatWorld;
+        let mut w = AnimalWorld::new(33);
+        let id = w.spawn(&PIG_PARAMS, [0.5, 64.0, 0.5], false);
+        tick_n(&mut w, &world, 3);
+        let hit = |damage: f32| PlayerHit {
+            damage,
+            attacker_pos: [2.5, 64.0, 0.5],
+            attacker_yaw_rad: 0.0,
+            sprint_knockback_level: 0,
+            crit: false,
+        };
+        assert!(matches!(
+            w.apply_player_hit(id, &hit(4.0)),
+            PlayerHitOutcome::Applied { applied: 4.0, .. }
+        ));
+        let kb_before = w.get(id).unwrap().knockback_vel;
+        // Same-strength inside the window: fully blocked.
+        assert_eq!(w.apply_player_hit(id, &hit(4.0)), PlayerHitOutcome::Blocked);
+        assert_eq!(w.get(id).unwrap().entity.health, 6.0);
+        // Stronger inside the window: excess only, no new knockback.
+        assert_eq!(
+            w.apply_player_hit(id, &hit(6.0)),
+            PlayerHitOutcome::Reduced {
+                applied: 2.0,
+                died: false
+            }
+        );
+        let a = w.get(id).unwrap();
+        assert_eq!(a.entity.health, 4.0);
+        assert_eq!(
+            a.knockback_vel, kb_before,
+            "excess hit keeps first knockback"
+        );
+        assert_eq!(a.last_damage, 6.0);
+        // One tick: resistance counts down, knockback moves the pig
+        // west (away from the eastern attacker) and slightly up.
+        let ev = w.tick(&world, PLAYER_NEAR, None);
+        assert!(ev.contains(&AnimalEvent::Hurt { id, amount: 4.0 }));
+        assert!(ev.contains(&AnimalEvent::Hurt { id, amount: 2.0 }));
+        let a = w.get(id).unwrap();
+        assert_eq!(a.hurt_resistant_ticks, 19);
+        assert_eq!(a.knockback_ticks, KNOCKBACK_TICKS - 1);
+        assert!(
+            a.entity.pos[0] < 0.5,
+            "knocked west: pos {:?}",
+            a.entity.pos
+        );
+        assert!(a.entity.pos[1] >= 64.0, "popped up: pos {:?}", a.entity.pos);
+        // Nine more ticks: resistance reaches the half-window mark (10),
+        // where the next hit is full again.
+        tick_n(&mut w, &world, 9);
+        assert_eq!(w.get(id).unwrap().hurt_resistant_ticks, 10);
+        assert!(matches!(
+            w.apply_player_hit(id, &hit(1.0)),
+            PlayerHitOutcome::Applied { applied: 1.0, .. }
+        ));
+        assert_eq!(w.get(id).unwrap().entity.health, 3.0);
+    }
+
+    #[test]
+    fn player_hits_kill_pig_deterministically() {
+        use crate::animals::{PlayerHit, PlayerHitOutcome};
+        let world = FlatWorld;
+        let mut w = AnimalWorld::new(34);
+        let id = w.spawn(&PIG_PARAMS, [0.5, 64.0, 0.5], false);
+        tick_n(&mut w, &world, 2);
+        let hit = |damage: f32, crit: bool| PlayerHit {
+            damage,
+            attacker_pos: [2.5, 64.0, 0.5],
+            attacker_yaw_rad: 0.0,
+            sprint_knockback_level: 0,
+            crit,
+        };
+        // Pig HP 10: ten hand hits (1.0 each), one full window apart.
+        // The attacker stands east of the pig's *current* position
+        // (knockback walks it west) and ticks pass the pig's own
+        // position as the player, so the despawn range never engages.
+        for i in 1..=10u32 {
+            let pig_pos = w.get(id).unwrap().entity.pos;
+            let mut h = hit(1.0, false);
+            h.attacker_pos = [pig_pos[0] + 2.0, pig_pos[1], pig_pos[2]];
+            let out = w.apply_player_hit(id, &h);
+            let died = i == 10;
+            assert_eq!(
+                out,
+                PlayerHitOutcome::Applied {
+                    applied: 1.0,
+                    knockback: true,
+                    sprint_knockback: false,
+                    died,
+                },
+                "hit {i}"
+            );
+            assert_eq!(w.get(id).unwrap().entity.health, 10.0 - i as f32, "hit {i}");
+            if !died {
+                for _ in 0..10 {
+                    let p = w.get(id).unwrap().entity.pos;
+                    w.tick(&world, p, None);
+                }
+            }
+        }
+        // Death resolves on the next tick with a Died event.
+        let ev = w.tick(&world, PLAYER_NEAR, None);
+        assert!(ev.contains(&AnimalEvent::Died {
+            id,
+            kind: AnimalKind::Pig
+        }));
+        assert_eq!(w.len(), 0);
+        assert_eq!(
+            w.apply_player_hit(id, &hit(1.0, false)),
+            PlayerHitOutcome::Missing
+        );
+
+        // Iron-sword crit (9.0) + hand (1.0) also takes exactly two
+        // full-window hits.
+        let mut w = AnimalWorld::new(35);
+        let id = w.spawn(&PIG_PARAMS, [0.5, 64.0, 0.5], false);
+        tick_n(&mut w, &world, 2);
+        assert!(matches!(
+            w.apply_player_hit(id, &hit(9.0, true)),
+            PlayerHitOutcome::Applied { died: false, .. }
+        ));
+        assert_eq!(w.get(id).unwrap().entity.health, 1.0);
+        tick_n(&mut w, &world, 10);
+        assert!(matches!(
+            w.apply_player_hit(id, &hit(1.0, false)),
+            PlayerHitOutcome::Applied { died: true, .. }
+        ));
     }
 
     #[test]

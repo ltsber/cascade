@@ -919,6 +919,7 @@ impl TitleApp {
             fog_start: 0.0,
             fog_end: f32::INFINITY,
             sky_brightness: 1.0,
+            sky: None,
         };
         renderer.begin_frame(&cam, &env);
         for mesh in meshes {

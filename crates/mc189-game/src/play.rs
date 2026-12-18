@@ -30,7 +30,7 @@ use mc189_core::{BlockId, BlockPos, BlockState, ChunkPos, ItemId};
 use mc189_java_math::JavaRandom;
 use mc189_registry::VanillaRegistry;
 use mc189_render::atlas::{
-    build_entity_atlas, AtlasBuilder, AtlasIndex, TooLargePolicy, BLOCK_GUTTER,
+    build_entity_atlas, decode_png, AtlasBuilder, AtlasIndex, TooLargePolicy, BLOCK_GUTTER,
 };
 use mc189_render::block_models::BlockModelSet;
 use mc189_render::model::build_part_mesh;
@@ -45,18 +45,19 @@ use mc189_render::model_rabbit_squid_bat::{
     bat_model, bat_pose, rabbit_model, rabbit_pose, squid_model, squid_pose,
 };
 use mc189_render::{
-    AtlasImage, Camera, Environment, GenerationToken, GlowRenderer, GraphicsMode as RenderGraphics,
-    Lightmap16, Mesh, MeshContext, MeshJobKey, MeshWorkerPool, RenderLayer, RenderOpts, Renderer,
+    lightmap_bucket, quantized_sky_brightness, sky_state, AtlasImage, Camera, Environment,
+    GenerationToken, GlowRenderer, GraphicsMode as RenderGraphics, Lightmap16, Mesh, MeshContext,
+    MeshJobKey, MeshWorkerPool, RenderLayer, RenderOpts, Renderer,
 };
 use mc189_sim::animal_goals::{species_scheduler, tamed_scheduler};
 use mc189_sim::animal_sounds::sound_name;
 use mc189_sim::animal_spawn::{SpawnDirector, SpawnWorld};
 use mc189_sim::animals::{
     AnimalEvent, AnimalKind, AnimalRenderState, AnimalTickInput, AnimalWorld, InteractOutcome,
-    WalkBounds,
+    PlayerHit, PlayerHitOutcome, WalkBounds,
 };
 use mc189_sim::breaking::{BreakEvent, BreakTickInput, BreakingState, HeldTool};
-use mc189_sim::collision::move_entity;
+use mc189_sim::combat;
 use mc189_sim::gamemode::GameMode;
 use mc189_sim::inventory::{ClickMode, ClickOutcome, InvRef, Inventory, ItemStack};
 use mc189_sim::player::{BlockWorld, Input, PlayerBody};
@@ -866,6 +867,47 @@ fn starting_food(raw: Option<&str>) -> FoodState {
     }
 }
 
+/// Default world tick at spawn (morning; the day plateau the
+/// pre-existing fixed-day look was tuned at).
+const DEFAULT_WORLD_TIME: u64 = 1000;
+
+/// `CASCADE_TIME=<0..=24000>` parse: trimmed decimal world tick.
+/// Absent, empty, garbage, signed, overflowing, or above 24000
+/// yields `None` (24000 is accepted and wraps in the celestial
+/// math like tick 0).
+fn parse_cascade_time(raw: Option<&str>) -> Option<u64> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let value: u64 = raw.parse().ok()?;
+    if value <= mc189_render::DAY_TICKS {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+/// Start world tick: the `CASCADE_TIME` override when valid, else
+/// [`DEFAULT_WORLD_TIME`].
+fn starting_world_time(raw: Option<&str>) -> u64 {
+    parse_cascade_time(raw).unwrap_or(DEFAULT_WORLD_TIME)
+}
+
+/// Advance the world tick (unbounded on purpose: the moon phase
+/// keys off whole days in the tick count, so wrapping at 24000
+/// here would freeze the phase; `sky_state` wraps internally).
+fn advance_world_time(world_time: u64, ticks: u64) -> u64 {
+    world_time.wrapping_add(ticks)
+}
+
+/// Lightmap regeneration gate: regenerate when the quantized sky
+/// brightness bucket changed (day-cycle cache) or the player's
+/// brightness option changed since the last upload.
+fn lightmap_regen_needed(last_bucket: u8, last_option: f32, bucket: u8, option: f32) -> bool {
+    bucket != last_bucket || option.to_bits() != last_option.to_bits()
+}
+
 // ---------------------------------------------------------------------------
 // Settings persistence (`~/.config/cascade/settings.json`)
 // ---------------------------------------------------------------------------
@@ -1307,19 +1349,24 @@ fn effective_stream_radius(render_distance: i32) -> i32 {
     render_distance.clamp(2, 32).min(MAX_STREAM_RADIUS)
 }
 
-/// Vanilla mouse-sensitivity multiplier on top of the nominal
-/// `look_delta` base: `((v*0.2+0.6)^3) / (0.7^3)`, so the default
-/// `v = 0.5` yields exactly 1.0.
+/// Vanilla 1.8.9 mouse-sensitivity multiplier from
+/// `EntityRenderer.updateCameraAndRender`:
+/// `f = v * 0.6F + 0.2F; f1 = f * f * f * 8.0F`.
+/// Unlike an older ECC-style normalized curve, this is already 1.0 at
+/// the default slider `v = 0.5` (f = 0.5 ⇒ 0.125 * 8 = 1.0), with
+/// endpoints 0.064 (v = 0) and 4.096 (v = 1), matching vanilla exactly.
 fn sensitivity_multiplier(v: f32) -> f32 {
-    let f = |x: f32| (x.clamp(0.0, 1.0) * 0.2 + 0.6).powi(3);
-    f(v) / f(0.5)
+    let f = v.clamp(0.0, 1.0) * 0.6_f32 + 0.2_f32;
+    f * f * f * 8.0_f32
 }
 
-/// Pitch after applying a look delta (invert flips the sign;
-/// clamp matches the existing ±1.55 rad call-site clamp).
+/// Pitch after applying a look delta. The sign flip matches
+/// `GameSettings.invertMouse` (`i = -1` before `Entity.setAngles`);
+/// the clamp is vanilla `MathHelper.clamp_float(rotationPitch,
+/// -90.0F, 90.0F)` in radians (`±π/2`).
 fn pitch_after(pitch: f32, dpitch: f32, invert: bool) -> f32 {
     let d = if invert { -dpitch } else { dpitch };
-    (pitch + d).clamp(-1.55, 1.55)
+    (pitch + d).clamp(-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2)
 }
 
 /// Map screens settings difficulty onto the sim survival difficulty.
@@ -2151,20 +2198,30 @@ fn pose_override(mut state: AnimalRenderState, pose: PoseKind) -> AnimalRenderSt
 
 /// Ray vs feet-centre AABB pick over fabricated entries
 /// `(id, feet_pos, width, height)` (geometry core):
-/// nearest entry whose box (`pos ± width/2`, `pos.y..pos.y+height`)
-/// the unit-normalised ray from `eye` along `dir` enters within
+/// nearest entry whose box (`pos ± width/2`, `pos.y..pos.y+height`),
+/// expanded by `border` on every side (the vanilla 0.1 collision
+/// border for combat picks; 0 for the RMB interact pick), the
+/// unit-normalised ray from `eye` along `dir` enters within
 /// `reach` blocks wins; ties keep the earlier entry. A ray
 /// starting inside a box reports distance 0 for it. Non-finite or
-/// zero direction, or non-positive reach, picks nothing.
-fn pick_animal_from_entries(
+/// zero direction, or non-positive reach, picks nothing. Returns
+/// the id and the eye-to-box-entry distance (block-precedence input
+/// for combat).
+fn pick_animal_at_from_entries(
     entries: &[(u32, [f64; 3], f64, f64)],
     eye: [f64; 3],
     dir: [f64; 3],
     reach: f64,
-) -> Option<u32> {
+    border: f64,
+) -> Option<(u32, f64)> {
     if !reach.is_finite() || reach <= 0.0 {
         return None;
     }
+    let border = if border.is_finite() && border > 0.0 {
+        border
+    } else {
+        0.0
+    };
     let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
     if !len.is_finite() || len <= 0.0 {
         return None;
@@ -2175,8 +2232,16 @@ fn pick_animal_from_entries(
         if !(width.is_finite() && height.is_finite()) || width <= 0.0 || height <= 0.0 {
             continue;
         }
-        let min = [pos[0] - width * 0.5, pos[1], pos[2] - width * 0.5];
-        let max = [pos[0] + width * 0.5, pos[1] + height, pos[2] + width * 0.5];
+        let min = [
+            pos[0] - width * 0.5 - border,
+            pos[1] - border,
+            pos[2] - width * 0.5 - border,
+        ];
+        let max = [
+            pos[0] + width * 0.5 + border,
+            pos[1] + height + border,
+            pos[2] + width * 0.5 + border,
+        ];
         // Slab test: [t_near, t_far] is the ray's overlap with the box.
         let (mut t_near, mut t_far) = (0.0_f64, f64::INFINITY);
         let mut misses = false;
@@ -2213,7 +2278,89 @@ fn pick_animal_from_entries(
             best = Some((id, dist));
         }
     }
-    best.map(|(id, _)| id)
+    best
+}
+
+/// Id-only pick (the RMB interact path; border 0, as before).
+fn pick_animal_from_entries(
+    entries: &[(u32, [f64; 3], f64, f64)],
+    eye: [f64; 3],
+    dir: [f64; 3],
+    reach: f64,
+) -> Option<u32> {
+    pick_animal_at_from_entries(entries, eye, dir, reach, 0.0).map(|(id, _)| id)
+}
+
+/// Combat pick: like [`pick_animal`] but returns the entry distance
+/// and expands boxes by `border` (vanilla 0.1). `reach` is the
+/// gamemode entity reach from [`combat::entity_reach`] (3.0
+/// survival, 6.0 creative), not block reach.
+fn pick_animal_combat(
+    animals: &AnimalWorld,
+    ids: &[u32],
+    eye: [f64; 3],
+    dir: [f64; 3],
+    reach: f64,
+    border: f64,
+) -> Option<(u32, f64)> {
+    let entries: Vec<(u32, [f64; 3], f64, f64)> = ids
+        .iter()
+        .filter_map(|&id| {
+            let state = animals.get(id)?;
+            if state.entity.health <= 0.0 {
+                return None;
+            }
+            Some((
+                id,
+                state.entity.pos,
+                f64::from(state.effective_width()),
+                f64::from(state.effective_height()),
+            ))
+        })
+        .collect();
+    pick_animal_at_from_entries(&entries, eye, dir, reach, border)
+}
+
+/// Vanilla mouseover precedence: the entity wins only when there is
+/// no block hit, or the entity entry distance is strictly less than
+/// the block hit distance.
+fn combat_entity_wins(entity: Option<(u32, f64)>, block_dist: Option<f64>) -> Option<u32> {
+    let (id, dist) = entity?;
+    match block_dist {
+        None => Some(id),
+        Some(bd) => {
+            if dist < bd {
+                Some(id)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Whether the block at the player's feet cell is a ladder (65) or
+/// vine (106) — the 1.8.9 `isOnLadder` gate approximated at the feet
+/// cell (vanilla probes the block at the entity position).
+fn player_on_ladder(world: &VoxelWorld, pos: [f64; 3]) -> bool {
+    let cell = BlockPos::new(
+        pos[0].floor() as i32,
+        pos[1].floor() as i32,
+        pos[2].floor() as i32,
+    );
+    matches!(world.block(cell).id().get(), 65 | 106)
+}
+
+/// One-tick fall-distance update for the crit predicate: landing
+/// resets to 0, falling accumulates `-vel_y` (blocks fallen this
+/// tick), rising/level flight keeps the previous value.
+fn fall_distance_after(prev: f32, on_ground: bool, vel_y: f64) -> f32 {
+    if on_ground {
+        0.0
+    } else if vel_y.is_finite() && vel_y < 0.0 {
+        prev + (-vel_y) as f32
+    } else {
+        prev
+    }
 }
 
 /// Nearest animal intersected by the ray within `reach`:
@@ -2276,7 +2423,22 @@ fn animal_kind_count_suffix(animals: &AnimalWorld, ids: &[u32]) -> String {
 /// then simply not built/drawn, the world still boots.
 fn load_entity_atlas(dir: &std::path::Path) -> Option<(AtlasImage, AtlasIndex)> {
     match build_entity_atlas(dir, 128) {
-        Ok(pair) => Some(pair),
+        Ok((mut image, mut index)) => {
+            // Crit sprites ride the entity atlas (no particle atlas
+            // exists here): copy CRIT/CRIT_MAGIC out of
+            // `particle/particles.png` into free space before the
+            // one-time upload in `PlayApp::new`.
+            let injected = particles::inject_crit_sprites(dir, &mut image, &mut index);
+            eprintln!(
+                "cascade-combat: crit sprite injection {}",
+                if injected {
+                    "ok"
+                } else {
+                    "skipped (no particles.png or atlas space)"
+                }
+            );
+            Some((image, index))
+        }
         Err(e) => {
             eprintln!(
                 "cascade play: entity atlas build from {} failed ({e})",
@@ -2285,6 +2447,55 @@ fn load_entity_atlas(dir: &std::path::Path) -> Option<(AtlasImage, AtlasIndex)> 
             None
         }
     }
+}
+
+/// One environment sky texture (`sun.png` / `moon_phases.png`)
+/// from the resolved prepared root, tried at the standard
+/// prepared-tree layouts (mirrors the steve-skin lookup). `None`
+/// when absent or undecodable (logged once by this helper).
+fn load_sky_texture(dir: &Path, file: &str) -> Option<AtlasImage> {
+    for rel in [
+        format!("assets/minecraft/textures/environment/{file}"),
+        format!("minecraft/textures/environment/{file}"),
+        format!("textures/environment/{file}"),
+    ] {
+        let path = dir.join(&rel);
+        if let Ok(bytes) = std::fs::read(&path) {
+            return match decode_png(&bytes) {
+                Ok(png) => Some(AtlasImage {
+                    width: png.width,
+                    height: png.height,
+                    pixels: png.pixels,
+                }),
+                Err(e) => {
+                    eprintln!(
+                        "cascade play: sky texture {} decode failed ({e})",
+                        path.display()
+                    );
+                    None
+                }
+            };
+        }
+    }
+    None
+}
+
+/// Sun + moon-phase-sheet textures from the resolved prepared
+/// root. A missing texture comes back as a zero-size (invalid)
+/// image, which the renderer's per-texture keep-previous rule
+/// turns into "keep the procedural fallback disc".
+fn load_sky_textures(dir: Option<&Path>) -> (AtlasImage, AtlasImage) {
+    let empty = || AtlasImage {
+        width: 0,
+        height: 0,
+        pixels: Vec::new(),
+    };
+    let Some(dir) = dir else {
+        return (empty(), empty());
+    };
+    let sun = load_sky_texture(dir, "sun.png").unwrap_or_else(empty);
+    let moon = load_sky_texture(dir, "moon_phases.png").unwrap_or_else(empty);
+    (sun, moon)
 }
 
 /// Load the real block-model set from the resolved prepared
@@ -3273,18 +3484,25 @@ fn grab_cursor(ctx: &Context) {
 }
 
 /// Pointer motion (egui `pointer.motion()`, in raw device counts) to
-/// yaw/pitch radians. Nominal sensitivity is 0.0023 rad per raw count
-/// on both backends. On X11, winit selects `XI_RawMotion` on the root
-/// window for `ALL_MASTER_DEVICES`, and this host's X server delivers
+/// yaw/pitch radians. Vanilla 1.8.9 `Entity.setAngles` adds
+/// `angle * 0.15D` degrees per scaled raw count, i.e. a base of
+/// 0.15° = 0.0026179939 rad per raw count on both backends. On X11,
+/// winit selects `XI_RawMotion` on the root window for
+/// `ALL_MASTER_DEVICES`, and this host's X server delivers
 /// the slave-device RawMotion copy AND its master-device copy (same
 /// raw valuators, same timestamp) to that selection, so egui sums each
 /// physical motion twice: measured delivered motion was exactly
 /// 2.000x the sent counts for both XTest-injected and evdev (uinput)
 /// relative moves, warp on or off (raw-motion logs summarised
 /// in the report). Halve on X11 so one raw count
-/// turns 0.0023 rad net. Wayland has no such pair: unchanged.
+/// turns 0.0026179939 rad net. Wayland has no such pair: unchanged.
 fn look_delta(motion_x: f32, motion_y: f32, wayland: bool) -> (f32, f32) {
-    let scale = if wayland { 0.0023 } else { 0.0023 * 0.5 };
+    const RAD_PER_RAW_COUNT_AT_DEFAULT_SENSITIVITY: f32 = 0.002_617_993_9;
+    let scale = if wayland {
+        RAD_PER_RAW_COUNT_AT_DEFAULT_SENSITIVITY
+    } else {
+        RAD_PER_RAW_COUNT_AT_DEFAULT_SENSITIVITY * 0.5
+    };
     (motion_x * scale, motion_y * scale)
 }
 
@@ -3398,6 +3616,17 @@ struct PlayApp {
     /// per rendered frame, spawned on every completed break —
     /// creative insta-break and timed survival alike).
     particles: particles::ParticleSystem,
+    /// Crit particles (`particles::CritParticleSystem`; entity-atlas
+    /// sprites, tick-clock emitters, updated per frame like the
+    /// break bursts but stepped at 20 Hz internally).
+    crit_particles: particles::CritParticleSystem,
+    /// Blocks fallen since leaving the ground (crit predicate input;
+    /// accumulated per player tick, reset on landing).
+    fall_distance: f32,
+    /// Sprint was cancelled by a landed sprint hit this hold
+    /// (vanilla `setSprinting(false)`); cleared when the sprint bind
+    /// releases, so re-pressing sprint re-arms sprint knockback.
+    sprint_cancelled: bool,
     /// Breaking state (`mc189-sim::breaking::BreakingState`):
     /// the block being mined and its accumulated damage. Driven at
     /// 20 Hz from the break site below; cleared by the tick on
@@ -3517,6 +3746,19 @@ struct PlayApp {
     /// `CASCADE_FLOW_DEMO=1`: place the demo basin in `new()`
     /// (see `place_flow_demo`).
     flow_demo: bool,
+    /// World tick (time of day): starts at [`DEFAULT_WORLD_TIME`]
+    /// or the `CASCADE_TIME` override, advances once per 20 Hz sim
+    /// tick in the accumulator loop (frozen under screens with the
+    /// rest of the sim). Drives sky/fog/lightmap via
+    /// `mc189_render::sky_state`.
+    world_time: u64,
+    /// Quantized sky-brightness bucket of the lightmap currently
+    /// uploaded (see `mc189_render::lightmap_bucket`); the lightmap
+    /// regenerates only when the bucket (or the brightness option
+    /// below) changes.
+    lightmap_bucket: u8,
+    /// Brightness option the uploaded lightmap was generated with.
+    lightmap_brightness_option: f32,
     accumulator: f64,
     last_instant: Instant,
     /// Effective vsync for this window, fixed at creation alongside
@@ -3612,7 +3854,26 @@ impl PlayApp {
             .or(persisted_gamemode)
             .unwrap_or(GameMode::Creative);
         let stream_radius = effective_stream_radius(settings.render_distance);
-        renderer.set_lightmap(&Lightmap16::generate(1.0, settings.brightness));
+        // World tick: CASCADE_TIME override or the tick-1000 morning
+        // default (see `starting_world_time`); the startup lightmap
+        // uses the quantized bucket for that tick's sun brightness.
+        let cascade_time_raw = std::env::var("CASCADE_TIME").ok();
+        let world_time = starting_world_time(cascade_time_raw.as_deref());
+        if let Some(raw) = &cascade_time_raw {
+            if parse_cascade_time(Some(raw)).is_some() {
+                eprintln!("cascade-daycycle: CASCADE_TIME={raw} start world_time={world_time}");
+            } else {
+                eprintln!(
+                    "cascade-daycycle: ignoring invalid CASCADE_TIME={raw:?} (expected 0..=24000, default {DEFAULT_WORLD_TIME})"
+                );
+            }
+        }
+        let start_lightmap_bucket = lightmap_bucket(sky_state(world_time).sun_brightness);
+        let start_brightness_option = settings.brightness;
+        renderer.set_lightmap(&Lightmap16::generate(
+            quantized_sky_brightness(start_lightmap_bucket),
+            settings.brightness,
+        ));
         let mut pending_gen: Vec<ChunkPos> = Vec::new();
         for &p in &desired_chunks(center, stream_radius) {
             if p != center && !world.is_loaded(p) {
@@ -3731,6 +3992,17 @@ impl PlayApp {
         // which case no upload happens and animal meshes are skipped.
         if let Some((image, _index)) = &entity_atlas {
             renderer.set_entity_atlas(image);
+        }
+        // Sun/moon sky textures from the same resolved root; a
+        // missing file stays an invalid image and the renderer
+        // keeps its procedural fallback disc for that body.
+        let (sky_sun, sky_moon) = load_sky_textures(assets_root.as_deref());
+        if sky_sun.is_valid() || sky_moon.is_valid() {
+            renderer.set_sky_textures(&sky_sun, &sky_moon);
+            eprintln!(
+                "cascade-daycycle: sky textures sun={}x{} moon={}x{}",
+                sky_sun.width, sky_sun.height, sky_moon.width, sky_moon.height
+            );
         }
         let mut animals = AnimalWorld::new(seed);
         let mut animal_first_pig: Option<u32> = None;
@@ -3898,6 +4170,9 @@ impl PlayApp {
             hand_bob_anchor: spawn_pos,
             hand: HandState::new(),
             particles: particles::ParticleSystem::new(seed ^ 0x000B_5B5B_5B5B),
+            crit_particles: particles::CritParticleSystem::new(seed ^ 0xC517_C517_C517),
+            fall_distance: 0.0,
+            sprint_cancelled: false,
             breaking_state: None,
             breaking_rng: JavaRandom::new(seed ^ 0x000B_4B4B_4B4B),
             breaking_tick_acc: 0.0,
@@ -3935,6 +4210,9 @@ impl PlayApp {
             pending_fluid_reprepare: std::collections::BTreeMap::new(),
             flow_log,
             flow_demo,
+            world_time,
+            lightmap_bucket: start_lightmap_bucket,
+            lightmap_brightness_option: start_brightness_option,
             accumulator: 0.0,
             last_instant: Instant::now(),
             launch_vsync,
@@ -4570,34 +4848,23 @@ impl PlayApp {
             }
             self.player.on_ground = false;
         } else if self.fly {
-            // Wish direction: full look vector for forward/back,
-            // horizontal left vector for strafe, jump/sneak as direct
-            // vertical input; normalised to 0.55 blocks/tick, then
-            // swept through collision (no gravity in fly mode).
-            let look = self.player.look_dir();
-            let (sin_yaw, cos_yaw) = f64::from(self.player.yaw).sin_cos();
-            let left = [cos_yaw, 0.0, sin_yaw]; // +strafe = left (MC)
-            let f = f64::from(forward);
-            let s = f64::from(strafe);
-            let mut wish = [
-                look[0] * f + left[0] * s,
-                look[1] * f,
-                look[2] * f + left[2] * s,
-            ];
-            if jump {
-                wish[1] += 1.0;
+            // Vanilla creative flight: `EntityPlayerSP.onLivingUpdate`
+            // vertical fly input is folded into `PlayerBody::tick_flying`
+            // (tick_flying handles the fly-speed air accel, horizontal
+            // inertia, collision, and `motionY = d3 * 0.6` override).
+            let input = Input {
+                forward,
+                strafe,
+                jump,
+                sprint,
+                sneak,
+            };
+            self.player.tick_flying(&input, &self.world);
+            // EntityPlayerSP.onLivingUpdate tail:
+            // `if (onGround && capabilities.isFlying && !spectator) isFlying = false`.
+            if self.player.on_ground {
+                self.fly = false;
             }
-            if sneak {
-                wish[1] -= 1.0;
-            }
-            let len = (wish[0] * wish[0] + wish[1] * wish[1] + wish[2] * wish[2]).sqrt();
-            // Sprint doubles creative-flight speed (vanilla fly sprint).
-            let speed = if sprint { 1.1 } else { 0.55 };
-            let scale = if len > 1e-6 { speed / len } else { 0.0 };
-            self.player.vel = [wish[0] * scale, wish[1] * scale, wish[2] * scale];
-            // VoxelWorld itself impls BlockWorld (voxel module;
-            // Dedupe — former local adapter deleted).
-            move_entity(&mut self.player, &self.world);
         } else {
             let input = Input {
                 forward,
@@ -5232,6 +5499,130 @@ impl PlayApp {
     /// list is appended. `Tamed` on a wolf/ocelot re-installs the
     /// tamed scheduler table (the bridge's tame roll already
     /// installs it — this guarantees the swap on the event).
+    /// Resolve one landed LMB melee hit on animal `target_id`
+    /// (swing already triggered by the caller): crit predicate from
+    /// the tracked fall/ground/water/ladder state, damage from the
+    /// item table (`mc189_sim::combat`), applied through
+    /// `AnimalWorld::apply_player_hit`. Blindness/riding/enchant
+    /// inputs are 0: no potion, mount, or enchantment source exists
+    /// in this slice, so the enchant-crit (magic) burst never fires
+    /// from here yet. Returns true when a live animal was targeted.
+    fn resolve_melee_hit(&mut self, target_id: u32, sprinting: bool) -> bool {
+        let (victim_pos, victim_w, victim_h) = match self.animals.get(target_id) {
+            Some(state) => (
+                state.entity.pos,
+                f64::from(state.effective_width()),
+                f64::from(state.effective_height()),
+            ),
+            None => return false,
+        };
+        let held_id = selected_stack(&self.inventory).map_or(0, |s| s.id);
+        let crit_input = combat::CritInput {
+            fall_distance: self.fall_distance,
+            on_ground: self.player.on_ground,
+            on_ladder: player_on_ladder(&self.world, self.player.pos),
+            in_water: self.player.in_water,
+            has_blindness: false,
+            is_riding: false,
+            target_is_living: true,
+            sprinting,
+        };
+        let crit = combat::is_critical_hit(&crit_input);
+        let enchant_bonus = 0.0f32;
+        let damage = combat::attack_damage_for_item(held_id, enchant_bonus, crit);
+        let hit = PlayerHit {
+            damage,
+            attacker_pos: self.player.pos,
+            attacker_yaw_rad: self.player.yaw,
+            sprint_knockback_level: combat::sprint_knockback_level(sprinting, 0),
+            crit,
+        };
+        let outcome = self.animals.apply_player_hit(target_id, &hit);
+        let light_cell = BlockPos::new(
+            victim_pos[0].floor() as i32,
+            victim_pos[1].floor() as i32,
+            victim_pos[2].floor() as i32,
+        );
+        let light = [
+            self.world.store.block_light(light_cell),
+            self.world.store.sky_light(light_cell),
+        ];
+        let base = combat::base_attack_damage(held_id);
+        let victim_pos_f = [
+            victim_pos[0] as f32,
+            victim_pos[1] as f32,
+            victim_pos[2] as f32,
+        ];
+        match outcome {
+            PlayerHitOutcome::Applied {
+                applied,
+                sprint_knockback,
+                died,
+                ..
+            } => {
+                if sprint_knockback {
+                    // Vanilla: attacker motion x/z *= 0.6 and sprint
+                    // switches off until the bind re-presses.
+                    self.sprint_cancelled = true;
+                    self.player.vel =
+                        combat::attacker_velocity_after_sprint_hit(self.player.vel, true);
+                }
+                let mut crit_particles = 0usize;
+                if crit {
+                    crit_particles += self.crit_particles.spawn_crit(
+                        victim_pos_f,
+                        victim_w as f32,
+                        victim_h as f32,
+                        light,
+                        false,
+                    );
+                }
+                if enchant_bonus > 0.0 {
+                    crit_particles += self.crit_particles.spawn_crit(
+                        victim_pos_f,
+                        victim_w as f32,
+                        victim_h as f32,
+                        light,
+                        true,
+                    );
+                }
+                if died {
+                    self.crit_particles.spawn_puff(
+                        victim_pos_f,
+                        victim_w as f32,
+                        victim_h as f32,
+                        light,
+                    );
+                }
+                eprintln!(
+                    "cascade-combat: hit id={target_id} held={held_id} base={base:.1} crit={crit} damage={applied:.1} sprint_kb={sprint_knockback} died={died} crit_particles={crit_particles} verdict=applied"
+                );
+                true
+            }
+            PlayerHitOutcome::Reduced { applied, died } => {
+                if died {
+                    self.crit_particles.spawn_puff(
+                        victim_pos_f,
+                        victim_w as f32,
+                        victim_h as f32,
+                        light,
+                    );
+                }
+                eprintln!(
+                    "cascade-combat: hit id={target_id} held={held_id} base={base:.1} crit={crit} damage={applied:.1} sprint_kb=false died={died} crit_particles=0 verdict=reduced-hurt-window"
+                );
+                true
+            }
+            PlayerHitOutcome::Blocked => {
+                eprintln!(
+                    "cascade-combat: hit id={target_id} held={held_id} base={base:.1} crit={crit} damage={damage:.1} sprint_kb=false died=false crit_particles=0 verdict=blocked-hurt-window"
+                );
+                true
+            }
+            PlayerHitOutcome::Missing => false,
+        }
+    }
+
     fn tick_animals(&mut self, sneaking: bool) {
         // Prune: silent despawns leave stale ids;
         // drop them before anything resolves through `animal_ids`.
@@ -5487,6 +5878,7 @@ impl eframe::App for PlayApp {
         self.hand.update_frame(dt);
         // Break particles age per rendered frame.
         self.particles.update(dt);
+        self.crit_particles.update(dt);
         if self.stream_log {
             // Per-frame hitch accounting over raw frame intervals;
             // the interval ending now contains the
@@ -5633,6 +6025,9 @@ impl eframe::App for PlayApp {
         let jump = bind_down(self.settings.keybinds.jump, &snap);
         let sneak = bind_down(self.settings.keybinds.sneak, &snap);
         let sprint = bind_down(self.settings.keybinds.sprint, &snap);
+        if !sprint {
+            self.sprint_cancelled = false;
+        }
         let escape = snap.keys_pressed.contains(&Key::Escape);
         let focused = ctx.input(|i| i.focused);
         let f_down = snap.keys_down.contains(&Key::F);
@@ -5932,6 +6327,13 @@ impl eframe::App for PlayApp {
                 sneak && !pose_active,
                 sprint && !pose_active,
             );
+            // Fall distance for the crit predicate: accumulates
+            // downward motion while airborne, resets on landing.
+            self.fall_distance = fall_distance_after(
+                self.fall_distance,
+                self.player.on_ground,
+                self.player.vel[1],
+            );
             // Void guard: damage/respawn the
             // same tick the player crosses below y<0 / y<-32.
             self.apply_void_guard();
@@ -6006,6 +6408,9 @@ impl eframe::App for PlayApp {
             // tick; frozen under screens by this loop's gate, runs
             // in pose mode. Period gating lives in `tick_fluids`.
             self.step_fluids();
+            // World tick: one per sim tick, same accumulator (runs
+            // in pose mode, frozen under screens by the loop gate).
+            self.world_time = advance_world_time(self.world_time, 1);
             self.accumulator -= TICK_SECS;
             ticks += 1;
         }
@@ -6161,13 +6566,37 @@ impl eframe::App for PlayApp {
         } else {
             None
         };
+        // Melee entity target: crosshair ray vs animal AABBs
+        // (0.1 border) within combat reach (3.0 survival / 6.0
+        // creative), winning over the block hit only when strictly
+        // closer (vanilla mouseover precedence). Computed while the
+        // attack bind is held so timed breaking stays suppressed
+        // under an animal across the whole hold, and resolved on
+        // the press edge below. Spectators never attack.
+        let combat_target =
+            if can_act && !self.gamemode.spectator_noclip() && (attack_pressed || attack_down) {
+                let pick = pick_animal_combat(
+                    &self.animals,
+                    &self.animal_ids,
+                    self.player.eye_pos(),
+                    self.player.look_dir(),
+                    combat::entity_reach(self.gamemode),
+                    combat::ENTITY_COLLISION_BORDER,
+                );
+                combat_entity_wins(pick, hit.map(|h| h.dist))
+            } else {
+                None
+            };
         if attack_pressed {
             // Hand swing on attack click (vanilla swings even on a
             // miss); gated on the pre-frame capture like the edit.
             if can_act {
                 self.hand.trigger_swing();
             }
-            if self.gamemode.can_break_blocks() && self.gamemode.insta_break() {
+            if let Some(target_id) = combat_target {
+                let sprinting_now = sprint && w_down && !sneak && !self.sprint_cancelled;
+                let _ = self.resolve_melee_hit(target_id, sprinting_now);
+            } else if self.gamemode.can_break_blocks() && self.gamemode.insta_break() {
                 if let Some(hit) = hit {
                     let broken = self.world.block(hit.pos);
                     let light = [
@@ -6296,6 +6725,7 @@ impl eframe::App for PlayApp {
         } else {
             let breaking_target = if attack_down
                 && !use_pressed
+                && combat_target.is_none()
                 && self.gamemode.can_break_blocks()
                 && !self.gamemode.insta_break()
             {
@@ -6478,7 +6908,27 @@ impl eframe::App for PlayApp {
             pitch: self.player.pitch.to_degrees(),
             fov: self.settings.fov,
         };
-        let env = Environment::day(effective_stream_radius(self.settings.render_distance) as u32);
+        let env = Environment::at_world_time(
+            effective_stream_radius(self.settings.render_distance) as u32,
+            self.world_time,
+        );
+        // Lightmap sky brightness follows the time of day, but the
+        // 16x16 texture only regenerates when the quantized bucket
+        // (or the brightness option) actually changed.
+        let bucket = lightmap_bucket(sky_state(self.world_time).sun_brightness);
+        if lightmap_regen_needed(
+            self.lightmap_bucket,
+            self.lightmap_brightness_option,
+            bucket,
+            self.settings.brightness,
+        ) {
+            self.lightmap_bucket = bucket;
+            self.lightmap_brightness_option = self.settings.brightness;
+            self.renderer.set_lightmap(&Lightmap16::generate(
+                quantized_sky_brightness(bucket),
+                self.settings.brightness,
+            ));
+        }
         self.renderer.begin_frame(&cam, &env);
         // Two-pass translucent: opaque
         // layers for every prepared chunk first, then the
@@ -6500,6 +6950,16 @@ impl eframe::App for PlayApp {
         // draw samples the block atlas again.
         {
             let _animal_mesh_stats = self.build_animal_meshes(cam.pos);
+        }
+        // Crit/death particles on the entity atlas (injected at
+        // load), drawn with the animals on the Entity layer.
+        if !self.crit_particles.is_empty() {
+            if let Some((_, index)) = &self.entity_atlas {
+                let mesh = self.crit_particles.build_mesh_for_camera(&cam, index);
+                if !mesh.is_empty() {
+                    self.renderer.draw_mesh(&mesh, particles::CRIT_LAYER);
+                }
+            }
         }
         if self.animals_log {
             self.animals_probe_frames += 1;
@@ -7472,9 +7932,10 @@ mod tests {
 
     #[test]
     fn sensitivity_multiplier_vanilla_curve() {
+        // EntityRenderer: f = v*0.6F + 0.2F; f1 = f*f*f*8.0F.
         assert!((sensitivity_multiplier(0.5) - 1.0).abs() < 1e-6);
-        assert!((sensitivity_multiplier(0.0) - 0.629_738).abs() < 1e-5);
-        assert!((sensitivity_multiplier(1.0) - 1.492_712).abs() < 1e-5);
+        assert!((sensitivity_multiplier(0.0) - 0.064).abs() < 1e-6);
+        assert!((sensitivity_multiplier(1.0) - 4.096).abs() < 1e-5);
         // Out-of-range clamps to the endpoints.
         assert!((sensitivity_multiplier(-1.0) - sensitivity_multiplier(0.0)).abs() < 1e-9);
         assert!((sensitivity_multiplier(2.0) - sensitivity_multiplier(1.0)).abs() < 1e-9);
@@ -7485,10 +7946,11 @@ mod tests {
 
     #[test]
     fn pitch_after_invert_and_clamp() {
+        let lim = std::f32::consts::FRAC_PI_2;
         assert!((pitch_after(0.0, 0.3, false) - 0.3).abs() < 1e-9);
         assert!((pitch_after(0.0, 0.3, true) + 0.3).abs() < 1e-9);
-        assert!((pitch_after(1.5, 0.3, false) - 1.55).abs() < 1e-9);
-        assert!((pitch_after(-1.5, 0.3, true) + 1.55).abs() < 1e-9);
+        assert!((pitch_after(1.5, 0.3, false) - lim).abs() < 1e-9);
+        assert!((pitch_after(-1.5, 0.3, true) + lim).abs() < 1e-9);
     }
 
     #[test]
@@ -8021,34 +8483,34 @@ mod tests {
     fn look_delta_x11_halves_duplicated_motion() {
         // X11 delivered motion is 2.000x the raw counts
         // (slave+master RawMotion copies), so 200 delivered units
-        // (100 raw counts) must turn the nominal 100 * 0.0023 rad.
+        // (100 raw counts) turn 100 * 0.15° = 15° = 0.26179939 rad.
         let (dx, dy) = look_delta(200.0, -200.0, false);
-        assert!((dx - 0.23).abs() < 1e-6);
-        assert!((dy + 0.23).abs() < 1e-6);
+        assert!((dx - 0.261_799_39).abs() < 1e-6);
+        assert!((dy + 0.261_799_39).abs() < 1e-6);
         let (dx, dy) = look_delta(2.0, 0.0, false);
-        assert!((dx - 0.0023).abs() < 1e-9);
+        assert!((dx - 0.002_617_994).abs() < 1e-9);
         assert_eq!(dy, 0.0);
     }
 
     #[test]
     fn look_delta_wayland_unchanged() {
         let (dx, dy) = look_delta(200.0, -200.0, true);
-        assert!((dx - 0.46).abs() < 1e-6);
-        assert!((dy + 0.46).abs() < 1e-6);
+        assert!((dx - 0.523_598_8).abs() < 1e-6);
+        assert!((dy + 0.523_598_8).abs() < 1e-6);
         let (dx, dy) = look_delta(1.0, 1.0, true);
-        assert!((dx - 0.0023).abs() < 1e-9);
-        assert!((dy - 0.0023).abs() < 1e-9);
+        assert!((dx - 0.002_617_994).abs() < 1e-9);
+        assert!((dy - 0.002_617_994).abs() < 1e-9);
     }
 
     #[test]
     fn look_delta_zero_and_unclamped() {
         // Zero motion stays zero on both backends; the helper does not
-        // clamp (pitch clamp ±1.55 lives at the call site, unchanged).
+        // clamp (pitch clamp ±π/2 lives in `pitch_after` at the call site).
         assert_eq!(look_delta(0.0, 0.0, false), (0.0, 0.0));
         assert_eq!(look_delta(0.0, 0.0, true), (0.0, 0.0));
         let (dx, dy) = look_delta(0.0, 100_000.0, false);
         assert_eq!(dx, 0.0);
-        assert!((dy - 115.0).abs() < 1e-3);
+        assert!((dy - 130.899_69).abs() < 1e-2);
     }
 
     #[test]
@@ -8655,6 +9117,63 @@ mod tests {
         assert_eq!(f.food, 3);
         assert_eq!(f.saturation, 3.0);
         assert_eq!(starting_food(Some(" 0 ")).food, 0);
+    }
+
+    #[test]
+    fn cascade_time_parse_and_default() {
+        assert_eq!(parse_cascade_time(None), None);
+        assert_eq!(parse_cascade_time(Some("")), None);
+        assert_eq!(parse_cascade_time(Some("   ")), None);
+        assert_eq!(parse_cascade_time(Some("1000")), Some(1000));
+        assert_eq!(parse_cascade_time(Some(" 6000 ")), Some(6000));
+        assert_eq!(parse_cascade_time(Some("0")), Some(0));
+        assert_eq!(parse_cascade_time(Some("24000")), Some(24000));
+        for bad in [
+            "24001",
+            "-1",
+            "abc",
+            "12.5",
+            "99999999999999999999999",
+            "1000x",
+        ] {
+            assert_eq!(parse_cascade_time(Some(bad)), None, "{bad:?}");
+        }
+        // Default start is the tick-1000 morning plateau.
+        assert_eq!(starting_world_time(None), 1000);
+        assert_eq!(starting_world_time(Some("junk")), 1000);
+        assert_eq!(starting_world_time(Some("18000")), 18000);
+        assert_eq!(DEFAULT_WORLD_TIME, 1000);
+    }
+
+    #[test]
+    fn world_time_advance_is_unbounded_for_moon_phase() {
+        assert_eq!(advance_world_time(1000, 1), 1001);
+        assert_eq!(advance_world_time(23999, 2), 24001);
+        // Crossing a day boundary advances the moon phase (the
+        // tick count is never wrapped at 24000 in the app).
+        let t = advance_world_time(23999, 1);
+        assert_eq!(mc189_render::moon_phase(t), 1);
+        assert_eq!(advance_world_time(0, 0), 0);
+    }
+
+    #[test]
+    fn lightmap_regen_gate_bucket_and_option() {
+        // Same bucket + same option: cached, no regeneration.
+        assert!(!lightmap_regen_needed(16, 0.5, 16, 0.5));
+        assert!(!lightmap_regen_needed(3, 0.0, 3, 0.0));
+        // Bucket change (day-cycle) regenerates.
+        assert!(lightmap_regen_needed(16, 0.5, 11, 0.5));
+        assert!(lightmap_regen_needed(3, 0.5, 16, 0.5));
+        // Brightness-option change regenerates even in one bucket.
+        assert!(lightmap_regen_needed(16, 0.5, 16, 0.75));
+        // The startup bucket for the default tick is full bright.
+        let bucket = lightmap_bucket(sky_state(DEFAULT_WORLD_TIME).sun_brightness);
+        assert_eq!(bucket, 16);
+        assert_eq!(quantized_sky_brightness(bucket), 1.0);
+        // Midnight bucket drops to the night floor.
+        let night = lightmap_bucket(sky_state(18000).sun_brightness);
+        assert_eq!(night, 3);
+        assert!(lightmap_regen_needed(bucket, 0.5, night, 0.5));
     }
 
     #[test]
@@ -9429,6 +9948,79 @@ mod tests {
         // Dead-pending animals are skipped even when aimed at.
         assert!(animals.hurt(id, 999.0, None));
         assert_eq!(pick_animal(&animals, &ids, eye, [0.0, 0.0, 1.0], 5.0), None);
+    }
+
+    #[test]
+    fn combat_entity_wins_precedence_table() {
+        // Entity strictly closer than the block: entity wins.
+        assert_eq!(combat_entity_wins(Some((7, 2.0)), Some(3.5)), Some(7));
+        // Block closer (or tied): block wins.
+        assert_eq!(combat_entity_wins(Some((7, 3.5)), Some(2.0)), None);
+        assert_eq!(combat_entity_wins(Some((7, 2.0)), Some(2.0)), None);
+        // No block hit: entity wins at any pick distance.
+        assert_eq!(combat_entity_wins(Some((7, 5.9)), None), Some(7));
+        // No entity: nothing.
+        assert_eq!(combat_entity_wins(None, Some(1.0)), None);
+        assert_eq!(combat_entity_wins(None, None), None);
+    }
+
+    #[test]
+    fn pick_combat_border_expands_box_and_reports_distance() {
+        // Box face at z=3.5 from the eye: out of 3.35 reach bare,
+        // inside 3.45 reach with the 0.1 collision border (face 3.4).
+        let entries = [(4u32, [0.0, 64.0, 4.0], 1.0, 1.0)];
+        let eye = [0.0, 64.5, 0.0];
+        assert_eq!(
+            pick_animal_at_from_entries(&entries, eye, [0.0, 0.0, 1.0], 3.35, 0.1),
+            None
+        );
+        let hit = pick_animal_at_from_entries(&entries, eye, [0.0, 0.0, 1.0], 3.45, 0.1)
+            .expect("border-expanded box picked");
+        assert_eq!(hit.0, 4);
+        assert!((hit.1 - 3.4).abs() < 1e-9, "entry distance {}", hit.1);
+        // Border 0 at the same reach misses (face 3.5 > 3.45).
+        assert_eq!(
+            pick_animal_at_from_entries(&entries, eye, [0.0, 0.0, 1.0], 3.45, 0.0),
+            None
+        );
+        // Survival entity reach (3.0) rejects what block reach allowed.
+        assert_eq!(
+            pick_animal_at_from_entries(&entries, eye, [0.0, 0.0, 1.0], 3.0, 0.1),
+            None
+        );
+    }
+
+    #[test]
+    fn pick_animal_combat_world_wrapper_skips_dead() {
+        let mut animals = AnimalWorld::new(43);
+        let id = animals.spawn(AnimalKind::Pig.params(), [8.5, 64.0, 8.5], false);
+        let ids = [id];
+        let eye = [8.5, 64.6, 5.5];
+        let hit =
+            pick_animal_combat(&animals, &ids, eye, [0.0, 0.0, 1.0], 6.0, 0.1).expect("picked");
+        assert_eq!(hit.0, id);
+        // Dead-pending animals are skipped for combat too.
+        assert!(animals.hurt(id, 999.0, None));
+        assert_eq!(
+            pick_animal_combat(&animals, &ids, eye, [0.0, 0.0, 1.0], 6.0, 0.1),
+            None
+        );
+    }
+
+    #[test]
+    fn fall_distance_after_table() {
+        // Landing resets.
+        assert_eq!(fall_distance_after(2.5, true, -0.4), 0.0);
+        assert_eq!(fall_distance_after(2.5, true, 0.3), 0.0);
+        // Rising keeps the accumulated value (jump apex: still 0).
+        assert_eq!(fall_distance_after(0.0, false, 0.42), 0.0);
+        assert_eq!(fall_distance_after(1.5, false, 0.1), 1.5);
+        // Falling accumulates downward speed per tick.
+        assert!((fall_distance_after(0.0, false, -0.08) - 0.08).abs() < 1e-6);
+        assert!((fall_distance_after(0.08, false, -0.16) - 0.24).abs() < 1e-6);
+        // Level flight and non-finite velocity keep the value.
+        assert_eq!(fall_distance_after(1.5, false, 0.0), 1.5);
+        assert_eq!(fall_distance_after(1.5, false, f64::NAN), 1.5);
     }
 
     #[test]

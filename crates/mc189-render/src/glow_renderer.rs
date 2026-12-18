@@ -54,13 +54,23 @@
 //!   [`GlowRenderer::draw_meshes`] batches same-layer immediate
 //!   meshes into one scratch-buffer draw with rebased indices.
 //! - Sky: when the frame environment enables fog (finite
-//!   `fog_end`), `begin_frame` derives the day fog colour/range
-//!   from that anchor (see `crate::day_fog_range_for_end`) for the
-//!   fog uniforms and the clear colour, and draws a camera-centred
-//!   vertex-colour sky dome (horizon-to-zenith gradient, no
-//!   texture, no fog) before any chunk. `fog_end = INFINITY`
-//!   keeps the caller's fog values and draws no dome. Sun, moon
-//!   and stars are not drawn.
+//!   `fog_end`), `begin_frame` derives the day fog range from that
+//!   anchor (see `crate::day_fog_range_for_end`) for the fog
+//!   uniforms and the clear colour, and draws a camera-centred sky
+//!   dome before any chunk. The dome fragment shader computes the
+//!   horizon-to-zenith gradient from per-frame uniforms (sky
+//!   colours, sun direction, day factor, sunset tint) taken from
+//!   the environment's `sky` state (`crate::sky_state`), falling
+//!   back to the fixed tick-1000 day state when `sky` is `None`
+//!   (legacy day look, exact). Sun, moon and stars are drawn
+//!   additively in the same rotated celestial frame from static
+//!   quad/star buffers: textured sun/moon quads (textures via
+//!   [`Renderer::set_sky_textures`], procedural discs until then)
+//!   and 1500 procedural star quads faded by star brightness.
+//!   `fog_end = INFINITY` keeps the caller's fog values and draws
+//!   no dome. When the environment carries a `sky` state, the
+//!   caller's time fog colour is kept (only the range is derived);
+//!   without one, the day fog colour derivation applies as before.
 //! - No face culling, no MSAA control, no texture-array/atlas-shelf
 //!   handling (the atlas arrives as one `AtlasImage`).
 //! - [`Renderer::present`] is `gl.flush()` only: eframe owns the
@@ -77,7 +87,7 @@ use crate::atlas::AtlasIndex;
 use crate::block_models::BlockModelSet;
 use crate::mesher::{self, MeshedChunk};
 use crate::{
-    day_fog_range_for_end, day_sky_color, AtlasImage, Camera, Chunk, ChunkMeshHandle, ChunkPos,
+    day_fog_range_for_end, sky_state, AtlasImage, Camera, Chunk, ChunkMeshHandle, ChunkPos,
     Environment, Lightmap16, Mesh, RenderError, RenderLayer, RenderOpts, Renderer, Vertex,
     WorldAccess, DAY_FOG_COLOR,
 };
@@ -150,32 +160,99 @@ void main() {
 /// and never scrolls. No fog, no texture, no lightmap.
 const SKY_VERT_SRC: &str = r#"#version 330 core
 in vec3 a_pos;
-in vec4 a_color;
 uniform mat4 u_view_proj;
 uniform vec3 u_cam_pos;
 uniform float u_radius;
-out vec4 v_color;
+out vec3 v_dir;
 void main() {
-    v_color = a_color;
+    v_dir = a_pos;
     gl_Position = u_view_proj * vec4(u_cam_pos + a_pos * u_radius, 1.0);
 }
 "#;
 
+/// Sky dome fragment shader: horizon-to-zenith gradient linear in
+/// direction.y (identical to the former vertex-colour gradient,
+/// which was linear in sin(elevation)), plus a sunset glow band
+/// near the horizon toward the sun azimuth. All colours are
+/// per-frame uniforms from `crate::sky_state`; at the day plateau
+/// (sunset strength 0) the output is exactly the day gradient.
 const SKY_FRAG_SRC: &str = r#"#version 330 core
-in vec4 v_color;
+uniform vec3 u_horizon_color;
+uniform vec3 u_zenith_color;
+uniform vec3 u_sun_dir;
+uniform vec3 u_sunset_color;
+uniform float u_sunset_strength;
+uniform float u_day_factor;
+in vec3 v_dir;
 out vec4 out_color;
 void main() {
-    out_color = vec4(v_color.rgb, 1.0);
+    vec3 dir = normalize(v_dir);
+    float t = clamp(dir.y, 0.0, 1.0);
+    vec3 col = mix(u_horizon_color, u_zenith_color, t);
+    float horizon_band = clamp(1.0 - abs(dir.y) * 2.5, 0.0, 1.0);
+    float sun_len = length(u_sun_dir.xz);
+    float dir_len = length(dir.xz);
+    float az = 0.0;
+    if (sun_len > 1e-4 && dir_len > 1e-4) {
+        az = max(dot(dir.xz / dir_len, u_sun_dir.xz / sun_len), 0.0);
+    }
+    float glow = u_sunset_strength * horizon_band * pow(az, 3.0)
+        * (1.0 - 0.5 * u_day_factor);
+    col += u_sunset_color * glow * 0.6;
+    out_color = vec4(col, 1.0);
+}
+"#;
+
+/// Celestial (sun/moon/stars) vertex shader: positions are in the
+/// local celestial frame (sun at +Y, moon at -Y, stars on the unit
+/// sphere); `u_celestial_rot` (rotation about world Z by
+/// `2*pi*angle`) carries them to world directions, matching
+/// `crate::sun_direction`.
+const CELESTIAL_VERT_SRC: &str = r#"#version 330 core
+in vec3 a_pos;
+in vec4 a_color;
+in vec2 a_uv;
+uniform mat4 u_view_proj;
+uniform vec3 u_cam_pos;
+uniform float u_radius;
+uniform mat3 u_celestial_rot;
+out vec4 v_color;
+out vec2 v_uv;
+void main() {
+    v_color = a_color;
+    v_uv = a_uv;
+    vec3 dir = u_celestial_rot * a_pos;
+    gl_Position = u_view_proj * vec4(u_cam_pos + dir * u_radius, 1.0);
+}
+"#;
+
+const CELESTIAL_FRAG_SRC: &str = r#"#version 330 core
+uniform sampler2D u_texture;
+uniform vec4 u_tint;
+uniform vec2 u_uv_offset;
+uniform vec2 u_uv_scale;
+in vec4 v_color;
+in vec2 v_uv;
+out vec4 out_color;
+void main() {
+    vec4 tex = texture(u_texture, u_uv_offset + v_uv * u_uv_scale);
+    vec4 col = tex * v_color * u_tint;
+    out_color = vec4(col.rgb, col.a);
 }
 "#;
 
 /// Effective per-frame environment: a finite positive `fog_end`
-/// anchors the day fog colour/range (see `day_fog_range_for_end`);
-/// infinite/non-positive ends keep the caller's values untouched.
+/// anchors the day fog range (see `day_fog_range_for_end`). The
+/// day fog colour is only derived when the caller carries no
+/// time-of-day state; with `sky` set, the caller's (time) fog
+/// colour passes through. Infinite/non-positive ends keep the
+/// caller's values untouched.
 fn effective_environment(env: &Environment) -> Environment {
     let mut effective = *env;
     if let Some((fog_start, fog_end)) = day_fog_range_for_end(env.fog_end) {
-        effective.fog_color = DAY_FOG_COLOR;
+        if env.sky.is_none() {
+            effective.fog_color = DAY_FOG_COLOR;
+        }
         effective.fog_start = fog_start;
         effective.fog_end = fog_end;
     }
@@ -187,13 +264,12 @@ fn effective_environment(env: &Environment) -> Environment {
 /// radius (r6 diagonal ~147), so terrain always draws in front.
 const SKY_DOME_RADIUS: f32 = 200.0;
 
-/// One sky-dome vertex record: position (3 x f32) + colour
-/// (4 x u8), 16 bytes.
-const SKY_STRIDE: i32 = 16;
+/// One sky-dome vertex record: position only (3 x f32), 12 bytes.
+/// The gradient is computed in the fragment shader from uniforms.
+const SKY_STRIDE: i32 = 12;
 
-/// CPU-side sky dome buffers (unit sphere, vertex colours from
-/// `day_sky_color` by ring elevation). Pure builder so the
-/// geometry/gradient are testable without a GL context.
+/// CPU-side sky dome buffers (unit sphere). Pure builder so the
+/// geometry is testable without a GL context.
 struct SkyDomeMesh {
     vertex_bytes: Vec<u8>,
     index_bytes: Vec<u8>,
@@ -202,20 +278,10 @@ struct SkyDomeMesh {
 
 fn build_sky_dome() -> SkyDomeMesh {
     const SEGMENTS: usize = 32;
-    // Ring elevations in degrees, horizon (0) included; colours
-    // come from day_sky_color(sin(elevation)), so below-horizon
-    // rings take the horizon colour.
     const ELEVATIONS_DEG: [f32; 9] = [-90.0, -45.0, 0.0, 15.0, 30.0, 45.0, 60.0, 75.0, 90.0];
-    let mut vertex_bytes = Vec::with_capacity(ELEVATIONS_DEG.len() * (SEGMENTS + 1) * 16);
+    let mut vertex_bytes = Vec::with_capacity(ELEVATIONS_DEG.len() * (SEGMENTS + 1) * 12);
     for elev_deg in ELEVATIONS_DEG {
         let (sin_el, cos_el) = elev_deg.to_radians().sin_cos();
-        let c = day_sky_color(sin_el);
-        let rgba = [
-            (c[0] * 255.0).round() as u8,
-            (c[1] * 255.0).round() as u8,
-            (c[2] * 255.0).round() as u8,
-            255,
-        ];
         for i in 0..=SEGMENTS {
             let az = i as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
             let (sin_az, cos_az) = az.sin_cos();
@@ -223,7 +289,6 @@ fn build_sky_dome() -> SkyDomeMesh {
             for component in dir {
                 vertex_bytes.extend_from_slice(&component.to_le_bytes());
             }
-            vertex_bytes.extend_from_slice(&rgba);
         }
     }
     let ring = (SEGMENTS + 1) as u32;
@@ -242,6 +307,345 @@ fn build_sky_dome() -> SkyDomeMesh {
         vertex_bytes,
         index_bytes,
     }
+}
+
+/// Celestial draw radius (world units): inside the dome radius
+/// (200) and `Camera::FAR` (400), beyond streamed terrain.
+const CELESTIAL_RADIUS: f32 = 190.0;
+/// Sun quad half-size in local celestial units: vanilla draws a
+/// 60x60 quad at radius 100 (half 30); scaled to our radius.
+const SUN_HALF_LOCAL: f32 = 30.0 / CELESTIAL_RADIUS;
+/// Moon quad half-size in local units: vanilla 40x40 at radius
+/// 100 (half 20), scaled likewise.
+const MOON_HALF_LOCAL: f32 = 20.0 / CELESTIAL_RADIUS;
+/// Procedural star count (vanilla `RenderGlobal` star buffer).
+const STAR_COUNT: usize = 1500;
+/// Vanilla star seed.
+const STAR_SEED: u64 = 10842;
+/// One celestial vertex record: position (3 x f32) + colour
+/// (4 x u8) + uv (2 x f32), 24 bytes.
+const CELESTIAL_STRIDE: i32 = 24;
+
+/// CPU-side celestial buffers (local celestial frame).
+struct CelestialMesh {
+    vertex_bytes: Vec<u8>,
+    index_bytes: Vec<u8>,
+    index_count: u32,
+}
+
+fn push_celestial_vertex(out: &mut Vec<u8>, pos: [f32; 3], color: [u8; 4], uv: [f32; 2]) {
+    for component in pos {
+        out.extend_from_slice(&component.to_le_bytes());
+    }
+    out.extend_from_slice(&color);
+    for component in uv {
+        out.extend_from_slice(&component.to_le_bytes());
+    }
+}
+
+fn celestial_quad(
+    centre: [f32; 3],
+    axis_u: [f32; 3],
+    axis_v: [f32; 3],
+    half_u: f32,
+    half_v: f32,
+    uv_flipped_u: bool,
+) -> CelestialMesh {
+    let corners = [
+        (
+            [-half_u, -half_v],
+            if uv_flipped_u { [1.0, 0.0] } else { [0.0, 0.0] },
+        ),
+        (
+            [half_u, -half_v],
+            if uv_flipped_u { [0.0, 0.0] } else { [1.0, 0.0] },
+        ),
+        (
+            [half_u, half_v],
+            [if uv_flipped_u { 0.0 } else { 1.0 }, 1.0],
+        ),
+        (
+            [-half_u, half_v],
+            [if uv_flipped_u { 1.0 } else { 0.0 }, 1.0],
+        ),
+    ];
+    let mut vertex_bytes = Vec::with_capacity(4 * CELESTIAL_STRIDE as usize);
+    for ([u, v], uv) in corners {
+        let pos = [
+            centre[0] + axis_u[0] * u + axis_v[0] * v,
+            centre[1] + axis_u[1] * u + axis_v[1] * v,
+            centre[2] + axis_u[2] * u + axis_v[2] * v,
+        ];
+        push_celestial_vertex(&mut vertex_bytes, pos, [255, 255, 255, 255], uv);
+    }
+    let mut index_bytes = Vec::new();
+    for idx in [0u32, 1, 2, 0, 2, 3] {
+        index_bytes.extend_from_slice(&idx.to_le_bytes());
+    }
+    CelestialMesh {
+        index_count: 6,
+        vertex_bytes,
+        index_bytes,
+    }
+}
+
+/// Sun quad in the local celestial frame: centre +Y (the local sun
+/// direction), tangent plane spanned by local X/Z.
+fn build_sun_quad() -> CelestialMesh {
+    celestial_quad(
+        [0.0, 1.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+        SUN_HALF_LOCAL,
+        SUN_HALF_LOCAL,
+        false,
+    )
+}
+
+/// Moon quad: centre -Y (opposite the sun), flipped U like vanilla.
+fn build_moon_quad() -> CelestialMesh {
+    celestial_quad(
+        [0.0, -1.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0],
+        MOON_HALF_LOCAL,
+        MOON_HALF_LOCAL,
+        true,
+    )
+}
+
+/// `java.util.Random` LCG (48-bit) for the vanilla star field:
+/// same scramble/multiplier as the JDK, `nextFloat` over 24 bits.
+/// Only the star builder consumes it (seed 10842).
+struct StarRandom {
+    state: u64,
+}
+
+impl StarRandom {
+    fn new(seed: u64) -> Self {
+        Self {
+            state: (seed ^ 0x5DEE_CE66D) & ((1u64 << 48) - 1),
+        }
+    }
+
+    fn next_float(&mut self) -> f32 {
+        self.state = self.state.wrapping_mul(0x5DEE_CE66D).wrapping_add(0xB) & ((1u64 << 48) - 1);
+        ((self.state >> 24) as u32) as f32 / (1u32 << 24) as f32
+    }
+}
+
+fn cross3f(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// 1500 procedural star quads (vanilla count/seed): rejection-
+/// sampled directions on the unit sphere, quad sizes 0.15..0.25
+/// mapped to local half-extents `size * 0.01` (~0.6..1.0 world
+/// units wide at the celestial radius). Pure builder.
+fn build_star_mesh() -> CelestialMesh {
+    let mut rng = StarRandom::new(STAR_SEED);
+    let mut vertex_bytes = Vec::with_capacity(STAR_COUNT * 4 * CELESTIAL_STRIDE as usize);
+    let mut index_bytes = Vec::with_capacity(STAR_COUNT * 6 * 4);
+    let mut placed = 0usize;
+    while placed < STAR_COUNT {
+        let x = rng.next_float() * 2.0 - 1.0;
+        let y = rng.next_float() * 2.0 - 1.0;
+        let z = rng.next_float() * 2.0 - 1.0;
+        let len2 = x * x + y * y + z * z;
+        if !(0.01..=1.0).contains(&len2) {
+            continue;
+        }
+        let inv_len = 1.0 / len2.sqrt();
+        let dir = [x * inv_len, y * inv_len, z * inv_len];
+        let size = 0.15 + rng.next_float() * 0.10;
+        let half = size * 0.01;
+        let helper = if dir[1].abs() < 0.9 {
+            [0.0, 1.0, 0.0]
+        } else {
+            [1.0, 0.0, 0.0]
+        };
+        let t1_raw = cross3f(dir, helper);
+        let t1_len = (t1_raw[0] * t1_raw[0] + t1_raw[1] * t1_raw[1] + t1_raw[2] * t1_raw[2]).sqrt();
+        let t1 = [t1_raw[0] / t1_len, t1_raw[1] / t1_len, t1_raw[2] / t1_len];
+        let t2 = cross3f(dir, t1);
+        let base = (placed * 4) as u32;
+        for (su, sv) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+            let pos = [
+                dir[0] + (t1[0] * su + t2[0] * sv) * half,
+                dir[1] + (t1[1] * su + t2[1] * sv) * half,
+                dir[2] + (t1[2] * su + t2[2] * sv) * half,
+            ];
+            push_celestial_vertex(&mut vertex_bytes, pos, [255, 255, 255, 255], [0.0, 0.0]);
+        }
+        for idx in [base, base + 1, base + 2, base, base + 2, base + 3] {
+            index_bytes.extend_from_slice(&idx.to_le_bytes());
+        }
+        placed += 1;
+    }
+    CelestialMesh {
+        index_count: (STAR_COUNT * 6) as u32,
+        vertex_bytes,
+        index_bytes,
+    }
+}
+
+/// Column-major rotation about world Z by `2*pi*angle`: maps the
+/// local sun direction +Y to `crate::sun_direction(angle)`.
+fn celestial_rotation(angle: f32) -> [f32; 9] {
+    let wrapped = if angle.is_finite() {
+        angle.rem_euclid(1.0)
+    } else {
+        0.0
+    };
+    let (sin_phi, cos_phi) = (wrapped * std::f32::consts::TAU).sin_cos();
+    [
+        cos_phi, sin_phi, 0.0, // local X axis in world
+        -sin_phi, cos_phi, 0.0, // local Y (sun) axis in world
+        0.0, 0.0, 1.0, // local Z axis in world
+    ]
+}
+
+/// Smoothstep fade for a body direction's elevation component:
+/// 0 at/below `lo`, 1 at/above `hi` (a step when `hi <= lo`).
+fn elevation_fade(y: f32, lo: f32, hi: f32) -> f32 {
+    if hi.partial_cmp(&lo) != Some(std::cmp::Ordering::Greater) {
+        return if y >= hi { 1.0 } else { 0.0 };
+    }
+    let t = ((y - lo) / (hi - lo)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Moon sheet UV rect for a phase (128x64 sheet, 4x2 cells of
+/// 32x32; textures upload row-flipped, so sheet row 0 (top) is
+/// the upper half in GL v). Returns (offset, scale).
+fn moon_uv_rect(phase: u32) -> ([f32; 2], [f32; 2]) {
+    let col = (phase % 4) as f32;
+    let row = (phase / 4) % 2;
+    let offset_y = if row == 0 { 0.5 } else { 0.0 };
+    ([col * 0.25, offset_y], [0.25, 0.5])
+}
+
+/// Procedural sun/moon fallback disc (used until real sky textures
+/// are uploaded, and when the asset files are absent): radial
+/// gradient disc, opaque inside `radius`, alpha falling to 0 at
+/// `radius + 0.08` (premultiplied-looking soft edge for additive
+/// blending). Pure builder so the fallback is testable.
+fn procedural_disc_image(size: u32, radius: f32, inner: [u8; 3], edge: [u8; 3]) -> AtlasImage {
+    let size = size.max(1);
+    let mut pixels = vec![0u8; (size * size * 4) as usize];
+    for ty in 0..size {
+        for tx in 0..size {
+            let nx = ((tx as f32 + 0.5) / size as f32) * 2.0 - 1.0;
+            let ny = ((ty as f32 + 0.5) / size as f32) * 2.0 - 1.0;
+            let r = (nx * nx + ny * ny).sqrt();
+            let t = (r / radius.max(0.01)).clamp(0.0, 1.0);
+            let alpha = ((radius + 0.08 - r) / 0.16).clamp(0.0, 1.0);
+            let i = ((ty * size + tx) * 4) as usize;
+            for c in 0..3 {
+                pixels[i + c] = (f32::from(inner[c])
+                    + (f32::from(edge[c]) - f32::from(inner[c])) * t)
+                    .round() as u8;
+            }
+            pixels[i + 3] = (alpha * 255.0).round() as u8;
+        }
+    }
+    AtlasImage {
+        width: size,
+        height: size,
+        pixels,
+    }
+}
+
+/// Upload an RGBA8 image as a LINEAR/CLAMP texture on TEXTURE2
+/// (row-flipped like the atlases). Returns `None` (keeping the
+/// caller's previous texture) for an invalid image or GL failure.
+///
+/// Safety: `gl` is a live context.
+unsafe fn upload_sky_texture(gl: &glow::Context, image: &AtlasImage) -> Option<glow::Texture> {
+    if image.validate().is_err() {
+        return None;
+    }
+    let texture = gl.create_texture().ok()?;
+    let flipped = flip_vertical(image.width, image.height, &image.pixels);
+    gl.active_texture(glow::TEXTURE0 + 2);
+    gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+    gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+    gl.tex_image_2d(
+        glow::TEXTURE_2D,
+        0,
+        glow::RGBA as i32,
+        image.width as i32,
+        image.height as i32,
+        0,
+        glow::RGBA,
+        glow::UNSIGNED_BYTE,
+        Some(&flipped),
+    );
+    gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+    gl.tex_parameter_i32(
+        glow::TEXTURE_2D,
+        glow::TEXTURE_MAG_FILTER,
+        glow::LINEAR as i32,
+    );
+    gl.tex_parameter_i32(
+        glow::TEXTURE_2D,
+        glow::TEXTURE_MIN_FILTER,
+        glow::LINEAR as i32,
+    );
+    gl.tex_parameter_i32(
+        glow::TEXTURE_2D,
+        glow::TEXTURE_WRAP_S,
+        glow::CLAMP_TO_EDGE as i32,
+    );
+    gl.tex_parameter_i32(
+        glow::TEXTURE_2D,
+        glow::TEXTURE_WRAP_T,
+        glow::CLAMP_TO_EDGE as i32,
+    );
+    gl.bind_texture(glow::TEXTURE_2D, None);
+    Some(texture)
+}
+
+/// Create the VAO/VBO/EBO triple for one celestial mesh on
+/// `program` (static draw). Returns None-valued handles never; on
+/// failure the `Err` propagates like the other `new` setup.
+///
+/// Safety: `gl` is a live context.
+unsafe fn build_celestial_buffers(
+    gl: &glow::Context,
+    program: glow::Program,
+    mesh: &CelestialMesh,
+) -> Result<(glow::VertexArray, glow::Buffer, glow::Buffer), RenderError> {
+    let vao = gl.create_vertex_array().map_err(RenderError::Gl)?;
+    let vbo = gl.create_buffer().map_err(RenderError::Gl)?;
+    let ebo = gl.create_buffer().map_err(RenderError::Gl)?;
+    gl.bind_vertex_array(Some(vao));
+    gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+    gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &mesh.vertex_bytes, glow::STATIC_DRAW);
+    gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
+    gl.buffer_data_u8_slice(
+        glow::ELEMENT_ARRAY_BUFFER,
+        &mesh.index_bytes,
+        glow::STATIC_DRAW,
+    );
+    if let Some(loc) = gl.get_attrib_location(program, "a_pos") {
+        gl.enable_vertex_attrib_array(loc);
+        gl.vertex_attrib_pointer_f32(loc, 3, glow::FLOAT, false, CELESTIAL_STRIDE, 0);
+    }
+    if let Some(loc) = gl.get_attrib_location(program, "a_color") {
+        gl.enable_vertex_attrib_array(loc);
+        gl.vertex_attrib_pointer_f32(loc, 4, glow::UNSIGNED_BYTE, true, CELESTIAL_STRIDE, 12);
+    }
+    if let Some(loc) = gl.get_attrib_location(program, "a_uv") {
+        gl.enable_vertex_attrib_array(loc);
+        gl.vertex_attrib_pointer_f32(loc, 2, glow::FLOAT, false, CELESTIAL_STRIDE, 16);
+    }
+    gl.bind_vertex_array(None);
+    Ok((vao, vbo, ebo))
 }
 
 /// Compile + link a small two-shader program (sky dome). Failure
@@ -1043,6 +1447,41 @@ pub struct GlowRenderer {
     u_sky_view_proj: Option<glow::UniformLocation>,
     u_sky_cam_pos: Option<glow::UniformLocation>,
     u_sky_radius: Option<glow::UniformLocation>,
+    u_sky_horizon: Option<glow::UniformLocation>,
+    u_sky_zenith: Option<glow::UniformLocation>,
+    u_sky_sun_dir: Option<glow::UniformLocation>,
+    u_sky_sunset_color: Option<glow::UniformLocation>,
+    u_sky_sunset_strength: Option<glow::UniformLocation>,
+    u_sky_day_factor: Option<glow::UniformLocation>,
+    // Celestial program (sun/moon quads + star field) and its
+    // static buffers (see `build_sun_quad`/`build_star_mesh`).
+    celestial_program: Option<glow::Program>,
+    star_vao: Option<glow::VertexArray>,
+    star_vbo: Option<glow::Buffer>,
+    star_ebo: Option<glow::Buffer>,
+    star_index_count: u32,
+    sun_vao: Option<glow::VertexArray>,
+    sun_vbo: Option<glow::Buffer>,
+    sun_ebo: Option<glow::Buffer>,
+    sun_index_count: u32,
+    moon_vao: Option<glow::VertexArray>,
+    moon_vbo: Option<glow::Buffer>,
+    moon_ebo: Option<glow::Buffer>,
+    moon_index_count: u32,
+    u_cel_view_proj: Option<glow::UniformLocation>,
+    u_cel_cam_pos: Option<glow::UniformLocation>,
+    u_cel_radius: Option<glow::UniformLocation>,
+    u_cel_rot: Option<glow::UniformLocation>,
+    u_cel_texture: Option<glow::UniformLocation>,
+    u_cel_tint: Option<glow::UniformLocation>,
+    u_cel_uv_offset: Option<glow::UniformLocation>,
+    u_cel_uv_scale: Option<glow::UniformLocation>,
+    /// Sky textures for the celestial draws (TEXTURE2): sun disc,
+    /// moon sheet, and a 1x1 white texel for the stars. Procedural
+    /// discs until `set_sky_textures` replaces them.
+    sun_texture: Option<glow::Texture>,
+    moon_texture: Option<glow::Texture>,
+    white_texture: Option<glow::Texture>,
     // Attribute locations resolved once in `new`; baked into the
     // scratch VAO and reused for every per-chunk VAO created in
     // `prepare_chunk` (a_normal is expected to be pruned by the
@@ -1142,10 +1581,33 @@ impl GlowRenderer {
 
         // Sky dome program (own shaders: no fog/lightmap/texture).
         let sky_program = link_program(&gl, SKY_VERT_SRC, SKY_FRAG_SRC)?;
+        // Celestial program (sun/moon/stars; additive, textured).
+        let celestial_program = link_program(&gl, CELESTIAL_VERT_SRC, CELESTIAL_FRAG_SRC)?;
 
         let (u_sky_view_proj, u_sky_cam_pos, u_sky_radius);
-        let (a_sky_pos, a_sky_color);
+        let (
+            u_sky_horizon,
+            u_sky_zenith,
+            u_sky_sun_dir,
+            u_sky_sunset_color,
+            u_sky_sunset_strength,
+            u_sky_day_factor,
+        );
+        let a_sky_pos;
         let (sky_vao, sky_vbo, sky_ebo, sky_index_count);
+        let (
+            u_cel_view_proj,
+            u_cel_cam_pos,
+            u_cel_radius,
+            u_cel_rot,
+            u_cel_texture,
+            u_cel_tint,
+            u_cel_uv_offset,
+            u_cel_uv_scale,
+        );
+        let (star_vao, star_vbo, star_ebo, star_index_count);
+        let (sun_vao, sun_vbo, sun_ebo, sun_index_count);
+        let (moon_vao, moon_vbo, moon_ebo, moon_index_count);
 
         let (
             u_view_proj,
@@ -1215,8 +1677,13 @@ impl GlowRenderer {
             u_sky_view_proj = gl.get_uniform_location(sky_program, "u_view_proj");
             u_sky_cam_pos = gl.get_uniform_location(sky_program, "u_cam_pos");
             u_sky_radius = gl.get_uniform_location(sky_program, "u_radius");
+            u_sky_horizon = gl.get_uniform_location(sky_program, "u_horizon_color");
+            u_sky_zenith = gl.get_uniform_location(sky_program, "u_zenith_color");
+            u_sky_sun_dir = gl.get_uniform_location(sky_program, "u_sun_dir");
+            u_sky_sunset_color = gl.get_uniform_location(sky_program, "u_sunset_color");
+            u_sky_sunset_strength = gl.get_uniform_location(sky_program, "u_sunset_strength");
+            u_sky_day_factor = gl.get_uniform_location(sky_program, "u_day_factor");
             a_sky_pos = gl.get_attrib_location(sky_program, "a_pos");
-            a_sky_color = gl.get_attrib_location(sky_program, "a_color");
             let vao = gl.create_vertex_array().map_err(RenderError::Gl)?;
             let vbo = gl.create_buffer().map_err(RenderError::Gl)?;
             let ebo = gl.create_buffer().map_err(RenderError::Gl)?;
@@ -1233,12 +1700,37 @@ impl GlowRenderer {
                 gl.enable_vertex_attrib_array(loc);
                 gl.vertex_attrib_pointer_f32(loc, 3, glow::FLOAT, false, SKY_STRIDE, 0);
             }
-            if let Some(loc) = a_sky_color {
-                gl.enable_vertex_attrib_array(loc);
-                gl.vertex_attrib_pointer_f32(loc, 4, glow::UNSIGNED_BYTE, true, SKY_STRIDE, 12);
-            }
             gl.bind_vertex_array(None);
             (Some(vao), Some(vbo), Some(ebo), dome.index_count)
+        };
+
+        // Celestial buffers: static star field + sun/moon quads in
+        // the local celestial frame (rotated per frame by uniform).
+        let stars = build_star_mesh();
+        let sun_quad = build_sun_quad();
+        let moon_quad = build_moon_quad();
+        (star_vao, star_vbo, star_ebo, star_index_count) = unsafe {
+            // Safety: same live-context argument as above.
+            u_cel_view_proj = gl.get_uniform_location(celestial_program, "u_view_proj");
+            u_cel_cam_pos = gl.get_uniform_location(celestial_program, "u_cam_pos");
+            u_cel_radius = gl.get_uniform_location(celestial_program, "u_radius");
+            u_cel_rot = gl.get_uniform_location(celestial_program, "u_celestial_rot");
+            u_cel_texture = gl.get_uniform_location(celestial_program, "u_texture");
+            u_cel_tint = gl.get_uniform_location(celestial_program, "u_tint");
+            u_cel_uv_offset = gl.get_uniform_location(celestial_program, "u_uv_offset");
+            u_cel_uv_scale = gl.get_uniform_location(celestial_program, "u_uv_scale");
+            let (vao, vbo, ebo) = build_celestial_buffers(&gl, celestial_program, &stars)?;
+            (Some(vao), Some(vbo), Some(ebo), stars.index_count)
+        };
+        (sun_vao, sun_vbo, sun_ebo, sun_index_count) = unsafe {
+            // Safety: same live-context argument as above.
+            let (vao, vbo, ebo) = build_celestial_buffers(&gl, celestial_program, &sun_quad)?;
+            (Some(vao), Some(vbo), Some(ebo), sun_quad.index_count)
+        };
+        (moon_vao, moon_vbo, moon_ebo, moon_index_count) = unsafe {
+            // Safety: same live-context argument as above.
+            let (vao, vbo, ebo) = build_celestial_buffers(&gl, celestial_program, &moon_quad)?;
+            (Some(vao), Some(vbo), Some(ebo), moon_quad.index_count)
         };
 
         let mut renderer = Self {
@@ -1266,6 +1758,36 @@ impl GlowRenderer {
             u_sky_view_proj,
             u_sky_cam_pos,
             u_sky_radius,
+            u_sky_horizon,
+            u_sky_zenith,
+            u_sky_sun_dir,
+            u_sky_sunset_color,
+            u_sky_sunset_strength,
+            u_sky_day_factor,
+            celestial_program: Some(celestial_program),
+            star_vao,
+            star_vbo,
+            star_ebo,
+            star_index_count,
+            sun_vao,
+            sun_vbo,
+            sun_ebo,
+            sun_index_count,
+            moon_vao,
+            moon_vbo,
+            moon_ebo,
+            moon_index_count,
+            u_cel_view_proj,
+            u_cel_cam_pos,
+            u_cel_radius,
+            u_cel_rot,
+            u_cel_texture,
+            u_cel_tint,
+            u_cel_uv_offset,
+            u_cel_uv_scale,
+            sun_texture: None,
+            moon_texture: None,
+            white_texture: None,
             a_pos,
             a_color,
             a_uv,
@@ -1301,6 +1823,28 @@ impl GlowRenderer {
             stats_frames: 0,
         };
         renderer.set_lightmap(&Lightmap16::generate(1.0, 1.0));
+        // Procedural sky fallbacks until real textures are set:
+        // warm sun disc, pale moon disc, 1x1 white for the stars.
+        // Safety: live context (Arc held by renderer).
+        unsafe {
+            let gl = &*renderer.gl;
+            renderer.sun_texture = upload_sky_texture(
+                gl,
+                &procedural_disc_image(32, 0.42, [255, 250, 215], [255, 214, 110]),
+            );
+            renderer.moon_texture = upload_sky_texture(
+                gl,
+                &procedural_disc_image(32, 0.40, [225, 230, 240], [170, 180, 200]),
+            );
+            renderer.white_texture = upload_sky_texture(
+                gl,
+                &AtlasImage {
+                    width: 1,
+                    height: 1,
+                    pixels: vec![255, 255, 255, 255],
+                },
+            );
+        }
         Ok(renderer)
     }
 
@@ -2163,6 +2707,33 @@ impl GlowRenderer {
             if let Some(program) = self.sky_program.take() {
                 self.gl.delete_program(program);
             }
+            if let Some(tex) = self.sun_texture.take() {
+                self.gl.delete_texture(tex);
+            }
+            if let Some(tex) = self.moon_texture.take() {
+                self.gl.delete_texture(tex);
+            }
+            if let Some(tex) = self.white_texture.take() {
+                self.gl.delete_texture(tex);
+            }
+            for (vao, vbo, ebo) in [
+                (&mut self.star_vao, &mut self.star_vbo, &mut self.star_ebo),
+                (&mut self.sun_vao, &mut self.sun_vbo, &mut self.sun_ebo),
+                (&mut self.moon_vao, &mut self.moon_vbo, &mut self.moon_ebo),
+            ] {
+                if let Some(v) = vbo.take() {
+                    self.gl.delete_buffer(v);
+                }
+                if let Some(v) = ebo.take() {
+                    self.gl.delete_buffer(v);
+                }
+                if let Some(v) = vao.take() {
+                    self.gl.delete_vertex_array(v);
+                }
+            }
+            if let Some(program) = self.celestial_program.take() {
+                self.gl.delete_program(program);
+            }
             if let Some(program) = self.program.take() {
                 self.gl.delete_program(program);
             }
@@ -2402,6 +2973,28 @@ impl Renderer for GlowRenderer {
         self.invalidate_state_cache();
     }
 
+    fn set_sky_textures(&mut self, sun: &AtlasImage, moon: &AtlasImage) {
+        // Per-texture keep-previous rule (trait returns `()`):
+        // each image is validated inside `upload_sky_texture`, so
+        // an invalid sun leaves the current sun disc in place
+        // while a valid moon still uploads (and vice versa).
+        // Safety: live context; failure keeps the old texture.
+        unsafe {
+            let gl = &*self.gl;
+            if let Some(texture) = upload_sky_texture(gl, sun) {
+                if let Some(old) = self.sun_texture.replace(texture) {
+                    gl.delete_texture(old);
+                }
+            }
+            if let Some(texture) = upload_sky_texture(gl, moon) {
+                if let Some(old) = self.moon_texture.replace(texture) {
+                    gl.delete_texture(old);
+                }
+            }
+        }
+        self.invalidate_state_cache();
+    }
+
     fn set_lightmap(&mut self, lightmap: &Lightmap16) {
         // Safety: live context; failure keeps the previous texture.
         unsafe {
@@ -2551,6 +3144,10 @@ impl Renderer for GlowRenderer {
             // title/other infinite-fog callers keep the plain clear.
             let draw_sky = day_fog_range_for_end(env.fog_end).is_some();
             if draw_sky {
+                // Time-of-day state for the dome/celestials: the
+                // caller's state when carried, else the fixed
+                // tick-1000 day state (legacy look, exact anchors).
+                let sky = env.sky.unwrap_or_else(|| sky_state(1000));
                 if let (Some(sky_program), Some(sky_vao)) = (self.sky_program, self.sky_vao) {
                     if self.sky_index_count > 0 {
                         gl.disable(glow::DEPTH_TEST);
@@ -2566,6 +3163,32 @@ impl Renderer for GlowRenderer {
                             cam_pos[2],
                         );
                         gl.uniform_1_f32(self.u_sky_radius.as_ref(), SKY_DOME_RADIUS);
+                        gl.uniform_3_f32(
+                            self.u_sky_horizon.as_ref(),
+                            sky.sky_horizon[0],
+                            sky.sky_horizon[1],
+                            sky.sky_horizon[2],
+                        );
+                        gl.uniform_3_f32(
+                            self.u_sky_zenith.as_ref(),
+                            sky.sky_zenith[0],
+                            sky.sky_zenith[1],
+                            sky.sky_zenith[2],
+                        );
+                        gl.uniform_3_f32(
+                            self.u_sky_sun_dir.as_ref(),
+                            sky.sun_dir[0],
+                            sky.sun_dir[1],
+                            sky.sun_dir[2],
+                        );
+                        gl.uniform_3_f32(
+                            self.u_sky_sunset_color.as_ref(),
+                            sky.sunset_color[0],
+                            sky.sunset_color[1],
+                            sky.sunset_color[2],
+                        );
+                        gl.uniform_1_f32(self.u_sky_sunset_strength.as_ref(), sky.sunset_strength);
+                        gl.uniform_1_f32(self.u_sky_day_factor.as_ref(), sky.sky_factor);
                         gl.bind_vertex_array(Some(sky_vao));
                         gl.draw_elements(
                             glow::TRIANGLES,
@@ -2575,6 +3198,101 @@ impl Renderer for GlowRenderer {
                         );
                         gl.bind_vertex_array(None);
                     }
+                }
+                // Celestials (additive, after the dome, still
+                // depth-free so terrain drawn next occludes them
+                // where terrain exists): stars, moon, then sun.
+                if let Some(cel_program) = self.celestial_program {
+                    let rot = celestial_rotation(sky.angle);
+                    gl.enable(glow::BLEND);
+                    gl.blend_func(glow::SRC_ALPHA, glow::ONE);
+                    gl.use_program(Some(cel_program));
+                    gl.uniform_matrix_4_f32_slice(self.u_cel_view_proj.as_ref(), false, &vp);
+                    gl.uniform_3_f32(
+                        self.u_cel_cam_pos.as_ref(),
+                        cam_pos[0],
+                        cam_pos[1],
+                        cam_pos[2],
+                    );
+                    gl.uniform_1_f32(self.u_cel_radius.as_ref(), CELESTIAL_RADIUS);
+                    gl.uniform_matrix_3_f32_slice(self.u_cel_rot.as_ref(), false, &rot);
+                    gl.uniform_1_i32(self.u_cel_texture.as_ref(), 2);
+                    gl.active_texture(glow::TEXTURE0 + 2);
+                    let draw_celestial =
+                        |vao: Option<glow::VertexArray>,
+                         count: u32,
+                         texture: Option<glow::Texture>,
+                         tint: [f32; 4],
+                         uv_offset: [f32; 2],
+                         uv_scale: [f32; 2]| {
+                            if let (Some(vao), Some(texture)) = (vao, texture) {
+                                if count > 0 {
+                                    gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                                    gl.uniform_4_f32(
+                                        self.u_cel_tint.as_ref(),
+                                        tint[0],
+                                        tint[1],
+                                        tint[2],
+                                        tint[3],
+                                    );
+                                    gl.uniform_2_f32(
+                                        self.u_cel_uv_offset.as_ref(),
+                                        uv_offset[0],
+                                        uv_offset[1],
+                                    );
+                                    gl.uniform_2_f32(
+                                        self.u_cel_uv_scale.as_ref(),
+                                        uv_scale[0],
+                                        uv_scale[1],
+                                    );
+                                    gl.bind_vertex_array(Some(vao));
+                                    gl.draw_elements(
+                                        glow::TRIANGLES,
+                                        count as i32,
+                                        glow::UNSIGNED_INT,
+                                        0,
+                                    );
+                                    gl.bind_vertex_array(None);
+                                }
+                            }
+                        };
+                    if sky.star_brightness > 0.001 {
+                        let a = (sky.star_brightness * 2.0).min(1.0);
+                        draw_celestial(
+                            self.star_vao,
+                            self.star_index_count,
+                            self.white_texture,
+                            [1.0, 1.0, 1.0, a],
+                            [0.0, 0.0],
+                            [1.0, 1.0],
+                        );
+                    }
+                    let moon_alpha = elevation_fade(-sky.sun_dir[1], -0.08, 0.08)
+                        * (0.35 + 0.65 * sky.moon_factor);
+                    if moon_alpha > 0.001 {
+                        let (uv_offset, uv_scale) = moon_uv_rect(sky.moon_phase);
+                        draw_celestial(
+                            self.moon_vao,
+                            self.moon_index_count,
+                            self.moon_texture,
+                            [1.0, 1.0, 1.0, moon_alpha],
+                            uv_offset,
+                            uv_scale,
+                        );
+                    }
+                    let sun_alpha = elevation_fade(sky.sun_dir[1], -0.12, 0.02);
+                    if sun_alpha > 0.001 {
+                        draw_celestial(
+                            self.sun_vao,
+                            self.sun_index_count,
+                            self.sun_texture,
+                            [1.0, 1.0, 1.0, sun_alpha],
+                            [0.0, 0.0],
+                            [1.0, 1.0],
+                        );
+                    }
+                    gl.bind_texture(glow::TEXTURE_2D, None);
+                    gl.disable(glow::BLEND);
                 }
             }
             gl.enable(glow::DEPTH_TEST);
@@ -3089,6 +3807,7 @@ mod tests {
             fog_start: 40.0,
             fog_end: 90.0,
             sky_brightness: 1.0,
+            sky: None,
         };
         let eff = effective_environment(&legacy);
         assert_eq!(eff.fog_color, DAY_FOG_COLOR);
@@ -3106,14 +3825,22 @@ mod tests {
             ..title
         };
         assert_eq!(effective_environment(&zero), zero);
+        // With a time-of-day state the caller's fog colour is kept
+        // (only the range is derived): night fog survives.
+        let night = Environment::at_world_time(6, 18000);
+        let eff_night = effective_environment(&night);
+        assert_eq!(eff_night.fog_color, night.fog_color);
+        assert_eq!((eff_night.fog_start, eff_night.fog_end), (69.0, 89.0));
+        assert_eq!(eff_night.sky, night.sky);
     }
 
     #[test]
-    fn sky_dome_mesh_has_unit_sphere_and_day_gradient() {
+    fn sky_dome_mesh_has_unit_sphere() {
         let dome = build_sky_dome();
         const SEGMENTS: usize = 32;
         const RINGS: usize = 9;
         let verts = RINGS * (SEGMENTS + 1);
+        assert_eq!(SKY_STRIDE, 12);
         assert_eq!(dome.vertex_bytes.len(), verts * SKY_STRIDE as usize);
         assert_eq!(dome.index_count as usize, (RINGS - 1) * SEGMENTS * 6);
         assert_eq!(dome.index_bytes.len(), dome.index_count as usize * 4);
@@ -3124,20 +3851,19 @@ mod tests {
                 f32::from_le_bytes(dome.vertex_bytes[base + 4..base + 8].try_into().unwrap()),
                 f32::from_le_bytes(dome.vertex_bytes[base + 8..base + 12].try_into().unwrap()),
             ];
-            let color = &dome.vertex_bytes[base + 12..base + 16];
             let len = (pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2]).sqrt();
             assert!((len - 1.0).abs() < 1e-5, "unit sphere vertex: {len}");
-            let expect = day_sky_color(pos[1]);
-            for c in 0..3 {
-                let got = color[c] as f32 / 255.0;
-                assert!(
-                    (got - expect[c]).abs() <= 1.0 / 255.0 + 1e-6,
-                    "vertex {i} channel {c}: {got} vs {}",
-                    expect[c]
-                );
-            }
-            assert_eq!(color[3], 255);
         }
+        // First ring is the south pole, last ring the north pole.
+        let first_y = f32::from_le_bytes(dome.vertex_bytes[4..8].try_into().unwrap());
+        assert!((first_y + 1.0).abs() < 1e-6, "south pole first: {first_y}");
+        let last_base = (verts - 1) * SKY_STRIDE as usize;
+        let last_y = f32::from_le_bytes(
+            dome.vertex_bytes[last_base + 4..last_base + 8]
+                .try_into()
+                .unwrap(),
+        );
+        assert!((last_y - 1.0).abs() < 1e-6, "north pole last: {last_y}");
         // Indices are in bounds and reference all rings.
         let max_idx = dome
             .index_bytes
@@ -3146,22 +3872,171 @@ mod tests {
             .max()
             .unwrap();
         assert!(max_idx as usize >= verts - (SEGMENTS + 1));
-        // Below-horizon rings share the horizon colour; zenith differs.
-        let color_at = |ring: usize, seg: usize| -> [u8; 4] {
-            let base = (ring * (SEGMENTS + 1) + seg) * SKY_STRIDE as usize + 12;
-            dome.vertex_bytes[base..base + 4].try_into().unwrap()
-        };
-        assert_eq!(color_at(0, 0), color_at(2, 0));
-        assert_eq!(color_at(1, 5), color_at(2, 17));
-        assert_ne!(color_at(2, 0), color_at(8, 0));
-        for c in 0..3 {
-            let want = [
-                crate::DAY_SKY_ZENITH[0],
-                crate::DAY_SKY_ZENITH[1],
-                crate::DAY_SKY_ZENITH[2],
-            ][c];
-            assert_eq!(color_at(8, 0)[c], (want * 255.0).round() as u8);
+        assert!((max_idx as usize) < verts);
+        // The fragment shader computes the gradient from the
+        // day-cycle uniforms (sun dir / day factor / sunset).
+        for needle in [
+            "u_horizon_color",
+            "u_zenith_color",
+            "u_sun_dir",
+            "u_sunset_color",
+            "u_sunset_strength",
+            "u_day_factor",
+        ] {
+            assert!(SKY_FRAG_SRC.contains(needle), "sky frag has {needle}");
         }
+    }
+
+    fn celestial_vertex(bytes: &[u8], i: usize) -> ([f32; 3], [u8; 4], [f32; 2]) {
+        let base = i * CELESTIAL_STRIDE as usize;
+        let pos = [
+            f32::from_le_bytes(bytes[base..base + 4].try_into().unwrap()),
+            f32::from_le_bytes(bytes[base + 4..base + 8].try_into().unwrap()),
+            f32::from_le_bytes(bytes[base + 8..base + 12].try_into().unwrap()),
+        ];
+        let color = bytes[base + 12..base + 16].try_into().unwrap();
+        let uv = [
+            f32::from_le_bytes(bytes[base + 16..base + 20].try_into().unwrap()),
+            f32::from_le_bytes(bytes[base + 20..base + 24].try_into().unwrap()),
+        ];
+        (pos, color, uv)
+    }
+
+    #[test]
+    fn celestial_rotation_maps_local_sun_to_sun_direction() {
+        // Columns are the images of the local axes; local +Y (sun)
+        // must land exactly on `crate::sun_direction(angle)`, and
+        // local -Y (moon) on its negation.
+        for angle in [0.0f32, 0.215482, 0.5, 0.784518, 0.826670] {
+            let m = celestial_rotation(angle);
+            let images = [[m[0], m[1], m[2]], [m[3], m[4], m[5]], [m[6], m[7], m[8]]];
+            let sun = crate::sun_direction(angle);
+            for c in 0..3 {
+                assert!(
+                    (images[1][c] - sun[c]).abs() < 1e-6,
+                    "angle {angle} sun axis channel {c}"
+                );
+                assert!(
+                    (images[2][c] - [0.0, 0.0, 1.0][c]).abs() < 1e-6,
+                    "angle {angle} z axis channel {c}"
+                );
+            }
+        }
+        assert_eq!(celestial_rotation(f32::NAN), celestial_rotation(0.0));
+    }
+
+    #[test]
+    fn star_mesh_count_determinism_and_geometry() {
+        let mesh = build_star_mesh();
+        let again = build_star_mesh();
+        assert_eq!(
+            mesh.vertex_bytes, again.vertex_bytes,
+            "deterministic (seed 10842)"
+        );
+        assert_eq!(mesh.index_bytes, again.index_bytes);
+        assert_eq!(mesh.index_count as usize, STAR_COUNT * 6);
+        assert_eq!(
+            mesh.vertex_bytes.len(),
+            STAR_COUNT * 4 * CELESTIAL_STRIDE as usize
+        );
+        // Every quad centre lies on the unit sphere; corners stay
+        // near it (quad half-extent <= 0.0025 local units).
+        for s in 0..STAR_COUNT {
+            let mut centre = [0.0f32; 3];
+            for k in 0..4 {
+                let (pos, color, _) = celestial_vertex(&mesh.vertex_bytes, s * 4 + k);
+                assert_eq!(color, [255, 255, 255, 255]);
+                for c in 0..3 {
+                    centre[c] += pos[c] / 4.0;
+                }
+            }
+            let len =
+                (centre[0] * centre[0] + centre[1] * centre[1] + centre[2] * centre[2]).sqrt();
+            assert!((len - 1.0).abs() < 0.01, "star {s} centre on sphere: {len}");
+        }
+        // Indices in bounds.
+        let max_idx = mesh
+            .index_bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .max()
+            .unwrap();
+        assert_eq!(max_idx as usize, STAR_COUNT * 4 - 1);
+    }
+
+    #[test]
+    fn sun_and_moon_quads_local_frame() {
+        let sun = build_sun_quad();
+        assert_eq!(sun.index_count, 6);
+        let mut centre = [0.0f32; 3];
+        for k in 0..4 {
+            let (pos, _, uv) = celestial_vertex(&sun.vertex_bytes, k);
+            assert!((pos[1] - 1.0).abs() < 1e-6, "sun corner on local +Y plane");
+            assert!(pos[0].abs() <= SUN_HALF_LOCAL + 1e-6);
+            assert!(pos[2].abs() <= SUN_HALF_LOCAL + 1e-6);
+            assert!((0.0..=1.0).contains(&uv[0]) && (0.0..=1.0).contains(&uv[1]));
+            for c in 0..3 {
+                centre[c] += pos[c] / 4.0;
+            }
+        }
+        assert!(centre[1] > 0.99 && centre[0].abs() < 1e-6 && centre[2].abs() < 1e-6);
+        let moon = build_moon_quad();
+        let mut mcentre = [0.0f32; 3];
+        for k in 0..4 {
+            let (pos, _, _) = celestial_vertex(&moon.vertex_bytes, k);
+            assert!((pos[1] + 1.0).abs() < 1e-6, "moon corner on local -Y plane");
+            for c in 0..3 {
+                mcentre[c] += pos[c] / 4.0;
+            }
+        }
+        assert!(mcentre[1] < -0.99);
+        // Moon UVs are U-flipped relative to the sun quad.
+        let (_, _, sun_uv0) = celestial_vertex(&sun.vertex_bytes, 0);
+        let (_, _, moon_uv0) = celestial_vertex(&moon.vertex_bytes, 0);
+        assert_eq!(sun_uv0[0], 0.0);
+        assert_eq!(moon_uv0[0], 1.0);
+    }
+
+    #[test]
+    fn elevation_fade_and_moon_uv_rect() {
+        assert_eq!(elevation_fade(-0.5, -0.12, 0.02), 0.0);
+        assert_eq!(elevation_fade(0.5, -0.12, 0.02), 1.0);
+        assert!((elevation_fade(-0.05, -0.12, 0.02) - 0.5).abs() < 1e-6);
+        assert_eq!(elevation_fade(0.0, 0.0, 0.0), 1.0, "degenerate band steps");
+        assert_eq!(elevation_fade(-0.1, 0.0, 0.0), 0.0);
+        // Phase cells: col = phase % 4, sheet rows top-first.
+        assert_eq!(moon_uv_rect(0), ([0.0, 0.5], [0.25, 0.5]));
+        assert_eq!(moon_uv_rect(3), ([0.75, 0.5], [0.25, 0.5]));
+        assert_eq!(moon_uv_rect(4), ([0.0, 0.0], [0.25, 0.5]));
+        assert_eq!(moon_uv_rect(7), ([0.75, 0.0], [0.25, 0.5]));
+        assert_eq!(moon_uv_rect(8), moon_uv_rect(0), "phase wraps");
+    }
+
+    #[test]
+    fn procedural_disc_fallback_shape() {
+        let disc = procedural_disc_image(32, 0.42, [255, 250, 215], [255, 214, 110]);
+        assert_eq!((disc.width, disc.height), (32, 32));
+        assert!(disc.validate().is_ok());
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 32 + x) * 4;
+            disc.pixels[i..i + 4].try_into().unwrap()
+        };
+        // Centre opaque, corners transparent, edge texel faded.
+        assert_eq!(px(16, 16)[3], 255);
+        assert_eq!(px(0, 0)[3], 0);
+        assert!(
+            px(16, 9)[3] < 255 && px(16, 9)[3] > 0,
+            "soft edge: {:?}",
+            px(16, 9)
+        );
+        // Centre colour is near the inner colour (small radius
+        // still lerps a little toward the edge colour).
+        let centre = px(16, 16);
+        assert_eq!(centre[0], 255);
+        assert!(
+            centre[1] > 240 && centre[2] > 190,
+            "centre near inner: {centre:?}"
+        );
     }
 
     fn section_test_mesh(nverts: usize, xbase: f32) -> Mesh {

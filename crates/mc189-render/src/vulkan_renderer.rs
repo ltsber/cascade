@@ -1902,6 +1902,7 @@ mod tests {
             fog_start: 40.0,
             fog_end: 90.0,
             sky_brightness: 1.0,
+            sky: None,
         };
         let bytes = build_uniform_bytes(&vp, [1.0, 2.0, 3.0], &env, 0.5);
         assert_eq!(bytes.len(), 112);
@@ -1921,6 +1922,7 @@ mod tests {
             fog_start: f32::NAN,
             fog_end: f32::INFINITY,
             sky_brightness: 1.0,
+            sky: None,
         };
         let bytes = build_uniform_bytes(&vp, [f32::NAN, 0.0, 0.0], &dirty, f32::NAN);
         assert_eq!(read_f32(&bytes, OFF_FOG_COLOR), 0.0);

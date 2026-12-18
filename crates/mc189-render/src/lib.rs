@@ -562,23 +562,36 @@ impl Default for Camera {
 /// whenever fog is enabled, so a legacy hard-coded `fog_end` still
 /// renders with the day range and colours; `fog_end = INFINITY`
 /// keeps the caller's values untouched and draws no dome.
+///
+/// Time-of-day scenes: callers that want the sky/fog driven by the
+/// world tick pass [`Environment::at_world_time`], which carries a
+/// [`SkyState`] in `sky`. When `sky` is `Some`, the glow backend
+/// keeps the caller's `fog_color` (already the time colour) and
+/// draws the dome gradient, sunset glow, sun, moon and stars from
+/// the state; when it is `None`, the legacy day derivation above
+/// applies unchanged.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Environment {
     pub fog_color: [f32; 3],
     pub fog_start: f32,
     pub fog_end: f32,
     pub sky_brightness: f32,
+    /// Time-of-day state for this frame (see [`sky_state`]), or
+    /// `None` for the legacy fixed-day behaviour.
+    pub sky: Option<SkyState>,
 }
 
 impl Default for Environment {
     /// Black clear colour, fog disabled (`fog_end = INFINITY`),
-    /// `sky_brightness = 1`. Callers override every field they rely on.
+    /// `sky_brightness = 1`, no time-of-day state. Callers override
+    /// every field they rely on.
     fn default() -> Self {
         Self {
             fog_color: [0.0, 0.0, 0.0],
             fog_start: 0.0,
             fog_end: f32::INFINITY,
             sky_brightness: 1.0,
+            sky: None,
         }
     }
 }
@@ -640,9 +653,207 @@ pub fn day_sky_color(sin_elevation: f32) -> [f32; 3] {
     ]
 }
 
+// ---------------------------------------------------------------------------
+// Time of day (vanilla 1.8.9 WorldProvider / World formulas)
+// ---------------------------------------------------------------------------
+
+/// Ticks per full day cycle (24000 ticks = 20 minutes at 20 Hz).
+pub const DAY_TICKS: u64 = 24000;
+
+/// Night fog colour from the vanilla provider formula at factor 0:
+/// `(192, 216, 255) * (0.06, 0.06, 0.09)` (~ `(12, 13, 23)`).
+const NIGHT_FOG_COLOR: [f32; 3] = [192.0 / 255.0 * 0.06, 216.0 / 255.0 * 0.06, 0.09];
+
+/// Complete time-of-day state for one world tick (vanilla 1.8.9
+/// formulas; see each field's fn). Colours are linear 0..=1 RGB.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SkyState {
+    /// Celestial angle in `[0, 1)` (0 = noon at tick 6000).
+    pub angle: f32,
+    /// Unit direction toward the sun (east-up-west plane, `z = 0`):
+    /// sunrise `(1, 0, 0)`-ish, noon `(0, 1, 0)`, sunset `(-1, 0, 0)`.
+    pub sun_dir: [f32; 3],
+    /// Vanilla sun brightness 0.2..=1.0 (lightmap sky factor input).
+    pub sun_brightness: f32,
+    /// Vanilla star brightness 0..=0.5 (0 by day, 0.5 at midnight).
+    pub star_brightness: f32,
+    /// Shared day factor `clamp(cos(2*pi*angle)*2 + 0.5, 0, 1)`.
+    pub sky_factor: f32,
+    /// Effective fog colour for the tick (day anchor preserved).
+    pub fog_color: [f32; 3],
+    /// Sky colour at/below the horizon for the tick.
+    pub sky_horizon: [f32; 3],
+    /// Sky colour at the zenith for the tick.
+    pub sky_zenith: [f32; 3],
+    /// Sunrise/sunset tint RGB (meaningful only with `sunset_strength`).
+    pub sunset_color: [f32; 3],
+    /// Sunrise/sunset tint strength 0..=1 (0 outside the dawn/dusk band).
+    pub sunset_strength: f32,
+    /// Moon phase 0..=7 for the tick.
+    pub moon_phase: u32,
+    /// Illumination factor for `moon_phase` (0 = new .. 1 = full).
+    pub moon_factor: f32,
+}
+
+fn wrap01(x: f32) -> f32 {
+    if x.is_finite() {
+        x.rem_euclid(1.0)
+    } else {
+        0.0
+    }
+}
+
+fn cos_of_angle(angle: f32) -> f32 {
+    (wrap01(angle) * std::f32::consts::TAU).cos()
+}
+
+/// Vanilla `calculateCelestialAngle` for a world tick:
+/// `f = (t % 24000)/24000 - 0.25` wrapped to `[0, 1)`, then blended
+/// toward `f1 = 1 - (cos(f*pi) + 1)/2` by a third. Anchors: tick
+/// 6000 -> 0 (noon), 12000 -> ~0.2155 (sunset), 18000 -> 0.5
+/// (midnight), 0 -> ~0.7845 (sunrise), 1000 -> ~0.82667 (morning,
+/// sun elevation ~27.6 degrees).
+pub fn celestial_angle(world_time: u64) -> f32 {
+    let f = (((world_time % DAY_TICKS) as f32) / DAY_TICKS as f32 - 0.25).rem_euclid(1.0);
+    let f1 = 1.0 - ((f * std::f32::consts::PI).cos() + 1.0) / 2.0;
+    f + (f1 - f) / 3.0
+}
+
+/// Unit direction toward the sun for a celestial angle: the sun
+/// travels the east-up-west plane (`z = 0`), east at sunrise, to
+/// the zenith at noon (angle 0), west at sunset, and below the
+/// horizon at night (moon is the opposite direction). Non-finite
+/// angles sanitize to 0 (noon).
+pub fn sun_direction(angle: f32) -> [f32; 3] {
+    let phi = wrap01(angle) * std::f32::consts::TAU;
+    let (sin_phi, cos_phi) = phi.sin_cos();
+    [-sin_phi, cos_phi, 0.0]
+}
+
+/// Vanilla `getSunBrightness`: `1 - clamp(1 - (2*cos + 0.2))`
+/// scaled to 0.2..=1.0. Plateau 1.0 while `cos >= 0.4` (the whole
+/// morning anchor at tick 1000 included), floor 0.2 at midnight.
+pub fn sun_brightness(angle: f32) -> f32 {
+    let cos = cos_of_angle(angle);
+    let f1 = (1.0 - (cos * 2.0 + 0.2)).clamp(0.0, 1.0);
+    (1.0 - f1) * 0.8 + 0.2
+}
+
+/// Vanilla `getStarBrightness`: `clamp(1 - (2*cos + 0.25))^2 * 0.5`.
+/// 0 by day, 0.5 at midnight.
+pub fn star_brightness(angle: f32) -> f32 {
+    let cos = cos_of_angle(angle);
+    let f1 = (1.0 - (cos * 2.0 + 0.25)).clamp(0.0, 1.0);
+    f1 * f1 * 0.5
+}
+
+/// Shared day factor `clamp(cos(2*pi*angle)*2 + 0.5, 0, 1)`: 1 on
+/// the day plateau, 0 at midnight, ~0.93 at ticks 0 and 12000.
+pub fn sky_day_factor(angle: f32) -> f32 {
+    (cos_of_angle(angle) * 2.0 + 0.5).clamp(0.0, 1.0)
+}
+
+/// Effective fog colour for a celestial angle. The vanilla provider
+/// fog `(192, 216, 255) * (f*0.94+0.06, f*0.94+0.06, f*0.91+0.09)`
+/// lerped toward the sky colour by the renderer produces the
+/// measured day anchor [`DAY_FOG_COLOR`]; this folds that lerp in
+/// as a straight interpolation from the night provider colour to
+/// the day anchor by the day factor, so both endpoints are exact:
+/// day `(178, 205, 255)`, night `~(12, 13, 23)`.
+pub fn fog_color_for_angle(angle: f32) -> [f32; 3] {
+    let f = sky_day_factor(angle);
+    [
+        NIGHT_FOG_COLOR[0] + (DAY_FOG_COLOR[0] - NIGHT_FOG_COLOR[0]) * f,
+        NIGHT_FOG_COLOR[1] + (DAY_FOG_COLOR[1] - NIGHT_FOG_COLOR[1]) * f,
+        NIGHT_FOG_COLOR[2] + (DAY_FOG_COLOR[2] - NIGHT_FOG_COLOR[2]) * f,
+    ]
+}
+
+/// Vanilla `calcSunriseSunsetColors` reduced to (tint, strength):
+/// only inside `|cos| <= 0.4`, with `f3 = cos/0.4*0.5 + 0.5`,
+/// `a = f3^2`, rgb `(f3*0.3+0.7, a*0.7+0.2, 0.2)` and strength
+/// `(1 - (1 - sin(f3*pi))*0.99)^2`. Outside the band the strength
+/// is 0 (tint reads `[0, 0, 0]`).
+pub fn sunrise_sunset_colors(angle: f32) -> ([f32; 3], f32) {
+    let cos = cos_of_angle(angle);
+    if cos.abs() > 0.4 {
+        return ([0.0; 3], 0.0);
+    }
+    let f3 = cos / 0.4 * 0.5 + 0.5;
+    let a = f3 * f3;
+    let strength = 1.0 - (1.0 - (f3 * std::f32::consts::PI).sin()) * 0.99;
+    ([f3 * 0.3 + 0.7, a * 0.7 + 0.2, 0.2], strength * strength)
+}
+
+/// Vanilla moon phase for a world tick: `(t / 24000) % 8`.
+pub fn moon_phase(world_time: u64) -> u32 {
+    ((world_time / DAY_TICKS) % 8) as u32
+}
+
+/// Illumination factor per moon phase (index 0..=7):
+/// `{1, .75, .5, .25, 0, .25, .5, .75}` (wrapped input masked).
+pub fn moon_phase_factor(phase: u32) -> f32 {
+    const FACTORS: [f32; 8] = [1.0, 0.75, 0.5, 0.25, 0.0, 0.25, 0.5, 0.75];
+    FACTORS[(phase % 8) as usize]
+}
+
+/// Full time-of-day state for a world tick. The colour anchors at
+/// the tick-1000 plateau are exact by construction: fog
+/// [`DAY_FOG_COLOR`], horizon [`DAY_SKY_HORIZON`], zenith
+/// [`DAY_SKY_ZENITH`], sun brightness 1.0.
+pub fn sky_state(world_time: u64) -> SkyState {
+    let angle = celestial_angle(world_time);
+    let factor = sky_day_factor(angle);
+    let fog_color = fog_color_for_angle(angle);
+    let sky_horizon = [
+        fog_color[0] + (DAY_SKY_HORIZON[0] - fog_color[0]) * factor,
+        fog_color[1] + (DAY_SKY_HORIZON[1] - fog_color[1]) * factor,
+        fog_color[2] + (DAY_SKY_HORIZON[2] - fog_color[2]) * factor,
+    ];
+    let sky_zenith = [
+        DAY_SKY_ZENITH[0] * factor,
+        DAY_SKY_ZENITH[1] * factor,
+        DAY_SKY_ZENITH[2] * factor,
+    ];
+    let (sunset_color, sunset_strength) = sunrise_sunset_colors(angle);
+    let phase = moon_phase(world_time);
+    SkyState {
+        angle,
+        sun_dir: sun_direction(angle),
+        sun_brightness: sun_brightness(angle),
+        star_brightness: star_brightness(angle),
+        sky_factor: factor,
+        fog_color,
+        sky_horizon,
+        sky_zenith,
+        sunset_color,
+        sunset_strength,
+        moon_phase: phase,
+        moon_factor: moon_phase_factor(phase),
+    }
+}
+
+/// Quantized lightmap bucket for a sky brightness: `round(x * 16)`
+/// clamped to 0..=16 (NaN reads as 0). Callers regenerate the
+/// lightmap only when the bucket changes, so a full day cycle
+/// costs 17 uploads instead of one per tick.
+pub fn lightmap_bucket(sky_brightness: f32) -> u8 {
+    if sky_brightness.is_nan() {
+        return 0;
+    }
+    (sky_brightness.clamp(0.0, 1.0) * 16.0).round() as u8
+}
+
+/// Sky brightness represented by a [`lightmap_bucket`]:
+/// `min(bucket, 16) / 16`.
+pub fn quantized_sky_brightness(bucket: u8) -> f32 {
+    f32::from(bucket.min(16)) / 16.0
+}
+
 impl Environment {
     /// Standard day environment for a render distance in chunks:
-    /// [`DAY_FOG_COLOR`] with [`fog_range_for_render_distance`].
+    /// [`DAY_FOG_COLOR`] with [`fog_range_for_render_distance`] and
+    /// no time-of-day state (legacy fixed-day rendering).
     pub fn day(render_distance_chunks: u32) -> Self {
         let (fog_start, fog_end) = fog_range_for_render_distance(render_distance_chunks);
         Self {
@@ -650,6 +861,23 @@ impl Environment {
             fog_start,
             fog_end,
             sky_brightness: 1.0,
+            sky: None,
+        }
+    }
+
+    /// Time-of-day environment for a render distance in chunks and
+    /// a world tick: fog colour / sun brightness from
+    /// [`sky_state`], day fog range, and the state carried in `sky`
+    /// for the dome/celestial draws.
+    pub fn at_world_time(render_distance_chunks: u32, world_time: u64) -> Self {
+        let state = sky_state(world_time);
+        let (fog_start, fog_end) = fog_range_for_render_distance(render_distance_chunks);
+        Self {
+            fog_color: state.fog_color,
+            fog_start,
+            fog_end,
+            sky_brightness: state.sun_brightness,
+            sky: Some(state),
         }
     }
 }
@@ -742,6 +970,17 @@ pub trait Renderer {
     /// behave exactly as before (Entity draws fall back to the
     /// block atlas there).
     fn set_entity_atlas(&mut self, _atlas: &AtlasImage) {}
+
+    /// Upload the sun and moon-phase-sheet textures used by the sky
+    /// dome celestial draws. `sun` is the 32x32 sun sprite; `moon`
+    /// is the 128x64 moon-phase sheet (4x2 cells). Invalid images
+    /// (see [`AtlasImage::validate`]) are ignored per texture,
+    /// keeping the previous texture (backends without celestial
+    /// draws upload procedural fallback discs at construction).
+    ///
+    /// Default impl is a no-op so existing backends compile and
+    /// behave exactly as before.
+    fn set_sky_textures(&mut self, _sun: &AtlasImage, _moon: &AtlasImage) {}
 
     /// Upload a new 16x16 lightmap, replacing any previous one.
     fn set_lightmap(&mut self, lightmap: &Lightmap16);
@@ -1035,6 +1274,226 @@ mod tests {
     }
 
     #[test]
+    fn celestial_angle_keyframes() {
+        // Vanilla anchors (tick -> angle): noon 6000 -> 0, sunset
+        // 12000 -> ~0.2155, midnight 18000 -> 0.5, sunrise 0 ->
+        // ~0.7845, morning 1000 -> ~0.82667.
+        assert_near(celestial_angle(6000), 0.0, 1e-6, "noon");
+        assert_near(celestial_angle(12000), 0.215482, 1e-4, "sunset");
+        assert_near(celestial_angle(18000), 0.5, 1e-6, "midnight");
+        assert_near(celestial_angle(0), 0.784518, 1e-4, "sunrise");
+        assert_near(celestial_angle(1000), 0.826670, 1e-4, "tick 1000");
+        // Whole days wrap; angle stays in [0, 1).
+        assert_near(
+            celestial_angle(1000 + DAY_TICKS),
+            celestial_angle(1000),
+            1e-6,
+            "day wrap",
+        );
+        for t in [0u64, 1, 999, 5999, 12345, 23999] {
+            let a = celestial_angle(t);
+            assert!((0.0..1.0).contains(&a), "angle in range at {t}: {a}");
+        }
+    }
+
+    #[test]
+    fn sun_direction_trig_keyframes() {
+        // Angle 0 (noon): sun at the zenith.
+        let noon = sun_direction(0.0);
+        assert_near(noon[0], 0.0, 1e-6, "noon x");
+        assert_near(noon[1], 1.0, 1e-6, "noon y");
+        assert_near(noon[2], 0.0, 1e-6, "noon z");
+        // Angle 0.25 (sunset side): due west; 0.75: due east.
+        let west = sun_direction(0.25);
+        assert_near(west[0], -1.0, 1e-6, "west x");
+        assert_near(west[1], 0.0, 1e-6, "west y");
+        let east = sun_direction(0.75);
+        assert_near(east[0], 1.0, 1e-6, "east x");
+        assert_near(east[1], 0.0, 1e-6, "east y");
+        // Midnight angle: sun opposite the zenith.
+        let mid = sun_direction(0.5);
+        assert_near(mid[1], -1.0, 1e-6, "midnight y");
+        // Tick 1000: morning sun east, elevation ~27.6 degrees.
+        let morning = sun_direction(celestial_angle(1000));
+        assert!(morning[0] > 0.85, "morning sun east: {morning:?}");
+        let elev = morning[1].asin().to_degrees();
+        assert_near(elev, 27.6, 0.2, "tick-1000 elevation");
+        // Unit length everywhere; NaN sanitizes to angle 0; angles
+        // wrap (1.25 == 0.25).
+        for a in [0.0f32, 0.13, 0.37, 0.62, 0.99] {
+            let d = sun_direction(a);
+            let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            assert_near(len, 1.0, 1e-6, "unit length");
+        }
+        assert_eq!(sun_direction(f32::NAN), sun_direction(0.0));
+        assert_eq!(sun_direction(1.25), sun_direction(0.25));
+    }
+
+    #[test]
+    fn sky_state_day_anchors_at_tick_1000() {
+        // The time-1000 plateau preserves the exact pre-existing
+        // day anchors.
+        let s = sky_state(1000);
+        for c in 0..3 {
+            assert_near(s.fog_color[c], DAY_FOG_COLOR[c], 1e-6, "day fog");
+            assert_near(s.sky_horizon[c], DAY_SKY_HORIZON[c], 1e-6, "day horizon");
+            assert_near(s.sky_zenith[c], DAY_SKY_ZENITH[c], 1e-6, "day zenith");
+        }
+        assert_eq!(s.sky_factor, 1.0);
+        assert_eq!(s.sun_brightness, 1.0);
+        assert_eq!(s.star_brightness, 0.0);
+        assert_eq!(s.sunset_strength, 0.0);
+        assert_eq!(s.moon_phase, 0);
+        assert_eq!(s.moon_factor, 1.0);
+        // Noon shares the same plateau anchors.
+        let noon = sky_state(6000);
+        assert_eq!(noon.fog_color, s.fog_color);
+        assert_eq!(noon.sky_zenith, s.sky_zenith);
+    }
+
+    #[test]
+    fn sky_state_sunset_and_sunrise_keyframes() {
+        for t in [0u64, 12000] {
+            let s = sky_state(t);
+            assert_near(s.sky_factor, 0.9304, 1e-3, "dawn/dusk factor");
+            assert_near(s.sun_brightness, 0.7043, 1e-3, "dawn/dusk sun brightness");
+            assert!(
+                s.star_brightness > 0.04 && s.star_brightness < 0.07,
+                "stars faint: {}",
+                s.star_brightness
+            );
+            // Sunset tint: strong orange, blue pinned at 0.2.
+            assert!(
+                s.sunset_strength > 0.4,
+                "tint strength at {t}: {}",
+                s.sunset_strength
+            );
+            assert_near(s.sunset_strength, 0.445, 0.01, "tint strength value");
+            assert_near(s.sunset_color[0], 0.9307, 1e-3, "tint r");
+            assert_near(s.sunset_color[1], 0.6139, 1e-3, "tint g");
+            assert_near(s.sunset_color[2], 0.2, 1e-6, "tint b");
+            // Fog still near day but pulled toward night.
+            assert!(
+                s.fog_color[0] < DAY_FOG_COLOR[0] && s.fog_color[0] > 0.6,
+                "fog r at {t}: {}",
+                s.fog_color[0]
+            );
+            // Sun near the horizon (elev ~12.4 deg), east at dawn,
+            // west at dusk.
+            assert_near(s.sun_dir[1], 0.2152, 1e-3, "dawn/dusk sun y");
+            if t == 0 {
+                assert!(s.sun_dir[0] > 0.9, "sunrise sun in east: {:?}", s.sun_dir);
+            } else {
+                assert!(s.sun_dir[0] < -0.9, "sunset sun in west: {:?}", s.sun_dir);
+            }
+        }
+        // Outside the |cos| <= 0.4 band there is no tint at all.
+        assert_eq!(sunrise_sunset_colors(0.0), ([0.0; 3], 0.0));
+        assert_eq!(sunrise_sunset_colors(0.5), ([0.0; 3], 0.0));
+    }
+
+    #[test]
+    fn sky_state_night_keyframes() {
+        let s = sky_state(18000);
+        assert_eq!(s.sky_factor, 0.0);
+        assert_eq!(s.sun_brightness, 0.2);
+        assert_eq!(s.star_brightness, 0.5);
+        assert_eq!(s.sky_zenith, [0.0; 3]);
+        assert_near(s.sun_dir[1], -1.0, 1e-6, "midnight sun below");
+        // Night fog ~(12, 13, 23) in 0..255; horizon follows fog.
+        let to8 = |v: f32| (v * 255.0).round() as i32;
+        assert!(
+            (to8(s.fog_color[0]) - 12).abs() <= 1,
+            "night fog r {}",
+            to8(s.fog_color[0])
+        );
+        assert!(
+            (to8(s.fog_color[1]) - 13).abs() <= 1,
+            "night fog g {}",
+            to8(s.fog_color[1])
+        );
+        assert!(
+            (to8(s.fog_color[2]) - 23).abs() <= 1,
+            "night fog b {}",
+            to8(s.fog_color[2])
+        );
+        assert_eq!(s.sky_horizon, s.fog_color);
+        assert_eq!(s.sunset_strength, 0.0);
+        // Star brightness rises through the evening and falls back.
+        assert!(star_brightness(celestial_angle(12000)) < s.star_brightness);
+        assert!(star_brightness(celestial_angle(6000)) < s.star_brightness);
+    }
+
+    #[test]
+    fn moon_phase_cycle_and_factors() {
+        assert_eq!(moon_phase(0), 0);
+        assert_eq!(moon_phase(DAY_TICKS), 1);
+        assert_eq!(moon_phase(7 * DAY_TICKS), 7);
+        assert_eq!(moon_phase(8 * DAY_TICKS), 0);
+        assert_eq!(moon_phase(8 * DAY_TICKS + 1000), 0);
+        let factors = [1.0f32, 0.75, 0.5, 0.25, 0.0, 0.25, 0.5, 0.75];
+        for (i, &want) in factors.iter().enumerate() {
+            assert_eq!(moon_phase_factor(i as u32), want);
+        }
+        assert_eq!(moon_phase_factor(8), 1.0, "phase wraps");
+        assert_eq!(
+            sky_state(4 * DAY_TICKS + 18000).moon_factor,
+            0.0,
+            "new moon"
+        );
+    }
+
+    #[test]
+    fn lightmap_bucket_quantization_and_cache() {
+        assert_eq!(lightmap_bucket(1.0), 16);
+        assert_eq!(lightmap_bucket(0.0), 0);
+        assert_eq!(lightmap_bucket(f32::NAN), 0);
+        assert_eq!(lightmap_bucket(-0.5), 0);
+        assert_eq!(lightmap_bucket(2.0), 16);
+        // Night sun brightness 0.2 lands in bucket 3 (0.1875).
+        assert_eq!(lightmap_bucket(0.2), 3);
+        assert_eq!(quantized_sky_brightness(3), 0.1875);
+        assert_eq!(quantized_sky_brightness(16), 1.0);
+        assert_eq!(quantized_sky_brightness(99), 1.0, "bucket clamps");
+        // Cache semantics: nearby brightnesses in one bucket need
+        // no regeneration; crossing a boundary does.
+        assert_eq!(lightmap_bucket(0.70), lightmap_bucket(0.715));
+        assert_ne!(lightmap_bucket(0.70), lightmap_bucket(0.75));
+        // Bucket is monotonic over the whole day cycle and the day
+        // plateau stays at full brightness.
+        let mut prev = 0u8;
+        for t in (0..DAY_TICKS).step_by(37) {
+            let b = lightmap_bucket(sky_state(t).sun_brightness);
+            assert!(b <= 16);
+            prev = b.max(prev);
+        }
+        assert_eq!(prev, 16);
+        assert_eq!(lightmap_bucket(sky_state(1000).sun_brightness), 16);
+        assert_eq!(lightmap_bucket(sky_state(18000).sun_brightness), 3);
+    }
+
+    #[test]
+    fn environment_at_world_time_carries_state() {
+        let env = Environment::at_world_time(6, 18000);
+        let state = sky_state(18000);
+        assert_eq!(env.sky, Some(state));
+        assert_eq!(env.fog_color, state.fog_color);
+        assert_eq!(env.sky_brightness, 0.2);
+        assert_eq!((env.fog_start, env.fog_end), (69.0, 89.0));
+        // Tick 1000 reproduces the legacy day environment exactly,
+        // plus the carried state.
+        let day = Environment::at_world_time(6, 1000);
+        let legacy = Environment::day(6);
+        assert_eq!(day.fog_color, legacy.fog_color);
+        assert_eq!(
+            (day.fog_start, day.fog_end),
+            (legacy.fog_start, legacy.fog_end)
+        );
+        assert_eq!(day.sky_brightness, legacy.sky_brightness);
+        assert_eq!(legacy.sky, None);
+    }
+
+    #[test]
     fn atlas_validate() {
         let ok = AtlasImage {
             width: 2,
@@ -1103,5 +1562,18 @@ mod tests {
             height: 1,
             pixels: Vec::new(),
         });
+        // Same default-noop contract for the sky textures.
+        renderer.set_sky_textures(
+            &AtlasImage {
+                width: 1,
+                height: 1,
+                pixels: vec![0u8; 4],
+            },
+            &AtlasImage {
+                width: 2,
+                height: 1,
+                pixels: Vec::new(),
+            },
+        );
     }
 }

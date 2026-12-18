@@ -1,4 +1,14 @@
-//! Player body and per-tick movement physics.
+//! Player body and per-tick movement physics — vanilla Minecraft 1.8.9.
+//!
+//! Provenance: every formula below is transcribed from the 1.8.9 MCP
+//! decompile (`EntityLivingBase.onLivingUpdate`, `moveEntityWithHeading`,
+//! `jump`, `EntityPlayer.onLivingUpdate`, `EntityPlayer.moveEntityWithHeading`,
+//! `EntityPlayerSP.onLivingUpdate`, `Entity.moveEntity`, `moveFlying`,
+//! `Entity.handleWaterMovement`, `Entity.isInLava`,
+//! `Entity.isOffsetPositionInLiquid`, `World.handleMaterialAcceleration`,
+//! `World.isMaterialInBB`, `World.isAnyLiquid`). Field values are float
+//! (`f32`) wherever the Java source computes in `float`, and `f64`
+//! wherever it computes/stores `double` (motionX/Y/Z, position).
 //!
 //! Conventions (read before integrating — other modules depend on these):
 //! - [`PlayerBody::pos`] is the **feet centre** in block units (`[x, y, z]`,
@@ -21,102 +31,133 @@
 //!   move), and next tick's vertical displacement is `vel.y` (or the jump
 //!   velocity if a jump fires). Callers measuring "speed per tick" should
 //!   measure position delta over a tick, not `|vel.xz|` directly.
+//!   Exception (contract with `collision.rs`): while dry and grounded the
+//!   stored `vel.y` is normalised to `0.0`; [`PlayerBody::tick`] internally
+//!   reconstructs vanilla's resting `motionY = -0.08 * 0.98 = -0.0784` at
+//!   tick start so position trajectories (including walking off a ledge)
+//!   are exactly vanilla's. Liquid resting velocity keeps vanilla's
+//!   `-0.02` (the liquid branch applies drag/gravity after landing).
 //!
-//! Tick order in [`PlayerBody::tick`] is exactly the researched 1.8.9
-//! order this crate was specified from:
-//! 0. liquid detection at the tick-start position (vanilla
-//!    `handleWaterMovement` runs before living movement): any liquid
-//!    block overlapped by the body AABB selects the liquid branch.
-//!    [`PlayerBody::sneaking`] is latched from the input here too, so
-//!    [`PlayerBody::eye_pos`] drops while sneaking (see
-//!    [`SNEAK_EYE_DROP`]);
-//! 1. sneak scales both input axes by 0.3;
-//! 2. jump / swim-up: on dry land, if `on_ground` from the end of last
-//!    tick, `vy = 0.42` plus a 0.2 horizontal sprint boost along yaw
-//!    when sprinting. In liquid the ground jump never fires (vanilla
-//!    checks `isInWater`/`isInLava` first): holding jump instead adds
-//!    [`SWIM_UP_VELOCITY`] to `vy` *before* the move, every tick, and
-//!    there is no sprint-jump boost in liquid;
-//! 3. horizontal acceleration (Minecraft `moveFlying` normalisation:
-//!    input magnitude below 1 is *not* scaled up, magnitude above 1
-//!    (diagonals) is scaled down to the accel parameter). Dry ground:
-//!    slipperiness-derived accel (+ sprint factor ×1.3); dry air and
-//!    liquid: the vanilla liquid/air `moveFlying` parameter 0.02
-//!    (sprint ×1.3 also applies to the liquid accel — sprint-swimming
-//!    exists in 1.8.9);
-//! 4. [`crate::collision::move_entity_sneak`] integrates the
-//!    displacement, with sneak edge truncation requested while
-//!    sneaking (the collision module itself gates truncation on being
-//!    grounded after the Y phase, mirroring vanilla's
-//!    `isSneaking() && onGround` check inside `moveEntity`);
-//! 5. post-move friction `vel.xz *= f` — dry: `slipperiness * 0.91`
-//!    on ground, `0.91` in air; liquid: the liquid drag below;
-//! 6. post-move gravity: dry airborne `vy = (vy - 0.08) * 0.98`, resting
-//!    (on ground after the move) `vy = 0`, which takes precedence
-//!    over the liquid rule below when resting on the liquid bed (as
-//!    on dry land, so no sink velocity accumulates while standing);
-//!    liquid `vy = vy * drag - 0.02` (water drag [`WATER_DRAG`], lava
-//!    drag [`LAVA_DRAG`]);
-//! 7. small-`|vy|` snap: `|vy| < 0.005` ⇒ `vy = 0`.
+//! Tick order in [`PlayerBody::tick`] is the vanilla 1.8.9 integrated-server
+//! order (server-side `EntityPlayer`/`EntityPlayerSP` with
+//! `isServerWorld()` true; verified `EntityPlayerSP.isServerWorld`
+//! returns `true`, so the `!isServerWorld()` 0.98 motion damp is *not*
+//! applied to players):
+//! 0. tick-start liquid detection (`handleWaterMovement` during
+//!    `Entity.onEntityUpdate` before living movement; `isInLava` is a live
+//!    query in the travel branch but the position is the same at tick
+//!    start) and sneak latch; input axes get sneak ×0.3F;
+//! 1. flight vertical input (`EntityPlayerSP.onLivingUpdate`: sneak
+//!    `motionY -= flySpeed*3`, jump `motionY += flySpeed*3`, i.e.
+//!    `±0.15000000596046448`) applied before the super tick;
+//! 2. `jumpTicks` decrement, small-`|motion|` snap (`< 0.005` on x/y/z),
+//!    then jump block: in water (`isInWater`) or lava (`isInLava`) jump
+//!    held adds +0.03999999910593033 to `motionY` (no ground jump, no
+//!    `jumpTicks`); otherwise jump held + `onGround` + `jumpTicks == 0`
+//!    fires `jump()` (`motionY = 0.42`, sprint adds
+//!    `-sin(yaw)*0.2F` to X and `+cos(yaw)*0.2F` to Z, sets
+//!    `jumpTicks = 10`); jump not held resets `jumpTicks = 0`;
+//! 3. input axes × 0.98F (`moveStrafing *= 0.98F; moveForward *= 0.98F`);
+//! 4. travel (`moveEntityWithHeading` branch selection):
+//!    dry/air when `!in_water || flying`, else lava; water otherwise.
+//!    - dry/air: `f4 = onGround ? slipperiness*0.91F : 0.91F`,
+//!      `f = 0.16277136F / (f4*f4*f4)`,
+//!      `f5 = onGround ? getAIMoveSpeed()*f : jumpMovementFactor`
+//!      (`jumpMovementFactor = 0.02F (+30% when sprinting)`, or
+//!      `flySpeed * (sprint ? 2 : 1)` while flying);
+//!      `moveFlying(strafe, forward, f5)`; ladder clamp
+//!      (`x/z ±0.15F`, `y >= -0.15D`, sneak `y >= 0`); `moveEntity`;
+//!      ladder wall boost (`collidedHorizontally && isOnLadder` ⇒
+//!      `motionY = 0.2D`); gravity `(motionY - 0.08)*0.9800000190734863`;
+//!      horizontal friction `motionX/Z *= f4`. While flying the velocity
+//!      `d3` at entry to travel is restored as `motionY = d3 * 0.6`
+//!      after the dry branch (gravity discarded), and `jumpMovementFactor`
+//!      is the fly speed override;
+//!    - water: `moveFlying(..., 0.02F)` (Depth Strider not modelled),
+//!      `moveEntity`, `motionX/Z *= 0.8F` (`0.800000011920929`),
+//!      `motionY *= 0.800000011920929; motionY -= 0.02`; shore boost:
+//!      `collidedHorizontally && isOffsetPositionInLiquid(motionX,
+//!      motionY + 0.6f - newY + oldY, motionZ)` ⇒ `motionY =
+//!      0.30000001192092896`;
+//!    - lava: same with `moveFlying(..., 0.02F)`, drag `0.5`,
+//!      `motionY -= 0.02`, same 0.3 boost;
+//! 5. `moveEntity` semantics implemented around `collision::move_entity_sneak`:
+//!    clamped X/Z components zeroed, any vertical clamp zeroes `motionY`
+//!    (`Block.onLanded` default), then ladder boost / gravity / friction as
+//!    above.
 //!
-//! Liquid constants are the 1.8.9 MCP `EntityLivingBase`
-//! `moveEntityWithHeading` water/lava branches: `moveFlying(…, 0.02F)`,
-//! post-move `motion *= 0.800000011920929` (f32 `0.8`) in water /
-//! `0.5` in lava, then `motionY -= 0.02`; swim-up is the `+0.04F`
-//! (`0.03999999910593033` as f64) added while jump is held in water
-//! (`EntityPlayerSP.onLivingUpdate`) / lava (`handleJumpLava`).
-//! Confidence: HIGH for drags, the −0.02 gravity and the 0.02F
-//! `moveFlying` parameter (verbatim branch constants, and their
-//! fixed points match observed speeds: sink −0.1/tick water /
-//! −0.04/tick lava, swim-up +0.1/tick displacement); MEDIUM for
-//! applying the +0.04 swim-up add in lava (same `handleJumpLava`
-//! constant recalled, less directly sourced here) and for the ×1.3
-//! sprint factor on the liquid accel (sprint-swimming is observable
-//! in 1.8.9; the exact in-branch placement is inferred).
-//!
-//! Ladder climbing is still *not* handled in `tick`;
-//! [`BlockWorld::is_climbable`] remains available for that later work.
-//! Lava ignition (vanilla `setFire(15)` while in lava) is also not
-//! modelled: neither this crate's survival module nor `PlayerBody`
-//! carries a fire-timer field today, so there is no hook to raise —
-//! noted here instead of inventing one.
+//! Confidence: HIGH for all constants and order (verbatim MCP values
+//! listed with each constant; integration tick order confirmed against
+//! `EntityPlayerSP.onLivingUpdate` → `EntityPlayer.onLivingUpdate` →
+//! `EntityLivingBase.onLivingUpdate`). MEDIUM for two deliberate
+//! adaptations of this crate's model:
+//! - Surface-height liquid fractions are not modelled (liquids are full
+//!   blocks, matching `BlockWorld::is_liquid`/`collision.rs`). The
+//!   1.8.9 water AABB `expand(0,-0.4,0).contract(0.001,0.001,0.001)`
+//!   and lava AABB `expand(-0.1,-0.4,-0.1)` are implemented with exact
+//!   `AxisAlignedBB.expand`/`contract` semantics (negative expand shrinks:
+//!   water box = feet+0.401 .. head−0.401, lava = inset 0.1000000015
+//!   horizontally and 0.400000006 vertically). Because `expand(-0.4)`
+//!   shrinks from both ends, shallow water (≤0.4 deep) does not flag
+//!   `in_water`; that is what the 1.8.9 source does.
+//! - `Entity.moveEntity`'s per-axis clamp zeroing is reconstructed from
+//!   the collision module's combined `collided_horizontally` flag plus
+//!   position delta comparison (the collision module is shared and does
+//!   not expose per-axis flags). Sneak edge truncation can look like an
+//!   axis clamp here; the resulting velocity is zeroed one tick early
+//!   while the position is unchanged.
+//! Not modelled (no hook in `Input`/`PlayerBody` today): Depth Strider
+//! enchantment, jump boost potion, food/sprint eligibility checks
+//! (caller passes `Input::sprint`), use-item 0.2F input scaling, cobweb
+//! (`isInWeb`), and lava fire timer. Lava `isInLava` is detected from
+//! block ids 10/11; water from 8/9 (falling back to `BlockWorld::is_liquid`
+//! for exotic liquids). `smoothCamera` (F8) is not a runtime setting in
+//! this client, so look is the vanilla unsmoothed branch.
 
 use mc189_core::BlockState;
 
-/// Effective ground acceleration for slipperiness 0.6 (stone), per tick.
-///
-/// FLAG (discrepancy carried over from the research notes): the literal
-/// decompiled 1.8.9 form uses 0.1 here, which gives a steady walking
-/// speed of `0.1 / (1 - 0.6 * 0.91) = 0.2203` blocks/tick. The observed
-/// in-game steady speed is 0.2159 blocks/tick (= 4.317 m/s ÷ 20), which
-/// this constant reproduces: `0.098 / (1 - 0.546) = 0.21586`. We use the
-/// *effective* 0.098 so the simulation matches observed behaviour rather
-/// than the nominal code constant.
-pub const GROUND_ACCEL: f64 = 0.098;
-/// Air-control acceleration parameter (`jumpMovementFactor`), per tick.
+/// Player `movementSpeed` attribute base (`EntityPlayer.applyEntityAttributes`:
+/// `0.10000000149011612D` = f32 `0.1F` widened). This is the raw
+/// `getAIMoveSpeed` value before the per-tick `0.98F` input decay and
+/// the `0.16277136F / f^3` ground factor. Confidence: HIGH.
+pub const PLAYER_WALK_SPEED: f64 = 0.10000000149011612;
+/// Sprint speed-boost attribute modifier amount
+/// (`EntityLivingBase.sprintingSpeedBoostModifier`: `0.30000001192092896D`,
+/// Operation 2 = multiply `base * (1 + amount)`). Confidence: HIGH.
+pub const SPRINT_SPEED_BOOST_AMOUNT: f64 = 0.30000001192092896;
+/// Effective sprint movement-speed multiplier `1 + amount`
+/// (`1.300000011920929` in double, then cast to f32 by
+/// `setAIMoveSpeed((float)…)`; `0.1F * 1.3` ⇒ `0.13000001F`). Confidence: HIGH.
+pub const SPRINT_SPEED_FACTOR: f64 = 1.0 + SPRINT_SPEED_BOOST_AMOUNT;
+/// Air-control acceleration parameter (`EntityPlayer.speedInAir = 0.02F`,
+/// copied to `jumpMovementFactor` each living tick). Confidence: HIGH.
 pub const AIR_ACCEL: f64 = 0.02;
-/// Base horizontal friction multiplier (air, and the `0.91` in ground
-/// friction `slipperiness * 0.91`).
+/// Horizontal friction base (`f4 = 0.91F`, and ground
+/// `slipperiness * 0.91F`). Confidence: HIGH.
 pub const FRICTION_BASE: f64 = 0.91;
-/// Gravity subtracted from `vy` per airborne tick.
+/// Gravity subtracted from `vy` per spoken-tick (`motionY -= 0.08D`).
+/// Confidence: HIGH.
 pub const GRAVITY_PER_TICK: f64 = 0.08;
-/// Multiplicative vertical drag applied after gravity.
-pub const GRAVITY_DRAG: f64 = 0.98;
-/// Vertical velocity set by a ground jump, before the move.
+/// Multiplicative vertical drag (`motionY *= 0.9800000190734863D`).
+/// Confidence: HIGH.
+pub const GRAVITY_DRAG: f64 = 0.9800000190734863;
+/// Vertical velocity set by a ground jump (`getJumpUpwardsMotion()`
+/// returns `0.42F`). Confidence: HIGH.
 pub const JUMP_VELOCITY: f64 = 0.42;
-/// Ground-acceleration multiplier while sprinting (applied to the
-/// ground accel and, since sprint-swimming exists in 1.8.9, to the
-/// liquid accel; not applied to the dry-air accel — the air/sprint
-/// interaction is the jump boost instead). Audit: x1.3 reproduces the
-/// observed 5.61 m/s sprint (0.2159 x 1.3 = 0.2807 blocks/tick) and the
-/// 0.2 jump boost below is the verbatim `jump()` sprint term; both
-/// were already correct for 1.8.9 dry land and are unchanged.
-pub const SPRINT_SPEED_FACTOR: f64 = 1.3;
-/// Horizontal velocity added along yaw on a sprinting jump.
+/// Horizontal velocity added along yaw on a sprinting jump (`jump()`:
+/// `motionX -= sin(yaw)*0.2F`, `motionZ += cos(yaw)*0.2F`). Confidence: HIGH.
 pub const SPRINT_JUMP_BOOST: f64 = 0.2;
-/// Input-axis scale while sneaking.
+/// Input-axis scale while sneaking (`MovementInputFromOptions`:
+/// `moveForward *= 0.3F; moveStrafe *= 0.3F`). Confidence: HIGH.
 pub const SNEAK_INPUT_SCALE: f64 = 0.3;
-/// Post-gravity `|vy|` below this snaps to zero.
+/// Per-tick input decay applied to both input axes before travel
+/// (`EntityLivingBase.onLivingUpdate`: `moveStrafing *= 0.98F;
+/// moveForward *= 0.98F`). For a full-forward key press this turns the
+/// nominal 0.1 ground acceleration into `0.1F * 0.98F = 0.098F`.
+/// Confidence: HIGH.
+pub const INPUT_DECAY: f64 = 0.98;
+/// Tick-start `|motion|` below this snaps to zero (`Math.abs(...) < 0.005D`
+/// on X, Y and Z). Confidence: HIGH.
 pub const SMALL_VY_SNAP: f64 = 0.005;
 /// Default player collision width (blocks).
 pub const PLAYER_WIDTH: f32 = 0.6;
@@ -136,19 +177,44 @@ pub const SNEAK_EYE_DROP: f32 = 0.08;
 /// errant value here as a known wrong-era conflation.
 pub const PLAYER_SNEAK_EYE_HEIGHT: f32 = 1.54;
 /// Water `moveFlying` acceleration parameter in the liquid branch
-/// (vanilla passes the same 0.02F as the air `jumpMovementFactor`).
-pub const WATER_ACCEL: f64 = AIR_ACCEL;
-/// Post-move velocity drag in water (f32 0.8 = 0.800000011920929D).
+/// (`EntityLivingBase.moveEntityWithHeading`: `moveFlying(strafe, forward,
+/// 0.02F)`; sprint does not change it). Confidence: HIGH.
+pub const WATER_ACCEL: f64 = 0.02;
+/// Post-move velocity drag in water (`motionX/Z *= 0.8F`,
+/// `motionY *= 0.800000011920929D`). Confidence: HIGH.
 pub const WATER_DRAG: f64 = 0.8;
-/// Post-move velocity drag in lava.
+/// Post-move velocity drag in lava (`motionX/Y/Z *= 0.5D`).
+/// Confidence: HIGH.
 pub const LAVA_DRAG: f64 = 0.5;
 /// Post-move downward velocity subtracted per tick in water and lava
-/// (`motionY -= 0.02D`, after the drag multiply).
+/// (`motionY -= 0.02D`, after the drag multiply). Confidence: HIGH.
 pub const LIQUID_GRAVITY_PER_TICK: f64 = 0.02;
 /// Vertical velocity added before the move per tick while jump is
-/// held in liquid (source literal 0.04F = 0.03999999910593033D).
-/// Fixed points: water displacement +0.1/tick rising, lava +0.04/tick.
-pub const SWIM_UP_VELOCITY: f64 = 0.04;
+/// held in liquid (`EntityLivingBase.updateAITick`/`handleJumpLava`:
+/// `motionY += 0.03999999910593033D`). Fixed points: water displacement
+/// +0.1/tick rising, lava +0.04/tick. Confidence: HIGH.
+pub const SWIM_UP_VELOCITY: f64 = 0.03999999910593033;
+/// Creative flight default speed (`PlayerCapabilities.flySpeed = 0.05F`).
+/// Used as the flying `jumpMovementFactor` (doubled when sprinting) and
+/// vertical input is `flySpeed * 3.0F`. Confidence: HIGH.
+pub const FLY_SPEED: f64 = 0.05;
+/// Ladder clamp on horizontal velocity (`float f6 = 0.15F`). Confidence: HIGH.
+pub const LADDER_HORIZONTAL_CLAMP: f64 = 0.15000000596046448;
+/// Ladder downward velocity clamp (`motionY < -0.15D` ⇒ `-0.15D`; double
+/// literal, not f32). Confidence: HIGH.
+pub const LADDER_FALL_CLAMP: f64 = 0.15;
+/// Ladder wall boost (`motionY = 0.2D` when collided horizontally while
+/// on a ladder). Confidence: HIGH.
+pub const LADDER_CLIMB_BOOST: f64 = 0.2;
+/// Liquid shore boost velocity (`motionY = 0.30000001192092896D`).
+/// Confidence: HIGH.
+pub const LIQUID_SHORE_BOOST: f64 = 0.30000001192092896;
+/// Resting dry-ground `motionY` vanilla stores at the end of a grounded
+/// airborne travel (`moveEntity` `Block.onLanded` zeroes motionY, then
+/// `motionY = (0 - 0.08) * 0.9800000190734863`). We reconstruct it at
+/// tick start because the stored boundary `vel.y` is contractually 0 on
+/// ground (see module docs). Confidence: HIGH (derived).
+const RESTING_GROUND_VY: f64 = -GRAVITY_PER_TICK * GRAVITY_DRAG;
 
 /// The world queries player physics (and, via re-export, the collision
 /// module) is allowed to make.
@@ -234,19 +300,26 @@ pub struct Input {
     pub forward: f32,
     /// Strafe axis, −1..=1 (`+1` = left).
     pub strafe: f32,
-    /// Jump held. On dry land fires only on a tick starting
-    /// `on_ground` (no auto bunny-hop buffering in this model; callers
-    /// re-assert per tick). In liquid it instead adds the swim-up
-    /// velocity every tick (see [`SWIM_UP_VELOCITY`]).
+    /// Jump held. On dry land fires only when `on_ground` and
+    /// `jump_ticks == 0` (vanilla `jumpTicks`, 10-tick cooldown, so
+    /// holding jump bunny-hops every 10 ticks when a jump fires); in
+    /// liquid it adds [`SWIM_UP_VELOCITY`] every tick instead; while
+    /// flying it adds `fly_speed * 3` vertical before travel. Release
+    /// resets `jump_ticks` to 0.
     pub jump: bool,
-    /// Sprint held. Multiplies ground (and liquid) acceleration by
-    /// [`SPRINT_SPEED_FACTOR`] and adds [`SPRINT_JUMP_BOOST`] along yaw
-    /// on a dry-land jump. Ignored while sneaking (sneak wins, as in MC).
+    /// Sprint held. Applies the vanilla ×1.3 movement-speed attribute
+    /// modifier to ground acceleration and adds 30% to the air
+    /// `jumpMovementFactor` (`0.02F` → `0.026F`), adds
+    /// [`SPRINT_JUMP_BOOST`] along yaw on a dry-land jump, doubles
+    /// creative flight acceleration, and does **not** change the liquid
+    /// `moveFlying(..., 0.02F)` parameter. Ignored while sneaking
+    /// (sneak wins, as in MC).
     pub sprint: bool,
     /// Sneak held. Scales both input axes by [`SNEAK_INPUT_SCALE`]
     /// before acceleration, enables sneak edge truncation in the move
-    /// (while grounded), and lowers the eye by [`SNEAK_EYE_DROP`] for
-    /// as long as it is held (latched into [`PlayerBody::sneaking`]).
+    /// (while grounded), lowers creative-flight vertical velocity, stops
+    /// downward ladder motion, and lowers the eye by [`SNEAK_EYE_DROP`]
+    /// for as long as it is held (latched into [`PlayerBody::sneaking`]).
     pub sneak: bool,
 }
 
@@ -310,6 +383,17 @@ pub struct PlayerBody {
     /// (vanilla `isInLava`). Water wins if both are somehow overlapped,
     /// matching vanilla's if/else-if branch order.
     pub in_lava: bool,
+    /// Vanilla `EntityLivingBase.jumpTicks`: counts down from 10 after
+    /// a ground jump; a new jump requires it to reach 0 (reset to 0
+    /// whenever jump is not held).
+    pub jump_ticks: u8,
+    /// Vanilla `EntityLivingBase.jumpMovementFactor` (initial field
+    /// value `0.02F`): the air acceleration parameter used by the
+    /// non-flying dry/air branch. Updated at the end of each tick
+    /// (`EntityPlayer.onLivingUpdate` tail) to `speedInAir` plus the
+    /// 30% sprint bonus, so a mid-air sprint change takes effect on
+    /// the following tick exactly as in 1.8.9.
+    pub jump_movement_factor: f32,
 }
 
 impl Default for PlayerBody {
@@ -336,6 +420,8 @@ impl PlayerBody {
             sneaking: false,
             in_water: false,
             in_lava: false,
+            jump_ticks: 0,
+            jump_movement_factor: 0.02_f32,
         }
     }
 
@@ -398,193 +484,483 @@ impl PlayerBody {
         self.yaw = degrees.to_radians();
     }
 
-    /// Advance one tick (20 Hz game tick) under `input` against `world`.
+    /// Advance one tick (20 Hz game tick) under `input` against `world`
+    /// on foot/in liquid (creative flight is [`PlayerBody::tick_flying`]).
     ///
-    /// See the module docs for the exact step order and velocity
-    /// semantics. The displacement itself is performed by
+    /// See the module docs for the exact vanilla 1.8.9 step order and
+    /// velocity semantics. The displacement itself is performed by
     /// [`crate::collision::move_entity_sneak`] (with the sneak flag;
     /// edge truncation is gated on grounded-after-Y inside it), which
-    /// also owns `on_ground` / `collided_*` for this tick. Liquid
-    /// state for the tick is latched into `in_water` / `in_lava` and
-    /// sneak into `sneaking` at tick start.
+    /// also owns `on_ground` / `collided_*` for this tick. Liquid state
+    /// for the tick is latched into `in_water` / `in_lava` and sneak
+    /// into `sneaking` at tick start.
     pub fn tick(&mut self, input: &Input, world: &dyn BlockWorld) {
-        // -- 1. Input axes, sneak scale -----------------------------------
+        self.tick_impl(input, world, false);
+    }
+
+    /// Vanilla creative-flight tick (`capabilities.isFlying`): same
+    /// order as [`PlayerBody::tick`] with the `EntityPlayerSP`
+    /// vertical input (`sneak` −0.15, `jump` +0.15) before the super
+    /// tick and the `EntityPlayer.moveEntityWithHeading` override
+    /// (`jumpMovementFactor = flySpeed * (sprint ? 2 : 1)`, dry/air
+    /// branch even in liquid, final `motionY = d3 * 0.6`). Does not
+    /// auto-disable flight; callers mirror
+    /// `EntityPlayerSP.onLivingUpdate`'s `onGround && isFlying ⇒
+    /// isFlying = false` check after the tick.
+    pub fn tick_flying(&mut self, input: &Input, world: &dyn BlockWorld) {
+        self.tick_impl(input, world, true);
+    }
+
+    fn tick_impl(&mut self, input: &Input, world: &dyn BlockWorld, flying: bool) {
+        // -- 0. Input axes + sneak scale + tick-start liquid detection -----
         let sneak = input.sneak;
         // Sprint while sneaking does nothing (sneak wins, as in MC).
         let sprint = input.sprint && !sneak;
-        let mut move_forward = clamp_axis(input.forward);
-        let mut move_strafe = clamp_axis(input.strafe);
+        let mut move_forward = clamp_axis_f32(input.forward);
+        let mut move_strafe = clamp_axis_f32(input.strafe);
         if sneak {
-            move_forward *= SNEAK_INPUT_SCALE;
-            move_strafe *= SNEAK_INPUT_SCALE;
+            // MovementInputFromOptions: `moveStrafe = (float)((double)moveStrafe * 0.3D)`
+            move_forward = (f64::from(move_forward) * 0.3) as f32;
+            move_strafe = (f64::from(move_strafe) * 0.3) as f32;
         }
-        // Latch sneak for the eye height (and callers) before anything
-        // else reads body state this tick.
         self.sneaking = sneak;
 
-        // -- 0. Liquid detection at the tick-start position ----------------
-        // Vanilla `handleWaterMovement` (in `onEntityUpdate`, before
-        // living movement) flags water/lava from the blocks overlapped
-        // by the bounding box. The liquid branch then wins over both
-        // the ground and air branches for the whole tick, even when
-        // standing on the bed — exactly as vanilla's if/else-if chain
-        // in `moveEntityWithHeading` does.
+        // Vanilla `handleWaterMovement` (in `Entity.onEntityUpdate`,
+        // before living movement) flags water from the AABB
+        // `expand(0,-0.4,0).contract(0.001)`; `isInLava` tests
+        // `expand(-0.1,-0.4,-0.1)` for Material.lava. Latch both at
+        // tick start (position does not change before travel).
         let (in_water, in_lava) = liquid_state(self, world);
         self.in_water = in_water;
         self.in_lava = in_lava;
-        // (drag, gravity) for the liquid branch, if any. Water checked
-        // first, matching vanilla's branch order.
-        let liquid: Option<(f64, f64)> = if in_water {
-            Some((WATER_DRAG, LIQUID_GRAVITY_PER_TICK))
-        } else if in_lava {
-            Some((LAVA_DRAG, LIQUID_GRAVITY_PER_TICK))
-        } else {
-            None
-        };
 
-        // -- Support friction / acceleration parameter ---------------------
-        // Decided from `on_ground` *at tick start* (the end state of last
-        // tick's move) and the slipperiness of the block supporting the
-        // feet. Ground: f = S * 0.91, a = GROUND_ACCEL * (0.6 / S)^3
-        // (× sprint factor). Air: f = 0.91, a = AIR_ACCEL. Liquid:
-        // f = liquid drag, a = WATER_ACCEL (× sprint factor).
-        // The same `f` is reused for the post-move friction in step 5.
-        let (friction, accel_param) = if let Some((drag, _)) = liquid {
-            let sprint_factor = if sprint { SPRINT_SPEED_FACTOR } else { 1.0 };
-            (drag, WATER_ACCEL * sprint_factor)
-        } else if self.on_ground {
-            let slip = support_slipperiness(self, world);
-            let sprint_factor = if sprint { SPRINT_SPEED_FACTOR } else { 1.0 };
-            let a = GROUND_ACCEL * (0.6 / slip).powi(3) * sprint_factor;
-            (slip * FRICTION_BASE, a)
-        } else {
-            (FRICTION_BASE, AIR_ACCEL)
-        };
-
-        // -- 2. Jump / swim-up ----------------------------------------------
-        // Liquid wins over the ground jump (vanilla checks inWater /
-        // inLava before onGround): holding jump adds SWIM_UP_VELOCITY
-        // pre-move each tick — no 0.42 set, no sprint-jump boost.
-        if liquid.is_some() {
+        // -- 1. Flight vertical input (EntityPlayerSP pre-super) -----------
+        let mut motion = self.vel;
+        if flying {
+            let step = f64::from(FLY_SPEED_F32 * 3.0_f32);
+            if sneak {
+                motion[1] -= step;
+            }
             if input.jump {
-                self.vel[1] += SWIM_UP_VELOCITY;
-            }
-        } else if input.jump && self.on_ground {
-            self.vel[1] = JUMP_VELOCITY;
-            if sprint {
-                let fwd = self.forward_xz();
-                self.vel[0] += SPRINT_JUMP_BOOST * fwd[0];
-                self.vel[2] += SPRINT_JUMP_BOOST * fwd[1];
+                motion[1] += step;
             }
         }
 
-        // -- 3. Horizontal acceleration (`moveFlying` normalisation) -------
-        // len² < 1e-4 ⇒ no accel. Otherwise scale = accel_param / len with
-        // len floored at 1: partial analog input gives proportional
-        // accel, diagonals are scaled down to the accel parameter.
-        let len2 = move_forward * move_forward + move_strafe * move_strafe;
-        if len2 >= 1e-4 {
-            let mut len = len2.sqrt();
-            if len < 1.0 {
-                len = 1.0;
-            }
-            let scale = accel_param / len;
-            let f_comp = move_forward * scale;
-            let s_comp = move_strafe * scale;
-            let (sin_yaw, cos_yaw) = f64::from(self.yaw).sin_cos();
-            // MC rotation: +strafe is the player's left.
-            self.vel[0] += s_comp * cos_yaw - f_comp * sin_yaw;
-            self.vel[2] += f_comp * cos_yaw + s_comp * sin_yaw;
+        // -- 2. jumpTicks, snap, jump block --------------------------------
+        if self.jump_ticks > 0 {
+            self.jump_ticks -= 1;
         }
-
-        // -- 4. Move (collision owns pos + contact flags) ------------------
-        // Sneak wiring: always route through move_entity_sneak with
-        // the sneak flag. Its contract gates edge truncation on the
-        // grounded-after-Y state (vanilla's isSneaking() && onGround
-        // check inside moveEntity), so passing the flag while airborne
-        // is a no-op there and sneaking on the ground at a ledge stops
-        // flush at the edge instead of falling off.
-        crate::collision::move_entity_sneak(self, world, sneak);
-
-        // -- 5. Post-move horizontal friction ------------------------------
-        self.vel[0] *= friction;
-        self.vel[2] *= friction;
-
-        // -- 6. Post-move gravity -------------------------------------------
-        // Liquid: vy = vy * drag - 0.02 (drag multiply first, gravity
-        // second, as in vanilla's branches). Terminal sink: water
-        // -0.02/(1-0.8) = -0.1/tick, lava -0.02/(1-0.5) = -0.04/tick.
-        if self.on_ground {
-            self.vel[1] = 0.0;
-        } else if let Some((drag, gravity)) = liquid {
-            self.vel[1] = self.vel[1] * drag - gravity;
+        // Dry grounded body: reconstruct vanilla's resting -0.0784
+        // motionY (see module docs; stored vel.y is contractually 0).
+        if !in_water && !in_lava && !flying && self.on_ground && self.vel[1] == 0.0 {
+            motion[1] = RESTING_GROUND_VY;
+        }
+        for v in motion.iter_mut() {
+            if v.abs() < SMALL_VY_SNAP {
+                *v = 0.0;
+            }
+        }
+        if input.jump {
+            if in_water || in_lava {
+                motion[1] += SWIM_UP_VELOCITY;
+            } else if self.on_ground && self.jump_ticks == 0 {
+                motion[1] = JUMP_VELOCITY;
+                if sprint {
+                    let (sin, cos) = self.yaw.sin_cos();
+                    motion[0] -= f64::from(sin * 0.2_f32);
+                    motion[2] += f64::from(cos * 0.2_f32);
+                }
+                self.jump_ticks = 10;
+            }
         } else {
-            self.vel[1] = (self.vel[1] - GRAVITY_PER_TICK) * GRAVITY_DRAG;
+            self.jump_ticks = 0;
         }
 
-        // -- 7. Small-vy snap -----------------------------------------------
-        if self.vel[1].abs() < SMALL_VY_SNAP {
+        // -- 3. Input decay (per tick, on the freshly-read axes) -----------
+        move_strafe *= 0.98_f32;
+        move_forward *= 0.98_f32;
+
+        let old_pos = self.pos;
+        let old_y = old_pos[1];
+        let pre_travel_vy = motion[1];
+        let mut store_zero_vy_on_ground = false;
+
+        // -- 4. Travel: branch selection (vanilla nested if/else) ----------
+        if !in_water || flying {
+            if !in_lava || flying {
+                // -- dry / air (and creative flight) branch -----------------
+                // f4 pre-move (onGround is still the tick-start value).
+                let f4_pre: f32 = if self.on_ground {
+                    support_slipperiness_f32(self, world) * 0.91_f32
+                } else {
+                    0.91_f32
+                };
+                let f: f32 = 0.16277136_f32 / (f4_pre * f4_pre * f4_pre);
+                let f5: f32 = if self.on_ground {
+                    get_ai_move_speed(sprint) * f
+                } else if flying {
+                    FLY_SPEED_F32 * if sprint { 2.0_f32 } else { 1.0_f32 }
+                } else {
+                    self.jump_movement_factor
+                };
+                move_flying(&mut motion, move_strafe, move_forward, f5, self.yaw);
+
+                // Ladder clamp before the move (pre-move position).
+                if is_on_ladder(self, world) {
+                    motion[0] = motion[0].clamp(-LADDER_HORIZONTAL_CLAMP, LADDER_HORIZONTAL_CLAMP);
+                    motion[2] = motion[2].clamp(-LADDER_HORIZONTAL_CLAMP, LADDER_HORIZONTAL_CLAMP);
+                    if motion[1] < -LADDER_FALL_CLAMP {
+                        motion[1] = -LADDER_FALL_CLAMP;
+                    }
+                    if sneak && motion[1] < 0.0 {
+                        motion[1] = 0.0;
+                    }
+                }
+
+                move_and_apply_clamps(self, world, sneak, &mut motion, old_pos);
+
+                let ladder_boost = self.collided_horizontally && is_on_ladder(self, world);
+                if ladder_boost {
+                    motion[1] = LADDER_CLIMB_BOOST;
+                }
+                motion[1] -= GRAVITY_PER_TICK;
+                motion[1] *= GRAVITY_DRAG;
+                motion[0] *= f64::from(f4_pre);
+                motion[2] *= f64::from(f4_pre);
+                if flying {
+                    // EntityPlayer.moveEntityWithHeading flight override:
+                    // restore motionY = d3 * 0.6 and discard gravity.
+                    motion[1] = pre_travel_vy * 0.6;
+                } else if self.on_ground && !ladder_boost {
+                    // Resting ground contract: store 0 rather than the
+                    // vanilla post-gravity -0.0784; tick start reconstructs
+                    // it. A ladder wall boost must survive as real upward
+                    // motion even while onGround is still true.
+                    store_zero_vy_on_ground = true;
+                }
+            } else {
+                // -- lava branch -------------------------------------------------
+                move_flying(&mut motion, move_strafe, move_forward, 0.02_f32, self.yaw);
+                move_and_apply_clamps(self, world, sneak, &mut motion, old_pos);
+                motion[0] *= LAVA_DRAG;
+                motion[1] *= LAVA_DRAG;
+                motion[2] *= LAVA_DRAG;
+                motion[1] -= LIQUID_GRAVITY_PER_TICK;
+                if self.collided_horizontally
+                    && is_offset_position_in_liquid(
+                        self,
+                        world,
+                        [
+                            motion[0],
+                            motion[1] + 0.6000000238418579 - self.pos[1] + old_y,
+                            motion[2],
+                        ],
+                    )
+                {
+                    motion[1] = LIQUID_SHORE_BOOST;
+                }
+            }
+        } else {
+            // -- water branch --------------------------------------------------
+            // Depth Strider not modelled: f1 = 0.8F, f2 = 0.02F.
+            let f1: f32 = 0.8_f32;
+            let f2: f32 = 0.02_f32;
+            move_flying(&mut motion, move_strafe, move_forward, f2, self.yaw);
+            move_and_apply_clamps(self, world, sneak, &mut motion, old_pos);
+            motion[0] *= f64::from(f1);
+            motion[1] *= 0.800000011920929;
+            motion[2] *= f64::from(f1);
+            motion[1] -= LIQUID_GRAVITY_PER_TICK;
+            if self.collided_horizontally
+                && is_offset_position_in_liquid(
+                    self,
+                    world,
+                    [
+                        motion[0],
+                        motion[1] + 0.6000000238418579 - self.pos[1] + old_y,
+                        motion[2],
+                    ],
+                )
+            {
+                motion[1] = LIQUID_SHORE_BOOST;
+            }
+        }
+
+        self.vel = motion;
+        if store_zero_vy_on_ground {
             self.vel[1] = 0.0;
         }
+        // EntityPlayer.onLivingUpdate tail (runs after the living
+        // travel every tick): jumpMovementFactor = speedInAir (+30%
+        // while sprinting), consumed by the next tick's air branch.
+        self.jump_movement_factor = jump_movement_factor(sprint);
     }
 }
 
+/// f32 literal 0.05F widened to f64 only for docs/tests; used as f32 at
+/// the call sites so the Java float products round identically.
+const FLY_SPEED_F32: f32 = FLY_SPEED as f32;
+
 /// Clamp an input axis to −1..=1; non-finite input counts as 0.
-fn clamp_axis(v: f32) -> f64 {
+fn clamp_axis_f32(v: f32) -> f32 {
     if v.is_finite() {
-        f64::from(v.clamp(-1.0, 1.0))
+        v.clamp(-1.0, 1.0)
     } else {
         0.0
     }
 }
 
-/// Which liquids the body AABB overlaps right now, as
-/// `(in_water, in_lava)` — vanilla `handleWaterMovement`'s
-/// `isAABBInMaterial` test, adapted to this crate's `BlockWorld`:
-/// every block the AABB overlaps (flush faces excluded, see the
-/// `1e-7` shrink below) is classified by id (water 8/9, lava 10/11),
-/// falling back to the trait's [`BlockWorld::is_liquid`] as water for
-/// any exotic liquid a world impl reports. Surface-height fractions
-/// (vanilla water surfaces sit at 0.875 of the top block) are not
-/// modelled: detection is per overlapped block, as elsewhere in this
-/// crate's collision model.
-fn liquid_state(body: &PlayerBody, world: &dyn BlockWorld) -> (bool, bool) {
-    const EPS: f64 = 1e-7;
-    let (min, max) = body.bounding_box();
+/// `getAIMoveSpeed()`: `movementSpeed` attribute (0.10000000149011612D)
+/// with the sprint modifier applied (Operation 2: `×(1 + 0.30000001192092896D)`)
+/// then cast to float exactly as `setAIMoveSpeed((float)…)`. Returns f32.
+fn get_ai_move_speed(sprint: bool) -> f32 {
+    let base = PLAYER_WALK_SPEED;
+    let value = if sprint {
+        base * SPRINT_SPEED_FACTOR
+    } else {
+        base
+    };
+    value as f32
+}
+
+/// `jumpMovementFactor`: `speedInAir` (0.02F), plus `speedInAir * 0.3D`
+/// (computed in double, then cast to float) while sprinting. f32 result.
+fn jump_movement_factor(sprint: bool) -> f32 {
+    let speed_in_air = 0.02_f32;
+    if sprint {
+        (f64::from(speed_in_air) + f64::from(speed_in_air) * 0.3) as f32
+    } else {
+        speed_in_air
+    }
+}
+
+/// Vanilla `Entity.moveFlying(strafe, forward, friction)` in exact f32
+/// arithmetic: normalise input (len² < 1e-4 ⇒ no accel; len floored at 1;
+/// diagonals scaled down to `friction`), rotate by yaw, add to motion.
+fn move_flying(motion: &mut [f64; 3], mut strafe: f32, mut forward: f32, friction: f32, yaw: f32) {
+    let mut f = strafe * strafe + forward * forward;
+    if f >= 1.0e-4_f32 {
+        f = f.sqrt();
+        if f < 1.0_f32 {
+            f = 1.0_f32;
+        }
+        f = friction / f;
+        strafe *= f;
+        forward *= f;
+        let (sin, cos) = yaw.sin_cos();
+        motion[0] += f64::from(strafe * cos - forward * sin);
+        motion[2] += f64::from(forward * cos + strafe * sin);
+    }
+}
+
+/// Move the body through `collision::move_entity_sneak`, then apply
+/// `Entity.moveEntity`'s per-axis velocity zeroing:
+/// - X/Z displacement clamped by a block zeroes that component;
+/// - any Y clamp (`Block.onLanded` default) zeroes `motionY`.
+///
+/// The collision module exposes one combined `collided_horizontally`
+/// flag; per-axis clamp detection compares the actual axis displacement
+/// with the intended (pre-move) `motion` component. Sneak edge
+/// truncation can false-positive here (position unchanged; see module
+/// docs).
+fn move_and_apply_clamps(
+    body: &mut PlayerBody,
+    world: &dyn BlockWorld,
+    sneak: bool,
+    motion: &mut [f64; 3],
+    old_pos: [f64; 3],
+) {
+    body.vel = *motion;
+    crate::collision::move_entity_sneak(body, world, sneak);
+    let moved_x = body.pos[0] - old_pos[0];
+    let moved_z = body.pos[2] - old_pos[2];
+    let clamped_x = body.collided_horizontally && (moved_x - motion[0]).abs() > 1e-7;
+    let clamped_z = body.collided_horizontally && (moved_z - motion[2]).abs() > 1e-7;
+    if body.collided_vertically {
+        motion[1] = 0.0;
+    }
+    if clamped_x {
+        motion[0] = 0.0;
+    }
+    if clamped_z {
+        motion[2] = 0.0;
+    }
+}
+
+/// `isOnLadder()`: block at `(floor(posX), floor(bbox.minY), floor(posZ))`
+/// is climbable (ladder/vine). Our bounding box minY equals `pos[1]`.
+fn is_on_ladder(body: &PlayerBody, world: &dyn BlockWorld) -> bool {
+    let bx = body.pos[0].floor() as i32;
+    let by = body.pos[1].floor() as i32;
+    let bz = body.pos[2].floor() as i32;
+    world.is_climbable(bx, by, bz)
+}
+
+/// Material test with vanilla `World.isMaterialInBB` block range:
+/// x/z `floor(min) .. floor(max + 1)`, y likewise (upper exclusive).
+fn material_in_bb<F: Fn(i32, i32, i32) -> bool>(min: [f64; 3], max: [f64; 3], pred: F) -> bool {
     let x0 = min[0].floor() as i32;
-    let x1 = (max[0] - EPS).floor() as i32;
+    let x1 = (max[0] + 1.0).floor() as i32;
     let y0 = min[1].floor() as i32;
-    let y1 = (max[1] - EPS).floor() as i32;
+    let y1 = (max[1] + 1.0).floor() as i32;
     let z0 = min[2].floor() as i32;
-    let z1 = (max[2] - EPS).floor() as i32;
-    let (mut water, mut lava) = (false, false);
-    for bx in x0..=x1 {
-        for by in y0..=y1 {
-            for bz in z0..=z1 {
-                match world.block_at(bx, by, bz).id().get() {
-                    8 | 9 => water = true,
-                    10 | 11 => lava = true,
-                    _ => {
-                        if world.is_liquid(bx, by, bz) {
-                            water = true;
-                        }
+    let z1 = (max[2] + 1.0).floor() as i32;
+    for bx in x0..x1 {
+        for by in y0..y1 {
+            for bz in z0..z1 {
+                if pred(bx, by, bz) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Exact 1.8.9 `AxisAlignedBB.expand` (subtracts from min, adds to max;
+/// negative values shrink) followed by `contract` (adds to min, subtracts
+/// from max).
+fn expand_contract(min: [f64; 3], max: [f64; 3], e: [f64; 3], c: f64) -> ([f64; 3], [f64; 3]) {
+    (
+        [min[0] - e[0] + c, min[1] - e[1] + c, min[2] - e[2] + c],
+        [max[0] + e[0] - c, max[1] + e[1] - c, max[2] + e[2] - c],
+    )
+}
+
+/// Vanilla `handleWaterMovement` AABB:
+/// `expand(0.0, -0.4000000059604645, 0.0).contract(0.001, 0.001, 0.001)`
+/// (shrunk 0.400000006 + 0.001 vertically from both ends, 0.001 in x/z).
+fn water_aabb(min: [f64; 3], max: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    expand_contract(min, max, [0.0, -0.4000000059604645, 0.0], 0.001)
+}
+
+/// Vanilla `isInLava` AABB:
+/// `expand(-0.10000000149011612, -0.4000000059604645, -0.10000000149011612)`.
+fn lava_aabb(min: [f64; 3], max: [f64; 3]) -> ([f64; 3], [f64; 3]) {
+    expand_contract(
+        min,
+        max,
+        [
+            -0.10000000149011612,
+            -0.4000000059604645,
+            -0.10000000149011612,
+        ],
+        0.0,
+    )
+}
+
+fn is_water_state(state: BlockState) -> bool {
+    matches!(state.id().get(), 8 | 9)
+}
+
+fn is_lava_state(state: BlockState) -> bool {
+    matches!(state.id().get(), 10 | 11)
+}
+
+/// Which liquids the body detects at the tick-start position, as
+/// `(in_water, in_lava)`:
+/// - water: `World.handleMaterialAcceleration(water_aabb, Material.water)`
+///   block range (= `isMaterialInBB` range), ids 8/9, falling back to
+///   `BlockWorld::is_liquid` for exotic non-lava liquids;
+/// - lava: `isInLava()` = `World.isMaterialInBB(lava_aabb, Material.lava)`
+///   block range, ids 10/11.
+fn liquid_state(body: &PlayerBody, world: &dyn BlockWorld) -> (bool, bool) {
+    let (min, max) = body.bounding_box();
+    let (wmin, wmax) = water_aabb(min, max);
+    let (lmin, lmax) = lava_aabb(min, max);
+    let water = material_in_bb(wmin, wmax, |x, y, z| {
+        let state = world.block_at(x, y, z);
+        if is_water_state(state) {
+            true
+        } else {
+            !is_lava_state(state) && world.is_liquid(x, y, z)
+        }
+    });
+    let lava = material_in_bb(lmin, lmax, |x, y, z| is_lava_state(world.block_at(x, y, z)));
+    (water, lava)
+}
+
+/// `Entity.isOffsetPositionInLiquid(x, y, z)`:
+/// `isLiquidPresentInAABB(bbox.offset(x, y, z))`, where
+/// `isLiquidPresentInAABB(bb)` is
+/// `getCollidingBoundingBoxes(this, bb).isEmpty() && !world.isAnyLiquid(bb)`
+/// (not a typo: the source returns true when the offset AABB has no
+/// collision boxes *and* no liquid — used for the shore jump-out boost).
+fn is_offset_position_in_liquid(
+    body: &PlayerBody,
+    world: &dyn BlockWorld,
+    offset: [f64; 3],
+) -> bool {
+    let (min, max) = body.bounding_box();
+    let bb_min = [min[0] + offset[0], min[1] + offset[1], min[2] + offset[2]];
+    let bb_max = [max[0] + offset[0], max[1] + offset[1], max[2] + offset[2]];
+
+    // getCollidingBoundingBoxes scans x/z floor(min)..floor(max+1) and
+    // y floor(min)-1 .. floor(max+1) (the extra block below for fence/
+    // wall shapes); a box counts if it strictly intersects bb.
+    let x0 = bb_min[0].floor() as i32;
+    let x1 = (bb_max[0] + 1.0).floor() as i32;
+    let y0 = bb_min[1].floor() as i32 - 1;
+    let y1 = (bb_max[1] + 1.0).floor() as i32;
+    let z0 = bb_min[2].floor() as i32;
+    let z1 = (bb_max[2] + 1.0).floor() as i32;
+    for bx in x0..x1 {
+        for by in y0..y1 {
+            for bz in z0..z1 {
+                let state = world.block_at(bx, by, bz);
+                if state.is_air() {
+                    continue;
+                }
+                for b in crate::collision::collision_template(state) {
+                    let bmin_x = f64::from(bx as f32 + b[0]);
+                    let bmin_y = f64::from(by as f32 + b[1]);
+                    let bmin_z = f64::from(bz as f32 + b[2]);
+                    let bmax_x = f64::from(bx as f32 + b[3]);
+                    let bmax_y = f64::from(by as f32 + b[4]);
+                    let bmax_z = f64::from(bz as f32 + b[5]);
+                    let intersects = bmin_x < bb_max[0]
+                        && bmax_x > bb_min[0]
+                        && bmin_y < bb_max[1]
+                        && bmax_y > bb_min[1]
+                        && bmin_z < bb_max[2]
+                        && bmax_z > bb_min[2];
+                    if intersects {
+                        return false;
                     }
                 }
             }
         }
     }
-    (water, lava)
+
+    // World.isAnyLiquid: inclusive floor(min)..=floor(max) on all axes.
+    let lx0 = bb_min[0].floor() as i32;
+    let lx1 = bb_max[0].floor() as i32;
+    let ly0 = bb_min[1].floor() as i32;
+    let ly1 = bb_max[1].floor() as i32;
+    let lz0 = bb_min[2].floor() as i32;
+    let lz1 = bb_max[2].floor() as i32;
+    for bx in lx0..=lx1 {
+        for by in ly0..=ly1 {
+            for bz in lz0..=lz1 {
+                let state = world.block_at(bx, by, bz);
+                if is_water_state(state) || is_lava_state(state) || world.is_liquid(bx, by, bz) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
-/// Slipperiness of the block directly supporting the feet (the block
-/// whose top the feet rest on: `floor(pos.y - ε)` at the feet centre).
-/// Non-finite/non-positive values from a world impl fall back to the
-/// vanilla default 0.6 (the `(0.6 / S)^3` term must never blow up).
-fn support_slipperiness(body: &PlayerBody, world: &dyn BlockWorld) -> f64 {
+/// Slipperiness of the block under the feet as vanilla reads it:
+/// `(floor(posX), floor(bbox.minY) - 1, floor(posZ))`. Non-finite/
+/// non-positive values from a world impl fall back to the vanilla
+/// default 0.6.
+fn support_slipperiness_f32(body: &PlayerBody, world: &dyn BlockWorld) -> f32 {
     let bx = body.pos[0].floor() as i32;
-    let by = (body.pos[1] - 0.01).floor() as i32;
+    let by = body.pos[1].floor() as i32 - 1;
     let bz = body.pos[2].floor() as i32;
-    let s = f64::from(world.slipperiness_at(bx, by, bz));
+    let s = world.slipperiness_at(bx, by, bz);
     if s.is_finite() && s > 0.0 {
         s
     } else {
@@ -612,6 +988,15 @@ mod tests {
 
         fn slipperiness_at(&self, _x: i32, _y: i32, _z: i32) -> f32 {
             0.6 // stone
+        }
+    }
+
+    /// Empty world for creative-flight trajectories (no floor).
+    struct AirWorld;
+
+    impl BlockWorld for AirWorld {
+        fn block_at(&self, _x: i32, _y: i32, _z: i32) -> BlockState {
+            BlockState::AIR
         }
     }
 
@@ -659,23 +1044,120 @@ mod tests {
             last_delta =
                 ((body.pos[0] - before[0]).powi(2) + (body.pos[2] - before[2]).powi(2)).sqrt();
         }
-        // Observed MC walk speed: 0.2159 blocks/tick. Steady state of
-        // u = f·u + a with f = 0.6·0.91 = 0.546, a = 0.098 (see the
-        // GROUND_ACCEL flag): 0.098 / (1 − 0.546) = 0.21586.
-        let expected = 0.2159;
+        // Vanilla 1.8.9 steady dry walk displacement:
+        // input 1.0 * 0.98F (EntityLivingBase.onLivingUpdate decay) fed
+        // to moveFlying with f5 = getAIMoveSpeed() * f where
+        // f = 0.16277136F / f4^3 and f4 = 0.6F * 0.91F = 0.54600006.
+        // Steady displacement = a / (1 - f4) = 0.21585904 blocks/tick
+        // (a = 0.98F * 0.1F * f = 0.09799999 blocks/tick).
+        let expected = 0.21585903893404823;
         let rel_err = (last_delta - expected).abs() / expected;
         assert!(
-            rel_err < 0.01,
+            rel_err < 1e-4,
             "steady walk {last_delta} blocks/tick, expected ~{expected} (rel err {rel_err})"
         );
-        // Tick-boundary velocity is post-friction: vel = displacement · f.
+        // Tick-boundary velocity is post-friction: vel = displacement * f4.
+        let f4 = f64::from(0.6_f32 * 0.91_f32);
         let post = (body.vel[0].powi(2) + body.vel[2].powi(2)).sqrt();
+        let expected_post = expected * f4;
         assert!(
-            (post - expected * 0.546).abs() / (expected * 0.546) < 0.01,
-            "post-friction vel {post}, expected ~{}",
-            expected * 0.546
+            (post - expected_post).abs() / expected_post < 1e-4,
+            "post-friction vel {post}, expected ~{expected_post}"
         );
         assert!(body.on_ground);
+    }
+
+    #[test]
+    fn walk_acceleration_curve_20_ticks_matches_vanilla() {
+        // Trajectory pin from standstill on stone, full forward input,
+        // 20 ticks: displacement per tick from
+        // EntityLivingBase.onLivingUpdate (0.98F input decay) +
+        // moveEntityWithHeading + Entity.moveFlying + Entity.moveEntity.
+        let (mut body, world) = settled_body();
+        let walk = Input::new(1.0, 0.0);
+        let expected: [f64; 20] = [
+            0.09799998998641968,
+            0.1515079907340997,
+            0.18072336253577514,
+            0.19667495739230967,
+            0.20538452919561712,
+            0.21013995595257828,
+            0.21273641926346532,
+            0.21415408839587546,
+            0.21492813583207915,
+            0.2153507657813356,
+            0.21558152176043288,
+            0.21570751453965453,
+            0.2157763066050995,
+            0.21581386707719563,
+            0.2158343750973417,
+            0.21584557247764247,
+            0.21585168624799644,
+            0.21585502436699766,
+            0.21585684698018426,
+            0.21585784212709935,
+        ];
+        for (tick, want) in expected.iter().enumerate() {
+            let before = body.pos;
+            body.tick(&walk, &world);
+            let dx = body.pos[0] - before[0];
+            let dz = body.pos[2] - before[2];
+            assert!(dx.abs() < 1e-12, "tick {} drifted x by {dx}", tick + 1);
+            assert!(
+                (dz - want).abs() < 1e-9,
+                "tick {} displacement {dz}, expected {want}",
+                tick + 1
+            );
+            assert!(body.on_ground);
+        }
+    }
+
+    #[test]
+    fn five_second_walk_and_sprint_distance() {
+        // 100 ticks = 5 s at 20 Hz, from rest on flat stone.
+        // Walk: 21.3263 blocks (steady-rate comparison 21.5860).
+        // Sprint: 27.7242 blocks (steady-rate comparison 28.0617).
+        let walk = Input::new(1.0, 0.0);
+        let sprint = Input {
+            forward: 1.0,
+            sprint: true,
+            ..Input::IDLE
+        };
+
+        let (mut walker, world) = settled_body();
+        for _ in 0..100 {
+            walker.tick(&walk, &world);
+        }
+        assert!(
+            ((walker.pos[2] - 0.5) - 21.326302427741016).abs() < 1e-6,
+            "5s walk distance {}",
+            walker.pos[2] - 0.5
+        );
+
+        let (mut sprinter, world) = settled_body();
+        for _ in 0..100 {
+            sprinter.tick(&sprint, &world);
+        }
+        assert!(
+            ((sprinter.pos[2] - 0.5) - 27.724191858974702).abs() < 1e-6,
+            "5s sprint distance {}",
+            sprinter.pos[2] - 0.5
+        );
+
+        // Steady sprint speed: f5 = 0.1F*1.3 * f; accel = 0.98F*f5 =
+        // 0.12739998; displacement = accel / (1 - f4) = 0.28061674.
+        let (mut body, world) = settled_body();
+        let mut last = 0.0;
+        for _ in 0..60 {
+            let before = body.pos;
+            body.tick(&sprint, &world);
+            last = ((body.pos[0] - before[0]).powi(2) + (body.pos[2] - before[2]).powi(2)).sqrt();
+        }
+        let expected = 0.2806167374854845;
+        assert!(
+            (last - expected).abs() < 1e-6,
+            "sprint steady {last}, expected {expected}"
+        );
     }
 
     #[test]
@@ -693,21 +1175,21 @@ mod tests {
             last_delta =
                 ((body.pos[0] - before[0]).powi(2) + (body.pos[2] - before[2]).powi(2)).sqrt();
         }
-        // Single-axis sneak: input 0.3 survives moveFlying normalisation
-        // (len floored at 1), so accel and steady speed scale by 0.3.
-        let expected = 0.2159 * SNEAK_INPUT_SCALE;
+        // MovementInputFromOptions scales both axes by 0.3D while
+        // sneaking; with the per-tick 0.98F decay the steady speed is
+        // 0.21585904 * 0.3 = 0.0647577 blocks/tick.
+        let expected = 0.21585903893404823 * 0.3;
+        let rel_err = (last_delta - expected).abs() / expected;
         assert!(
-            (last_delta - expected).abs() / expected < 0.01,
+            rel_err < 1e-3,
             "sneak walk {last_delta}, expected ~{expected}"
         );
     }
 
     #[test]
-    fn jump_apex_height() {
+    fn jump_arc_apex_and_landing_tick() {
         let (mut body, world) = settled_body();
         let start_y = body.pos[1];
-        let mut apex = start_y;
-        // Jump tick, then idle until well past landing.
         body.tick(
             &Input {
                 jump: true,
@@ -715,22 +1197,76 @@ mod tests {
             },
             &world,
         );
-        apex = apex.max(body.pos[1]);
-        for _ in 0..20 {
-            body.tick(&Input::IDLE, &world);
-            apex = apex.max(body.pos[1]);
-        }
-        // Nominal MC jump apex ≈ 1.252 blocks. With the specified
-        // post-gravity small-vy snap, the final +0.0030 rising tick is
-        // zeroed before it can displace, giving ≈1.2492 — inside the
-        // 0.01 tolerance either way.
-        let height = apex - start_y;
+        assert_eq!(body.jump_ticks, 10);
+        // Vanilla 1.8.9 jump arc: motionY = 0.42F on the jump tick;
+        // post-tick gravity (vy - 0.08) * 0.9800000190734863; tick-
+        // start snap |vy| < 0.005 -> 0 (so the +0.003017 tick is
+        // zeroed before it displaces).
+        let ys: [f64; 12] = [
+            0.4200000000000017,
+            0.7532000064849882,
+            1.0013360176696864,
+            1.16610931183763,
+            1.249187141739128,
+            1.249187141739128,
+            1.1707871402132497,
+            1.0155551356966441,
+            0.7850277667836849,
+            0.48071093932614417,
+            0.10408044108748982,
+            0.0,
+        ];
         assert!(
-            (height - 1.252).abs() < 0.01,
-            "jump apex {height} blocks, expected ~1.252"
+            (body.pos[1] - start_y - ys[0]).abs() < 1e-12,
+            "tick 1 y {}",
+            body.pos[1] - start_y
         );
-        assert!(body.on_ground);
+        let mut apex = body.pos[1] - start_y;
+        let mut landed_tick = None;
+        for (i, want) in ys.iter().enumerate().skip(1) {
+            body.tick(&Input::IDLE, &world);
+            let y = body.pos[1] - start_y;
+            apex = apex.max(y);
+            assert!(
+                (y - want).abs() < 1e-9,
+                "jump tick {} y {y}, expected {want}",
+                i + 1
+            );
+            if body.on_ground && landed_tick.is_none() {
+                landed_tick = Some(i + 1);
+            }
+        }
+        assert!(
+            (apex - 1.249187141739128).abs() < 1e-9,
+            "jump apex {apex} blocks"
+        );
+        assert_eq!(landed_tick, Some(12), "first grounded tick after jump");
         assert_eq!(body.pos[1], start_y);
+    }
+
+    #[test]
+    fn holding_jump_fires_every_12_ticks_due_to_jump_ticks() {
+        // jumpTicks = 10 after jump(); it decrements at the start of
+        // each following tick, and a new jump requires being grounded
+        // with jumpTicks == 0: 1-tick rise start, land on tick 12,
+        // next jump on tick 13 (period 12 ticks).
+        let (mut body, world) = settled_body();
+        let jump = Input {
+            jump: true,
+            ..Input::IDLE
+        };
+        let mut fired = Vec::new();
+        let mut prev_vy = 0.0;
+        for tick in 1..=60 {
+            let before = body.pos[1];
+            body.tick(&jump, &world);
+            if body.vel[1] > 0.05 && prev_vy <= 0.05 {
+                fired.push(tick);
+                assert!(body.pos[1] > before);
+            }
+            prev_vy = body.vel[1];
+        }
+        assert_eq!(fired, vec![1, 13, 25, 37, 49]);
     }
 
     #[test]
@@ -761,21 +1297,189 @@ mod tests {
         let sprint_dz = sprinter.pos[2] - before[2];
         let sprint_dy = sprinter.pos[1] - before[1];
 
-        // Same vertical jump...
+        // Same vertical jump: jump() sets motionY = 0.42F.
         assert!((walk_dy - JUMP_VELOCITY).abs() < 1e-9);
         assert!((sprint_dy - JUMP_VELOCITY).abs() < 1e-9);
-        // ...walk displacement is just ground accel (0.098). Tolerance
-        // 1e-6: slipperiness comes back as f32, so (0.6/S)^3 carries
-        // ~1e-7 relative error from the f32 representation of 0.6.
-        assert!((walk_dz - GROUND_ACCEL).abs() < 1e-6, "walk_dz {walk_dz}");
-        // ...sprint adds the 0.2 boost plus accel × (1.3 − 1) = 0.0294.
-        let expected_diff = SPRINT_JUMP_BOOST + GROUND_ACCEL * (SPRINT_SPEED_FACTOR - 1.0);
+        // Ground movement tick accel = 0.98F (input decay) * f5 where
+        // f5 = getAIMoveSpeed() * 0.16277136F / f4^3 = 0.1F * f, f32.
+        let walk_accel = 0.09799998998641968;
+        assert!((walk_dz - walk_accel).abs() < 1e-9, "walk_dz {walk_dz}");
+        // Sprint adds jump()'s 0.2F boost along yaw plus the 30%
+        // movement-speed attribute modifier on ground accel:
+        // 0.098F * 1.3 = 0.12739998 vs 0.09799999.
+        let expected_diff = SPRINT_JUMP_BOOST + walk_accel * (SPRINT_SPEED_FACTOR - 1.0);
         let diff = sprint_dz - walk_dz;
         assert!(
             (diff - expected_diff).abs() < 1e-6,
             "sprint-jump extra displacement {diff}, expected {expected_diff}"
         );
         assert!(sprint_dz > walk_dz);
+    }
+
+    #[test]
+    fn creative_flight_accel_and_vertical() {
+        let world = AirWorld;
+        // Horizontal flight: non-ground dry branch with
+        // jumpMovementFactor = flySpeed * (sprint ? 2 : 1), flySpeed =
+        // 0.05F; input 0.98F; post friction 0.91F.
+        let input = Input::new(1.0, 0.0);
+        let mut body = PlayerBody::new([0.5, 70.0, 0.5]);
+        let expected_deltas: [f64; 20] = [
+            0.049000002443790436,
+            0.09359000595271594,
+            0.13416691031525751,
+            0.17109189434934202,
+            0.20469363078875513,
+            0.23527121182986188,
+            0.2630968113791976,
+            0.2884181076988488,
+            0.31146048801380855,
+            0.3324290547047326,
+            0.35151045094339617,
+            0.36887452202100945,
+            0.3846758271570283,
+            0.3990550152452115,
+            0.4121400767825669,
+            0.4240474831247303,
+            0.4348832232083826,
+            0.444743746968685,
+            0.4537168238491631,
+            0.4618823240457255,
+        ];
+        for (i, want) in expected_deltas.iter().enumerate() {
+            let before = body.pos;
+            body.tick_flying(&input, &world);
+            let dz = body.pos[2] - before[2];
+            assert!(body.pos[1] == 70.0, "flight drifted vertically");
+            assert!(
+                (dz - want).abs() < 1e-9,
+                "flight tick {} dz {dz}, expected {want}",
+                i + 1
+            );
+        }
+        for _ in 0..200 {
+            body.tick_flying(&input, &world);
+        }
+        let before = body.pos;
+        body.tick_flying(&input, &world);
+        let steady = body.pos[2] - before[2];
+        let want_steady = 0.5444446302491012;
+        assert!(
+            (steady - want_steady).abs() < 1e-6,
+            "flight steady {steady}, expected {want_steady}"
+        );
+
+        // Sprint doubles the flying jumpMovementFactor (0.05F -> 0.1F).
+        let sprint = Input {
+            forward: 1.0,
+            sprint: true,
+            ..Input::IDLE
+        };
+        let mut sprinter = PlayerBody::new([0.5, 70.0, 0.5]);
+        let expected_sprint: [f64; 20] = [
+            0.09800000488758087,
+            0.18718001190543188,
+            0.26833382063051503,
+            0.34218378869868404,
+            0.40938726157751026,
+            0.47054242365972376,
+            0.5261936227583952,
+            0.5768362153976976,
+            0.6229209760276171,
+            0.6648581094094652,
+            0.7030209018867923,
+            0.7377490440420189,
+            0.7693516543140566,
+            0.7981100304904221,
+            0.8242801535651347,
+            0.8480949662494606,
+            0.8697664464167651,
+            0.88948749393737,
+            0.9074336476983262,
+            0.923764648091451,
+        ];
+        for (i, want) in expected_sprint.iter().enumerate() {
+            let before = sprinter.pos;
+            sprinter.tick_flying(&sprint, &world);
+            let dz = sprinter.pos[2] - before[2];
+            assert!(
+                (dz - want).abs() < 1e-9,
+                "sprint flight tick {} dz {dz}, expected {want}",
+                i + 1
+            );
+        }
+        for _ in 0..200 {
+            sprinter.tick_flying(&sprint, &world);
+        }
+        let before = sprinter.pos;
+        sprinter.tick_flying(&sprint, &world);
+        let steady_sprint = sprinter.pos[2] - before[2];
+        assert!(
+            (steady_sprint - 2.0 * want_steady).abs() < 1e-6,
+            "sprint flight steady {steady_sprint}, expected {}",
+            2.0 * want_steady
+        );
+
+        // Vertical flight input adds flySpeed*3 = 0.15F before travel
+        // and EntityPlayer.moveEntityWithHeading restores
+        // motionY = d3 * 0.6 after the branch. Held jump rises by
+        // d3 = v + 0.15F with v' = 0.6*d3: fixed displacement 0.375.
+        let jump = Input {
+            jump: true,
+            ..Input::IDLE
+        };
+        let mut flyer = PlayerBody::new([0.5, 70.0, 0.5]);
+        let expected_vert: [f64; 10] = [
+            0.15000000596046448,
+            0.24000000953674316,
+            0.2940000116825132,
+            0.32640001296996957,
+            0.3458400137424462,
+            0.35750401420592937,
+            0.3645024144840221,
+            0.3687014546508749,
+            0.3712208787509894,
+            0.3727325332110638,
+        ];
+        for (i, want) in expected_vert.iter().enumerate() {
+            let before = flyer.pos;
+            flyer.tick_flying(&jump, &world);
+            let dy = flyer.pos[1] - before[1];
+            assert!(
+                (dy - want).abs() < 1e-9,
+                "flight vertical tick {} dy {dy}, expected {want}",
+                i + 1
+            );
+        }
+        for _ in 0..60 {
+            flyer.tick_flying(&jump, &world);
+        }
+        let before = flyer.pos;
+        flyer.tick_flying(&jump, &world);
+        let dy = flyer.pos[1] - before[1];
+        assert!(
+            (dy - 0.3750000149011611).abs() < 1e-6,
+            "flight vertical steady dy {dy}"
+        );
+        assert!((flyer.vel[1] - 0.22500000894069663).abs() < 1e-7);
+
+        // On the ground while flying, the dry branch uses the normal
+        // ground AIMoveSpeed/friction and vanilla auto-disables flight
+        // after the tick (onGround && isFlying). No vertical fall.
+        let (mut grounded, gw) = settled_body();
+        grounded.tick_flying(&Input::IDLE, &gw);
+        assert!(grounded.on_ground);
+        assert_eq!(grounded.vel, [0.0, 0.0, 0.0]);
+        // Jump + flying on the ground: EntityLivingBase.jump() sets
+        // 0.42 (after flight's +0.15), travel displaces by 0.42 and
+        // the flight override stores d3*0.6 = 0.252; airborne, so the
+        // caller's auto-disable does not trigger.
+        let (mut takeoff, gw) = settled_body();
+        let before = takeoff.pos;
+        takeoff.tick_flying(&jump, &gw);
+        assert!((takeoff.pos[1] - before[1] - 0.42).abs() < 1e-9);
+        assert!((takeoff.vel[1] - 0.252).abs() < 1e-9);
+        assert!(!takeoff.on_ground);
     }
 
     // -- Liquid fixtures -----------------------------------------------------
@@ -826,15 +1530,16 @@ mod tests {
         let mut body = PlayerBody::new([0.5, 75.0, 0.5]);
         let delta = run(&mut body, &Input::IDLE, &world, 50);
         assert!(body.in_water && !body.in_lava, "must be in_water");
-        // vy boundary fixed point vy*0.8 - 0.02 = vy  =>  vy = -0.1,
+        // Water branch: vy boundary fixed point
+        // vy = vy * 0.8F - 0.02  =>  vy = -0.1,
         // and with no jump held the per-tick displacement is vy_prev.
         assert!(
-            (delta[1] + 0.1).abs() < 0.002,
+            (delta[1] + 0.1).abs() < 1e-4,
             "terminal sink displacement {}, expected -0.1 (vy {})",
             delta[1],
             body.vel[1]
         );
-        assert!((body.vel[1] + 0.1).abs() < 0.002, "vy {}", body.vel[1]);
+        assert!((body.vel[1] + 0.1).abs() < 1e-4, "vy {}", body.vel[1]);
         assert!(
             body.pos[1] > 66.0,
             "still submerged above bed: {}",
@@ -843,16 +1548,63 @@ mod tests {
     }
 
     #[test]
+    fn water_acceleration_curve_20_ticks_matches_vanilla() {
+        // Water branch moveFlying(strafe, forward, 0.02F) after the
+        // 0.98F input decay: single-axis accel = 0.98F * 0.02F =
+        // 0.0196 (len floored at 1), post drag 0.8F.
+        let world = deep_water();
+        let mut body = PlayerBody::new([0.5, 76.0, 0.5]);
+        let input = Input::new(1.0, 0.0);
+        let expected: [f64; 20] = [
+            0.019600000232458115,
+            0.03528000065207482,
+            0.047824001174688324,
+            0.05785920174231529,
+            0.06588736231604586,
+            0.07230989087073336,
+            0.07744791379104587,
+            0.08155833218854591,
+            0.08484666695554588,
+            0.08747733480834596,
+            0.08958186912194588,
+            0.09126549659791405,
+            0.0926123985987588,
+            0.09368992021549105,
+            0.09455193752172186,
+            0.09524155137698243,
+            0.0957932424694119,
+            0.09623459534993195,
+            0.09658767765960952,
+            0.09687014351156042,
+        ];
+        for (i, want) in expected.iter().enumerate() {
+            let before = body.pos;
+            body.tick(&input, &world);
+            let dz = body.pos[2] - before[2];
+            assert!(
+                (dz - want).abs() < 1e-9,
+                "water tick {} dz {dz}, expected {want}",
+                i + 1
+            );
+            assert!(body.in_water);
+        }
+    }
+
+    #[test]
     fn water_jump_hold_rises_no_ground_jump() {
         let world = deep_water();
         // Standing on the bed underwater, jump held: the ground jump
         // (0.42) must NOT fire — vanilla checks isInWater first, so
-        // the first tick rises by exactly the +0.04 swim-up add.
+        // jump adds +0.03999999910593033 to the resting boundary
+        // velocity (-0.02 from the water branch's post-move drag and
+        // gravity). Displacement on this tick is therefore
+        // 0.03999999910593033 - 0.02 = 0.01999999910593033.
         let mut bed = PlayerBody::new([0.5, 64.0, 0.5]);
         for _ in 0..5 {
             bed.tick(&Input::IDLE, &world);
         }
         assert!(bed.on_ground && bed.in_water);
+        assert!((bed.vel[1] + 0.02).abs() < 1e-12);
         let before = bed.pos;
         bed.tick(
             &Input {
@@ -862,13 +1614,15 @@ mod tests {
             &world,
         );
         let dy = bed.pos[1] - before[1];
+        let expected_first = SWIM_UP_VELOCITY - 0.02;
         assert!(
-            (dy - SWIM_UP_VELOCITY).abs() < 1e-9,
-            "first underwater jump tick dy {dy}, expected +{SWIM_UP_VELOCITY} (not 0.42)"
+            (dy - expected_first).abs() < 1e-9,
+            "first underwater jump tick dy {dy}, expected +{expected_first} (not 0.42)"
         );
+        assert!(dy < 0.05, "no 0.42 ground jump underwater");
 
         // Held jump rises to the fixed point: boundary vy = 0.06,
-        // per-tick displacement vy+0.04 = 0.1.
+        // per-tick displacement vy + 0.04 = 0.1.
         let jump = Input {
             jump: true,
             ..Input::IDLE
@@ -876,12 +1630,12 @@ mod tests {
         let mut body = PlayerBody::new([0.5, 70.0, 0.5]);
         let delta = run(&mut body, &jump, &world, 60);
         assert!(
-            (delta[1] - 0.1).abs() < 0.002,
+            (delta[1] - 0.1).abs() < 1e-4,
             "swim-up displacement {}, expected ~0.1",
             delta[1]
         );
         assert!(
-            (body.vel[1] - 0.06).abs() < 0.002,
+            (body.vel[1] - 0.06).abs() < 1e-4,
             "swim-up boundary vy {}, expected ~0.06",
             body.vel[1]
         );
@@ -891,20 +1645,24 @@ mod tests {
     #[test]
     fn water_horizontal_drag_and_sprint_swim() {
         let world = deep_water();
-        // Walk-swim: accel 0.02 vs drag 0.8 => steady displacement
-        // 0.02/(1-0.8) = 0.1/tick, well under the dry-land 0.2159.
+        // Walk-swim: moveFlying(strafe, forward, 0.02F) after the
+        // 0.98F input decay gives single-axis accel 0.98F*0.02F =
+        // 0.019600000232; post drag 0.8F => steady displacement
+        // 0.019600000232 / (1 - 0.800000011920929) = 0.098.
         let walk = Input::new(1.0, 0.0);
         let mut body = PlayerBody::new([0.5, 76.0, 0.5]);
         let delta = run(&mut body, &walk, &world, 100);
         let speed = (delta[0].powi(2) + delta[2].powi(2)).sqrt();
+        let expected = 0.098;
         assert!(
-            (speed - 0.1).abs() < 0.003,
-            "walk-swim speed {speed}, expected ~0.1"
+            (speed - expected).abs() < 1e-4,
+            "walk-swim speed {speed}, expected ~{expected}"
         );
         assert!(speed < 0.2159 * 0.6, "water drag must cap below land walk");
 
-        // Sprint-swim: the x1.3 sprint factor applies to the liquid
-        // accel => 0.026/(1-0.8) = 0.13/tick.
+        // Sprint-swim: vanilla does NOT apply the ×1.3 speed boost to
+        // the liquid branch (`moveFlying(strafe, forward, 0.02F)` is
+        // constant unless Depth Strider is present); speed is identical.
         let sprint = Input {
             forward: 1.0,
             sprint: true,
@@ -912,10 +1670,10 @@ mod tests {
         };
         let mut sprinter = PlayerBody::new([0.5, 76.0, 0.5]);
         let delta = run(&mut sprinter, &sprint, &world, 80);
-        let speed = (delta[0].powi(2) + delta[2].powi(2)).sqrt();
+        let sprint_speed = (delta[0].powi(2) + delta[2].powi(2)).sqrt();
         assert!(
-            (speed - 0.13).abs() < 0.003,
-            "sprint-swim speed {speed}, expected ~0.13"
+            (sprint_speed - expected).abs() < 1e-4,
+            "sprint-swim speed {sprint_speed}, expected ~{expected} (same as walk)"
         );
     }
 
@@ -925,7 +1683,8 @@ mod tests {
             top: 80,
             liquid: 11, // still lava
         };
-        // Forward in lava: horiz 0.02/(1-0.5) = 0.04/tick,
+        // Forward in lava: moveFlying(..., 0.02F) after 0.98F decay =>
+        // horiz accel 0.019600000232, drag 0.5 => 0.0392/tick;
         // sink -0.02/(1-0.5) = -0.04/tick.
         let walk = Input::new(1.0, 0.0);
         let mut body = PlayerBody::new([0.5, 75.0, 0.5]);
@@ -933,11 +1692,11 @@ mod tests {
         assert!(body.in_lava && !body.in_water, "must be in_lava only");
         let horiz = (delta[0].powi(2) + delta[2].powi(2)).sqrt();
         assert!(
-            (horiz - 0.04).abs() < 0.003,
-            "lava horizontal speed {horiz}, expected ~0.04 (slower than water 0.1)"
+            (horiz - 0.0392).abs() < 1e-4,
+            "lava horizontal speed {horiz}, expected ~0.0392 (slower than water 0.098)"
         );
         assert!(
-            (delta[1] + 0.04).abs() < 0.003,
+            (delta[1] + 0.04).abs() < 1e-4,
             "lava sink displacement {}, expected ~-0.04",
             delta[1]
         );
@@ -962,9 +1721,10 @@ mod tests {
     fn water_surface_bob_is_bounded() {
         // Surface block top at y=68. No passive buoyancy in 1.8.9:
         // jump held forever bobs at the surface — the body pops just
-        // out of the liquid detection band, dry gravity nibbles the
-        // rise back, and it settles into a small bounded cycle rather
-        // than sinking away or oscillating wildly.
+        // out of the shrunk water-detection band (handleWaterMovement
+        // AABB expand(0,-0.4,0).contract(0.001)), dry gravity nibbles
+        // the rise back, and it settles into a small bounded cycle
+        // rather than sinking away or oscillating wildly.
         let world = LiquidWorld { top: 68, liquid: 9 };
         let jump = Input {
             jump: true,
@@ -996,8 +1756,10 @@ mod tests {
         // with its top also at 68 — the vanilla beach geometry (shore
         // top ~0.125 above the actual 0.875-high surface, i.e. at the
         // surface block's top in this crate's block model). Holding
-        // forward+jump swims the body up the shore face, bobs over
-        // the top edge, and lands on the shore.
+        // forward+jump swims against the shore face; the water branch
+        // shore boost (collidedHorizontally && isOffsetPositionInLiquid
+        // => motionY = 0.3) lifts the body over the top edge, and it
+        // lands on the shore.
         struct ExitWorld;
         impl BlockWorld for ExitWorld {
             fn block_at(&self, x: i32, y: i32, _z: i32) -> BlockState {
@@ -1090,6 +1852,73 @@ mod tests {
             }
         }
         assert!(fell, "non-sneaking control must fall off the ledge");
+    }
+
+    #[test]
+    fn ladder_clamps_fall_stops_sneak_and_wall_boost() {
+        struct LadderWorld;
+        impl BlockWorld for LadderWorld {
+            fn block_at(&self, x: i32, y: i32, z: i32) -> BlockState {
+                if y < 64 {
+                    BlockState::new(BlockId(1), 0)
+                } else if x == 0 && z == 0 && (64..70).contains(&y) {
+                    BlockState::new(BlockId(65), 0) // ladder
+                } else if x == 1 && (64..70).contains(&y) {
+                    BlockState::new(BlockId(1), 0) // wall east of ladder
+                } else {
+                    BlockState::AIR
+                }
+            }
+        }
+        let world = LadderWorld;
+        // Falling on a ladder clamps motionY to -0.15F? (double literal
+        // -0.15D) before the move; gravity then applies post-move.
+        let mut faller = PlayerBody::new([0.5, 67.0, 0.5]);
+        faller.vel = [0.0, -2.0, 0.0];
+        faller.tick(&Input::IDLE, &world);
+        assert!(
+            (faller.pos[1] - (67.0 - 0.15)).abs() < 1e-9,
+            "ladder fall displacement {} (clamped to -0.15)",
+            67.0 - faller.pos[1]
+        );
+        assert!((faller.vel[1] - (-0.15 - 0.08) * 0.9800000190734863).abs() < 1e-9);
+
+        // Sneaking on a ladder stops downward motion entirely
+        // (ladder clamp + isSneaking => motionY = 0 before move).
+        let mut sneaker = PlayerBody::new([0.5, 67.0, 0.5]);
+        sneaker.vel = [0.0, -1.0, 0.0];
+        sneaker.tick(
+            &Input {
+                sneak: true,
+                ..Input::IDLE
+            },
+            &world,
+        );
+        assert_eq!(sneaker.pos[1], 67.0, "sneak must hold on the ladder");
+
+        // Pushing into the wall while on the ladder triggers
+        // `if (isCollidedHorizontally && isOnLadder()) motionY = 0.2D`
+        // before gravity/friction => stored vy = (0.2 - 0.08)*0.98.
+        let mut climber = PlayerBody::new([0.5, 64.0, 0.5]);
+        climber.set_yaw_degrees(-90.0); // east (+x) toward wall at x=1
+        climber.tick(&Input::IDLE, &world);
+        assert!(climber.on_ground);
+        let push = Input::new(1.0, 0.0);
+        let mut boosted = false;
+        for _ in 0..40 {
+            climber.tick(&push, &world);
+            if climber.collided_horizontally {
+                let expected = (0.2 - 0.08) * 0.9800000190734863;
+                assert!(
+                    (climber.vel[1] - expected).abs() < 1e-6,
+                    "ladder wall boost vy {}, expected {expected}",
+                    climber.vel[1]
+                );
+                boosted = true;
+                break;
+            }
+        }
+        assert!(boosted, "never collided with the wall beside the ladder");
     }
 
     #[test]
