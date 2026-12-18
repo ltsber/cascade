@@ -7391,18 +7391,6 @@ pub fn run(seed: i64, gamemode: Option<GameMode>) -> i32 {
     })
 }
 
-/// Run the playable slice on a bound world save (title
-/// singleplayer): seed/gamemode/spawn/player restore from the
-/// save, edits persist on Save and Quit to Title + autosave.
-pub fn run_with_save(save: SaveSession) -> i32 {
-    let seed = save.seed();
-    run_root(RootInitial::Play {
-        seed,
-        gamemode: None,
-        save: Some(save),
-    })
-}
-
 /// Run the title screen as the initial state (single-window root).
 pub fn run_title_root() -> i32 {
     run_root(RootInitial::Title)
@@ -7414,13 +7402,13 @@ pub enum RootInitial {
     Play {
         seed: i64,
         gamemode: Option<GameMode>,
-        save: Option<SaveSession>,
+        save: Option<Box<SaveSession>>,
     },
 }
 
 enum RootState {
-    Title(crate::title::TitleApp),
-    Play(PlayApp),
+    Title(Box<crate::title::TitleApp>),
+    Play(Box<PlayApp>),
 }
 
 /// One-window app: title and play are states of a single eframe
@@ -7447,7 +7435,7 @@ impl RootApp {
             true,
         )?;
         Ok(Self {
-            state: RootState::Title(title),
+            state: RootState::Title(Box::new(title)),
             gl,
             vsync,
             quit_to_title,
@@ -7473,7 +7461,7 @@ impl RootApp {
             quit_to_title.clone(),
         )?;
         Ok(Self {
-            state: RootState::Play(play),
+            state: RootState::Play(Box::new(play)),
             gl,
             vsync,
             quit_to_title,
@@ -7489,7 +7477,7 @@ impl RootApp {
             Ok(session) => Some(session),
             Err(e) => {
                 eprintln!(
-                    "cascade play: cannot open world {}; continuing without a save session",
+                    "cascade play: cannot open world {} ({e}); continuing without a save session",
                     launch.dir.display()
                 );
                 None
@@ -7509,7 +7497,7 @@ impl RootApp {
             self.quit_to_title.clone(),
         ) {
             Ok(play) => {
-                self.state = RootState::Play(play);
+                self.state = RootState::Play(Box::new(play));
             }
             Err(e) => {
                 eprintln!("cascade play: renderer creation failed: {e}");
@@ -7529,7 +7517,7 @@ impl RootApp {
             true,
         ) {
             Ok(title) => {
-                self.state = RootState::Title(title);
+                self.state = RootState::Title(Box::new(title));
             }
             Err(e) => {
                 eprintln!("cascade title: renderer creation failed: {e}");
@@ -7626,7 +7614,15 @@ fn run_root(initial: RootInitial) -> i32 {
                     seed,
                     gamemode,
                     save,
-                } => RootApp::new_play(&cc.egui_ctx, gl, seed, gamemode, save, vsync, flag.clone()),
+                } => RootApp::new_play(
+                    &cc.egui_ctx,
+                    gl,
+                    seed,
+                    gamemode,
+                    save.map(|b| *b),
+                    vsync,
+                    flag.clone(),
+                ),
             };
             built
                 .map(|app| Box::new(app) as Box<dyn eframe::App>)
@@ -8515,21 +8511,21 @@ mod tests {
         // (slave+master RawMotion copies), so 200 delivered units
         // (100 raw counts) turn 100 * 0.15° = 15° = 0.26179939 rad.
         let (dx, dy) = look_delta(200.0, -200.0, false);
-        assert!((dx - 0.261_799_39).abs() < 1e-6);
-        assert!((dy + 0.261_799_39).abs() < 1e-6);
+        assert!((dx - std::f32::consts::FRAC_PI_6 / 2.0).abs() < 1e-6);
+        assert!((dy + std::f32::consts::FRAC_PI_6 / 2.0).abs() < 1e-6);
         let (dx, dy) = look_delta(2.0, 0.0, false);
-        assert!((dx - 0.002_617_994).abs() < 1e-9);
+        assert!((dx - std::f32::consts::FRAC_PI_6 / 200.0).abs() < 1e-9);
         assert_eq!(dy, 0.0);
     }
 
     #[test]
     fn look_delta_wayland_unchanged() {
         let (dx, dy) = look_delta(200.0, -200.0, true);
-        assert!((dx - 0.523_598_8).abs() < 1e-6);
-        assert!((dy + 0.523_598_8).abs() < 1e-6);
+        assert!((dx - std::f32::consts::FRAC_PI_6).abs() < 1e-6);
+        assert!((dy + std::f32::consts::FRAC_PI_6).abs() < 1e-6);
         let (dx, dy) = look_delta(1.0, 1.0, true);
-        assert!((dx - 0.002_617_994).abs() < 1e-9);
-        assert!((dy - 0.002_617_994).abs() < 1e-9);
+        assert!((dx - std::f32::consts::FRAC_PI_6 / 200.0).abs() < 1e-9);
+        assert!((dy - std::f32::consts::FRAC_PI_6 / 200.0).abs() < 1e-9);
     }
 
     #[test]

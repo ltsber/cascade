@@ -35,8 +35,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use eframe::egui::epaint::{Mesh as EguiMesh, Shape, Vertex as EguiVertex};
 use eframe::egui::{
     pos2, vec2, Color32, ColorImage, Context, CursorGrab, CursorIcon, Id, Key, LayerId, Order,
-    Painter, Pos2, Rect, Rounding, TextureHandle, TextureId, TextureOptions, ViewportBuilder,
-    ViewportCommand,
+    Painter, Pos2, Rect, Rounding, TextureHandle, TextureId, TextureOptions, ViewportCommand,
 };
 use mc189_gui::font::{Font, GlyphPage};
 use mc189_gui::screens::{gui_scale, scaled_dimensions, GuiAction, GuiWidget, MainMenu};
@@ -48,10 +47,6 @@ use crate::panorama_gl::{
     camera_pitch_degrees, camera_yaw_degrees, pack, panorama_fov_degrees, panorama_meshes,
 };
 use crate::screens_ui::{GameSettings, LangMap, ScreensUi, UiAction, UiScreen};
-
-/// Same window title as the playable window (`play.rs::TITLE`), so
-/// both windows carry one consistent name.
-const WINDOW_TITLE: &str = "Cascade (1.8.9 playable slice)";
 
 /// widgets.png button rows (texel y): disabled / normal / hover.
 const ROW_DISABLED: f32 = 46.0;
@@ -708,17 +703,6 @@ pub(crate) struct TitleApp {
 }
 
 impl TitleApp {
-    fn new(
-        cc: &eframe::CreationContext<'_>,
-        outcome: Arc<Mutex<TitleOutcome>>,
-    ) -> Result<TitleApp, mc189_render::RenderError> {
-        let gl = cc
-            .gl
-            .clone()
-            .ok_or(mc189_render::RenderError::NoGlContext)?;
-        Self::new_with_context(&cc.egui_ctx, gl, outcome, false)
-    }
-
     pub(crate) fn new_with_context(
         ctx: &eframe::egui::Context,
         gl: Arc<eframe::glow::Context>,
@@ -883,10 +867,6 @@ impl TitleApp {
         if let Some(renderer) = &mut self.renderer {
             renderer.destroy();
         }
-    }
-
-    pub(crate) fn is_finished(&self) -> bool {
-        self.finished
     }
 
     /// GUI-scale geometry for this frame: (scale, scaled_w,
@@ -2560,43 +2540,6 @@ impl eframe::App for TitleApp {
     }
 }
 
-/// Run the title window. Returns the outcome chosen in the menu,
-/// or `Err(1)` when the window/renderer could not be created.
-pub fn run() -> Result<TitleOutcome, i32> {
-    let outcome: Arc<Mutex<TitleOutcome>> = Arc::new(Mutex::new(TitleOutcome::Quit));
-    let outcome_cb = outcome.clone();
-    let viewport = ViewportBuilder::default()
-        .with_title(WINDOW_TITLE)
-        .with_app_id("cascade")
-        .with_inner_size(vec2(1280.0, 720.0))
-        .with_active(true)
-        .with_visible(true);
-    let options = eframe::NativeOptions {
-        viewport,
-        renderer: eframe::Renderer::Glow,
-        depth_buffer: 24,
-        ..Default::default()
-    };
-    let result = eframe::run_native(
-        WINDOW_TITLE,
-        options,
-        Box::new(move |cc| match TitleApp::new(cc, outcome_cb.clone()) {
-            Ok(app) => Ok(Box::new(app) as Box<dyn eframe::App>),
-            Err(e) => Err(Box::new(e) as Box<dyn std::error::Error + Send + Sync>),
-        }),
-    );
-    match result {
-        Ok(()) => Ok(match outcome.lock() {
-            Ok(v) => v.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        }),
-        Err(e) => {
-            eprintln!("cascade title: failed to run: {e}");
-            Err(1)
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2769,13 +2712,6 @@ mod tests {
         ] {
             assert!(!panorama_visible(s), "{s:?}");
         }
-    }
-
-    #[test]
-    fn window_title_matches_play_window() {
-        // One consistent title across the title and play windows
-        // (play.rs::TITLE carries the same string).
-        assert_eq!(WINDOW_TITLE, "Cascade (1.8.9 playable slice)");
     }
 
     #[test]

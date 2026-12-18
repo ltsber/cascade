@@ -896,6 +896,7 @@ impl CritParticleSystem {
         }
     }
 
+    #[allow(dead_code)] // exercised by tests below
     pub fn len(&self) -> usize {
         self.particles.len()
     }
@@ -905,6 +906,7 @@ impl CritParticleSystem {
     }
 
     /// Live particles (spawn order).
+    #[allow(dead_code)] // exercised by tests below
     pub fn particles(&self) -> &[CritParticle] {
         &self.particles
     }
@@ -1780,10 +1782,7 @@ mod tests {
         assert_eq!([magic[2], magic[3]], [8, 8]);
         // No overlap with the pre-existing pig rect (with 1px gap).
         let disjoint = |a: [u16; 4], b: [u16; 4]| {
-            a[0] + a[2] + 1 <= b[0]
-                || b[0] + b[2] + 1 <= a[0]
-                || a[1] + a[3] + 1 <= b[1]
-                || b[1] + b[3] + 1 <= a[1]
+            a[0] + a[2] < b[0] || b[0] + b[2] < a[0] || a[1] + a[3] < b[1] || b[1] + b[3] < a[1]
         };
         assert!(disjoint(crit, [0, 0, 16, 16]), "crit {crit:?} clear of pig");
         assert!(
@@ -1842,9 +1841,11 @@ mod tests {
             pixels: vec![0u8; 16 * 16 * 4],
         };
         let mut image2 = blank_atlas(64, 64);
-        let mut index2 = AtlasIndex::default();
-        index2.width = 64;
-        index2.height = 64;
+        let mut index2 = AtlasIndex {
+            width: 64,
+            height: 64,
+            ..Default::default()
+        };
         assert!(!inject_crit_sprites_from_sheet(
             &tiny,
             &mut image2,
