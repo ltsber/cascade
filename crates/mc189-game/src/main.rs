@@ -37,6 +37,7 @@ mod play;
 mod screens_ui;
 mod title;
 mod voxel;
+mod worlds;
 
 use mc189_protocol47::offline::OfflineClient;
 use mc189_protocol47::packets::{KeepAlive, SetCompression};
@@ -399,11 +400,18 @@ fn startup_command(first_arg: Option<&str>) -> StartupCommand {
 }
 
 /// Show the title screen; Singleplayer from the menu launches
-/// the playable window with the default seed, Quit exits 0.
+/// the playable window on the selected/created world save, Quit
+/// exits 0.
 fn run_title() -> i32 {
     match title::run() {
         Ok(title::TitleOutcome::Quit) => 0,
-        Ok(title::TitleOutcome::LaunchSingleplayer) => play::run(DEFAULT_PLAY_SEED, None),
+        Ok(title::TitleOutcome::LaunchSingleplayer(launch)) => match launch.open_session() {
+            Ok(session) => play::run_with_save(session),
+            Err(e) => {
+                eprintln!("cascade: cannot open world {}: {e}", launch.dir.display());
+                1
+            }
+        },
         Err(code) => code,
     }
 }

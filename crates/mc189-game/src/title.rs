@@ -30,7 +30,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::epaint::{Mesh as EguiMesh, Shape, Vertex as EguiVertex};
 use eframe::egui::{
@@ -65,13 +65,28 @@ const VERSION_LINE: &str = "Minecraft 1.8.9";
 const COPYRIGHT_LINE: &str = "Copyright Mojang AB. Do not distribute!";
 
 /// Outcome handed back to `main` when the title window closes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum TitleOutcome {
     /// Quit Game (or the window was closed): exit 0.
     #[default]
     Quit,
-    /// Singleplayer loading finished: launch the playable window.
-    LaunchSingleplayer,
+    /// Singleplayer loading finished: launch the playable window
+    /// on this world save.
+    LaunchSingleplayer(SingleplayerLaunch),
+}
+
+/// Selected/created world handed to the playable window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SingleplayerLaunch {
+    pub dir: PathBuf,
+    pub seed: i64,
+    pub game_type: i32,
+}
+
+impl SingleplayerLaunch {
+    pub fn open_session(&self) -> Result<crate::worlds::SaveSession, String> {
+        crate::worlds::SaveSession::open(&self.dir)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,6 +96,123 @@ enum TitleScreen {
     Multiplayer,
     Realms,
     Options,
+    SelectWorld,
+    CreateWorld,
+}
+
+/// Create-world form state (text fields + gamemode cycle limited
+/// to Survival/Creative for v1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CreateWorldForm {
+    name: String,
+    seed: String,
+    creative: bool,
+    focus_seed: bool,
+}
+
+impl CreateWorldForm {
+    fn new() -> Self {
+        CreateWorldForm {
+            name: "New World".to_string(),
+            seed: String::new(),
+            creative: false,
+            focus_seed: false,
+        }
+    }
+
+    fn cycle_gamemode(&mut self) {
+        self.creative = !self.creative;
+    }
+
+    fn focused_mut(&mut self) -> &mut String {
+        if self.focus_seed {
+            &mut self.seed
+        } else {
+            &mut self.name
+        }
+    }
+
+    fn apply_input(&mut self, texts: &[String], backspace: bool) {
+        let field = self.focused_mut();
+        if backspace {
+            field.pop();
+        }
+        for text in texts {
+            for ch in text.chars() {
+                if !ch.is_control() {
+                    field.push(ch);
+                }
+            }
+        }
+    }
+}
+
+/// Visible world-list rows between the title and the button block.
+fn select_visible_rows(sh: f32) -> usize {
+    let top = 48.0;
+    let buttons_y = sh - 76.0;
+    if buttons_y > top {
+        ((buttons_y - top) / 36.0) as usize
+    } else {
+        0
+    }
+}
+
+/// Clamp a list scroll offset so the last row can reach the bottom.
+fn clamp_world_scroll(scroll: usize, total: usize, visible: usize) -> usize {
+    if visible == 0 {
+        return scroll.min(total);
+    }
+    scroll.min(total.saturating_sub(visible))
+}
+
+/// Button rects `(id, x, y, w, h)` for the world-select screen
+/// (vanilla 1.8.9 three-row block; see `draw_select_world`).
+fn select_button_rects(sw: f32, sh: f32) -> [(&'static str, f32, f32, f32, f32); 5] {
+    let cx = sw / 2.0 - 100.0;
+    let rx = sw / 2.0 + 2.0;
+    [
+        ("select", cx, sh - 76.0, 200.0, 20.0),
+        ("create", cx, sh - 52.0, 98.0, 20.0),
+        ("delete", rx, sh - 52.0, 98.0, 20.0),
+        ("rename", cx, sh - 28.0, 98.0, 20.0),
+        ("cancel", rx, sh - 28.0, 98.0, 20.0),
+    ]
+}
+
+/// Tail of `text` fitting `max_w` GUI px (text fields scroll
+/// horizontally by showing the end of the string).
+fn field_display_text(text: &str, width_of: impl Fn(&str) -> f32, max_w: f32) -> String {
+    if width_of(text) <= max_w {
+        return text.to_string();
+    }
+    let mut start = text.len();
+    while start > 0 {
+        let prev = text[..start]
+            .char_indices()
+            .next_back()
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        if width_of(&text[prev..]) <= max_w {
+            start = prev;
+        } else {
+            break;
+        }
+    }
+    text[start..].to_string()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum SelectWorldAction {
+    Play(SingleplayerLaunch),
+    Create,
+    Back,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum CreateWorldAction {
+    Created(SingleplayerLaunch),
+    Back,
 }
 
 /// Loading stage by elapsed seconds (pure; see tests).
@@ -431,6 +563,28 @@ fn fallback_en(key: &str) -> Option<&'static str> {
         "menu.generatingTerrain" => "Building terrain",
         "multiplayer.title" => "Play Multiplayer",
         "gui.back" => "Back",
+        "gui.cancel" => "Cancel",
+        "gui.done" => "Done",
+        "selectWorld.title" => "Select World",
+        "selectWorld.select" => "Play Selected World",
+        "selectWorld.create" => "Create New World",
+        "selectWorld.createWorld" => "Create New World",
+        "selectWorld.delete" => "Delete",
+        "selectWorld.deleteButton" => "Delete",
+        "selectWorld.rename" => "Rename",
+        "selectWorld.renameTitle" => "Rename World",
+        "selectWorld.cancel" => "Cancel",
+        "selectWorld.enterName" => "World Name",
+        "selectWorld.enterSeed" => "Seed for the World Generator",
+        "selectWorld.seedInfo" => "Leave blank for a random seed",
+        "selectWorld.newWorld" => "New World",
+        "selectWorld.deleteQuestion" => "Are you sure you want to delete this world?",
+        "selectWorld.deleteWarning" => "will be lost forever! (A long time!)",
+        "selectWorld.gameMode" => "Game Mode",
+        "selectWorld.gameMode.survival" => "Survival",
+        "selectWorld.gameMode.creative" => "Creative",
+        "selectWorld.gameMode.adventure" => "Adventure",
+        "selectWorld.gameMode.hardcore" => "Hardcore",
         _ => return None,
     })
 }
@@ -532,6 +686,22 @@ struct TitleApp {
     screens: ScreensUi,
     last_zoom: f32,
     cursor_sent: bool,
+    /// World chosen for the loading screen (Play / Create).
+    pending_launch: Option<SingleplayerLaunch>,
+    /// World-select list (refreshed from the saves root on entry).
+    world_entries: Vec<crate::worlds::SaveEntry>,
+    world_selected: Option<usize>,
+    world_scroll: usize,
+    /// Last row click for double-click-to-play detection.
+    last_row_click: Option<(Instant, usize)>,
+    create_form: CreateWorldForm,
+    /// Inline rename sub-state (entry index + edit text).
+    rename_index: Option<usize>,
+    rename_text: String,
+    /// Inline delete-confirmation sub-state (entry index).
+    delete_index: Option<usize>,
+    /// Status/error line on the select/create screens.
+    select_status: Option<String>,
 }
 
 impl TitleApp {
@@ -615,11 +785,23 @@ impl TitleApp {
             })
             .unwrap_or_default();
 
+        let world_entries = crate::worlds::list_saves(&crate::worlds::saves_root());
+        let world_selected = (!world_entries.is_empty()).then_some(0);
         Ok(TitleApp {
             outcome,
             start: Instant::now(),
             screen: TitleScreen::Main,
             loading_started: None,
+            pending_launch: None,
+            world_entries,
+            world_selected,
+            world_scroll: 0,
+            last_row_click: None,
+            create_form: CreateWorldForm::new(),
+            rename_index: None,
+            rename_text: String::new(),
+            delete_index: None,
+            select_status: None,
             renderer: Some(renderer),
             panorama,
             assets_root,
@@ -1349,6 +1531,760 @@ impl TitleApp {
             primary_pressed,
         )
     }
+
+    /// Reload the world-select list from the saves root, keeping a
+    /// valid selection (first entry when nothing is selected).
+    fn refresh_world_list(&mut self) {
+        self.world_entries = crate::worlds::list_saves(&crate::worlds::saves_root());
+        if self
+            .world_selected
+            .is_some_and(|i| i >= self.world_entries.len())
+        {
+            self.world_selected = None;
+        }
+        if self.world_selected.is_none() && !self.world_entries.is_empty() {
+            self.world_selected = Some(0);
+        }
+        self.world_scroll = self.world_scroll.min(self.world_entries.len());
+        if self
+            .rename_index
+            .is_some_and(|i| i >= self.world_entries.len())
+        {
+            self.rename_index = None;
+        }
+        if self
+            .delete_index
+            .is_some_and(|i| i >= self.world_entries.len())
+        {
+            self.delete_index = None;
+        }
+    }
+
+    fn enter_select_world(&mut self) {
+        self.refresh_world_list();
+        self.rename_index = None;
+        self.delete_index = None;
+        self.select_status = None;
+        self.screen = TitleScreen::SelectWorld;
+    }
+
+    fn selected_entry(&self) -> Option<&crate::worlds::SaveEntry> {
+        self.world_selected.and_then(|i| self.world_entries.get(i))
+    }
+
+    fn launch_for(entry: &crate::worlds::SaveEntry) -> SingleplayerLaunch {
+        SingleplayerLaunch {
+            dir: entry.dir.clone(),
+            seed: entry.seed,
+            game_type: entry.game_type,
+        }
+    }
+
+    /// This frame's text-input events for the form fields:
+    /// (text runs, backspace, enter, escape, tab).
+    fn frame_text_input(ctx: &Context) -> (Vec<String>, bool, bool, bool, bool) {
+        ctx.input(|i| {
+            let texts: Vec<String> = i
+                .events
+                .iter()
+                .filter_map(|e| match e {
+                    eframe::egui::Event::Text(t) => Some(t.clone()),
+                    _ => None,
+                })
+                .collect();
+            (
+                texts,
+                i.key_pressed(Key::Backspace),
+                i.key_pressed(Key::Enter),
+                i.key_pressed(Key::Escape),
+                i.key_pressed(Key::Tab),
+            )
+        })
+    }
+
+    /// Dark text-entry box with the (tail-scrolled) text and a
+    /// `_` cursor while focused.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_field(
+        &mut self,
+        ctx: &Context,
+        painter: &Painter,
+        rect_gui: (f32, f32, f32, f32),
+        text: &str,
+        focused: bool,
+        unit: f32,
+        min: Pos2,
+    ) {
+        let (x, y, w, h) = rect_gui;
+        let border = if focused {
+            Color32::from_rgb(200, 200, 200)
+        } else {
+            Color32::from_rgb(110, 110, 110)
+        };
+        painter.rect_filled(
+            Self::gui_rect(x, y, w, h, unit, min),
+            Rounding::ZERO,
+            border,
+        );
+        painter.rect_filled(
+            Self::gui_rect(
+                x + 1.0,
+                y + 1.0,
+                (w - 2.0).max(0.0),
+                (h - 2.0).max(0.0),
+                unit,
+                min,
+            ),
+            Rounding::ZERO,
+            Color32::from_rgba_unmultiplied(0, 0, 0, 200),
+        );
+        let shown = field_display_text(text, |t| self.string_width(t), (w - 12.0).max(8.0));
+        let shown = if focused { format!("{shown}_") } else { shown };
+        self.draw_bitmap_text(
+            ctx,
+            painter,
+            x + 4.0,
+            y + 6.0,
+            unit,
+            min,
+            &shown,
+            (255, 255, 255),
+            false,
+        );
+    }
+
+    fn hovered_rect(pointer_gui: Option<Pos2>, x: f32, y: f32, w: f32, h: f32) -> bool {
+        pointer_gui.is_some_and(|p| p.x >= x && p.x < x + w && p.y >= y && p.y < y + h)
+    }
+
+    /// World-select screen: dirt background, save list (name +
+    /// gamemode/last-played from `level.dat`), and the vanilla
+    /// button block. Rename edits `LevelName` inline; Delete asks
+    /// for confirmation, then removes the directory for real.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_select_world(
+        &mut self,
+        ctx: &Context,
+        painter: &Painter,
+        sw: u32,
+        sh: u32,
+        unit: f32,
+        min: Pos2,
+        pointer_gui: Option<Pos2>,
+        primary_pressed: bool,
+    ) -> Option<SelectWorldAction> {
+        self.draw_dirt(painter, sw, sh, unit, min);
+        let swf = sw as f32;
+        let shf = sh as f32;
+
+        // Inline rename sub-state takes over the screen.
+        if self.rename_index.is_some() {
+            return self.draw_rename_world(
+                ctx,
+                painter,
+                sw,
+                sh,
+                unit,
+                min,
+                pointer_gui,
+                primary_pressed,
+            );
+        }
+        // Inline delete confirmation takes over the screen.
+        if self.delete_index.is_some() {
+            return self.draw_delete_confirm(
+                ctx,
+                painter,
+                sw,
+                sh,
+                unit,
+                min,
+                pointer_gui,
+                primary_pressed,
+            );
+        }
+
+        let title = self.lang_text("selectWorld.title");
+        self.draw_centered_text(
+            ctx,
+            painter,
+            swf / 2.0,
+            20.0,
+            swf,
+            unit,
+            min,
+            &title,
+            (255, 255, 255),
+        );
+        if let Some(status) = self.select_status.clone() {
+            self.draw_centered_text(
+                ctx,
+                painter,
+                swf / 2.0,
+                34.0,
+                swf,
+                unit,
+                min,
+                &status,
+                (255, 200, 80),
+            );
+        }
+
+        let top = 48.0;
+        let visible = select_visible_rows(shf);
+        self.world_scroll =
+            clamp_world_scroll(self.world_scroll, self.world_entries.len(), visible);
+        let start = self.world_scroll;
+        let list_x = 16.0;
+        let list_w = (swf - 32.0).max(0.0);
+        if self.world_entries.is_empty() {
+            self.draw_centered_text(
+                ctx,
+                painter,
+                swf / 2.0,
+                top + 20.0,
+                swf,
+                unit,
+                min,
+                "No saved worlds yet — create one below.",
+                (170, 170, 170),
+            );
+        }
+        let mut double_play: Option<SingleplayerLaunch> = None;
+        for row in 0..visible {
+            let Some(entry) = self.world_entries.get(start + row).cloned() else {
+                break;
+            };
+            let idx = start + row;
+            let y = top + 36.0 * row as f32;
+            let selected = self.world_selected == Some(idx);
+            if selected {
+                painter.rect_filled(
+                    Self::gui_rect(list_x, y, list_w, 34.0, unit, min),
+                    Rounding::ZERO,
+                    Color32::from_rgb(40, 40, 90),
+                );
+            }
+            let name = format!("§l{}", entry.name);
+            self.draw_bitmap_text(
+                ctx,
+                painter,
+                list_x + 4.0,
+                y + 2.0,
+                unit,
+                min,
+                &name,
+                (255, 255, 255),
+                true,
+            );
+            let info = if entry.parseable {
+                entry.info_line()
+            } else {
+                format!("{} · level.dat unreadable", entry.info_line())
+            };
+            self.draw_bitmap_text(
+                ctx,
+                painter,
+                list_x + 4.0,
+                y + 14.0,
+                unit,
+                min,
+                &info,
+                (170, 170, 170),
+                true,
+            );
+            if primary_pressed && Self::hovered_rect(pointer_gui, list_x, y, list_w, 34.0) {
+                let now = Instant::now();
+                let is_double = self.last_row_click.is_some_and(|(t, i)| {
+                    i == idx && now.duration_since(t) < Duration::from_millis(350)
+                });
+                self.last_row_click = Some((now, idx));
+                self.world_selected = Some(idx);
+                if is_double && entry.parseable {
+                    double_play = Some(Self::launch_for(&entry));
+                }
+            }
+        }
+        if let Some(launch) = double_play {
+            return Some(SelectWorldAction::Play(launch));
+        }
+
+        let has_selection = self.selected_entry().is_some();
+        let selected_parseable = self.selected_entry().is_some_and(|e| e.parseable);
+        let buttons = select_button_rects(swf, shf);
+        let mut action = None;
+        for &(id, x, y, w, h) in &buttons {
+            let enabled = match id {
+                "select" => selected_parseable,
+                "delete" | "rename" => has_selection,
+                _ => true,
+            };
+            let label_key = match id {
+                "select" => "selectWorld.select",
+                "create" => "selectWorld.create",
+                "delete" => "selectWorld.delete",
+                "rename" => "selectWorld.rename",
+                _ => "selectWorld.cancel",
+            };
+            let label = self.lang_text(label_key);
+            let hovered = Self::hovered_rect(pointer_gui, x, y, w, 20.0);
+            let clicked = self.draw_button(
+                ctx,
+                painter,
+                (x, y, w, h),
+                unit,
+                min,
+                &label,
+                enabled,
+                hovered,
+                primary_pressed,
+            );
+            if !clicked {
+                continue;
+            }
+            match id {
+                "select" => {
+                    if let Some(entry) = self.selected_entry() {
+                        action = Some(SelectWorldAction::Play(Self::launch_for(entry)));
+                    }
+                }
+                "create" => action = Some(SelectWorldAction::Create),
+                "delete" => {
+                    self.delete_index = self.world_selected;
+                }
+                "rename" => {
+                    self.rename_index = self.world_selected;
+                    self.rename_text = self
+                        .selected_entry()
+                        .map(|e| e.name.clone())
+                        .unwrap_or_default();
+                }
+                _ => action = Some(SelectWorldAction::Back),
+            }
+        }
+        action
+    }
+
+    /// Inline rename: title + text field + Done/Cancel. Done
+    /// rewrites `LevelName` in the world's `level.dat`.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_rename_world(
+        &mut self,
+        ctx: &Context,
+        painter: &Painter,
+        sw: u32,
+        sh: u32,
+        unit: f32,
+        min: Pos2,
+        pointer_gui: Option<Pos2>,
+        primary_pressed: bool,
+    ) -> Option<SelectWorldAction> {
+        self.draw_dirt(painter, sw, sh, unit, min);
+        let swf = sw as f32;
+        let shf = sh as f32;
+        let (texts, backspace, enter, escape, _tab) = Self::frame_text_input(ctx);
+        if backspace {
+            self.rename_text.pop();
+        }
+        for text in &texts {
+            for ch in text.chars() {
+                if !ch.is_control() {
+                    self.rename_text.push(ch);
+                }
+            }
+        }
+        if escape {
+            self.rename_index = None;
+            return None;
+        }
+        let title = self.lang_text("selectWorld.renameTitle");
+        self.draw_centered_text(
+            ctx,
+            painter,
+            swf / 2.0,
+            20.0,
+            swf,
+            unit,
+            min,
+            &title,
+            (255, 255, 255),
+        );
+        let fx = swf / 2.0 - 100.0;
+        let fy = shf / 2.0 - 10.0;
+        self.draw_text_field(
+            ctx,
+            painter,
+            (fx, fy, 200.0, 20.0),
+            &self.rename_text.clone(),
+            true,
+            unit,
+            min,
+        );
+
+        let commit = |app: &mut TitleApp| {
+            if let Some(idx) = app.rename_index {
+                if let Some(entry) = app.world_entries.get(idx).cloned() {
+                    match crate::worlds::rename_save(&entry.dir, &app.rename_text) {
+                        Ok(_) => {
+                            app.select_status = Some(format!(
+                                "Renamed world to '{}'.",
+                                crate::worlds::sanitize_world_name(&app.rename_text)
+                            ));
+                        }
+                        Err(e) => app.select_status = Some(e),
+                    }
+                }
+            }
+            app.rename_index = None;
+            app.refresh_world_list();
+        };
+        if enter {
+            commit(self);
+            return None;
+        }
+        let by = shf - 52.0;
+        let done_label = self.lang_text("gui.done");
+        let cancel_label = self.lang_text("selectWorld.cancel");
+        let done_hovered = Self::hovered_rect(pointer_gui, swf / 2.0 - 100.0, by, 98.0, 20.0);
+        if self.draw_button(
+            ctx,
+            painter,
+            (swf / 2.0 - 100.0, by, 98.0, 20.0),
+            unit,
+            min,
+            &done_label,
+            true,
+            done_hovered,
+            primary_pressed,
+        ) {
+            commit(self);
+            return None;
+        }
+        let cancel_hovered = Self::hovered_rect(pointer_gui, swf / 2.0 + 2.0, by, 98.0, 20.0);
+        if self.draw_button(
+            ctx,
+            painter,
+            (swf / 2.0 + 2.0, by, 98.0, 20.0),
+            unit,
+            min,
+            &cancel_label,
+            true,
+            cancel_hovered,
+            primary_pressed,
+        ) {
+            self.rename_index = None;
+        }
+        None
+    }
+
+    /// Inline delete confirmation: question + world name + warning,
+    /// Delete/Cancel. Delete removes the world directory for real.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_delete_confirm(
+        &mut self,
+        ctx: &Context,
+        painter: &Painter,
+        sw: u32,
+        sh: u32,
+        unit: f32,
+        min: Pos2,
+        pointer_gui: Option<Pos2>,
+        primary_pressed: bool,
+    ) -> Option<SelectWorldAction> {
+        self.draw_dirt(painter, sw, sh, unit, min);
+        let swf = sw as f32;
+        let shf = sh as f32;
+        let name = self
+            .delete_index
+            .and_then(|i| self.world_entries.get(i))
+            .map(|e| e.name.clone())
+            .unwrap_or_default();
+        let question = self.lang_text("selectWorld.deleteQuestion");
+        let warning = self.lang_text("selectWorld.deleteWarning");
+        let cy = shf / 2.0 - 30.0;
+        self.draw_centered_text(
+            ctx,
+            painter,
+            swf / 2.0,
+            cy,
+            swf,
+            unit,
+            min,
+            &question,
+            (255, 255, 255),
+        );
+        self.draw_centered_text(
+            ctx,
+            painter,
+            swf / 2.0,
+            cy + 14.0,
+            swf,
+            unit,
+            min,
+            &name,
+            (255, 255, 255),
+        );
+        self.draw_centered_text(
+            ctx,
+            painter,
+            swf / 2.0,
+            cy + 28.0,
+            swf,
+            unit,
+            min,
+            &warning,
+            (255, 255, 255),
+        );
+        let by = shf - 52.0;
+        let delete_label = self.lang_text("selectWorld.deleteButton");
+        let cancel_label = self.lang_text("selectWorld.cancel");
+        let delete_hovered = Self::hovered_rect(pointer_gui, swf / 2.0 - 100.0, by, 98.0, 20.0);
+        if self.draw_button(
+            ctx,
+            painter,
+            (swf / 2.0 - 100.0, by, 98.0, 20.0),
+            unit,
+            min,
+            &delete_label,
+            true,
+            delete_hovered,
+            primary_pressed,
+        ) {
+            if let Some(entry) = self
+                .delete_index
+                .and_then(|i| self.world_entries.get(i).cloned())
+            {
+                match crate::worlds::delete_save(&crate::worlds::saves_root(), &entry.dir) {
+                    Ok(()) => {
+                        self.select_status = Some(format!("Deleted world '{}'.", entry.name));
+                        self.world_selected = None;
+                    }
+                    Err(e) => self.select_status = Some(e),
+                }
+            }
+            self.delete_index = None;
+            self.refresh_world_list();
+            return None;
+        }
+        let cancel_hovered = Self::hovered_rect(pointer_gui, swf / 2.0 + 2.0, by, 98.0, 20.0);
+        if self.draw_button(
+            ctx,
+            painter,
+            (swf / 2.0 + 2.0, by, 98.0, 20.0),
+            unit,
+            min,
+            &cancel_label,
+            true,
+            cancel_hovered,
+            primary_pressed,
+        ) {
+            self.delete_index = None;
+        }
+        None
+    }
+
+    /// Create New World screen: name field (default "New World"),
+    /// seed field (blank = random/time seed), Survival/Creative
+    /// cycle button, Create/Cancel. Create writes `level.dat`
+    /// under the saves root and goes straight to loading.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_create_world(
+        &mut self,
+        ctx: &Context,
+        painter: &Painter,
+        sw: u32,
+        sh: u32,
+        unit: f32,
+        min: Pos2,
+        pointer_gui: Option<Pos2>,
+        primary_pressed: bool,
+    ) -> Option<CreateWorldAction> {
+        self.draw_dirt(painter, sw, sh, unit, min);
+        let swf = sw as f32;
+        let shf = sh as f32;
+        let (texts, backspace, enter, escape, tab) = Self::frame_text_input(ctx);
+        if escape {
+            return Some(CreateWorldAction::Back);
+        }
+        if tab {
+            self.create_form.focus_seed = !self.create_form.focus_seed;
+        }
+        self.create_form.apply_input(&texts, backspace);
+
+        let title = self.lang_text("selectWorld.createWorld");
+        self.draw_centered_text(
+            ctx,
+            painter,
+            swf / 2.0,
+            20.0,
+            swf,
+            unit,
+            min,
+            &title,
+            (255, 255, 255),
+        );
+        if let Some(status) = self.select_status.clone() {
+            self.draw_centered_text(
+                ctx,
+                painter,
+                swf / 2.0,
+                34.0,
+                swf,
+                unit,
+                min,
+                &status,
+                (255, 120, 120),
+            );
+        }
+
+        let fx = swf / 2.0 - 100.0;
+        let y0 = (shf / 2.0 - 84.0).max(48.0);
+        // Name field.
+        let name_label = self.lang_text("selectWorld.enterName");
+        self.draw_bitmap_text(
+            ctx,
+            painter,
+            fx,
+            y0,
+            unit,
+            min,
+            &name_label,
+            (255, 255, 255),
+            true,
+        );
+        if primary_pressed && Self::hovered_rect(pointer_gui, fx, y0 + 12.0, 200.0, 20.0) {
+            self.create_form.focus_seed = false;
+        }
+        let name_text = self.create_form.name.clone();
+        self.draw_text_field(
+            ctx,
+            painter,
+            (fx, y0 + 12.0, 200.0, 20.0),
+            &name_text,
+            !self.create_form.focus_seed,
+            unit,
+            min,
+        );
+        // Seed field.
+        let seed_label = self.lang_text("selectWorld.enterSeed");
+        self.draw_bitmap_text(
+            ctx,
+            painter,
+            fx,
+            y0 + 44.0,
+            unit,
+            min,
+            &seed_label,
+            (255, 255, 255),
+            true,
+        );
+        if primary_pressed && Self::hovered_rect(pointer_gui, fx, y0 + 56.0, 200.0, 20.0) {
+            self.create_form.focus_seed = true;
+        }
+        let seed_text = self.create_form.seed.clone();
+        self.draw_text_field(
+            ctx,
+            painter,
+            (fx, y0 + 56.0, 200.0, 20.0),
+            &seed_text,
+            self.create_form.focus_seed,
+            unit,
+            min,
+        );
+        let hint = self.lang_text("selectWorld.seedInfo");
+        self.draw_bitmap_text(
+            ctx,
+            painter,
+            fx,
+            y0 + 78.0,
+            unit,
+            min,
+            &hint,
+            (170, 170, 170),
+            true,
+        );
+
+        let try_create = |app: &mut TitleApp| -> Option<CreateWorldAction> {
+            let root = crate::worlds::saves_root();
+            match crate::worlds::create_save(
+                &root,
+                &app.create_form.name,
+                &app.create_form.seed,
+                app.create_form.creative,
+                crate::worlds::now_ms(),
+            ) {
+                Ok(session) => Some(CreateWorldAction::Created(SingleplayerLaunch {
+                    dir: session.dir().to_path_buf(),
+                    seed: session.seed(),
+                    game_type: session.game_type(),
+                })),
+                Err(e) => {
+                    app.select_status = Some(e);
+                    None
+                }
+            }
+        };
+        if enter {
+            return try_create(self);
+        }
+
+        // Gamemode cycle (Survival <-> Creative).
+        let mode_key = if self.create_form.creative {
+            "selectWorld.gameMode.creative"
+        } else {
+            "selectWorld.gameMode.survival"
+        };
+        let mode_label = format!(
+            "{}: {}",
+            self.lang_text("selectWorld.gameMode"),
+            self.lang_text(mode_key)
+        );
+        let mode_hovered = Self::hovered_rect(pointer_gui, fx, y0 + 96.0, 200.0, 20.0);
+        if self.draw_button(
+            ctx,
+            painter,
+            (fx, y0 + 96.0, 200.0, 20.0),
+            unit,
+            min,
+            &mode_label,
+            true,
+            mode_hovered,
+            primary_pressed,
+        ) {
+            self.create_form.cycle_gamemode();
+        }
+        let create_label = self.lang_text("selectWorld.createWorld");
+        let create_hovered = Self::hovered_rect(pointer_gui, fx, y0 + 128.0, 200.0, 20.0);
+        if self.draw_button(
+            ctx,
+            painter,
+            (fx, y0 + 128.0, 200.0, 20.0),
+            unit,
+            min,
+            &create_label,
+            true,
+            create_hovered,
+            primary_pressed,
+        ) {
+            return try_create(self);
+        }
+        let cancel_label = self.lang_text("selectWorld.cancel");
+        let cancel_hovered = Self::hovered_rect(pointer_gui, fx, y0 + 152.0, 200.0, 20.0);
+        if self.draw_button(
+            ctx,
+            painter,
+            (fx, y0 + 152.0, 200.0, 20.0),
+            unit,
+            min,
+            &cancel_label,
+            true,
+            cancel_hovered,
+            primary_pressed,
+        ) {
+            return Some(CreateWorldAction::Back);
+        }
+        None
+    }
 }
 
 impl eframe::App for TitleApp {
@@ -1412,8 +2348,7 @@ impl eframe::App for TitleApp {
                 ) {
                     match action {
                         GuiAction::OpenSingleplayer => {
-                            self.screen = TitleScreen::Loading;
-                            self.loading_started = Some(Instant::now());
+                            self.enter_select_world();
                         }
                         GuiAction::OpenMultiplayer => {
                             self.screen = TitleScreen::Multiplayer;
@@ -1442,7 +2377,85 @@ impl eframe::App for TitleApp {
                 if self.draw_loading(ctx, &painter, sw, sh, unit, screen_min)
                     == LoadingStage::Finished
                 {
-                    self.finish(ctx, TitleOutcome::LaunchSingleplayer);
+                    match self.pending_launch.take() {
+                        Some(launch) => self.finish(ctx, TitleOutcome::LaunchSingleplayer(launch)),
+                        None => self.finish(ctx, TitleOutcome::Quit),
+                    }
+                }
+            }
+            TitleScreen::SelectWorld => {
+                // Mouse-wheel scrolling over the list.
+                let wheel: f32 = ctx.input(|i| {
+                    i.events
+                        .iter()
+                        .map(|e| match e {
+                            eframe::egui::Event::MouseWheel { delta, .. } => delta.y,
+                            _ => 0.0,
+                        })
+                        .sum()
+                });
+                if wheel != 0.0 && self.rename_index.is_none() && self.delete_index.is_none() {
+                    let visible = select_visible_rows(sh as f32);
+                    let total = self.world_entries.len();
+                    let cur = clamp_world_scroll(self.world_scroll, total, visible);
+                    self.world_scroll = if wheel > 0.0 {
+                        cur.saturating_sub(1)
+                    } else {
+                        clamp_world_scroll(cur + 1, total, visible)
+                    };
+                }
+                let action = self.draw_select_world(
+                    ctx,
+                    &painter,
+                    sw,
+                    sh,
+                    unit,
+                    screen_min,
+                    pointer_gui,
+                    primary_pressed,
+                );
+                match action {
+                    Some(SelectWorldAction::Play(launch)) => {
+                        self.pending_launch = Some(launch);
+                        self.screen = TitleScreen::Loading;
+                        self.loading_started = Some(Instant::now());
+                    }
+                    Some(SelectWorldAction::Create) => {
+                        self.create_form = CreateWorldForm::new();
+                        self.select_status = None;
+                        self.screen = TitleScreen::CreateWorld;
+                    }
+                    Some(SelectWorldAction::Back) => {
+                        self.screen = TitleScreen::Main;
+                    }
+                    None => {
+                        if escape && self.rename_index.is_none() && self.delete_index.is_none() {
+                            self.screen = TitleScreen::Main;
+                        }
+                    }
+                }
+            }
+            TitleScreen::CreateWorld => {
+                let action = self.draw_create_world(
+                    ctx,
+                    &painter,
+                    sw,
+                    sh,
+                    unit,
+                    screen_min,
+                    pointer_gui,
+                    primary_pressed,
+                );
+                match action {
+                    Some(CreateWorldAction::Created(launch)) => {
+                        self.pending_launch = Some(launch);
+                        self.screen = TitleScreen::Loading;
+                        self.loading_started = Some(Instant::now());
+                    }
+                    Some(CreateWorldAction::Back) => {
+                        self.enter_select_world();
+                    }
+                    None => {}
                 }
             }
             TitleScreen::Multiplayer => {
@@ -1521,8 +2534,8 @@ pub fn run() -> Result<TitleOutcome, i32> {
     );
     match result {
         Ok(()) => Ok(match outcome.lock() {
-            Ok(v) => *v,
-            Err(poisoned) => *poisoned.into_inner(),
+            Ok(v) => v.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
         }),
         Err(e) => {
             eprintln!("cascade title: failed to run: {e}");
@@ -1815,6 +2828,56 @@ mod tests {
         assert_eq!(lang.get("menu.generatingTerrain"), "Building terrain");
         assert_eq!(lang.get("gui.back"), "Back");
         assert_eq!(lang.get("gui.cancel"), "Cancel");
+    }
+
+    #[test]
+    fn create_form_defaults_cycle_and_input() {
+        let mut form = CreateWorldForm::new();
+        assert_eq!(form.name, "New World");
+        assert_eq!(form.seed, "");
+        assert!(!form.creative);
+        assert!(!form.focus_seed);
+        form.cycle_gamemode();
+        assert!(form.creative);
+        form.cycle_gamemode();
+        assert!(!form.creative);
+        // Input goes to the focused field; Tab field is focus_seed.
+        form.apply_input(&["!".to_string()], false);
+        assert_eq!(form.name, "New World!");
+        form.focus_seed = true;
+        form.apply_input(&["4".to_string(), "2".to_string()], false);
+        assert_eq!(form.seed, "42");
+        form.apply_input(&[], true);
+        assert_eq!(form.seed, "4");
+        assert_eq!(form.name, "New World!");
+    }
+
+    #[test]
+    fn select_layout_and_scroll_helpers() {
+        let rects = select_button_rects(320.0, 240.0);
+        let ids: Vec<&str> = rects.iter().map(|r| r.0).collect();
+        assert_eq!(ids, ["select", "create", "delete", "rename", "cancel"]);
+        assert_eq!(rects[0], ("select", 60.0, 164.0, 200.0, 20.0));
+        assert_eq!(rects[1], ("create", 60.0, 188.0, 98.0, 20.0));
+        assert_eq!(rects[2], ("delete", 162.0, 188.0, 98.0, 20.0));
+        assert_eq!(rects[3], ("rename", 60.0, 212.0, 98.0, 20.0));
+        assert_eq!(rects[4], ("cancel", 162.0, 212.0, 98.0, 20.0));
+        // Visible rows: buttons block top at sh-76, list top 48, pitch 36.
+        assert_eq!(select_visible_rows(240.0), 3);
+        assert_eq!(select_visible_rows(480.0), 9);
+        assert_eq!(select_visible_rows(100.0), 0);
+        assert_eq!(clamp_world_scroll(9, 10, 3), 7);
+        assert_eq!(clamp_world_scroll(2, 10, 3), 2);
+        assert_eq!(clamp_world_scroll(9, 10, 0), 9);
+        assert_eq!(clamp_world_scroll(9, 2, 3), 0);
+    }
+
+    #[test]
+    fn field_display_text_tails() {
+        let width = |t: &str| t.chars().count() as f32 * 8.0;
+        assert_eq!(field_display_text("short", width, 200.0), "short");
+        assert_eq!(field_display_text("0123456789ABCDEF", width, 40.0), "BCDEF");
+        assert_eq!(field_display_text("", width, 40.0), "");
     }
 
     #[test]

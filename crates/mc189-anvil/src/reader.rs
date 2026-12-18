@@ -64,7 +64,7 @@ const COMPRESSION_ZLIB: u8 = 2;
 
 /// `level.dat` `Data` fields extracted into typed [`LevelData`]
 /// fields; every other `Data` key is preserved in `data_extra`.
-const DATA_TYPED_KEYS: [&str; 14] = [
+const DATA_TYPED_KEYS: [&str; 16] = [
     "RandomSeed",
     "SpawnX",
     "SpawnY",
@@ -79,6 +79,8 @@ const DATA_TYPED_KEYS: [&str; 14] = [
     "Version",
     "Player",
     "GameRules",
+    "LevelName",
+    "LastPlayed",
 ];
 
 /// Keys consumed from a chunk `Level` compound into typed `Chunk`
@@ -694,6 +696,10 @@ pub struct LevelData {
     pub generator_options: String,
     /// `Data.Version` (Int; 19133 in 1.8.9).
     pub version: i32,
+    /// `Data.LevelName` (String; empty when absent).
+    pub level_name: String,
+    /// `Data.LastPlayed` (Long milliseconds since epoch; 0 when absent).
+    pub last_played: i64,
     /// `Data.Player` compound, cloned opaquely when present.
     pub player: Option<Tag>,
     /// `Data.GameRules` string→string map.
@@ -702,8 +708,7 @@ pub struct LevelData {
     /// siblings), verbatim and in file order.
     pub extra_root: Vec<(String, Tag)>,
     /// `Data` keys not extracted into typed fields (e.g.
-    /// `LastPlayed`, `allowCommands`, mod data), verbatim and in
-    /// file order.
+    /// `allowCommands`, mod data), verbatim and in file order.
     pub data_extra: Vec<(String, Tag)>,
 }
 
@@ -789,6 +794,8 @@ pub fn read_level_dat(path: &Path) -> Result<LevelData, AnvilError> {
         generator_version: exact_int(data, "generatorVersion", &context)?.unwrap_or(0),
         generator_options: exact_str(data, "generatorOptions", &context)?.unwrap_or_default(),
         version: exact_int(data, "Version", &context)?.unwrap_or(0),
+        level_name: exact_str(data, "LevelName", &context)?.unwrap_or_default(),
+        last_played: exact_long(data, "LastPlayed", &context)?.unwrap_or(0),
         player,
         game_rules,
         extra_root: root_entries
@@ -1380,8 +1387,9 @@ mod tests {
                     ("announceAdvancements".into(), Tag::Str("true".into())),
                 ]),
             ),
-            // Unknown Data keys: must land in data_extra verbatim.
+            ("LevelName".into(), Tag::Str("New World".into())),
             ("LastPlayed".into(), Tag::Long(1_700_000_000_000)),
+            // Unknown Data keys: must land in data_extra verbatim.
             ("allowCommands".into(), Tag::Byte(1)),
             (
                 "CustomModData".into(),
@@ -1429,6 +1437,8 @@ mod tests {
         assert_eq!(ld.generator_version, 1);
         assert_eq!(ld.generator_options, "");
         assert_eq!(ld.version, 19133);
+        assert_eq!(ld.level_name, "New World");
+        assert_eq!(ld.last_played, 1_700_000_000_000);
         assert_eq!(ld.player, Some(player_tag()));
         assert_eq!(ld.game_rules.len(), 3);
         assert_eq!(ld.game_rules["doDaylightCycle"], "true");
@@ -1440,9 +1450,8 @@ mod tests {
         assert_eq!(ld.extra_root[2].1, Tag::Str("preserve".into()));
         // data_extra: unknown Data keys only, verbatim, order kept.
         let data_keys: Vec<&str> = ld.data_extra.iter().map(|(k, _)| k.as_str()).collect();
-        assert_eq!(data_keys, ["LastPlayed", "allowCommands", "CustomModData"]);
-        assert_eq!(ld.data_extra[0].1, Tag::Long(1_700_000_000_000));
-        assert_eq!(ld.data_extra[1].1, Tag::Byte(1));
+        assert_eq!(data_keys, ["allowCommands", "CustomModData"]);
+        assert_eq!(ld.data_extra[0].1, Tag::Byte(1));
     }
 
     #[test]

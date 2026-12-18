@@ -151,7 +151,7 @@ impl DropStore {
         pos: [f64; 3],
         stack: &ItemStack,
         max_stack: u8,
-        mut rng: Option<&mut JavaRandom>,
+        rng: Option<&mut JavaRandom>,
     ) -> u32 {
         if stack.is_empty() || stack.count == 0 {
             return 0;
@@ -175,7 +175,7 @@ impl DropStore {
         }
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
-        let vel = match rng.as_deref_mut() {
+        let vel = match rng {
             Some(rng) => {
                 let dx = rng.next_double();
                 let dy = rng.next_double();

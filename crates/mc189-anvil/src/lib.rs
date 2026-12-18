@@ -82,4 +82,7 @@ impl From<mc189_nbt::Error> for AnvilError {
 }
 
 pub use reader::{read_level_dat, read_nbt_file_auto, read_region_file, LevelData};
-pub use writer::{chunk_to_nbt_tag, serialize_chunk_nbt, write_region_file};
+pub use writer::{
+    chunk_to_nbt_tag, level_data_to_nbt_tag, serialize_chunk_nbt, write_level_dat,
+    write_region_file,
+};

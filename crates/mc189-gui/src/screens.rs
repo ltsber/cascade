@@ -24,6 +24,7 @@ pub mod lang {
     pub const SELECT_WORLD_SELECT: &str = "selectWorld.select";
     pub const SELECT_WORLD_CREATE: &str = "selectWorld.create";
     pub const SELECT_WORLD_DELETE: &str = "selectWorld.delete";
+    pub const SELECT_WORLD_RENAME: &str = "selectWorld.rename";
     pub const SELECT_WORLD_CANCEL: &str = "selectWorld.cancel";
     pub const SELECT_WORLD_NEW_WORLD: &str = "selectWorld.newWorld";
     pub const SELECT_WORLD_ENTER_NAME: &str = "selectWorld.enterName";
@@ -489,10 +490,14 @@ impl SelectWorld {
         let list_w = (width - 32.0).max(0.0);
         let x = centered_x(width, list_w);
         let top = 56.0;
-        let buttons_y = height - 52.0;
+        // Vanilla 1.8.9 button block (three rows above the bottom
+        // edge): Play Selected World centred, then Create/Delete
+        // and Rename/Cancel as 98-wide pairs.
+        let select_y = height - 76.0;
+        let buttons_y = select_y + 24.0;
         let row_pitch = 40.0;
-        let visible = if buttons_y > top {
-            ((buttons_y - top) / row_pitch) as usize
+        let visible = if select_y > top {
+            ((select_y - top) / row_pitch) as usize
         } else {
             0
         };
@@ -512,22 +517,51 @@ impl SelectWorld {
             ));
         }
         let has_selection = self.selected_entry().is_some();
-        let bw = BUTTON_W;
+        let cx = centered_x(width, BUTTON_W);
+        let half_w = 98.0;
+        let right_x = centered_x(width, BUTTON_W) + BUTTON_W - half_w;
         out.push(widget(
             "select",
             lang::SELECT_WORLD_SELECT,
-            centered_x(width, bw),
-            buttons_y,
-            bw,
+            cx,
+            select_y,
+            BUTTON_W,
             BUTTON_H,
             has_selection,
         ));
         out.push(widget(
             "create",
             lang::SELECT_WORLD_CREATE,
-            centered_x(width, bw),
+            cx,
+            buttons_y,
+            half_w,
+            BUTTON_H,
+            true,
+        ));
+        out.push(widget(
+            "delete",
+            lang::SELECT_WORLD_DELETE,
+            right_x,
+            buttons_y,
+            half_w,
+            BUTTON_H,
+            has_selection,
+        ));
+        out.push(widget(
+            "rename",
+            lang::SELECT_WORLD_RENAME,
+            cx,
             buttons_y + 24.0,
-            bw,
+            half_w,
+            BUTTON_H,
+            has_selection,
+        ));
+        out.push(widget(
+            "cancel",
+            lang::SELECT_WORLD_CANCEL,
+            right_x,
+            buttons_y + 24.0,
+            half_w,
             BUTTON_H,
             true,
         ));
@@ -542,9 +576,9 @@ impl SelectWorld {
                 },
                 None => GuiAction::None,
             },
-            // No GuiAction variant opens the create screen; the
-            // navigator keys off the widget id directly.
-            "create" => GuiAction::None,
+            // No GuiAction variants open the create/rename/delete
+            // flows; the navigator keys off the widget id directly.
+            "create" | "rename" | "delete" => GuiAction::None,
             "cancel" => GuiAction::Back,
             _ => GuiAction::None,
         }
@@ -1572,6 +1606,40 @@ mod tests {
             }
         );
         assert_eq!(screen.activate("cancel"), GuiAction::Back);
+    }
+
+    #[test]
+    fn select_world_layout_button_rows() {
+        let mut screen = SelectWorld::from_texts(&["alpha"]);
+        let widgets = screen.layout(320.0, 240.0);
+        let buttons: Vec<&GuiWidget> = widgets.iter().filter(|w| w.id != "world_entry").collect();
+        let ids: Vec<&str> = buttons.iter().map(|w| w.id).collect();
+        assert_eq!(ids, ["select", "create", "delete", "rename", "cancel"]);
+        // Rows at height-76, height-52, height-28; pairs are 98 wide
+        // with a 4 px gap (60..158 and 162..260 at width 320).
+        assert_eq!(buttons[0].y, 240.0 - 76.0);
+        assert_eq!(buttons[0].w, 200.0);
+        assert_eq!(
+            (buttons[1].x, buttons[1].y, buttons[1].w),
+            (60.0, 188.0, 98.0)
+        );
+        assert_eq!(
+            (buttons[2].x, buttons[2].y, buttons[2].w),
+            (162.0, 188.0, 98.0)
+        );
+        assert_eq!((buttons[3].x, buttons[3].y), (60.0, 212.0));
+        assert_eq!((buttons[4].x, buttons[4].y), (162.0, 212.0));
+        // Nothing selected: Play/Delete/Rename disabled, Create/Cancel live.
+        let enabled: Vec<bool> = buttons.iter().map(|w| w.enabled).collect();
+        assert_eq!(enabled, [false, true, false, false, true]);
+        screen.select(0);
+        let widgets = screen.layout(320.0, 240.0);
+        assert!(widgets
+            .iter()
+            .filter(|w| w.id != "world_entry")
+            .all(|w| w.enabled));
+        assert_eq!(screen.activate("rename"), GuiAction::None);
+        assert_eq!(screen.activate("delete"), GuiAction::None);
     }
 
     #[test]

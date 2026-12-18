@@ -34,8 +34,9 @@
 //! `err_*` helpers below. Deps (`Cargo.toml`): `mc189-core`,
 //! `mc189-world`, `mc189-nbt`, `flate2 = "1.1"`.
 
+use crate::reader::LevelData;
 use crate::AnvilError;
-use flate2::write::ZlibEncoder;
+use flate2::write::{GzEncoder, ZlibEncoder};
 use flate2::Compression;
 use mc189_core::ChunkPos;
 use mc189_nbt::Tag;
@@ -373,6 +374,144 @@ pub fn write_region_file(
         .map_err(err_io)?;
     file.flush().map_err(err_io)?;
     file.sync_all().map_err(err_io)?;
+    Ok(())
+}
+
+/// `Data` keys this module always emits from typed [`LevelData`]
+/// fields; a `data_extra` entry with one of these keys is dropped
+/// (typed field wins, mirroring the chunk writer's core-key rule).
+const LEVEL_DAT_TYPED_KEYS: [&str; 16] = [
+    "RandomSeed",
+    "SpawnX",
+    "SpawnY",
+    "SpawnZ",
+    "Time",
+    "DayTime",
+    "GameType",
+    "Difficulty",
+    "generatorName",
+    "generatorVersion",
+    "generatorOptions",
+    "Version",
+    "Player",
+    "GameRules",
+    "LevelName",
+    "LastPlayed",
+];
+
+impl LevelData {
+    /// A fresh 1.8.9 singleplayer world header: default generator,
+    /// daytime start, normal difficulty, vanilla default game rules.
+    /// `LevelName`/`LastPlayed` ride in `data_extra` (they are not
+    /// typed reader fields), as does `allowCommands`.
+    pub fn fresh(
+        seed: i64,
+        game_type: i32,
+        level_name: impl Into<String>,
+        last_played_ms: i64,
+        spawn: (i32, i32, i32),
+    ) -> LevelData {
+        let mut game_rules = BTreeMap::new();
+        for (key, value) in [
+            ("doDaylightCycle", "true"),
+            ("doFireTick", "true"),
+            ("keepInventory", "false"),
+            ("mobGriefing", "true"),
+        ] {
+            game_rules.insert(key.to_string(), value.to_string());
+        }
+        LevelData {
+            seed,
+            spawn,
+            time: 0,
+            day_time: 6000,
+            game_type,
+            difficulty: 2,
+            generator_name: "default".to_string(),
+            generator_version: 1,
+            generator_options: String::new(),
+            version: 19133,
+            level_name: level_name.into(),
+            last_played: last_played_ms,
+            player: None,
+            game_rules,
+            extra_root: Vec::new(),
+            data_extra: vec![("allowCommands".to_string(), Tag::Byte(0))],
+        }
+    }
+}
+
+/// Root compound for [`LevelData`]: `extra_root` verbatim (minus any
+/// `Data` entry, the typed compound below wins), then the typed
+/// `Data` compound. `LevelName`/`LastPlayed` are emitted from their
+/// typed fields immediately after `GameRules`; every other
+/// `data_extra` entry follows verbatim (collisions with typed keys
+/// dropped).
+pub fn level_data_to_nbt_tag(data: &LevelData) -> Tag {
+    let mut entries: Vec<(String, Tag)> = Vec::with_capacity(16 + data.game_rules.len());
+    entries.push(("RandomSeed".into(), Tag::Long(data.seed)));
+    entries.push(("SpawnX".into(), Tag::Int(data.spawn.0)));
+    entries.push(("SpawnY".into(), Tag::Int(data.spawn.1)));
+    entries.push(("SpawnZ".into(), Tag::Int(data.spawn.2)));
+    entries.push(("Time".into(), Tag::Long(data.time)));
+    entries.push(("DayTime".into(), Tag::Long(data.day_time)));
+    entries.push(("GameType".into(), Tag::Int(data.game_type)));
+    entries.push(("Difficulty".into(), Tag::Byte(data.difficulty)));
+    entries.push((
+        "generatorName".into(),
+        Tag::Str(data.generator_name.clone()),
+    ));
+    entries.push(("generatorVersion".into(), Tag::Int(data.generator_version)));
+    entries.push((
+        "generatorOptions".into(),
+        Tag::Str(data.generator_options.clone()),
+    ));
+    entries.push(("Version".into(), Tag::Int(data.version)));
+    if let Some(player) = &data.player {
+        entries.push(("Player".into(), player.clone()));
+    }
+    let rules: Vec<(String, Tag)> = data
+        .game_rules
+        .iter()
+        .map(|(k, v)| (k.clone(), Tag::Str(v.clone())))
+        .collect();
+    entries.push(("GameRules".into(), Tag::Compound(rules)));
+    entries.push(("LevelName".into(), Tag::Str(data.level_name.clone())));
+    entries.push(("LastPlayed".into(), Tag::Long(data.last_played)));
+    for (key, value) in &data.data_extra {
+        if !LEVEL_DAT_TYPED_KEYS.contains(&key.as_str()) {
+            entries.push((key.clone(), value.clone()));
+        }
+    }
+    let mut root: Vec<(String, Tag)> = data
+        .extra_root
+        .iter()
+        .filter(|(k, _)| k != "Data")
+        .cloned()
+        .collect();
+    root.push(("Data".into(), Tag::Compound(entries)));
+    Tag::Compound(root)
+}
+
+/// Write `data` as a gzip-compressed `level.dat` (root name `""`),
+/// creating parent directories. The bytes go to a `<name>.tmp`
+/// sibling first and are renamed over `path`, so a crash mid-write
+/// leaves the previous `level.dat` intact.
+pub fn write_level_dat(path: &Path, data: &LevelData) -> Result<(), AnvilError> {
+    let plain = mc189_nbt::write_root("", &level_data_to_nbt_tag(data)).map_err(err_nbt)?;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        std::fs::create_dir_all(parent).map_err(err_io)?;
+    }
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&plain).map_err(err_io)?;
+    let compressed = encoder.finish().map_err(err_io)?;
+    let tmp = match (parent, path.file_name().and_then(|n| n.to_str())) {
+        (Some(parent), Some(name)) => parent.join(format!("{name}.tmp")),
+        _ => path.with_extension("dat.tmp"),
+    };
+    std::fs::write(&tmp, &compressed).map_err(err_io)?;
+    std::fs::rename(&tmp, path).map_err(err_io)?;
     Ok(())
 }
 
@@ -760,5 +899,75 @@ mod tests {
         // exactly as before the tile-entity store existed.
         let level = chunk_to_nbt_tag(&fixture_chunk());
         assert!(level.get("TileEntities").is_none());
+    }
+
+    fn sample_level_data() -> LevelData {
+        let mut ld = LevelData::fresh(-42, 1, "My World", 1_700_000_000_000, (8, 72, 8));
+        ld.time = 777;
+        ld.player = Some(Tag::Compound(vec![
+            ("Health".into(), Tag::Short(20)),
+            ("LevelName".into(), Tag::Str("stale extra must lose".into())),
+        ]));
+        ld.extra_root = vec![
+            (
+                "FML".into(),
+                Tag::Compound(vec![(
+                    "ModList".into(),
+                    Tag::List {
+                        elem_type: 8,
+                        items: vec![Tag::Str("minecraft".into())],
+                    },
+                )]),
+            ),
+            ("FutureRootKey".into(), Tag::Str("preserve".into())),
+        ];
+        ld.data_extra.push((
+            "CustomModData".into(),
+            Tag::Compound(vec![("k".into(), Tag::Str("v".into()))]),
+        ));
+        ld
+    }
+
+    #[test]
+    fn level_dat_write_read_roundtrip() {
+        let (root, _) = temp_region_path("leveldat");
+        let dir = root.join("world");
+        let ld = sample_level_data();
+        let path = dir.join("level.dat");
+        write_level_dat(&path, &ld).unwrap();
+        // Gzip magic on disk, no leftover temp sibling.
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[..2], &[0x1f, 0x8b]);
+        assert!(!dir.join("level.dat.tmp").exists());
+        let back = crate::read_level_dat(&path).unwrap();
+        assert_eq!(back, ld);
+        // Rewrite (modified LastPlayed) replaces cleanly.
+        let mut ld2 = ld.clone();
+        ld2.last_played = 1_800_000_000_000;
+        write_level_dat(&path, &ld2).unwrap();
+        assert_eq!(crate::read_level_dat(&path).unwrap(), ld2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn level_dat_fresh_defaults() {
+        let ld = LevelData::fresh(99, 0, "New World", 123, (8, 72, 8));
+        assert_eq!(ld.seed, 99);
+        assert_eq!(ld.game_type, 0);
+        assert_eq!(ld.level_name, "New World");
+        assert_eq!(ld.last_played, 123);
+        assert_eq!(ld.day_time, 6000);
+        assert_eq!(ld.difficulty, 2);
+        assert_eq!(ld.generator_name, "default");
+        assert_eq!(ld.version, 19133);
+        assert_eq!(ld.game_rules["keepInventory"], "false");
+        let tag = level_data_to_nbt_tag(&ld);
+        let data = tag.get("Data").expect("Data compound");
+        assert_eq!(
+            data.get("LevelName").and_then(|t| t.as_str()),
+            Some("New World")
+        );
+        assert_eq!(data.get("LastPlayed").and_then(|t| t.as_i64()), Some(123));
+        assert!(data.get("Player").is_none());
     }
 }

@@ -63,6 +63,13 @@ pub struct VoxelWorld {
     /// clear-all at 384 entries; regeneration is deterministic, so
     /// clearing never changes results, only cost.
     base_cache: std::collections::HashMap<ChunkPos, mc189_world::Chunk>,
+    /// Bound save session (singleplayer v1): `load_chunk` serves the
+    /// saved region first, edits mark chunks dirty, and a dirty
+    /// chunk is written back before eviction. `None` on the legacy
+    /// `--play` path (generate-only, nothing persisted).
+    save: Option<crate::worlds::SaveSession>,
+    /// Chunks edited since the last successful save.
+    dirty_chunks: std::collections::BTreeSet<ChunkPos>,
 }
 
 impl VoxelWorld {
@@ -75,7 +82,56 @@ impl VoxelWorld {
             fluid_dirty: true,
             structure_loot: Vec::new(),
             base_cache: std::collections::HashMap::new(),
+            save: None,
+            dirty_chunks: std::collections::BTreeSet::new(),
         }
+    }
+
+    /// Bind a save session: subsequent `load_chunk` calls serve the
+    /// saved region first and edits become savable/dirty.
+    pub fn bind_save(&mut self, session: crate::worlds::SaveSession) {
+        self.save = Some(session);
+    }
+
+    pub fn save_session(&self) -> Option<&crate::worlds::SaveSession> {
+        self.save.as_ref()
+    }
+
+    #[allow(dead_code)] // autosave wiring pending
+    pub fn save_session_mut(&mut self) -> Option<&mut crate::worlds::SaveSession> {
+        self.save.as_mut()
+    }
+
+    /// Whether any loaded chunk has unsaved edits.
+    pub fn is_dirty(&self) -> bool {
+        !self.dirty_chunks.is_empty()
+    }
+
+    /// Chunks edited since the last successful save.
+    #[allow(dead_code)] // autosave wiring pending
+    pub fn dirty_chunks(&self) -> &std::collections::BTreeSet<ChunkPos> {
+        &self.dirty_chunks
+    }
+
+    /// Mark one chunk dirty (edit funnels call this on success).
+    #[allow(dead_code)] // autosave wiring pending
+    pub fn mark_chunk_dirty(&mut self, pos: ChunkPos) {
+        self.dirty_chunks.insert(pos);
+    }
+
+    /// Save every loaded chunk + the player sidecar + `level.dat`
+    /// to the bound session; clears the dirty set on success.
+    pub fn save_to_session(
+        &mut self,
+        player: &crate::worlds::PlayerSnapshot,
+    ) -> Result<usize, String> {
+        let now = crate::worlds::now_ms();
+        let Some(session) = self.save.as_mut() else {
+            return Err("no save session bound".to_string());
+        };
+        let written = crate::worlds::save_world_with(session, &self.store, player, now)?;
+        self.dirty_chunks.clear();
+        Ok(written)
     }
 
     /// Generate chunk `pos` with `gen`, run the full generation
@@ -125,6 +181,19 @@ impl VoxelWorld {
     ) -> bool {
         if self.is_loaded(pos) {
             return false;
+        }
+        // Save-first (v1 persistence): a chunk present in the bound
+        // save's region file wins over regeneration, light arrays
+        // and tile entities included. The block-light recompute
+        // below replaces the block channel exactly as on the
+        // generate path; the stored sky channel is preserved.
+        let saved = self.save.as_mut().and_then(|s| s.load_chunk(pos));
+        if let Some(chunk) = saved {
+            let _ = self.store.insert_chunk(chunk);
+            self.structure_loot.retain(|e| e.pos.chunk_pos() != pos);
+            self.recompute_block_light(pos);
+            self.fluid_dirty = true;
+            return true;
         }
         let timing = std::env::var("CASCADE_TIMING").is_ok_and(|v| v == "1");
         let t_gen = std::time::Instant::now();
@@ -214,13 +283,32 @@ impl VoxelWorld {
     /// Evict one loaded chunk from the store:
     /// the voxel half of stream eviction (play also drops the
     /// renderer mesh + prepared/queue entries). Returns `false`
-    /// (no-op) when the chunk was not loaded. Re-loading the chunk
-    /// regenerates pristine terrain — EDITS ARE LOST (persistence is future work).
+    /// (no-op) when the chunk was not loaded. With a bound save
+    /// session a dirty chunk is written to its region file first,
+    /// so edits survive eviction; without one, re-loading
+    /// regenerates pristine terrain and EDITS ARE LOST.
     pub fn unload_chunk(&mut self, pos: ChunkPos) -> bool {
+        if self.dirty_chunks.contains(&pos) && self.save.is_some() {
+            // Clone out so the store borrow ends before the session
+            // borrow; eviction-time saves are rare and bounded.
+            let cloned = self.store.chunk_if_loaded(pos).cloned();
+            if let (Some(chunk), Some(session)) = (cloned, self.save.as_mut()) {
+                let mut map = std::collections::BTreeMap::new();
+                map.insert(pos, &chunk);
+                match session.write_chunks(&map) {
+                    Ok(_) => {
+                        self.dirty_chunks.remove(&pos);
+                    }
+                    Err(e) => eprintln!("cascade-save: eviction save for {pos:?} failed: {e}"),
+                }
+            }
+        }
         let removed = self.store.remove_chunk(pos).is_some();
         if removed {
             self.structure_loot.retain(|e| e.pos.chunk_pos() != pos);
             self.fluid_dirty = true;
+        } else {
+            self.dirty_chunks.remove(&pos);
         }
         removed
     }
@@ -288,6 +376,7 @@ impl VoxelWorld {
         let result = self.store.set_block(pos, s);
         if result.is_ok() {
             self.fluid_dirty = true;
+            self.dirty_chunks.insert(pos.chunk_pos());
         }
         result
     }
@@ -309,6 +398,7 @@ impl VoxelWorld {
         self.store.set_block(pos, s)?;
         // Same fluid-dirty marking as `set_block`.
         self.fluid_dirty = true;
+        self.dirty_chunks.insert(pos.chunk_pos());
         self.recompute_sky_light(pos.chunk_pos());
         self.recompute_block_light(pos.chunk_pos());
         Ok(())

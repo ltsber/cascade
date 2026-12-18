@@ -21,6 +21,7 @@ use crate::screens_ui::{
     SoundVolumes, UiAction, UiScreen,
 };
 use crate::voxel::VoxelWorld;
+use crate::worlds::{PlayerSnapshot, SaveSession};
 use eframe::egui::{
     vec2, Align2, Area, Color32, Context, CursorGrab, CursorIcon, Frame, Id, Key, Margin, Order,
     PointerButton, Vec2, ViewportBuilder, ViewportCommand,
@@ -126,6 +127,16 @@ const HOTBAR_DEFAULTS: [(&str, u16); 14] = [
 /// of 0 makes a slot empty (eat refused, HUD row blank).
 const HOTBAR_INITIAL_COUNTS: [u32; HOTBAR_DEFAULTS.len()] =
     [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 3, 1, 2, 1];
+
+/// `level.dat` `GameType` id -> sim gamemode (unknown -> Survival).
+fn sim_gamemode_from_level(game_type: i32) -> GameMode {
+    match game_type {
+        1 => GameMode::Creative,
+        2 => GameMode::Adventure,
+        3 => GameMode::Spectator,
+        _ => GameMode::Survival,
+    }
+}
 
 /// Initial live inventory ([`HOTBAR_DEFAULTS`] with
 /// [`HOTBAR_INITIAL_COUNTS`], meta/damage 0): entries 0..=8 are
@@ -3046,13 +3057,12 @@ fn parse_mesh_workers_env(raw: Option<&str>) -> usize {
 /// (entry removed) is rejected and the newer entry, if any, is
 /// left untouched.
 fn take_async_mesh_result(
-    in_flight: &mut BTreeMap<ChunkPos, GenerationToken>,
-    pos: ChunkPos,
+    in_flight: &mut BTreeMap<MeshJobKey, GenerationToken>,
     token: GenerationToken,
 ) -> bool {
-    match in_flight.get(&pos) {
+    match in_flight.get(&token.key) {
         Some(current) if *current == token => {
-            in_flight.remove(&pos);
+            in_flight.remove(&token.key);
             true
         }
         _ => false,
@@ -3317,7 +3327,7 @@ struct PlayApp {
     /// Submitted mesh jobs not yet applied, by chunk position: the
     /// acceptance check for a result is exact token equality
     /// against this map (see [`take_async_mesh_result`]).
-    mesh_in_flight: BTreeMap<ChunkPos, GenerationToken>,
+    mesh_in_flight: BTreeMap<MeshJobKey, GenerationToken>,
     /// `CASCADE_STREAM_BUDGET=1` probe enable.
     stream_log: bool,
     /// `CASCADE_STREAM_WALK=1` scripted teleports enable.
@@ -3366,6 +3376,12 @@ struct PlayApp {
     gamemode: GameMode,
     /// Edge-detect for the `G` gamemode dev toggle.
     g_down_prev: bool,
+    /// Last world autosave instant (5-minute dirty autosave; the
+    /// bound session lives in `world`).
+    last_autosave: Instant,
+    /// Player feet position at the last successful world save
+    /// (movement beyond ~1 block counts as dirty for autosave).
+    last_saved_player_pos: [f64; 3],
     /// Render opts last applied to prepared chunks; a change
     /// re-prepares every prepared chunk (graphics/smooth/mipmap).
     applied_render_opts: RenderOpts,
@@ -3522,6 +3538,7 @@ impl PlayApp {
         cc: &eframe::CreationContext<'_>,
         seed: i64,
         gamemode_arg: Option<GameMode>,
+        save: Option<SaveSession>,
         launch_vsync: bool,
         quit_to_title: Arc<Mutex<bool>>,
     ) -> Result<Self, mc189_render::RenderError> {
@@ -3548,8 +3565,17 @@ impl PlayApp {
         // `load_block_models`).
         renderer.set_block_models(load_block_models(assets_root.as_deref()));
 
+        // Saved-world restore data, extracted before the session
+        // moves into the voxel world: sidecar player (authoritative)
+        // and level spawn/gamemode fallbacks.
+        let saved_player = save.as_ref().and_then(|s| s.player_snapshot());
+        let saved_spawn = save.as_ref().map(|s| s.spawn());
+        let saved_level_gamemode = save.as_ref().map(|s| s.game_type());
         let generator = TerrainGenerator::new(seed, false);
         let mut world = VoxelWorld::new();
+        if let Some(session) = save {
+            world.bind_save(session);
+        }
         // Progressive startup: synchronously generate +
         // light ONLY the centre chunk (spawn `height_at(8, 8)` needs
         // exactly it); the other 48 desired chunks stream in through
@@ -3557,8 +3583,18 @@ impl PlayApp {
         // first update drains the queues synchronously (the old
         // freeze shifts into that frame; settled state identical).
         // `load_chunk` performs generate + sky-light fill (voxel
-        // module; dedupe — former local light fill deleted).
-        let center = ChunkPos::new(0, 0);
+        // module; dedupe — former local light fill deleted), or
+        // serves the bound save's region first when present.
+        let center = match &saved_player {
+            Some(s) => ChunkPos::new(
+                (s.pos[0].floor() as i32) >> 4,
+                (s.pos[2].floor() as i32) >> 4,
+            ),
+            None => match saved_spawn {
+                Some((sx, _, sz)) => ChunkPos::new(sx >> 4, sz >> 4),
+                None => ChunkPos::new(0, 0),
+            },
+        };
         world.load_chunk(&generator, center);
         // Persisted settings + gamemode (`~/.config/cascade/settings.json`,
         // fallback `./cascade-settings.json`): launch `--gamemode` wins,
@@ -3566,7 +3602,12 @@ impl PlayApp {
         // long-standing insta-break/fly feel).
         let settings_path = default_settings_path();
         let (settings, persisted_gamemode) = load_settings(&settings_path);
+        let saved_gamemode = saved_player
+            .as_ref()
+            .map(|s| sim_gamemode_from_level(s.game_type))
+            .or_else(|| saved_level_gamemode.map(sim_gamemode_from_level));
         let gamemode = gamemode_arg
+            .or(saved_gamemode)
             .or(persisted_gamemode)
             .unwrap_or(GameMode::Creative);
         let stream_radius = effective_stream_radius(settings.render_distance);
@@ -3579,11 +3620,24 @@ impl PlayApp {
         }
         sort_nearest(&mut pending_gen, center);
 
-        let height = world.store.height_at(8, 8);
-        let spawn_y = if height == 0 {
-            72.0
-        } else {
-            height as f64 + 1.0
+        // Feet spawn: sidecar position when restoring a save, else
+        // level spawn (or the legacy [8.5, _, 8.5]) over its column
+        // height in the synchronously loaded centre chunk.
+        let spawn_pos: [f64; 3] = match &saved_player {
+            Some(s) => s.pos,
+            None => {
+                let (sx, sz) = match saved_spawn {
+                    Some((sx, _, sz)) => (sx as f64 + 0.5, sz as f64 + 0.5),
+                    None => (8.5, 8.5),
+                };
+                let height = world.store.height_at(sx.floor() as i32, sz.floor() as i32);
+                let sy = if height == 0 {
+                    72.0
+                } else {
+                    height as f64 + 1.0
+                };
+                [sx, sy, sz]
+            }
         };
 
         // Animals: env hooks, entity atlas beside
@@ -3634,6 +3688,9 @@ impl PlayApp {
         // still liquids, ...) are testable. Invalid values are
         // logged and ignored; valid gives are not gamemode-gated.
         let mut inventory = default_inventory();
+        if let Some(saved) = &saved_player {
+            inventory = saved.inventory();
+        }
         let give_raw = std::env::var("CASCADE_GIVE_BLOCK").ok();
         if let Some((give_id, give_meta)) = parse_give_block(give_raw.as_deref()) {
             if apply_give_block(&mut inventory, 0, give_id, give_meta) {
@@ -3680,7 +3737,7 @@ impl PlayApp {
         // both showcases may run together (ids append in call order).
         let mut animal_ids: Vec<u32> = Vec::new();
         if spawn_animals {
-            let ids = spawn_showcase_animals(&mut animals, &world, [8.5, spawn_y, 8.5]);
+            let ids = spawn_showcase_animals(&mut animals, &world, spawn_pos);
             animal_first_pig = ids.first().copied();
             animal_ids.extend(ids.iter().copied());
             eprintln!(
@@ -3693,7 +3750,7 @@ impl PlayApp {
             let ids = spawn_showcase_animals2(
                 &mut animals,
                 &world,
-                [8.5, spawn_y, 8.5],
+                spawn_pos,
                 animal_variant,
                 animal_markings,
                 killer_bunny,
@@ -3715,7 +3772,7 @@ impl PlayApp {
             );
         }
         if spawn_animals3 {
-            let ids = spawn_showcase_animals3(&mut animals, &world, [8.5, spawn_y, 8.5]);
+            let ids = spawn_showcase_animals3(&mut animals, &world, spawn_pos);
             animal_ids.extend(ids.iter().copied());
             eprintln!(
                 "cascade play: spawned {} showcase animals (ids {}, entity_atlas={})",
@@ -3791,6 +3848,11 @@ impl PlayApp {
                 pool.worker_count()
             );
         }
+        let mut player_body = PlayerBody::new(spawn_pos);
+        if let Some(saved) = &saved_player {
+            player_body.yaw = saved.yaw;
+            player_body.pitch = saved.pitch;
+        }
         let mut app = Self {
             mesh_pool,
             renderer,
@@ -3815,7 +3877,7 @@ impl PlayApp {
             probe_stream_ms_total: 0.0,
             frame_count: 0,
             generator,
-            player: PlayerBody::new([8.5, spawn_y, 8.5]),
+            player: player_body,
             captured: false,
             was_focused: false,
             wayland: wayland_backend(),
@@ -3829,8 +3891,10 @@ impl PlayApp {
             settings_path,
             gamemode,
             g_down_prev: false,
+            last_autosave: Instant::now(),
+            last_saved_player_pos: spawn_pos,
             last_gui_zoom: 0.0,
-            hand_bob_anchor: [8.5, spawn_y, 8.5],
+            hand_bob_anchor: spawn_pos,
             hand: HandState::new(),
             particles: particles::ParticleSystem::new(seed ^ 0x000B_5B5B_5B5B),
             breaking_state: None,
@@ -3965,23 +4029,34 @@ impl PlayApp {
         };
         let timing = std::env::var("CASCADE_TIMING").is_ok_and(|v| v == "1");
         let t0 = Instant::now();
-        let job = pool.submit_column(chunk, &self.world.store);
+        if self.renderer.section_render_enabled() {
+            // Per-section jobs: each section meshes/uploads/culls
+            // independently; empty sections complete as empty meshes.
+            for section_y in 0..16u8 {
+                let job = pool.submit_section(chunk, &self.world.store, section_y);
+                let token = job.token();
+                self.mesh_in_flight.insert(token.key, token);
+            }
+        } else {
+            let job = pool.submit_column(chunk, &self.world.store);
+            let token = job.token();
+            self.mesh_in_flight.insert(token.key, token);
+        }
         if timing {
             eprintln!(
-                "cascade-timing: submit {:?} {}ms gen={}",
+                "cascade-timing: submit {:?} {}ms sections={}",
                 pos,
                 t0.elapsed().as_millis(),
-                job.generation()
+                self.renderer.section_render_enabled()
             );
         }
-        self.mesh_in_flight.insert(pos, job.token());
     }
 
     /// Drop any in-flight mesh job for `pos`: bump the pool
     /// generation (queued/running work turns stale) and forget
     /// the stored token, so a late result can never be applied.
     fn invalidate_async_mesh(&mut self, pos: ChunkPos) {
-        self.mesh_in_flight.remove(&pos);
+        self.mesh_in_flight.retain(|key, _| key.pos != pos);
         if let Some(pool) = &self.mesh_pool {
             pool.invalidate_chunk(pos);
         }
@@ -3998,10 +4073,21 @@ impl PlayApp {
         };
         let mut uploaded: u64 = 0;
         for (pos, token, meshed) in results {
-            if token.key != MeshJobKey::column(pos) {
+            let is_column = token.key == MeshJobKey::column(pos);
+            let section_y = if token.key.mesh_size == [16, 16, 16] {
+                let sy = token.key.mesh_origin[1] / 16;
+                if (0..16).contains(&sy) {
+                    Some(sy as u8)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if !is_column && section_y.is_none() {
                 continue;
             }
-            if !take_async_mesh_result(&mut self.mesh_in_flight, pos, token) {
+            if !take_async_mesh_result(&mut self.mesh_in_flight, token) {
                 continue;
             }
             if self
@@ -4035,7 +4121,14 @@ impl PlayApp {
                 continue;
             }
             let was_prepared = self.prepared.contains(&pos);
-            self.renderer.upload_meshed_chunk(pos, meshed);
+            match section_y {
+                Some(sy) => {
+                    self.renderer.upload_meshed_section(pos, sy, meshed);
+                }
+                None => {
+                    self.renderer.upload_meshed_chunk(pos, meshed);
+                }
+            }
             if !was_prepared && self.renderer.chunk_meshes(pos).is_some() {
                 self.prepared.push(pos);
             }
@@ -4052,7 +4145,8 @@ impl PlayApp {
                 .as_ref()
                 .is_some_and(|pool| pool.pending_count() == 0)
         {
-            let lost: Vec<ChunkPos> = self.mesh_in_flight.keys().copied().collect();
+            let mut lost: Vec<ChunkPos> = self.mesh_in_flight.keys().map(|k| k.pos).collect();
+            lost.dedup();
             self.mesh_in_flight.clear();
             eprintln!(
                 "cascade-mesh: requeue {} lost in-flight chunk(s) {:?}",
@@ -4167,7 +4261,7 @@ impl PlayApp {
             if self.world.is_loaded(p)
                 && self.renderer.chunk_meshes(p).is_none()
                 && !self.pending_prepare.contains(&p)
-                && !self.mesh_in_flight.contains_key(&p)
+                && !self.mesh_in_flight.keys().any(|k| k.pos == p)
             {
                 push_unique(&mut self.pending_prepare, p);
             }
@@ -4230,7 +4324,7 @@ impl PlayApp {
                 for n in neighbours8(pos) {
                     if self.world.is_loaded(n)
                         && (self.renderer.chunk_meshes(n).is_some()
-                            || self.mesh_in_flight.contains_key(&n))
+                            || self.mesh_in_flight.keys().any(|k| k.pos == n))
                         && !self.pending_prepare.contains(&n)
                     {
                         push_unique_sorted(&mut self.pending_reprepare, n, center);
@@ -4314,6 +4408,59 @@ impl PlayApp {
         }
     }
 
+    /// Persist the bound world save now (all loaded chunks, the
+    /// player sidecar, and `level.dat`). No-op without a session
+    /// (legacy `--play`). Failures are logged, never fatal.
+    fn save_world_now(&mut self) {
+        if self.world.save_session().is_none() {
+            return;
+        }
+        let snap = PlayerSnapshot::from_player(
+            &self.player,
+            &self.inventory,
+            i32::from(self.gamemode.id()),
+            self.health.health,
+        );
+        match self.world.save_to_session(&snap) {
+            Ok(written) => {
+                self.last_saved_player_pos = self.player.pos;
+                self.last_autosave = Instant::now();
+                eprintln!(
+                    "cascade-save: saved {written} chunks + player sidecar to {}",
+                    self.world
+                        .save_session()
+                        .map(|s| s.dir().display().to_string())
+                        .unwrap_or_default()
+                );
+            }
+            Err(e) => eprintln!("cascade-save: save failed: {e}"),
+        }
+    }
+
+    /// Five-minute autosave when dirty (edited chunks, or the
+    /// player has moved >1 block since the last save).
+    fn maybe_autosave_world(&mut self) {
+        if self.world.save_session().is_none() {
+            return;
+        }
+        let moved_since_save = (0..3)
+            .map(|i| {
+                let d = self.player.pos[i] - self.last_saved_player_pos[i];
+                d * d
+            })
+            .sum::<f64>()
+            > 1.0;
+        let dirty = self.world.is_dirty() || moved_since_save;
+        if crate::worlds::autosave_due(
+            self.last_autosave,
+            Instant::now(),
+            dirty,
+            crate::worlds::AUTOSAVE_INTERVAL,
+        ) {
+            self.save_world_now();
+        }
+    }
+
     /// Switch gamemode, applying immediate movement side effects:
     /// leaving Creative/Spectator clears the fly flag (so a stale
     /// fly wish cannot leak into survival gravity), and velocity is
@@ -4351,7 +4498,8 @@ impl PlayApp {
             // requeue any unmeshed chunk whose in-flight job died
             // with the old pool. Queued prepares/reprepares keep
             // their place and submit against the new pool.
-            let lost: Vec<ChunkPos> = self.mesh_in_flight.keys().copied().collect();
+            let mut lost: Vec<ChunkPos> = self.mesh_in_flight.keys().map(|k| k.pos).collect();
+            lost.dedup();
             self.mesh_in_flight.clear();
             old_pool.shutdown();
             self.mesh_pool = Some(MeshWorkerPool::new(
@@ -5322,6 +5470,7 @@ impl eframe::App for PlayApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         ctx.request_repaint();
         self.frame_count += 1;
+        self.maybe_autosave_world();
 
         let now = Instant::now();
         let raw_secs = now.duration_since(self.last_instant).as_secs_f64();
@@ -6678,10 +6827,11 @@ impl eframe::App for PlayApp {
                     );
                 }
                 Some(UiAction::SaveAndQuitToTitle) => {
-                    // Persist settings, then close this window; the
-                    // `run` loop sees the flag and re-opens the
-                    // title window (world state itself is in-memory
-                    // in this slice, as on a plain window close).
+                    // Persist the world save (when bound) and the
+                    // settings, then close this window; the `run`
+                    // loop sees the flag and re-opens the title
+                    // window at the world-select screen.
+                    self.save_world_now();
                     self.save_settings_now();
                     if let Ok(mut flag) = self.quit_to_title.lock() {
                         *flag = true;
@@ -6736,9 +6886,22 @@ impl eframe::App for PlayApp {
     }
 }
 
-/// Run the playable slice. Returns a process exit code: 0 on clean
+/// Run the playable slice (legacy `--play`: generated world, no
+/// save persistence). Returns a process exit code: 0 on clean
 /// shutdown, 1 if renderer/window creation fails.
 pub fn run(seed: i64, gamemode: Option<GameMode>) -> i32 {
+    run_inner(seed, gamemode, None)
+}
+
+/// Run the playable slice on a bound world save (title
+/// singleplayer): seed/gamemode/spawn/player restore from the
+/// save, edits persist on Save and Quit to Title + autosave.
+pub fn run_with_save(save: SaveSession) -> i32 {
+    let seed = save.seed();
+    run_inner(seed, None, Some(save))
+}
+
+fn run_inner(mut seed: i64, gamemode: Option<GameMode>, save: Option<SaveSession>) -> i32 {
     // Swap interval from the persisted `use_vsync` setting, loaded
     // here because `NativeOptions` is fixed at window creation;
     // `PlayApp::new` loads the same file for in-game use.
@@ -6770,13 +6933,13 @@ pub fn run(seed: i64, gamemode: Option<GameMode>) -> i32 {
     // Window loop: a plain close exits 0, but Save and Quit to
     // Title (pause screen) sets `quit_to_title`, closes this
     // window, and re-opens the title window here; Singleplayer
-    // from that title loops back into a fresh play window (same
-    // seed: the title has no world-select in this slice, and the
-    // gamemode falls back to the persisted one). Quit Game on the
-    // title exits 0. Windows are created sequentially, exactly as
-    // the title -> play handoff in `main` already does.
+    // from that title loops back into a fresh play window on the
+    // selected/created world save. Quit Game on the title exits
+    // 0. Windows are created sequentially, exactly as the
+    // title -> play handoff in `main` already does.
     let quit_to_title: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
     let mut gamemode = gamemode;
+    let mut save = save;
     loop {
         // Initially active/visible, best-effort: on X11 winit
         // documents `active` as Unsupported (egui-winit already
@@ -6800,18 +6963,19 @@ pub fn run(seed: i64, gamemode: Option<GameMode>) -> i32 {
             ..Default::default()
         };
         let flag = quit_to_title.clone();
+        let session_save = save.take();
         let result = eframe::run_native(
             TITLE,
             options,
-            Box::new(
-                move |cc| match PlayApp::new(cc, seed, gamemode, vsync, flag.clone()) {
+            Box::new(move |cc| {
+                match PlayApp::new(cc, seed, gamemode, session_save, vsync, flag.clone()) {
                     Ok(app) => Ok(Box::new(app) as Box<dyn eframe::App>),
                     Err(e) => {
                         eprintln!("cascade play: renderer creation failed: {e}");
                         Err(Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
                     }
-                },
-            ),
+                }
+            }),
         );
         if let Err(e) = result {
             eprintln!("cascade play: failed to run: {e}");
@@ -6830,8 +6994,16 @@ pub fn run(seed: i64, gamemode: Option<GameMode>) -> i32 {
         }
         match crate::title::run() {
             Ok(crate::title::TitleOutcome::Quit) => return 0,
-            Ok(crate::title::TitleOutcome::LaunchSingleplayer) => {
+            Ok(crate::title::TitleOutcome::LaunchSingleplayer(launch)) => {
                 gamemode = None;
+                seed = launch.seed;
+                save = launch.open_session().ok();
+                if save.is_none() {
+                    eprintln!(
+                        "cascade play: cannot open world {}; continuing without a save session",
+                        launch.dir.display()
+                    );
+                }
             }
             Err(code) => return code,
         }
@@ -6943,32 +7115,32 @@ mod tests {
         let key = MeshJobKey::column(pos);
         let gen1 = GenerationToken { key, generation: 1 };
         let gen2 = GenerationToken { key, generation: 2 };
-        let mut in_flight: BTreeMap<ChunkPos, GenerationToken> = BTreeMap::new();
+        let mut in_flight: BTreeMap<MeshJobKey, GenerationToken> = BTreeMap::new();
         // No entry (evicted before submission landed): reject.
-        assert!(!take_async_mesh_result(&mut in_flight, pos, gen1));
-        in_flight.insert(pos, gen1);
+        assert!(!take_async_mesh_result(&mut in_flight, gen1));
+        in_flight.insert(key, gen1);
         // An edit resubmits: the stored token bumps to gen2, so the
         // pre-edit gen1 result arriving late is stale and must not
         // disturb the gen2 entry.
-        in_flight.insert(pos, gen2);
-        assert!(!take_async_mesh_result(&mut in_flight, pos, gen1));
-        assert_eq!(in_flight.get(&pos), Some(&gen2));
+        in_flight.insert(key, gen2);
+        assert!(!take_async_mesh_result(&mut in_flight, gen1));
+        assert_eq!(in_flight.get(&key), Some(&gen2));
         // The current generation is accepted exactly once.
-        assert!(take_async_mesh_result(&mut in_flight, pos, gen2));
-        assert!(!take_async_mesh_result(&mut in_flight, pos, gen2));
+        assert!(take_async_mesh_result(&mut in_flight, gen2));
+        assert!(!take_async_mesh_result(&mut in_flight, gen2));
         // Eviction removes the entry: a later result for the
         // evicted chunk cannot resurrect it.
-        in_flight.insert(pos, gen2);
-        in_flight.remove(&pos);
-        assert!(!take_async_mesh_result(&mut in_flight, pos, gen2));
+        in_flight.insert(key, gen2);
+        in_flight.remove(&key);
+        assert!(!take_async_mesh_result(&mut in_flight, gen2));
         // A section token never matches a column entry.
         let section = GenerationToken {
             key: MeshJobKey::section(pos, 3),
             generation: 1,
         };
-        in_flight.insert(pos, gen1);
-        assert!(!take_async_mesh_result(&mut in_flight, pos, section));
-        assert_eq!(in_flight.get(&pos), Some(&gen1));
+        in_flight.insert(key, gen1);
+        assert!(!take_async_mesh_result(&mut in_flight, section));
+        assert_eq!(in_flight.get(&key), Some(&gen1));
     }
 
     #[test]

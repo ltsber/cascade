@@ -1396,9 +1396,11 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "image",
+ "mc189-anvil",
  "mc189-core",
  "mc189-gui",
  "mc189-java-math",
+ "mc189-nbt",
  "mc189-protocol47",
  "mc189-registry",
  "mc189-render",

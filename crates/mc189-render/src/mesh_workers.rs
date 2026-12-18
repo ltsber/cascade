@@ -92,7 +92,7 @@ impl MeshContext {
 /// world-space origin and size recorded in the snapshot. A column
 /// job and a single-section job for the same chunk therefore have
 /// different keys and do not supersede each other.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MeshJobKey {
     pub pos: ChunkPos,
     pub mesh_origin: [i32; 3],
