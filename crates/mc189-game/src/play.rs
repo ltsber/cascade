@@ -3534,8 +3534,9 @@ struct PlayApp {
 }
 
 impl PlayApp {
-    fn new(
-        cc: &eframe::CreationContext<'_>,
+    fn new_with_context(
+        ctx: &eframe::egui::Context,
+        gl: Arc<eframe::glow::Context>,
         seed: i64,
         gamemode_arg: Option<GameMode>,
         save: Option<SaveSession>,
@@ -3555,8 +3556,8 @@ impl PlayApp {
         // first paint, races X11 visibility, steals focus; the
         // stall persists with the window already active) and no
         // cursor grab (capture still happens only on click).
-        cc.egui_ctx.request_repaint();
-        let mut renderer = GlowRenderer::new_from_eframe(cc)?;
+        ctx.request_repaint();
+        let mut renderer = GlowRenderer::new_with_context(gl)?;
         let (atlas_image, atlas_index, assets_root) = load_atlas();
         renderer.set_atlas(&atlas_image);
         renderer.set_atlas_index(atlas_index);
@@ -3997,11 +3998,12 @@ impl PlayApp {
     /// `poll_mesh_results`); otherwise it meshes synchronously
     /// now and pushes `pos` into `prepared` iff this was its
     /// first successful mesh (`prepared` = drawable now).
-    fn prepare_chunk_now(&mut self, pos: ChunkPos) {
-        if self
-            .mesh_pool
-            .as_ref()
-            .is_some_and(|pool| !pool.is_shutdown())
+    fn prepare_chunk_now(&mut self, pos: ChunkPos, force_sync: bool) {
+        if !force_sync
+            && self
+                .mesh_pool
+                .as_ref()
+                .is_some_and(|pool| !pool.is_shutdown())
         {
             self.submit_mesh_async(pos);
             return;
@@ -4311,7 +4313,7 @@ impl PlayApp {
             }
             if let Some(&pos) = self.pending_prepare.first() {
                 self.pending_prepare.remove(0);
-                self.prepare_chunk_now(pos);
+                self.prepare_chunk_now(pos, false);
             } else if let Some(&pos) = self.pending_gen.first() {
                 self.pending_gen.remove(0);
                 // Generate + sky-light fill + insert in one call
@@ -4333,7 +4335,7 @@ impl PlayApp {
             } else if let Some(&pos) = self.pending_reprepare.first() {
                 self.pending_reprepare.remove(0);
                 if self.world.is_loaded(pos) {
-                    self.prepare_chunk_now(pos);
+                    self.prepare_chunk_now(pos, false);
                 }
             } else {
                 break;
@@ -4387,15 +4389,17 @@ impl PlayApp {
         for t in &targets[1..] {
             self.world.recompute_sky_light(*t);
         }
-        for t in targets {
+        for (i, t) in targets.into_iter().enumerate() {
             if self.world.is_loaded(t) {
                 // Unbudgeted: an in-flight mesh for `t` was captured
                 // before this edit, so invalidate its token first,
-                // then mesh fresh (synchronously, or by submitting
-                // a post-edit snapshot whose upload lands on a
-                // later poll). Also dequeues `t`.
+                // then mesh fresh. The edited chunk itself remeshes
+                // synchronously (immediate visual feedback; the
+                // async queue can lag seconds behind streaming);
+                // border neighbours go through the pool. Also
+                // dequeues `t`.
                 self.invalidate_async_mesh(t);
-                self.prepare_chunk_now(t);
+                self.prepare_chunk_now(t, i == 0);
             }
         }
     }
@@ -4532,7 +4536,7 @@ impl PlayApp {
             return;
         }
         for pos in prepared {
-            self.prepare_chunk_now(pos);
+            self.prepare_chunk_now(pos, false);
         }
     }
 
@@ -6890,7 +6894,11 @@ impl eframe::App for PlayApp {
 /// save persistence). Returns a process exit code: 0 on clean
 /// shutdown, 1 if renderer/window creation fails.
 pub fn run(seed: i64, gamemode: Option<GameMode>) -> i32 {
-    run_inner(seed, gamemode, None)
+    run_root(RootInitial::Play {
+        seed,
+        gamemode,
+        save: None,
+    })
 }
 
 /// Run the playable slice on a bound world save (title
@@ -6898,28 +6906,194 @@ pub fn run(seed: i64, gamemode: Option<GameMode>) -> i32 {
 /// save, edits persist on Save and Quit to Title + autosave.
 pub fn run_with_save(save: SaveSession) -> i32 {
     let seed = save.seed();
-    run_inner(seed, None, Some(save))
+    run_root(RootInitial::Play {
+        seed,
+        gamemode: None,
+        save: Some(save),
+    })
 }
 
-fn run_inner(mut seed: i64, gamemode: Option<GameMode>, save: Option<SaveSession>) -> i32 {
+/// Run the title screen as the initial state (single-window root).
+pub fn run_title_root() -> i32 {
+    run_root(RootInitial::Title)
+}
+
+/// Initial state for the single-window root app.
+pub enum RootInitial {
+    Title,
+    Play {
+        seed: i64,
+        gamemode: Option<GameMode>,
+        save: Option<SaveSession>,
+    },
+}
+
+enum RootState {
+    Title(crate::title::TitleApp),
+    Play(PlayApp),
+}
+
+/// One-window app: title and play are states of a single eframe
+/// window. Transitions swap the inner app without closing or
+/// recreating the window (or the event loop).
+struct RootApp {
+    state: RootState,
+    gl: Arc<eframe::glow::Context>,
+    vsync: bool,
+    quit_to_title: Arc<Mutex<bool>>,
+}
+
+impl RootApp {
+    fn new_title(
+        ctx: &eframe::egui::Context,
+        gl: Arc<eframe::glow::Context>,
+        vsync: bool,
+        quit_to_title: Arc<Mutex<bool>>,
+    ) -> Result<Self, mc189_render::RenderError> {
+        let title = crate::title::TitleApp::new_with_context(
+            ctx,
+            gl.clone(),
+            Arc::new(Mutex::new(crate::title::TitleOutcome::Quit)),
+            true,
+        )?;
+        Ok(Self {
+            state: RootState::Title(title),
+            gl,
+            vsync,
+            quit_to_title,
+        })
+    }
+
+    fn new_play(
+        ctx: &eframe::egui::Context,
+        gl: Arc<eframe::glow::Context>,
+        seed: i64,
+        gamemode: Option<GameMode>,
+        save: Option<SaveSession>,
+        vsync: bool,
+        quit_to_title: Arc<Mutex<bool>>,
+    ) -> Result<Self, mc189_render::RenderError> {
+        let play = PlayApp::new_with_context(
+            ctx,
+            gl.clone(),
+            seed,
+            gamemode,
+            save,
+            vsync,
+            quit_to_title.clone(),
+        )?;
+        Ok(Self {
+            state: RootState::Play(play),
+            gl,
+            vsync,
+            quit_to_title,
+        })
+    }
+
+    fn swap_to_play(
+        &mut self,
+        ctx: &eframe::egui::Context,
+        launch: crate::title::SingleplayerLaunch,
+    ) {
+        let save = match launch.open_session() {
+            Ok(session) => Some(session),
+            Err(e) => {
+                eprintln!(
+                    "cascade play: cannot open world {}; continuing without a save session",
+                    launch.dir.display()
+                );
+                None
+            }
+        };
+        // Release the title renderer's GL objects before swapping.
+        if let RootState::Title(title) = &mut self.state {
+            title.destroy_renderer();
+        }
+        match PlayApp::new_with_context(
+            ctx,
+            self.gl.clone(),
+            launch.seed,
+            None,
+            save,
+            self.vsync,
+            self.quit_to_title.clone(),
+        ) {
+            Ok(play) => {
+                self.state = RootState::Play(play);
+            }
+            Err(e) => {
+                eprintln!("cascade play: renderer creation failed: {e}");
+                ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Close);
+            }
+        }
+    }
+
+    fn swap_to_title(&mut self, ctx: &eframe::egui::Context) {
+        if let RootState::Play(play) = &mut self.state {
+            play.renderer.destroy();
+        }
+        match crate::title::TitleApp::new_with_context(
+            ctx,
+            self.gl.clone(),
+            Arc::new(Mutex::new(crate::title::TitleOutcome::Quit)),
+            true,
+        ) {
+            Ok(title) => {
+                self.state = RootState::Title(title);
+            }
+            Err(e) => {
+                eprintln!("cascade title: renderer creation failed: {e}");
+                ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Close);
+            }
+        }
+    }
+}
+
+impl eframe::App for RootApp {
+    fn update(&mut self, ctx: &eframe::egui::Context, frame: &mut eframe::Frame) {
+        match &mut self.state {
+            RootState::Title(title) => {
+                title.update(ctx, frame);
+                if let Some(outcome) = title.take_finished_outcome() {
+                    match outcome {
+                        crate::title::TitleOutcome::Quit => {
+                            ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Close);
+                        }
+                        crate::title::TitleOutcome::LaunchSingleplayer(launch) => {
+                            self.swap_to_play(ctx, launch);
+                        }
+                    }
+                }
+            }
+            RootState::Play(play) => {
+                play.update(ctx, frame);
+                let quit = self
+                    .quit_to_title
+                    .lock()
+                    .map(|mut v| {
+                        let q = *v;
+                        *v = false;
+                        q
+                    })
+                    .unwrap_or(false);
+                if quit {
+                    self.swap_to_title(ctx);
+                }
+            }
+        }
+    }
+}
+
+fn run_root(initial: RootInitial) -> i32 {
     // Swap interval from the persisted `use_vsync` setting, loaded
     // here because `NativeOptions` is fixed at window creation;
     // `PlayApp::new` loads the same file for in-game use.
-    // `CASCADE_VSYNC=0|1` overrides for testing. A finite
-    // `max_framerate` does not enter the swap decision: with vsync
-    // off the play loop paces by sleeping to the cap interval (see
-    // `software_frame_interval`), with vsync on refresh is the cap.
+    // `CASCADE_VSYNC=0|1` overrides for testing.
     let (launch_settings, _) = load_settings(&default_settings_path());
     let vsync = native_vsync_enabled(
         launch_settings.use_vsync,
         parse_vsync_env(std::env::var("CASCADE_VSYNC").ok().as_deref()),
     );
-    // Renderer backend selection (persisted `renderer` key, with
-    // `CASCADE_RENDERER` winning). The egui HUD path still paints
-    // through glow in this build, so a selected Vulkan backend is
-    // reported and OpenGL used — switching `NativeOptions::renderer`
-    // to Wgpu requires the play-loop paint restructure documented in
-    // docs/modresearch/vulkan-backend.md (next-cycle integrator step).
     let renderer_selection =
         mc189_render::backend::select_renderer_from_env(Some(&launch_settings.renderer));
     if let Some(warning) = renderer_selection.warning() {
@@ -6930,82 +7104,53 @@ fn run_inner(mut seed: i64, gamemode: Option<GameMode>, save: Option<SaveSession
             "cascade play: renderer \"vulkan\" selected but the wgpu/Vulkan backend is not yet wired into the HUD path; falling back to opengl"
         );
     }
-    // Window loop: a plain close exits 0, but Save and Quit to
-    // Title (pause screen) sets `quit_to_title`, closes this
-    // window, and re-opens the title window here; Singleplayer
-    // from that title loops back into a fresh play window on the
-    // selected/created world save. Quit Game on the title exits
-    // 0. Windows are created sequentially, exactly as the
-    // title -> play handoff in `main` already does.
     let quit_to_title: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
-    let mut gamemode = gamemode;
-    let mut save = save;
-    loop {
-        // Initially active/visible, best-effort: on X11 winit
-        // documents `active` as Unsupported (egui-winit already
-        // defaults it to true) and eframe's glow integration
-        // forces the root window hidden until after the first
-        // paint, so these flags are inert on this stack — the
-        // pre-frame `request_repaint` kick in `PlayApp::new` is
-        // the load-bearing wake lever. Kept so supported
-        // platforms get the intent.
-        let viewport = ViewportBuilder::default()
-            .with_title(TITLE)
-            .with_app_id("cascade")
-            .with_inner_size(vec2(1280.0, 720.0))
-            .with_active(true)
-            .with_visible(true);
-        let options = eframe::NativeOptions {
-            viewport,
-            renderer: eframe::Renderer::Glow,
-            depth_buffer: 24,
-            vsync,
-            ..Default::default()
-        };
-        let flag = quit_to_title.clone();
-        let session_save = save.take();
-        let result = eframe::run_native(
-            TITLE,
-            options,
-            Box::new(move |cc| {
-                match PlayApp::new(cc, seed, gamemode, session_save, vsync, flag.clone()) {
-                    Ok(app) => Ok(Box::new(app) as Box<dyn eframe::App>),
-                    Err(e) => {
-                        eprintln!("cascade play: renderer creation failed: {e}");
-                        Err(Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
-                    }
-                }
-            }),
-        );
-        if let Err(e) = result {
-            eprintln!("cascade play: failed to run: {e}");
-            return 1;
-        }
-        let quit = quit_to_title
-            .lock()
-            .map(|mut v| {
-                let q = *v;
-                *v = false;
-                q
-            })
-            .unwrap_or(false);
-        if !quit {
-            return 0;
-        }
-        match crate::title::run() {
-            Ok(crate::title::TitleOutcome::Quit) => return 0,
-            Ok(crate::title::TitleOutcome::LaunchSingleplayer(launch)) => {
-                gamemode = None;
-                seed = launch.seed;
-                save = launch.open_session().ok();
-                if save.is_none() {
-                    eprintln!(
-                        "cascade play: cannot open world {}; continuing without a save session",
-                        launch.dir.display()
-                    );
-                }
-            }
-            Err(code) => return code,
+    // Initially active/visible, best-effort (see run_inner history):
+    // the pre-frame `request_repaint` kick in the app constructors
+    // is the load-bearing wake lever on X11.
+    let viewport = ViewportBuilder::default()
+        .with_title(TITLE)
+        .with_app_id("cascade")
+        .with_inner_size(vec2(1280.0, 720.0))
+        .with_active(true)
+        .with_visible(true);
+    let options = eframe::NativeOptions {
+        viewport,
+        renderer: eframe::Renderer::Glow,
+        depth_buffer: 24,
+        vsync,
+        ..Default::default()
+    };
+    let flag = quit_to_title.clone();
+    let result = eframe::run_native(
+        TITLE,
+        options,
+        Box::new(move |cc| {
+            let gl = cc
+                .gl
+                .clone()
+                .ok_or_else(|| Box::<dyn std::error::Error + Send + Sync>::from("no GL context"))?;
+            let built = match initial {
+                RootInitial::Title => RootApp::new_title(&cc.egui_ctx, gl, vsync, flag.clone()),
+                RootInitial::Play {
+                    seed,
+                    gamemode,
+                    save,
+                } => RootApp::new_play(&cc.egui_ctx, gl, seed, gamemode, save, vsync, flag.clone()),
+            };
+            built
+                .map(|app| Box::new(app) as Box<dyn eframe::App>)
+                .map_err(|e| {
+                    eprintln!("cascade: app creation failed: {e}");
+                    Box::new(e) as Box<dyn std::error::Error + Send + Sync>
+                })
+        }),
+    );
+    match result {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("cascade: failed to run: {e}");
+            1
         }
     }
 }

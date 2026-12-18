@@ -36,11 +36,9 @@
 //! # Worker count
 //!
 //! [`MeshWorkerPool::with_default_workers`] sizes the pool with
-//! [`optimal_worker_count`]: `clamp(max(n / 3, n - 6), 1, 4)` over
-//! the available parallelism `n` (the same shape as the reference
-//! `ChunkBuilder` pool sizing, with a tighter cap of 4 so cores stay
-//! available for the caller, simulation and driver threads). On a
-//! 4-core host this yields a single worker. [`MeshWorkerPool::new`]
+//! [`optimal_worker_count`]: `clamp(n - 1, 1, 4)` over the
+//! available parallelism `n` (one core left for the caller).
+//! On a 4-core host this yields 3 workers. [`MeshWorkerPool::new`]
 //! takes an explicit count for callers that want a different split
 //! (a count of 0 selects the default).
 
@@ -191,9 +189,10 @@ pub struct PoolStats {
 /// Pool worker count for `parallelism` available cores:
 /// `clamp(max(n / 3, n - 6), 1, 4)`.
 pub fn optimal_worker_count(parallelism: usize) -> usize {
-    let by_third = parallelism / 3;
-    let leaving_six = parallelism.saturating_sub(6);
-    by_third.max(leaving_six).clamp(1, 4)
+    // Leave one core for the render/main thread; cap at 4. (The
+    // upstream formula reserves more, which starves meshing on
+    // small machines: 4 threads -> 3 workers here.)
+    parallelism.saturating_sub(1).clamp(1, 4)
 }
 
 /// [`optimal_worker_count`] applied to this process's available
@@ -794,19 +793,16 @@ mod tests {
 
     #[test]
     fn optimal_worker_count_matches_clamped_formula() {
-        // clamp(max(n/3, n-6), 1, 4)
+        // clamp(n - 1, 1, 4): leave one core for the main thread.
         let table = [
             (0usize, 1usize),
             (1, 1),
             (2, 1),
-            (3, 1),
-            (4, 1), // this host: one worker by default
-            (5, 1),
-            (6, 2),
-            (8, 2),
-            (9, 3),
-            (11, 4), // max(3, 5) = 5, capped at 4
-            (12, 4), // max(4, 6) = 6, capped at 4
+            (3, 2),
+            (4, 3), // this host
+            (5, 4),
+            (6, 4),
+            (8, 4),
             (32, 4),
         ];
         for (n, want) in table {
