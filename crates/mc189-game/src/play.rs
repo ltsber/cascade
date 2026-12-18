@@ -7292,15 +7292,15 @@ impl eframe::App for PlayApp {
                 }
                 Some(UiAction::SaveAndQuitToTitle) => {
                     // Persist the world save (when bound) and the
-                    // settings, then close this window; the `run`
-                    // loop sees the flag and re-opens the title
-                    // window at the world-select screen.
+                    // settings, then flag the root app to swap back
+                    // to the title state in this same window (the
+                    // root polls the flag after update). Never Close
+                    // the viewport here: the window is shared.
                     self.save_world_now();
                     self.save_settings_now();
                     if let Ok(mut flag) = self.quit_to_title.lock() {
                         *flag = true;
                     }
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
                 Some(UiAction::SuperSecretSettings) => {
                     eprintln!("cascade play: screens SuperSecretSettings (stub: no post shaders in this slice)");

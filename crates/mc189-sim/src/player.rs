@@ -115,6 +115,7 @@
 //! this client, so look is the vanilla unsmoothed branch.
 
 use mc189_core::BlockState;
+use std::sync::OnceLock;
 
 /// Player `movementSpeed` attribute base (`EntityPlayer.applyEntityAttributes`:
 /// `0.10000000149011612D` = f32 `0.1F` widened). This is the raw
@@ -566,7 +567,8 @@ impl PlayerBody {
             } else if self.on_ground && self.jump_ticks == 0 {
                 motion[1] = JUMP_VELOCITY;
                 if sprint {
-                    let (sin, cos) = self.yaw.sin_cos();
+                    let sin = mc_sin(self.yaw);
+                    let cos = mc_cos(self.yaw);
                     motion[0] -= f64::from(sin * 0.2_f32);
                     motion[2] += f64::from(cos * 0.2_f32);
                 }
@@ -740,17 +742,49 @@ fn jump_movement_factor(sprint: bool) -> f32 {
 fn move_flying(motion: &mut [f64; 3], mut strafe: f32, mut forward: f32, friction: f32, yaw: f32) {
     let mut f = strafe * strafe + forward * forward;
     if f >= 1.0e-4_f32 {
-        f = f.sqrt();
+        // MathHelper.sqrt_float: (float)Math.sqrt((double)value).
+        f = f64::from(f).sqrt() as f32;
         if f < 1.0_f32 {
             f = 1.0_f32;
         }
         f = friction / f;
         strafe *= f;
         forward *= f;
-        let (sin, cos) = yaw.sin_cos();
+        let sin = mc_sin(yaw);
+        let cos = mc_cos(yaw);
         motion[0] += f64::from(strafe * cos - forward * sin);
         motion[2] += f64::from(forward * cos + strafe * sin);
     }
+}
+
+/// Vanilla `MathHelper.SIN_TABLE`: 65536 f32 entries,
+/// `SIN_TABLE[i] = (float)Math.sin((double)i * Math.PI * 2.0D / 65536.0D)`.
+/// Built lazily once; `MathHelper.sin/cos` (not `fastMath`) index it.
+fn sin_table() -> &'static [f32; 65536] {
+    static TABLE: OnceLock<Box<[f32; 65536]>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let v: Vec<f32> = (0..65536)
+            .map(|i| ((i as f64) * std::f64::consts::PI * 2.0 / 65536.0).sin() as f32)
+            .collect();
+        v.into_boxed_slice()
+            .try_into()
+            .expect("sin table has 65536 entries")
+    })
+}
+
+/// `MathHelper.sin(float)`: `SIN_TABLE[(int)(v * 10430.378F) & 65535]`.
+/// Java `(int)` truncates toward zero and saturates; Rust `as i32` for
+/// f32 does the same, then `& 65535` keeps the low 16 bits.
+fn mc_sin(v: f32) -> f32 {
+    let idx = ((v * 10430.378_f32) as i32 & 65535) as usize;
+    sin_table()[idx]
+}
+
+/// `MathHelper.cos(float)`:
+/// `SIN_TABLE[(int)(v * 10430.378F + 16384.0F) & 65535]`.
+fn mc_cos(v: f32) -> f32 {
+    let idx = ((v * 10430.378_f32 + 16384.0_f32) as i32 & 65535) as usize;
+    sin_table()[idx]
 }
 
 /// Move the body through `collision::move_entity_sneak`, then apply
@@ -770,6 +804,18 @@ fn move_and_apply_clamps(
     motion: &mut [f64; 3],
     old_pos: [f64; 3],
 ) {
+    // Vanilla `Entity.moveEntity(x, y, z)` receives d4 = motionY; at the
+    // end of the move:
+    //   isCollidedVertically = d4 != y
+    //   onGround = isCollidedVertically && d4 < 0.0D
+    // `collision.rs` reports vertical clipping through `collided_vertically`
+    // and additionally treats standing contact at zero Y displacement as
+    // grounded (a contract kept for direct `move_entity` callers). For the
+    // player tick the vanilla formula is reconstructed here from d4:
+    // hovering/flying at rest with d4 = 0 is NOT on ground (so creative
+    // flight is not auto-disabled), while any downward clip (resting
+    // gravity, landing, descending in flight) is.
+    let d4 = motion[1];
     body.vel = *motion;
     crate::collision::move_entity_sneak(body, world, sneak);
     let moved_x = body.pos[0] - old_pos[0];
@@ -785,6 +831,7 @@ fn move_and_apply_clamps(
     if clamped_z {
         motion[2] = 0.0;
     }
+    body.on_ground = body.collided_vertically && d4 < 0.0;
 }
 
 /// `isOnLadder()`: block at `(floor(posX), floor(bbox.minY), floor(posZ))`
@@ -1031,6 +1078,67 @@ mod tests {
         assert!(faller.on_ground);
         assert_eq!(faller.pos[1], 64.0);
         assert_eq!(faller.vel, [0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn mathhelper_sin_cos_table_matches_vanilla() {
+        // Reference bits computed with Java 1.8.9 MathHelper:
+        // SIN_TABLE[i] = (float)Math.sin((double)i * Math.PI * 2.0D / 65536.0D),
+        // sin(v) = SIN_TABLE[(int)(v * 10430.378F) & 65535],
+        // cos(v) = SIN_TABLE[(int)(v * 10430.378F + 16384.0F) & 65535].
+        assert_eq!(mc_sin(0.0).to_bits(), 0.0_f32.to_bits());
+        assert_eq!(mc_cos(0.0).to_bits(), 1.0_f32.to_bits());
+
+        let d30 = 30.0_f32.to_radians();
+        assert_eq!(mc_sin(d30).to_bits(), 0x3eff_fc5f);
+        assert_eq!(mc_cos(d30).to_bits(), 0x3f5d_b4e3);
+
+        let d45 = 45.0_f32.to_radians();
+        assert_eq!(mc_sin(d45).to_bits(), 0x3f35_04f3);
+        assert_eq!(mc_cos(d45).to_bits(), 0x3f35_04f3);
+
+        let d90 = 90.0_f32.to_radians();
+        assert_eq!(mc_sin(d90), 1.0);
+        assert_eq!(mc_cos(d90).to_bits(), 0x250d_3132); // 1.2246469E-16
+
+        let dm90 = (-90.0_f32).to_radians();
+        assert_eq!(mc_sin(dm90), -1.0);
+        assert_eq!(mc_cos(dm90), 0.0);
+    }
+
+    #[test]
+    fn walk_trajectory_yaw_30_uses_mathhelper_table() {
+        // Vanilla 1.8.9 walk from rest on stone at yaw 30°, 20 ticks,
+        // computed from the Java decompile (MathHelper sin/cos table +
+        // moveFlying + ground friction 0.6F * 0.91F).
+        let (mut body, world) = settled_body();
+        body.set_yaw_degrees(30.0);
+        let walk = Input::new(1.0, 0.0);
+        let before = body.pos;
+        body.tick(&walk, &world);
+        assert!((body.pos[0] - before[0] - (-0.04899728298187256)).abs() < 1e-12);
+        assert!((body.pos[2] - before[2] - 0.08487204462289810).abs() < 1e-12);
+        for _ in 1..20 {
+            body.tick(&walk, &world);
+        }
+        assert!((body.pos[0] - before[0] - (-2.0286780883569806)).abs() < 1e-9);
+        assert!((body.pos[2] - before[2] - 3.5140327536983973).abs() < 1e-9);
+
+        // Sprint jump from rest at yaw 30°: jump() boost uses its own
+        // `yaw * 0.017453292F` (same table value) before the 0.98F input
+        // decay; ground accel uses the ×1.3 sprint attribute.
+        let (mut jumper, world) = settled_body();
+        jumper.set_yaw_degrees(30.0);
+        let sprint_jump = Input {
+            forward: 1.0,
+            jump: true,
+            sprint: true,
+            ..Input::IDLE
+        };
+        let before = jumper.pos;
+        jumper.tick(&sprint_jump, &world);
+        assert!((jumper.pos[0] - before[0] - (-0.16369093209505080)).abs() < 1e-12);
+        assert!((jumper.pos[2] - before[2] - 0.28354193270206450).abs() < 1e-12);
     }
 
     #[test]
@@ -1463,13 +1571,34 @@ mod tests {
         );
         assert!((flyer.vel[1] - 0.22500000894069663).abs() < 1e-7);
 
-        // On the ground while flying, the dry branch uses the normal
-        // ground AIMoveSpeed/friction and vanilla auto-disables flight
-        // after the tick (onGround && isFlying). No vertical fall.
+        // Flying at rest on the ground with no vertical input: travel
+        // sees d4 = 0 and clips nothing, so Entity.moveEntity leaves
+        // onGround = false (isCollidedVertically = d4 != y = false).
+        // The caller's vanilla auto-disable (onGround && isFlying)
+        // therefore does not fire on a plain flight toggle at rest.
         let (mut grounded, gw) = settled_body();
         grounded.tick_flying(&Input::IDLE, &gw);
-        assert!(grounded.on_ground);
+        assert!(
+            !grounded.on_ground,
+            "zero-Y flight at rest must not report onGround (vanilla d4 = 0)"
+        );
         assert_eq!(grounded.vel, [0.0, 0.0, 0.0]);
+        // Descending into the ground while flying clips the negative
+        // d4 (-0.15 sneak flight input ⇒ onGround = true; the flight
+        // override still stores d3 * 0.6 = -0.09). That landing is
+        // what triggers the caller's auto-disable.
+        let (mut descending, gw) = settled_body();
+        let descend = Input {
+            sneak: true,
+            ..Input::IDLE
+        };
+        descending.tick_flying(&descend, &gw);
+        assert!(descending.on_ground);
+        assert!(
+            (descending.vel[1] - (-0.15000000596046448_f64 * 0.6)).abs() < 1e-12,
+            "descending flight boundary vy {}",
+            descending.vel[1]
+        );
         // Jump + flying on the ground: EntityLivingBase.jump() sets
         // 0.42 (after flight's +0.15), travel displaces by 0.42 and
         // the flight override stores d3*0.6 = 0.252; airborne, so the
@@ -1825,7 +1954,12 @@ mod tests {
         };
         let mut body = PlayerBody::new([0.5, 64.0, 0.5]);
         body.set_yaw_degrees(-90.0);
-        body.tick(&Input::IDLE, &world); // settle on_ground
+        // Vanilla settle: first idle tick applies gravity (d4 = 0 ⇒
+        // onGround false), second tick clips the -0.0784 motionY at the
+        // surface (d4 < 0 ⇒ onGround true).
+        body.tick(&Input::IDLE, &world);
+        assert!(!body.on_ground);
+        body.tick(&Input::IDLE, &world);
         assert!(body.on_ground);
         for _ in 0..200 {
             body.tick(&sneak_east, &world);
@@ -1843,6 +1977,8 @@ mod tests {
         let mut walker = PlayerBody::new([0.5, 64.0, 0.5]);
         walker.set_yaw_degrees(-90.0);
         walker.tick(&Input::IDLE, &world);
+        walker.tick(&Input::IDLE, &world);
+        assert!(walker.on_ground);
         let mut fell = false;
         for _ in 0..120 {
             walker.tick(&walk_east, &world);
@@ -1901,7 +2037,8 @@ mod tests {
         // before gravity/friction => stored vy = (0.2 - 0.08)*0.98.
         let mut climber = PlayerBody::new([0.5, 64.0, 0.5]);
         climber.set_yaw_degrees(-90.0); // east (+x) toward wall at x=1
-        climber.tick(&Input::IDLE, &world);
+        climber.tick(&Input::IDLE, &world); // gravity -0.0784, airborne
+        climber.tick(&Input::IDLE, &world); // clips at floor, onGround
         assert!(climber.on_ground);
         let push = Input::new(1.0, 0.0);
         let mut boosted = false;
