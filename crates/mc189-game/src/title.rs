@@ -686,6 +686,7 @@ struct TitleApp {
     screens: ScreensUi,
     last_zoom: f32,
     cursor_sent: bool,
+    finished: bool,
     /// World chosen for the loading screen (Play / Create).
     pending_launch: Option<SingleplayerLaunch>,
     /// World-select list (refreshed from the saves root on entry).
@@ -818,6 +819,7 @@ impl TitleApp {
             screens: ScreensUi::new(),
             last_zoom: 1.0,
             cursor_sent: true,
+            finished: false,
         })
     }
 
@@ -831,6 +833,17 @@ impl TitleApp {
     }
 
     fn finish(&mut self, ctx: &Context, outcome: TitleOutcome) {
+        // Exactly once: the frame after Close is requested can
+        // re-enter the Loading branch (pending_launch already
+        // taken) and must not overwrite a Launch outcome with Quit.
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        eprintln!(
+            "cascade title: finish screen={:?} outcome={outcome:?}",
+            self.screen
+        );
         if let Ok(mut slot) = self.outcome.lock() {
             *slot = outcome;
         }
