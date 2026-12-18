@@ -1197,7 +1197,7 @@ mod tests {
         let before = body.pos;
         body.tick(&walk, &world);
         assert!((body.pos[0] - before[0] - (-0.04899728298187256)).abs() < 1e-12);
-        assert!((body.pos[2] - before[2] - 0.08487204462289810).abs() < 1e-12);
+        assert!((body.pos[2] - before[2] - 0.084872044622898).abs() < 1e-12);
         for _ in 1..20 {
             body.tick(&walk, &world);
         }
@@ -1217,8 +1217,8 @@ mod tests {
         };
         let before = jumper.pos;
         jumper.tick(&sprint_jump, &world);
-        assert!((jumper.pos[0] - before[0] - (-0.16369093209505080)).abs() < 1e-12);
-        assert!((jumper.pos[2] - before[2] - 0.28354193270206450).abs() < 1e-12);
+        assert!((jumper.pos[0] - before[0] - (-0.163690932095051)).abs() < 1e-12);
+        assert!((jumper.pos[2] - before[2] - 0.283541932702065).abs() < 1e-12);
     }
 
     #[test]
