@@ -2012,21 +2012,32 @@ impl GlowRenderer {
         layers
     }
 
-    /// Store one section mesh for `pos` without allocating a
-    /// handle: release the previous section's GPU buffers (a
-    /// column-stored entry is released whole and replaced by
-    /// per-section storage; other sections of a per-section
-    /// entry are kept), upload the new section's layers, and
-    /// splice its CPU mesh into the column concatenation.
-    fn store_section(&mut self, pos: ChunkPos, section_y: usize, meshed: MeshedChunk) {
-        let mut sections: Box<PreparedSections> = match self.prepared.remove(&pos) {
+    /// Remove the prepared entry for `pos` and return its per-section
+    /// storage for in-place updates: a sections-form entry is kept
+    /// (its other sections survive), a column-form entry is released
+    /// whole and replaced by fresh sections storage, and a missing
+    /// entry yields fresh storage.
+    fn take_prepared_sections_for_update(&mut self, pos: ChunkPos) -> Box<PreparedSections> {
+        match self.prepared.remove(&pos) {
             Some(PreparedEntry::Sections(s)) => s,
             Some(mut entry) => {
                 self.delete_prepared_entry(&mut entry);
                 Box::new(PreparedSections::new())
             }
             None => Box::new(PreparedSections::new()),
-        };
+        }
+    }
+
+    /// Store one section mesh into `sections` without touching the
+    /// `prepared` map: release the previous section's GPU buffers,
+    /// upload the new section's layers, and splice its CPU mesh into
+    /// the column concatenation.
+    fn store_section_into(
+        &mut self,
+        sections: &mut PreparedSections,
+        section_y: usize,
+        meshed: MeshedChunk,
+    ) {
         if let Some(old) = sections.sections[section_y].as_mut() {
             for slot in old.layers.iter_mut() {
                 self.delete_gpu_layer(slot);
@@ -2034,7 +2045,6 @@ impl GlowRenderer {
         }
         let layers = self.upload_gpu_layers_for(&meshed);
         sections.insert_section(section_y, &meshed, layers);
-        self.prepared.insert(pos, PreparedEntry::Sections(sections));
     }
 
     /// Upload an already-meshed single section for `pos`
@@ -2045,6 +2055,12 @@ impl GlowRenderer {
     /// handle (also recorded for `pos`). Other sections of the
     /// column are kept. `section_y` >= 16 changes nothing and
     /// returns the current handle (or `INVALID`).
+    ///
+    /// Handle contract: every call that stores a section allocates
+    /// a fresh column handle, so consumers comparing handles see a
+    /// change after any edit. Callers updating several sections of
+    /// one column together should use [`Self::upload_meshed_section_batch`]
+    /// so the column is rewritten once under a single fresh handle.
     pub fn upload_meshed_section(
         &mut self,
         pos: ChunkPos,
@@ -2054,8 +2070,34 @@ impl GlowRenderer {
         if section_y as usize >= SECTION_COUNT {
             return self.chunk_handle(pos).unwrap_or(ChunkMeshHandle::INVALID);
         }
+        self.upload_meshed_section_batch(pos, [(section_y, meshed_section)])
+    }
+
+    /// Upload several already-meshed sections of one column in a
+    /// single prepared-map update under one fresh column handle
+    /// (the batched form of [`Self::upload_meshed_section`]).
+    /// Pairs with `section_y >= 16` are skipped; if no valid pair
+    /// remains the call is a no-op returning the current handle
+    /// (or `INVALID`). Other sections of the column are kept.
+    pub fn upload_meshed_section_batch(
+        &mut self,
+        pos: ChunkPos,
+        updates: impl IntoIterator<Item = (u8, MeshedChunk)>,
+    ) -> ChunkMeshHandle {
+        let valid: Vec<(usize, MeshedChunk)> = updates
+            .into_iter()
+            .filter(|(sy, _)| usize::from(*sy) < SECTION_COUNT)
+            .map(|(sy, meshed)| (usize::from(sy), meshed))
+            .collect();
+        if valid.is_empty() {
+            return self.chunk_handle(pos).unwrap_or(ChunkMeshHandle::INVALID);
+        }
         let handle = self.alloc_handle();
-        self.store_section(pos, section_y as usize, meshed_section);
+        let mut sections = self.take_prepared_sections_for_update(pos);
+        for (sy, meshed) in valid {
+            self.store_section_into(&mut sections, sy, meshed);
+        }
+        self.prepared.insert(pos, PreparedEntry::Sections(sections));
         self.handles.insert(pos, handle);
         handle
     }
@@ -2073,7 +2115,8 @@ impl GlowRenderer {
 
     /// Upload all 16 sections of a column at once (one fresh
     /// handle for the column): each section replaces its previous
-    /// buffers independently. The batch form of
+    /// buffers independently, with a single prepared-map
+    /// remove/reinsert for the whole batch. The batch form of
     /// [`Self::upload_meshed_section`],
     /// [`Renderer::prepare_chunk`]: the sections' concatenation
     /// is the column mesh.
@@ -2083,9 +2126,11 @@ impl GlowRenderer {
         sections: [MeshedChunk; SECTION_COUNT],
     ) -> ChunkMeshHandle {
         let handle = self.alloc_handle();
+        let mut stored = self.take_prepared_sections_for_update(pos);
         for (sy, meshed) in sections.into_iter().enumerate() {
-            self.store_section(pos, sy, meshed);
+            self.store_section_into(&mut stored, sy, meshed);
         }
+        self.prepared.insert(pos, PreparedEntry::Sections(stored));
         self.handles.insert(pos, handle);
         handle
     }
@@ -2473,8 +2518,22 @@ impl GlowRenderer {
                         };
                     }
                 }
-                if culling_active && has_geo && !visible.iter().any(|v| *v) {
-                    self.frustum_culled += 1;
+                if culling_active {
+                    let culled = if has_geo {
+                        !visible.iter().any(|v| *v)
+                    } else if let Some(planes) = self.frustum {
+                        // No populated sections for these layers:
+                        // mirror the column form's single column-AABB
+                        // test so empty columns count in
+                        // `frustum_culled` like column entries do.
+                        let (min, max) = column_aabb(pos);
+                        !aabb_intersects_frustum(&planes, min, max)
+                    } else {
+                        false
+                    };
+                    if culled {
+                        self.frustum_culled += 1;
+                    }
                 }
                 let Some(PreparedEntry::Sections(prepared)) = self.prepared.get(&pos) else {
                     return;

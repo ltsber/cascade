@@ -292,7 +292,8 @@ impl<'a> Reader<'a> {
 }
 
 /// Decode Java modified UTF-8 (as used by NBT strings) one encoded
-/// character at a time: 1-byte ASCII; 2-byte BMP including the
+/// character at a time: 1-byte ASCII (a raw `0x00` byte also decodes
+/// to `'\0'`, as in Java's 1-byte branch); 2-byte BMP including the
 /// modified NUL pair `0xC0 0x80`; 3-byte BMP; and supplementary
 /// scalars encoded as a high+low UTF-16 surrogate pair (each three
 /// bytes). Lone surrogates are rejected because Rust `String` cannot
@@ -368,25 +369,36 @@ fn decode_modified_utf8(raw: &[u8]) -> Result<String, Error> {
 }
 
 fn encode_modified_utf8(s: &str, out: &mut Vec<u8>) -> Result<(), Error> {
-    if s.len() > u16::MAX as usize {
-        return Err(Error::InvalidLength(s.len() as i32));
-    }
-    // NUL must be encoded as C0 80; everything else is plain UTF-8 for BMP text.
-    // A NUL byte only occurs as the encoding of `'\0'` itself, so strings
-    // without one encode verbatim — straight into `out`, no scratch buffer.
-    let bytes = s.as_bytes();
-    if !bytes.contains(&0) {
-        out.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
-        out.extend_from_slice(bytes);
-        return Ok(());
-    }
-    let mut buf = Vec::with_capacity(bytes.len() + 4);
-    for &b in bytes {
-        if b == 0 {
+    // Java modified UTF-8, one char at a time (mirror of the decoder):
+    // NUL as C0 80; BMP as standard 1/2/3-byte UTF-8; supplementary
+    // scalars as a UTF-16 surrogate pair, each in 3-byte form. The
+    // u16 length prefix bounds the encoded byte count, which can
+    // exceed `s.len()` (NULs and supplementary chars expand).
+    let mut buf = Vec::with_capacity(s.len());
+    let push3 = |buf: &mut Vec<u8>, cp: u32| {
+        buf.push((0xE0 | (cp >> 12)) as u8);
+        buf.push((0x80 | ((cp >> 6) & 0x3F)) as u8);
+        buf.push((0x80 | (cp & 0x3F)) as u8);
+    };
+    for ch in s.chars() {
+        let cp = ch as u32;
+        if cp == 0 {
             buf.extend_from_slice(&[0xC0, 0x80]);
+        } else if cp < 0x80 {
+            buf.push(cp as u8);
+        } else if cp < 0x800 {
+            buf.push((0xC0 | (cp >> 6)) as u8);
+            buf.push((0x80 | (cp & 0x3F)) as u8);
+        } else if cp < 0x1_0000 {
+            push3(&mut buf, cp);
         } else {
-            buf.push(b);
+            let v = cp - 0x1_0000;
+            push3(&mut buf, 0xD800 + (v >> 10));
+            push3(&mut buf, 0xDC00 + (v & 0x3FF));
         }
+    }
+    if buf.len() > u16::MAX as usize {
+        return Err(Error::InvalidLength(buf.len() as i32));
     }
     out.extend_from_slice(&(buf.len() as u16).to_be_bytes());
     out.extend_from_slice(&buf);
@@ -615,5 +627,23 @@ mod tests {
         let (_, back, consumed) = parse_root(&bytes).unwrap();
         assert_eq!(consumed, bytes.len());
         assert_eq!(back, root);
+        // Supplementary scalars encode as a surrogate pair (Java
+        // modified UTF-8), never as standard 4-byte UTF-8, and the
+        // encoded form round-trips through the decoder above.
+        let mut enc = Vec::new();
+        encode_modified_utf8("\u{1F600}", &mut enc).unwrap();
+        assert_eq!(enc, vec![0x00, 0x06, 0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80]);
+        let root = Tag::Str("\u{1F600}\0é".into());
+        let bytes = write_root("", &root).unwrap();
+        let (_, back, _) = parse_root(&bytes).unwrap();
+        assert_eq!(back, root);
+        // The length prefix bounds the encoded byte count (NULs
+        // expand to two bytes), so an overlong encoding errors
+        // instead of wrapping the u16 prefix.
+        let mut enc = Vec::new();
+        assert_eq!(
+            encode_modified_utf8(&"\0".repeat(40_000), &mut enc),
+            Err(Error::InvalidLength(80_000))
+        );
     }
 }

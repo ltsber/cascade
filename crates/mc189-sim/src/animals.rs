@@ -116,6 +116,7 @@ use crate::collision::{has_collision, move_entity_with_cursor, SectionCursor};
 use crate::combat::{hurt_window, knockback_velocity, sprint_knockback_velocity, HurtWindow};
 use crate::drop_store::DropStore;
 use crate::entities::{can_despawn, dist, AiContext, AiScheduler, Entity, MUTEX_MOVE};
+use crate::inventory::ItemStack;
 use crate::player::{
     BlockWorld, PlayerBody, GRAVITY_DRAG, GRAVITY_PER_TICK, JUMP_VELOCITY, LIQUID_GRAVITY_PER_TICK,
     SMALL_VY_SNAP, WATER_DRAG,
@@ -2342,6 +2343,23 @@ impl AnimalWorld {
     /// `tick_with_input`; see [`DroppedItem`].
     pub fn dropped_items(&self) -> &[DroppedItem] {
         self.drop_store.entities()
+    }
+
+    /// Spawn `stack` as a dropped-item entity in the shared store at
+    /// `pos`, with velocities drawn from the caller's `rng` (three
+    /// `next_double()` calls in X, Y, Z order; a merge into an
+    /// existing stack consumes zero draws). The entity's merge cap is
+    /// `max_stack` clamped to the item's registry stack limit.
+    /// Returns the entity id, or 0 for an empty stack.
+    pub fn spawn_dropped_stack(
+        &mut self,
+        pos: [f64; 3],
+        stack: &ItemStack,
+        max_stack: u8,
+        rng: &mut JavaRandom,
+    ) -> u32 {
+        self.drop_store
+            .spawn_seeded_with_cap(pos, stack, max_stack, rng)
     }
 
     /// Collect every pickup-ready dropped item within pickup range of

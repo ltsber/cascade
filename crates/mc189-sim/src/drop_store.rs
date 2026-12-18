@@ -36,7 +36,9 @@
 //! [`JavaRandom`]: mc189_java_math::JavaRandom
 
 use crate::inventory::ItemStack;
+use mc189_core::ItemId;
 use mc189_java_math::JavaRandom;
+use mc189_registry::VanillaRegistry;
 
 /// Ticks a freshly spawned entity waits before pickup is allowed.
 pub const DROP_PICKUP_DELAY: u32 = 10;
@@ -78,6 +80,10 @@ pub struct DropEntity {
     pub damage: u16,
     /// Stack count (1..=max stack).
     pub count: u8,
+    /// Merge cap recorded at spawn: the lesser of the call's
+    /// explicit cap and the item's registry stack limit. Merges
+    /// into this entity never grow past it.
+    pub max_stack: u8,
     /// Ticks until pickup is allowed (counts down to 0).
     pub pickup_delay_ticks: u32,
     /// Ticks until the entity despawns (counts down to 0 -> removed).
@@ -116,7 +122,8 @@ impl DropStore {
     }
 
     /// [`DropStore::spawn`] with an explicit merge stack cap (e.g. 16
-    /// for eggs). Deterministic velocities, zero RNG draws.
+    /// for eggs), clamped to the item's registry stack limit.
+    /// Deterministic velocities, zero RNG draws.
     pub fn spawn_with_cap(&mut self, pos: [f64; 3], stack: &ItemStack, max_stack: u8) -> u32 {
         self.spawn_inner(pos, stack, max_stack, None)
     }
@@ -128,7 +135,8 @@ impl DropStore {
         self.spawn_seeded_with_cap(pos, stack, DROP_MERGE_MAX, rng)
     }
 
-    /// [`DropStore::spawn_seeded`] with an explicit merge stack cap.
+    /// [`DropStore::spawn_seeded`] with an explicit merge stack cap,
+    /// clamped to the item's registry stack limit.
     pub fn spawn_seeded_with_cap(
         &mut self,
         pos: [f64; 3],
@@ -157,8 +165,11 @@ impl DropStore {
             return 0;
         }
         // Merge-on-spawn: first matching entity in range whose
-        // combined count fits the cap absorbs the stack. Runs before
-        // any velocity draw so merged stacks consume zero RNG.
+        // combined count fits that entity's own stack cap absorbs
+        // the stack (never the new call's cap: an existing 16-cap
+        // egg stack must not grow to 64 through a generic spawn).
+        // Runs before any velocity draw so merged stacks consume
+        // zero RNG.
         let merge_limit = DROP_MERGE_RADIUS * DROP_MERGE_RADIUS;
         for entity in &mut self.entities {
             if entity.item == stack.id && entity.damage == stack.damage {
@@ -166,13 +177,16 @@ impl DropStore {
                 let dy = entity.pos[1] - pos[1];
                 let dz = entity.pos[2] - pos[2];
                 if dx * dx + dy * dy + dz * dz <= merge_limit
-                    && u16::from(entity.count) + u16::from(stack.count) <= u16::from(max_stack)
+                    && u16::from(entity.count) + u16::from(stack.count)
+                        <= u16::from(entity.max_stack)
                 {
                     entity.count += stack.count;
                     return entity.id;
                 }
             }
         }
+        let registry_cap = VanillaRegistry::max_stack(ItemId::new(stack.id));
+        let cap = max_stack.min(registry_cap);
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
         let vel = match rng {
@@ -194,6 +208,7 @@ impl DropStore {
             item: stack.id,
             damage: stack.damage,
             count: stack.count,
+            max_stack: cap,
             pickup_delay_ticks: DROP_PICKUP_DELAY,
             despawn_ticks_left: DROP_DESPAWN_TICKS,
         });
@@ -388,6 +403,43 @@ mod tests {
             id
         );
         assert_eq!(store.len(), 2);
+    }
+
+    #[test]
+    fn merge_cap_uses_existing_entity_registry_limit() {
+        let mut store = DropStore::new();
+        let pos = [0.0, 64.0, 0.0];
+        // Egg entity explicitly spawned with the 16 cap.
+        let egg = store.spawn_with_cap(pos, &ItemStack::new(344, 10, 0), 16);
+        assert_eq!(store.entities()[0].max_stack, 16);
+        // A generic (default 64) spawn of the same item merges only up
+        // to the existing entity's cap: 10 + 6 == 16 still fits...
+        assert_eq!(store.spawn(pos, &ItemStack::new(344, 6, 0)), egg);
+        assert_eq!(store.entities()[0].count, 16);
+        // ...while 16 + 1 does not fit, despite the call's 64 cap.
+        let next = store.spawn(pos, &ItemStack::new(344, 1, 0));
+        assert_ne!(next, egg);
+        assert_eq!(store.entities().len(), 2);
+        assert_eq!(store.entities()[1].count, 1);
+        assert_eq!(store.entities()[1].max_stack, 16);
+
+        // An entity first created through the generic spawn also takes
+        // the item's registry cap (egg = 16), never the call's 64.
+        let mut fresh = DropStore::new();
+        let first = fresh.spawn(pos, &ItemStack::new(344, 10, 0));
+        assert_eq!(fresh.entities()[0].max_stack, 16);
+        assert_ne!(fresh.spawn(pos, &ItemStack::new(344, 7, 0)), first);
+        assert_eq!(fresh.entities()[0].count, 10);
+
+        // A stricter explicit cap than the registry limit is kept.
+        let mut strict = DropStore::new();
+        strict.spawn_with_cap(pos, &ItemStack::new(3, 5, 0), 8);
+        assert_eq!(strict.entities()[0].max_stack, 8);
+        assert_ne!(strict.spawn(pos, &ItemStack::new(3, 4, 0)), 1);
+        assert_eq!(strict.entities()[0].count, 5);
+        // 5 + 3 fits the recorded 8 cap even through a default spawn.
+        assert_eq!(strict.spawn(pos, &ItemStack::new(3, 3, 0)), 1);
+        assert_eq!(strict.entities()[0].count, 8);
     }
 
     #[test]

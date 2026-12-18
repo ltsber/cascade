@@ -1162,10 +1162,7 @@ mod tests {
         assert_eq!(look[0].to_bits(), at(0xbeff_fc5f).to_bits());
         assert_eq!(look[1].to_bits(), 0.0_f64.to_bits());
         assert_eq!(look[2].to_bits(), at(0x3f5d_b4e3).to_bits());
-        assert_eq!(
-            body.forward_xz(),
-            [at(0xbeff_fc5f), at(0x3f5d_b4e3)]
-        );
+        assert_eq!(body.forward_xz(), [at(0xbeff_fc5f), at(0x3f5d_b4e3)]);
 
         body.set_yaw_degrees(90.0);
         let look = body.look_dir();

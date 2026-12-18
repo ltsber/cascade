@@ -3687,6 +3687,9 @@ struct PlayApp {
     /// foods roll no chance effects; kept for API parity with
     /// `survival::tick_eating`).
     eat_rng: JavaRandom,
+    /// Deterministic RNG for container-close overflow drops (X/Y/Z
+    /// velocity draws in `DropStore::spawn_seeded_with_cap`).
+    drop_rng: JavaRandom,
     /// Animals: one world seeded from the run seed
     /// (determinism source is `AnimalWorld::new(seed)`); empty
     /// unless the showcase env spawned animals into it.
@@ -4190,6 +4193,7 @@ impl PlayApp {
             health: HealthState::new(20.0),
             eating: None,
             eat_rng: JavaRandom::new(seed ^ 0x0005_DEEC_E66D),
+            drop_rng: JavaRandom::new(seed ^ 0x000D_40F7_0001),
             animals,
             entity_atlas,
             spawn_animals,
@@ -5050,11 +5054,36 @@ impl PlayApp {
         eprintln!("cascade-gui: open kind={kind:?} pos={pos:?} block={block_id}");
     }
 
+    /// Drop a stack that did not fit in the inventory on close as
+    /// a dropped-item entity at the player's feet (the shared
+    /// `DropStore`, seeded velocities from `drop_rng`, merge cap
+    /// from the item registry). Returns the entity id (0 if the
+    /// stack was empty).
+    fn spawn_overflow_drop(&mut self, stack: ItemStack) -> u32 {
+        let max_stack = max_stack_for_id(stack.id);
+        let pos = [
+            self.player.pos[0],
+            self.player.pos[1] + 0.2,
+            self.player.pos[2],
+        ];
+        let id = self
+            .animals
+            .spawn_dropped_stack(pos, &stack, max_stack, &mut self.drop_rng);
+        if id != 0 {
+            eprintln!(
+                "cascade-gui: dropped {}x{} as item entity id={}",
+                stack.count, stack.id, id
+            );
+        }
+        id
+    }
+
     /// Close the open container: write typed state back to the
     /// chunk store (validating the block still matches), return
-    /// crafting-grid contents to the inventory (remainder logged
-    /// as dropped — no item entities in this slice), sync the
-    /// ender store, and stash any cursor stack.
+    /// crafting-grid contents to the inventory (any remainder
+    /// becomes a dropped-item entity at the player), sync the
+    /// ender store, and stash any cursor stack (remainder also
+    /// dropped at the player).
     fn close_open_container(&mut self) {
         use mc189_sim::tile_entities::TileEntityState;
         let Some(open) = self.open_container.take() else {
@@ -5067,10 +5096,7 @@ impl PlayApp {
                         .inventory
                         .insert_stack_into_inventory(stack.clone(), max_stack_for_id)
                     {
-                        eprintln!(
-                            "cascade-gui: crafting stack {}x{} did not fit on close; dropped (no item entities in this slice)",
-                            rest.count, rest.id
-                        );
+                        self.spawn_overflow_drop(rest);
                     }
                 }
                 eprintln!("cascade-gui: close crafting pos={pos:?}");
@@ -5108,10 +5134,7 @@ impl PlayApp {
             }
         }
         if let Some(rest) = stash_cursor_into_inventory(&mut self.inventory) {
-            eprintln!(
-                "cascade-gui: cursor stack {}x{} did not fit on close; dropped (no item entities in this slice)",
-                rest.count, rest.id
-            );
+            self.spawn_overflow_drop(rest);
         }
     }
 
@@ -5209,13 +5232,20 @@ impl PlayApp {
                 );
             }
         }
-        // Open furnace: tick the live state, then sync + flip.
+        // Open furnace: tick the live state, then sync + flip only
+        // when it changed (same skip as the closed-furnace branch;
+        // close/open mutations write back through their own path).
         let open_tick = match &mut self.open_container {
             Some(OpenContainer::Furnace { pos, state }) => {
-                let before_result = state.result.as_ref().map_or(0, |s| u32::from(s.count));
+                let before = (**state).clone();
+                let before_result = before.result.as_ref().map_or(0, |s| u32::from(s.count));
                 state.tick();
-                let after_result = state.result.as_ref().map_or(0, |s| u32::from(s.count));
-                Some((*pos, (**state).clone(), before_result, after_result))
+                if **state == before {
+                    None
+                } else {
+                    let after_result = state.result.as_ref().map_or(0, |s| u32::from(s.count));
+                    Some((*pos, (**state).clone(), before_result, after_result))
+                }
             }
             _ => None,
         };

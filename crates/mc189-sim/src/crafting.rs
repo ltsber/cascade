@@ -1899,7 +1899,12 @@ mod tests {
     #[test]
     fn table_is_comprehensive_and_unique_results_exist() {
         // 373 rows after the vanilla 1.8.9 source audit.
-        assert!(recipe_count() > 200, "recipe count {}", recipe_count());
+        assert_eq!(
+            recipe_count(),
+            373,
+            "recipe count {} (audited table: 373)",
+            recipe_count()
+        );
         // Spot-check a spread of families.
         let cake = grid3(&[
             (0, 335, 0),

@@ -12,3 +12,5 @@ mc189-java-math = { path = "../mc189-java-math" }
 # inventory exposes mc189_nbt::Tag in its
 # public item-stack API, so the crate does not compile without it.
 mc189-nbt = { path = "../mc189-nbt" }
+# DropStore merge caps come from the item registry table.
+mc189-registry = { path = "../mc189-registry" }
