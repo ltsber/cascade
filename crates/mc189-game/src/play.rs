@@ -376,7 +376,7 @@ fn load_te_state(
 }
 
 /// Write the typed tile-entity state at `pos` into the chunk store.
-fn store_te_state(
+pub(crate) fn store_te_state(
     store: &mut mc189_world::ChunkStore,
     pos: BlockPos,
     state: &mc189_sim::tile_entities::TileEntityState,
@@ -4546,6 +4546,26 @@ impl PlayApp {
         let loaded = self.world.store.loaded_positions();
         let evict = eviction_candidates(&loaded, pc, radius);
         if !evict.is_empty() {
+            // Flush dirty chunks being evicted so edits survive
+            // (region write only; full save covers level/sidecar).
+            let dirty_evict: Vec<ChunkPos> = evict
+                .iter()
+                .copied()
+                .filter(|p| self.world.dirty_chunks().contains(p))
+                .collect();
+            if !dirty_evict.is_empty() && self.world.save_session().is_some() {
+                match self.world.save_chunks_only(&dirty_evict) {
+                    Ok(written) => {
+                        eprintln!(
+                            "cascade-save: flushed {written} evicted dirty chunk(s) {:?}",
+                            dirty_evict
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("cascade-save: eviction flush failed: {e}");
+                    }
+                }
+            }
             for &pos in &evict {
                 self.invalidate_async_mesh(pos);
                 self.world.unload_chunk(pos);
@@ -5148,11 +5168,8 @@ impl PlayApp {
             }
             OpenContainer::Chest { pos, state } => {
                 if matches!(self.world.block(*pos).id().get(), 54 | 146) {
-                    store_te_state(
-                        &mut self.world.store,
-                        *pos,
-                        &TileEntityState::Chest(state.clone()),
-                    );
+                    self.world
+                        .store_te_state(*pos, &TileEntityState::Chest(state.clone()));
                 } else {
                     clear_te_state(&mut self.world.store, *pos);
                 }
@@ -5164,11 +5181,8 @@ impl PlayApp {
             }
             OpenContainer::Furnace { pos, state } => {
                 if matches!(self.world.block(*pos).id().get(), 61 | 62) {
-                    store_te_state(
-                        &mut self.world.store,
-                        *pos,
-                        &TileEntityState::Furnace((**state).clone()),
-                    );
+                    self.world
+                        .store_te_state(*pos, &TileEntityState::Furnace((**state).clone()));
                 } else {
                     clear_te_state(&mut self.world.store, *pos);
                 }
@@ -5203,7 +5217,7 @@ impl PlayApp {
             _ => Wb::None,
         };
         match wb {
-            Wb::Te(pos, state) => store_te_state(&mut self.world.store, pos, &state),
+            Wb::Te(pos, state) => self.world.store_te_state(pos, &state),
             Wb::Ender(state) => self.ender_chest = *state,
             Wb::None => {}
         }
@@ -5263,11 +5277,8 @@ impl PlayApp {
             }
             let after_result = state.result.as_ref().map_or(0, |s| u32::from(s.count));
             let burning = state.is_burning();
-            store_te_state(
-                &mut self.world.store,
-                pos,
-                &TileEntityState::Furnace(state.clone()),
-            );
+            self.world
+                .store_te_state(pos, &TileEntityState::Furnace(state.clone()));
             self.flip_furnace_block(pos, burning);
             if after_result > before_result {
                 eprintln!(
@@ -5295,11 +5306,8 @@ impl PlayApp {
             _ => None,
         };
         if let Some((pos, state, before_result, after_result)) = open_tick {
-            store_te_state(
-                &mut self.world.store,
-                pos,
-                &TileEntityState::Furnace(state.clone()),
-            );
+            self.world
+                .store_te_state(pos, &TileEntityState::Furnace(state.clone()));
             self.flip_furnace_block(pos, state.is_burning());
             if after_result > before_result {
                 eprintln!(
@@ -5540,20 +5548,14 @@ impl PlayApp {
                 let mut furnace = mc189_sim::inventory::FurnaceState::new();
                 furnace.input = Some(ItemStack::new(15, 1, 0));
                 furnace.fuel = Some(ItemStack::new(263, 1, 0));
-                store_te_state(
-                    &mut self.world.store,
-                    pos,
-                    &TileEntityState::Furnace(furnace),
-                );
+                self.world
+                    .store_te_state(pos, &TileEntityState::Furnace(furnace));
             }
             GuiBlockKind::Chest | GuiBlockKind::TrappedChest => {
                 let mut state = ChestState::new();
                 state.set_slot(0, Some(ItemStack::new(260, 3, 0)));
-                store_te_state(
-                    &mut self.world.store,
-                    pos,
-                    &TileEntityState::Chest(Box::new(state)),
-                );
+                self.world
+                    .store_te_state(pos, &TileEntityState::Chest(Box::new(state)));
             }
             GuiBlockKind::EnderChest => {
                 self.ender_chest

@@ -108,15 +108,42 @@ impl VoxelWorld {
     }
 
     /// Chunks edited since the last successful save.
-    #[allow(dead_code)] // autosave wiring pending
     pub fn dirty_chunks(&self) -> &std::collections::BTreeSet<ChunkPos> {
         &self.dirty_chunks
     }
 
     /// Mark one chunk dirty (edit funnels call this on success).
-    #[allow(dead_code)] // autosave wiring pending
     pub fn mark_chunk_dirty(&mut self, pos: ChunkPos) {
         self.dirty_chunks.insert(pos);
+    }
+
+    /// Write a typed tile-entity state and mark its chunk dirty.
+    pub fn store_te_state(
+        &mut self,
+        pos: BlockPos,
+        state: &mc189_sim::tile_entities::TileEntityState,
+    ) {
+        crate::play::store_te_state(&mut self.store, pos, state);
+        self.mark_chunk_dirty(pos.chunk_pos());
+    }
+
+    /// Write only the given loaded chunks to the bound save
+    /// (eviction flush): region files updated, dirty bits cleared
+    /// for those chunks; `level.dat`/sidecar untouched (the next
+    /// full save covers them).
+    pub fn save_chunks_only(&mut self, positions: &[ChunkPos]) -> Result<usize, String> {
+        let Some(session) = self.save.as_mut() else {
+            return Err("no save session bound".to_string());
+        };
+        let refs: std::collections::BTreeMap<ChunkPos, &mc189_world::Chunk> = positions
+            .iter()
+            .filter_map(|p| self.store.chunk_if_loaded(*p).map(|c| (*p, c)))
+            .collect();
+        let written = session.write_chunks(&refs)?;
+        for p in positions {
+            self.dirty_chunks.remove(p);
+        }
+        Ok(written)
     }
 
     /// Save every loaded chunk + the player sidecar + `level.dat`
@@ -398,7 +425,7 @@ impl VoxelWorld {
         self.store.set_block(pos, s)?;
         // Same fluid-dirty marking as `set_block`.
         self.fluid_dirty = true;
-        self.dirty_chunks.insert(pos.chunk_pos());
+        self.mark_chunk_dirty(pos.chunk_pos());
         self.recompute_sky_light(pos.chunk_pos());
         self.recompute_block_light(pos.chunk_pos());
         Ok(())
