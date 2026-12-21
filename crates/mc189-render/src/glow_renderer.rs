@@ -51,6 +51,19 @@
 //!   frustum draws none of its layers, a column draws only its
 //!   visible sections.
 //!   `CASCADE_FRUSTUM_CULL=0` disables the test.
+//!   Per-section storage is additionally occlusion-culled with a
+//!   Sodium-style section graph: the mesher carries each section's
+//!   opaque occupancy and packed 6×6 directional face-visibility rows
+//!   (`SectionOcclusion`) beside the mesh; once per frame a flood from
+//!   the camera section (plus its 3×3×3 neighbourhood, which is always
+//!   visible) propagates entry-face masks through those rows over a
+//!   bounded dense grid of the prepared columns, and a section that
+//!   passed the frustum test, has geometry and known occupancy
+//!   metadata is skipped when the flood never reached it. Missing
+//!   columns/sections, column-form entries and sections without
+//!   metadata are transparent and fail open, so the flood can only
+//!   under-approximate reachability (never cull visible geometry).
+//!   `CASCADE_OCCLUSION=0` disables the occlusion pass (frustum-only).
 //!   [`GlowRenderer::draw_meshes`] batches same-layer immediate
 //!   meshes into one scratch-buffer draw with rebased indices.
 //! - Sky: when the frame environment enables fog (finite
@@ -86,7 +99,7 @@
 use crate::atlas::AtlasIndex;
 use crate::block_models::BlockModelSet;
 use crate::mesher::{
-    self, vis_face_offset, vis_opposite_face, MeshedChunk, SectionOcclusion, VIS_ALL_FACES,
+    self, vis_opposite_face, MeshedChunk, SectionOcclusion, VIS_ALL_FACES, VIS_FACE_COUNT,
 };
 use crate::{
     day_fog_range_for_end, sky_state, AtlasImage, Camera, Chunk, ChunkMeshHandle, ChunkPos,
@@ -95,7 +108,7 @@ use crate::{
 };
 use eframe::glow::{self, HasContext};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Vertex record layout offsets (see `Vertex` in lib.rs, 32-byte stride).
@@ -1051,6 +1064,15 @@ struct PreparedSection {
     /// mesher for this section; `None` (hand-built or legacy meshes,
     /// or a column-form upload) fails open: the section is never
     /// occlusion-culled and acts as transparent in the flood.
+    ///
+    /// The Empty/Full/Partial occupancy class is encoded in `vis`:
+    /// all-air sections have every row open (`ALL_ROWS`), a section is
+    /// Full only when every one of its 4096 cells is opaque (no
+    /// non-opaque cells, hence `vis == 0`), and Partial sections keep
+    /// only the face connections proven through non-opaque cells. The
+    /// mesher derives it from the same `is_opaque_cube_opts` predicate
+    /// face culling uses, so a cell that can emit a face is never
+    /// classified opaque.
     occlusion: Option<SectionOcclusion>,
 }
 
@@ -1557,10 +1579,19 @@ pub struct GlowRenderer {
     /// Lazily computed per-frame occlusion flood result (invalidated
     /// in `begin_frame` and on any prepared-map mutation).
     occlusion_frame: OcclusionFrame,
+    /// Reused dense-grid buffers for the per-frame occlusion flood
+    /// (allocated once, refilled per frame).
+    occlusion_scratch: OcclusionScratch,
     /// Sections checked against / culled by the occlusion graph since
     /// construction or the last stats log line (same window).
     occlusion_tested: u64,
     occlusion_culled: u64,
+    /// Chunk-terrain draw calls / indices actually submitted since
+    /// construction or the last stats log line (the plan entries
+    /// executed by `draw_chunk_layers`, occlusion-culled sections
+    /// excluded).
+    chunk_draws: u64,
+    chunk_indices: u64,
     /// `CASCADE_STATS_LOG=1` or `CASCADE_FPS_LOG=1`: emit a
     /// `cascade-stats:` line every 120 presents.
     stats_enabled: bool,
@@ -1629,117 +1660,106 @@ fn occlusion_cull_flags(
     (culled, tested, culled_count)
 }
 
-/// Build the per-frame occlusion visibility map from prepared sections.
-///
-/// `known` maps section coordinates to occupancy/graph data; sections
-/// present in the renderer but without occupancy data (or column-form
-/// entries) go into `unknown_visible` and are seeded visible and
-/// transparent. Coordinates absent from both are treated as empty air
-/// (transparent) so missing/unloaded sections never block the flood.
-/// Returns `None` when the bounded flood volume is too large (fail
-/// open: caller keeps every section visible). The camera section and
-/// its 3×3×3 neighbourhood are always seeded visible, mirroring
-/// Sodium's nearby-section seeding, so geometry at a section boundary
-/// never pops.
-fn flood_section_visibility(
-    known: &HashMap<[i32; 3], &SectionOcclusion>,
-    unknown_visible: &HashSet<[i32; 3]>,
-    camera_section: [i32; 3],
-    min: [i32; 3],
-    max: [i32; 3],
-) -> Option<HashSet<[i32; 3]>> {
-    const MAX_FLOOD_VOLUME: i64 = 200_000;
-    let dims = [
-        i64::from(max[0]) - i64::from(min[0]) + 1,
-        i64::from(max[1]) - i64::from(min[1]) + 1,
-        i64::from(max[2]) - i64::from(min[2]) + 1,
-    ];
-    if dims.iter().any(|&d| d <= 0) {
-        return Some(HashSet::new());
+/// Exit-face mask reachable from entry-face mask `incoming`
+/// through one section's packed visibility rows (bit
+/// `from * VIS_FACE_COUNT + to` = enter through `from`, leave
+/// through `to`).
+#[inline]
+fn vis_rows_exit_mask(vis: u64, incoming: u8) -> u8 {
+    let mut exits = 0u8;
+    let mut faces = incoming & VIS_ALL_FACES;
+    while faces != 0 {
+        let from = faces.trailing_zeros() as usize;
+        faces &= faces - 1;
+        exits |= ((vis >> (from * VIS_FACE_COUNT)) & u64::from(VIS_ALL_FACES)) as u8;
     }
-    if dims[0].saturating_mul(dims[1]).saturating_mul(dims[2]) > MAX_FLOOD_VOLUME {
-        return None;
-    }
-    let in_bounds = |c: [i32; 3]| (0..3).all(|axis| c[axis] >= min[axis] && c[axis] <= max[axis]);
-    let mut reached: HashMap<[i32; 3], u8> = HashMap::new();
-    let mut queue: std::collections::VecDeque<[i32; 3]> = std::collections::VecDeque::new();
-    let seed = |c: [i32; 3],
-                reached: &mut HashMap<[i32; 3], u8>,
-                queue: &mut std::collections::VecDeque<[i32; 3]>| {
-        if !in_bounds(c) {
-            return;
-        }
-        let entry = reached.entry(c).or_insert(0);
-        let new_bits = VIS_ALL_FACES & !*entry;
-        if new_bits != 0 {
-            *entry |= new_bits;
-            queue.push_back(c);
-        }
-    };
-    for dy in -1..=1 {
-        for dz in -1..=1 {
-            for dx in -1..=1 {
-                seed(
-                    [
-                        camera_section[0] + dx,
-                        camera_section[1] + dy,
-                        camera_section[2] + dz,
-                    ],
-                    &mut reached,
-                    &mut queue,
-                );
-            }
-        }
-    }
-    for &c in unknown_visible {
-        seed(c, &mut reached, &mut queue);
-    }
-    while let Some(coord) = queue.pop_front() {
-        let incoming = reached.get(&coord).copied().unwrap_or(0);
-        let exits = if unknown_visible.contains(&coord) {
-            VIS_ALL_FACES
-        } else {
-            match known.get(&coord) {
-                Some(occ) => occ.exit_mask(incoming),
-                // Missing/empty section: transparent, fail-open.
-                None => VIS_ALL_FACES,
-            }
-        };
-        let mut dirs = exits & VIS_ALL_FACES;
-        while dirs != 0 {
-            let dir = dirs.trailing_zeros() as usize;
-            dirs &= dirs - 1;
-            let off = vis_face_offset(dir);
-            let neighbor = [coord[0] + off[0], coord[1] + off[1], coord[2] + off[2]];
-            if !in_bounds(neighbor) {
-                continue;
-            }
-            let entry_bit = 1u8 << vis_opposite_face(dir);
-            let slot = reached.entry(neighbor).or_insert(0);
-            if *slot & entry_bit == 0 {
-                *slot |= entry_bit;
-                queue.push_back(neighbor);
-            }
-        }
-    }
-    Some(reached.into_keys().collect())
+    exits
 }
 
-/// Build the renderer's frame occlusion map from `prepared`, matching
-/// the visibility flood to section coordinates. Returns `None` when
-/// the flood cannot run within its bounded volume (fail open).
-fn build_occlusion_frame(
+/// Mark one flood cell reached from all six entry faces (camera
+/// seed / unknown-metadata seed), queuing it when that added at
+/// least one new entry bit.
+#[inline]
+fn occlusion_seed_cell(cell: usize, incoming: &mut [u8], queue: &mut Vec<u32>) {
+    let slot = &mut incoming[cell];
+    let new_bits = VIS_ALL_FACES & !*slot;
+    if new_bits != 0 {
+        *slot |= new_bits;
+        queue.push(cell as u32);
+    }
+}
+
+/// Reusable storage for the per-frame occlusion flood. The flood
+/// runs over a dense grid covering the bounded section volume
+/// (x/z = prepared columns ±1, y = present sections ±1, always
+/// including the camera section) instead of hash maps, so the
+/// buffers are allocated once per renderer and only cleared /
+/// refilled each frame; `map` is the per-column visible-section
+/// bitmask handed to the draw pass.
+#[derive(Default)]
+struct OcclusionScratch {
+    /// Per cell: packed visibility rows (`ALL_ROWS` = transparent,
+    /// unknown metadata or an absent section/column).
+    vis: Vec<u64>,
+    /// Per cell: accumulated entry-face bitmask; 0 = unreached.
+    incoming: Vec<u8>,
+    /// Per cell: entry-face bits whose visibility rows were already
+    /// propagated, so a re-queued cell only expands newly gained
+    /// faces (union of rows is order-independent).
+    propagated: Vec<u8>,
+    /// Per cell: `(x, y, z)` packed as `x | y << 21 | z << 42`, so the
+    /// BFS needs no integer divisions to recover coordinates.
+    coords: Vec<u64>,
+    /// Cells to visit (monotone head index; a cell is re-queued
+    /// each time it gains an entry bit).
+    queue: Vec<u32>,
+    /// Section cells with unknown (missing) occupancy metadata,
+    /// seeded visible and transparent like the camera neighbourhood.
+    seeds: Vec<u32>,
+    /// Reached sections per prepared column, as a per-`sy` bitmask.
+    map: HashMap<ChunkPos, u16>,
+}
+
+/// Run the per-frame section-graph occlusion flood into
+/// `scratch.map`, returning `false` when the flood must fail open
+/// (camera outside the world-height section range, or a bounded
+/// volume above `MAX_FLOOD_VOLUME` cells); on `false` the caller
+/// keeps every section visible.
+///
+/// Each cell carries the packed 6×6 directional visibility rows of
+/// its section's [`SectionOcclusion`] (`ALL_ROWS` for absent
+/// columns/sections and for sections whose occupancy metadata is
+/// unknown, so missing data can never block the flood). The camera
+/// section and its 3×3×3 neighbourhood are seeded visible with all
+/// entry faces (Sodium's nearby-section seeding), as are sections
+/// with unknown metadata; the BFS propagates entry-plane masks
+/// across faces through the rows, so a section is reached iff some
+/// path of non-opaque cells from the camera reaches it. Reachable
+/// sections are the frame's visible set; unreached sections with
+/// known metadata are occluded.
+fn build_occlusion_frame_into(
     prepared: &HashMap<ChunkPos, PreparedEntry>,
     camera_section: [i32; 3],
-) -> Option<HashMap<ChunkPos, u16>> {
+    scratch: &mut OcclusionScratch,
+) -> bool {
+    const MAX_FLOOD_VOLUME: i64 = 200_000;
+    /// Bits per axis in the packed coordinate table (see
+    /// [`OcclusionScratch::coords`]): 21 bits hold any axis of a
+    /// bounded grid.
+    const COORD_BITS: u64 = 21;
+    const COORD_MASK: u64 = (1 << COORD_BITS) - 1;
+    /// All 36 direction-pair bits set: transparent cell rows.
+    const ALL_ROWS: u64 = (1u64 << (VIS_FACE_COUNT * VIS_FACE_COUNT)) - 1;
+    scratch.map.clear();
+    scratch.seeds.clear();
     if prepared.is_empty() {
-        return Some(HashMap::new());
+        return true;
     }
     // Camera outside the world-height section range: fail open (the
     // flood has no meaningful in-world origin; Sodium's
     // `initOutsideWorldHeight` likewise marks everything visible).
     if !(0..=15).contains(&camera_section[1]) {
-        return None;
+        return false;
     }
     let (mut min_cx, mut max_cx) = (i32::MAX, i32::MIN);
     let (mut min_cz, mut max_cz) = (i32::MAX, i32::MIN);
@@ -1774,39 +1794,183 @@ fn build_occlusion_frame(
         min[axis] = min[axis].min(camera_section[axis]);
         max[axis] = max[axis].max(camera_section[axis]);
     }
-    let mut known: HashMap<[i32; 3], &SectionOcclusion> = HashMap::new();
-    let mut unknown_visible: HashSet<[i32; 3]> = HashSet::new();
-    for (&pos, entry) in prepared {
-        if let PreparedEntry::Sections(sections) = entry {
-            for (sy, slot) in sections.sections.iter().enumerate() {
-                let Some(section) = slot.as_ref() else {
-                    continue;
-                };
-                let coord = [pos.x, sy as i32, pos.z];
-                match section.occlusion.as_ref() {
-                    Some(occ) => {
-                        known.insert(coord, occ);
-                    }
-                    None => {
-                        unknown_visible.insert(coord);
-                    }
+    let dims = [
+        i64::from(max[0]) - i64::from(min[0]) + 1,
+        i64::from(max[1]) - i64::from(min[1]) + 1,
+        i64::from(max[2]) - i64::from(min[2]) + 1,
+    ];
+    if dims.iter().any(|&d| d <= 0) {
+        return true;
+    }
+    if dims[0].saturating_mul(dims[1]).saturating_mul(dims[2]) > MAX_FLOOD_VOLUME {
+        return false;
+    }
+    let nx = dims[0] as usize;
+    let ny = dims[1] as usize;
+    let nz = dims[2] as usize;
+    let total = nx * ny * nz;
+    if scratch.vis.len() != total {
+        scratch.vis.resize(total, ALL_ROWS);
+        scratch.incoming.resize(total, 0);
+        scratch.propagated.resize(total, 0);
+        scratch.coords.resize(total, 0);
+        // Packed coordinates are dimension-only, so build them once
+        // per grid shape (21 bits per axis: a bounded grid is at most
+        // MAX_FLOOD_VOLUME cells, well below 2^21 per axis).
+        for y in 0..ny {
+            for z in 0..nz {
+                for x in 0..nx {
+                    scratch.coords[(y * nz + z) * nx + x] =
+                        (x as u64) | ((y as u64) << COORD_BITS) | ((z as u64) << (2 * COORD_BITS));
                 }
             }
         }
     }
-    let reached = flood_section_visibility(&known, &unknown_visible, camera_section, min, max)?;
-    let mut visible: HashMap<ChunkPos, u16> = HashMap::new();
-    for coord in reached {
-        if !(0..=15).contains(&coord[1]) {
+    scratch.vis.fill(ALL_ROWS);
+    scratch.incoming.fill(0);
+    scratch.propagated.fill(0);
+
+    // Per-section visibility rows; sections with unknown metadata
+    // stay transparent (ALL_ROWS) and are seeded visible below.
+    for (&pos, entry) in prepared {
+        let PreparedEntry::Sections(sections) = entry else {
+            continue;
+        };
+        let lx = (i64::from(pos.x) - i64::from(min[0])) as usize;
+        let lz = (i64::from(pos.z) - i64::from(min[2])) as usize;
+        if lx >= nx || lz >= nz {
             continue;
         }
-        let pos = ChunkPos::new(coord[0], coord[2]);
-        if !prepared.contains_key(&pos) {
-            continue;
+        for (sy, slot) in sections.sections.iter().enumerate() {
+            let Some(section) = slot.as_ref() else {
+                continue;
+            };
+            let ly = sy as i64 - i64::from(min[1]);
+            if ly < 0 || ly as usize >= ny {
+                continue;
+            }
+            let cell = (ly as usize * nz + lz) * nx + lx;
+            match section.occlusion.as_ref() {
+                Some(occ) => scratch.vis[cell] = occ.vis,
+                None => {
+                    scratch.vis[cell] = ALL_ROWS;
+                    scratch.seeds.push(cell as u32);
+                }
+            }
         }
-        *visible.entry(pos).or_insert(0) |= 1u16 << (coord[1] as u32);
     }
-    Some(visible)
+
+    scratch.queue.clear();
+    {
+        let incoming = &mut scratch.incoming;
+        let queue = &mut scratch.queue;
+        for dy in -1..=1 {
+            for dz in -1..=1 {
+                for dx in -1..=1 {
+                    let x = camera_section[0] + dx;
+                    let y = camera_section[1] + dy;
+                    let z = camera_section[2] + dz;
+                    if x < min[0]
+                        || x > max[0]
+                        || y < min[1]
+                        || y > max[1]
+                        || z < min[2]
+                        || z > max[2]
+                    {
+                        continue;
+                    }
+                    let cell = ((y - min[1]) as usize * nz + (z - min[2]) as usize) * nx
+                        + (x - min[0]) as usize;
+                    occlusion_seed_cell(cell, incoming, queue);
+                }
+            }
+        }
+        for &cell in &scratch.seeds {
+            occlusion_seed_cell(cell as usize, incoming, queue);
+        }
+    }
+
+    let y_stride = nx * nz;
+    let mut head = 0usize;
+    while head < scratch.queue.len() {
+        let cell = scratch.queue[head] as usize;
+        head += 1;
+        // Only faces that arrived since the last visit can open new
+        // exits (the row union is order-independent), so a cell is
+        // expanded at most once per entry face.
+        let fresh = scratch.incoming[cell] & !scratch.propagated[cell];
+        if fresh == 0 {
+            continue;
+        }
+        scratch.propagated[cell] |= fresh;
+        let exits = vis_rows_exit_mask(scratch.vis[cell], fresh);
+        if exits == 0 {
+            continue;
+        }
+        let packed = scratch.coords[cell];
+        let x = (packed & COORD_MASK) as usize;
+        let y = ((packed >> COORD_BITS) & COORD_MASK) as usize;
+        let z = (packed >> (2 * COORD_BITS)) as usize;
+        let mut dirs = exits & VIS_ALL_FACES;
+        while dirs != 0 {
+            let dir = dirs.trailing_zeros() as usize;
+            dirs &= dirs - 1;
+            let neighbor = match dir {
+                0 if x > 0 => cell - 1,
+                1 if x + 1 < nx => cell + 1,
+                2 if y > 0 => cell - y_stride,
+                3 if y + 1 < ny => cell + y_stride,
+                4 if z > 0 => cell - nx,
+                5 if z + 1 < nz => cell + nx,
+                _ => continue,
+            };
+            let entry_bit = 1u8 << vis_opposite_face(dir);
+            let slot = &mut scratch.incoming[neighbor];
+            if *slot & entry_bit == 0 {
+                *slot |= entry_bit;
+                scratch.queue.push(neighbor as u32);
+            }
+        }
+    }
+
+    for &pos in prepared.keys() {
+        let lx = (i64::from(pos.x) - i64::from(min[0])) as usize;
+        let lz = (i64::from(pos.z) - i64::from(min[2])) as usize;
+        if lx >= nx || lz >= nz {
+            continue;
+        }
+        let mut bits = 0u16;
+        for sy in 0..16usize {
+            let ly = sy as i64 - i64::from(min[1]);
+            if ly < 0 || ly as usize >= ny {
+                continue;
+            }
+            let cell = (ly as usize * nz + lz) * nx + lx;
+            if scratch.incoming[cell] != 0 {
+                bits |= 1u16 << sy;
+            }
+        }
+        if bits != 0 {
+            scratch.map.insert(pos, bits);
+        }
+    }
+    true
+}
+
+/// Standalone form of [`build_occlusion_frame_into`] with a fresh
+/// scratch buffer: `Some(map)` on a bounded flood, `None` when the
+/// flood fails open.
+#[cfg(test)]
+fn build_occlusion_frame(
+    prepared: &HashMap<ChunkPos, PreparedEntry>,
+    camera_section: [i32; 3],
+) -> Option<HashMap<ChunkPos, u16>> {
+    let mut scratch = OcclusionScratch::default();
+    if build_occlusion_frame_into(prepared, camera_section, &mut scratch) {
+        Some(scratch.map)
+    } else {
+        None
+    }
 }
 
 impl GlowRenderer {
@@ -2086,8 +2250,11 @@ impl GlowRenderer {
             ),
             camera_section: None,
             occlusion_frame: OcclusionFrame::Pending,
+            occlusion_scratch: OcclusionScratch::default(),
             occlusion_tested: 0,
             occlusion_culled: 0,
+            chunk_draws: 0,
+            chunk_indices: 0,
             stats_enabled: std::env::var("CASCADE_STATS_LOG").is_ok_and(|v| v == "1")
                 || std::env::var("CASCADE_FPS_LOG").is_ok_and(|v| v == "1"),
             stats_frames: 0,
@@ -2257,7 +2424,7 @@ impl GlowRenderer {
             PreparedEntry::Column(Box::new(PreparedGpu { meshed, layers })),
         );
         self.handles.insert(pos, handle);
-        self.occlusion_frame = OcclusionFrame::Pending;
+        self.invalidate_occlusion_frame();
         handle
     }
 
@@ -2370,7 +2537,7 @@ impl GlowRenderer {
         }
         self.prepared.insert(pos, PreparedEntry::Sections(sections));
         self.handles.insert(pos, handle);
-        self.occlusion_frame = OcclusionFrame::Pending;
+        self.invalidate_occlusion_frame();
         handle
     }
 
@@ -2404,7 +2571,7 @@ impl GlowRenderer {
         }
         self.prepared.insert(pos, PreparedEntry::Sections(stored));
         self.handles.insert(pos, handle);
-        self.occlusion_frame = OcclusionFrame::Pending;
+        self.invalidate_occlusion_frame();
         handle
     }
 
@@ -2557,6 +2724,17 @@ impl GlowRenderer {
         visible
     }
 
+    /// Drop the cached per-frame occlusion result, returning the
+    /// visible-map allocation to the flood scratch for reuse in the
+    /// next frame (called from `begin_frame` and every prepared-map
+    /// mutation).
+    fn invalidate_occlusion_frame(&mut self) {
+        if let OcclusionFrame::Visible(map) = &mut self.occlusion_frame {
+            self.occlusion_scratch.map = std::mem::take(map);
+        }
+        self.occlusion_frame = OcclusionFrame::Pending;
+    }
+
     /// Compute the per-frame occlusion flood once on first use
     /// (`&mut self` because it caches the result). Fail-open (`FailOpen`)
     /// when occlusion is disabled, there is no live frustum/camera
@@ -2573,10 +2751,12 @@ impl GlowRenderer {
             self.occlusion_frame = OcclusionFrame::FailOpen;
             return;
         }
-        self.occlusion_frame = match build_occlusion_frame(&self.prepared, camera_section) {
-            Some(visible) => OcclusionFrame::Visible(visible),
-            None => OcclusionFrame::FailOpen,
-        };
+        if build_occlusion_frame_into(&self.prepared, camera_section, &mut self.occlusion_scratch) {
+            let map = std::mem::take(&mut self.occlusion_scratch.map);
+            self.occlusion_frame = OcclusionFrame::Visible(map);
+        } else {
+            self.occlusion_frame = OcclusionFrame::FailOpen;
+        }
     }
 
     /// Sections tested by the occlusion flood since construction /
@@ -2880,6 +3060,11 @@ impl GlowRenderer {
             }
         };
         for (layer, draw) in &plan {
+            self.chunk_draws += 1;
+            self.chunk_indices += match draw {
+                ChunkLayerDraw::Gpu(gpu) => u64::from(gpu.index_count),
+                ChunkLayerDraw::Fallback(mesh) => mesh.indices.len() as u64,
+            };
             match draw {
                 ChunkLayerDraw::Gpu(gpu) => self.draw_gpu_layer(gpu, *layer),
                 ChunkLayerDraw::Fallback(mesh) => self.draw_mesh(mesh, *layer),
@@ -3478,7 +3663,7 @@ impl Renderer for GlowRenderer {
     fn remove_chunk(&mut self, pos: ChunkPos) {
         if let Some(mut prepared) = self.prepared.remove(&pos) {
             self.delete_prepared_entry(&mut prepared);
-            self.occlusion_frame = OcclusionFrame::Pending;
+            self.invalidate_occlusion_frame();
         }
         self.handles.remove(&pos);
     }
@@ -3517,7 +3702,7 @@ impl Renderer for GlowRenderer {
         // matrix, culling fails open for the whole frame).
         self.frustum = extract_frustum(&vp);
         self.camera_section = Some(camera_section_coord(cam.pos));
-        self.occlusion_frame = OcclusionFrame::Pending;
+        self.invalidate_occlusion_frame();
         let cam_pos = [
             finite_f32(cam.pos[0]),
             finite_f32(cam.pos[1]),
@@ -3746,13 +3931,15 @@ impl Renderer for GlowRenderer {
             if self.stats_frames >= 120 {
                 self.stats_frames = 0;
                 eprintln!(
-                    "cascade-stats: frustum tested={} culled={} sections_tested={} sections_culled={} occlusion_tested={} occlusion_culled={} frames=120",
+                    "cascade-stats: frustum tested={} culled={} sections_tested={} sections_culled={} occlusion_tested={} occlusion_culled={} draws={} indices={} frames=120",
                     self.frustum_tested,
                     self.frustum_culled,
                     self.section_frustum_tested,
                     self.section_frustum_culled,
                     self.occlusion_tested,
-                    self.occlusion_culled
+                    self.occlusion_culled,
+                    self.chunk_draws,
+                    self.chunk_indices
                 );
                 self.frustum_tested = 0;
                 self.frustum_culled = 0;
@@ -3760,6 +3947,8 @@ impl Renderer for GlowRenderer {
                 self.section_frustum_culled = 0;
                 self.occlusion_tested = 0;
                 self.occlusion_culled = 0;
+                self.chunk_draws = 0;
+                self.chunk_indices = 0;
             }
         }
     }
@@ -5195,5 +5384,50 @@ mod tests {
             occlusion_cull_flags(true, &frame, target_col, &geo, &in_frustum, &known);
         assert_eq!(tested_frustum, 2);
         assert_eq!(count_frustum, 1);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_occlusion_flood() {
+        use std::time::Instant;
+        let air = SectionOcclusion::all_air();
+        let solid = SectionOcclusion::from_opaque_mask(|_, _, _| true);
+        // All-air (worst-case propagation: every cell reachable) and a
+        // flat terrain (solid below sy4, air above) where opaque
+        // sections stop the flood.
+        let all_air: Vec<(u8, Option<SectionOcclusion>)> =
+            (0..16).map(|sy| (sy, Some(air))).collect();
+        let terrain: Vec<(u8, Option<SectionOcclusion>)> = (0..16)
+            .map(|sy| (sy, Some(if sy < 4 { solid } else { air })))
+            .collect();
+        for (name, secs) in [("all-air", &all_air), ("terrain", &terrain)] {
+            let mut prepared = HashMap::new();
+            for cx in -6..=6 {
+                for cz in -6..=6 {
+                    prepared.insert(ChunkPos::new(cx, cz), occlusion_test_column(secs));
+                }
+            }
+            let iters = 200u32;
+            let mut total = 0u64;
+            // Reuse one scratch buffer exactly like the renderer does.
+            let mut scratch = OcclusionScratch::default();
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                assert!(build_occlusion_frame_into(
+                    &prepared,
+                    [0, 4, 0],
+                    &mut scratch
+                ));
+                total += scratch.map.len() as u64;
+            }
+            let dt = t0.elapsed();
+            eprintln!(
+                "bench flood {name}: {} iters, {:.2} us/iter, cols={} per-iter avg={}",
+                iters,
+                dt.as_nanos() as f64 / iters as f64 / 1000.0,
+                prepared.len(),
+                total / iters as u64
+            );
+        }
     }
 }
