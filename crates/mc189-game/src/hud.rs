@@ -314,6 +314,66 @@ pub fn stack_count_visible(count: u32) -> bool {
     count > 1
 }
 
+/// Ticks the held-item name stays up after the selected stack changes
+/// (vanilla `GuiIngame.remainingHighlightTicks = 40` at 20 Hz = 2 s).
+pub const HELD_NAME_TICKS: u32 = 40;
+
+/// Ticks over which the held-item name fades out (vanilla alpha
+/// `(int)(ticks * 256.0F / 10.0F)` clamped to 255, so the fade covers
+/// the last 10 ticks = 0.5 s).
+pub const HELD_NAME_FADE_TICKS: u32 = 10;
+
+/// Vanilla held-item name alpha byte from the remaining ticks:
+/// `min(255, ticks * 256 / 10)`.
+pub fn held_name_alpha(remaining_ticks: u32) -> u8 {
+    (remaining_ticks.saturating_mul(256) / HELD_NAME_FADE_TICKS).min(255) as u8
+}
+
+/// Cross-frame held-item name state (vanilla
+/// `GuiIngame.highlightingItemStack` and `remainingHighlightTicks`),
+/// driven by egui time instead of 20 Hz ticks: the overlay restarts
+/// when the held stack identity changes and lives [`HELD_NAME_TICKS`]
+/// ticks after that.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HeldItemHighlight {
+    /// Last observed stack identity `(item id, damage)`; `None` = empty hand.
+    stack: Option<(u16, u16)>,
+    /// egui seconds when `stack` last changed.
+    started: f64,
+}
+
+impl HeldItemHighlight {
+    /// Observe the held stack identity at time `now` (egui seconds).
+    /// A change restarts the overlay; the same identity keeps the
+    /// running countdown (vanilla compares item + damage, not the slot,
+    /// so two identical stacks do not retrigger it).
+    pub fn observe(&mut self, held: Option<(u16, u16)>, now: f64) {
+        if held != self.stack {
+            self.stack = held;
+            self.started = now;
+        }
+    }
+
+    /// Remaining ticks of the overlay at `now`, 0..=[`HELD_NAME_TICKS`].
+    pub fn remaining_ticks(&self, now: f64) -> u32 {
+        if self.stack.is_none() || !now.is_finite() {
+            return 0;
+        }
+        let elapsed = (now - self.started).max(0.0);
+        let secs = f64::from(HELD_NAME_TICKS) / 20.0 - elapsed;
+        if secs <= 0.0 {
+            0
+        } else {
+            (secs * 20.0).round() as u32
+        }
+    }
+
+    /// Alpha byte of the overlay at `now` (see [`held_name_alpha`]).
+    pub fn alpha(&self, now: f64) -> u8 {
+        held_name_alpha(self.remaining_ticks(now))
+    }
+}
+
 impl Default for HudState {
     fn default() -> Self {
         Self::new()
@@ -617,6 +677,10 @@ pub struct HudLayout {
     pub xp_bar: Rect,
     /// Centre point for the XP level number (just above the XP bar).
     pub xp_level_pos: Pos2,
+    /// Top-centre anchor for the held-item name (vanilla
+    /// `scaledHeight - 59`; the draw adds 14 GUI px when the vitals
+    /// rows are hidden).
+    pub held_name_pos: Pos2,
 }
 
 /// Compute the HUD layout inside `screen` (egui points) at Auto GUI
@@ -693,6 +757,7 @@ pub fn layout_with_setting(
 
     let xp_bar = rect_v(hotbar_left, scaled_h - 29.0, 182.0, 5.0);
     let xp_level_pos = at(scaled_w / 2.0, scaled_h - 34.0);
+    let held_name_pos = at(scaled_w / 2.0, scaled_h - 59.0);
 
     // Armor and air share the row 10 GUI px above the hearts (one
     // health row; vanilla `k1 - (rows-1)*pitch - 10`).
@@ -718,6 +783,7 @@ pub fn layout_with_setting(
         air,
         xp_bar,
         xp_level_pos,
+        held_name_pos,
     }
 }
 
@@ -909,6 +975,9 @@ pub struct HudIcons {
     items: HashMap<u16, Option<TextureHandle>>,
     stacks: HashMap<(u16, u16), Option<TextureHandle>>,
     block_faces: HashMap<(u16, u16, FaceDir), Option<TextureHandle>>,
+    /// Held-item name overlay state (vanilla `GuiIngame` highlight):
+    /// cross-frame, so it lives with the other persistent HUD state.
+    held_name: HeldItemHighlight,
 }
 
 impl HudIcons {
@@ -1617,6 +1686,64 @@ pub fn draw_with_visibility(
     } // xp_visible
 }
 
+/// Draw the held-item name above the hotbar (vanilla
+/// `GuiIngame.renderTooltip`): centred, top edge at `scaledHeight - 59`
+/// GUI px, 14 px lower when the vitals rows are hidden (vanilla
+/// `!playerController.shouldDrawHUD()` = Creative/Spectator), white with
+/// shadow and the vanilla fade over the last [`HELD_NAME_FADE_TICKS`].
+/// `held` is the held stack identity `(item id, damage)` and `name` its
+/// display name; the highlight restarts when the identity changes, not
+/// when the slot does (vanilla compares item + damage), so two identical
+/// stacks do not retrigger it.
+pub fn draw_held_item_name(
+    ctx: &Context,
+    state: &HudState,
+    held: Option<(u16, u16)>,
+    name: &str,
+    visibility: HudVisibility,
+    assets_root: &Path,
+    icons: &mut HudIcons,
+) {
+    let now = ctx.input(|i| i.time);
+    // Observe even when hidden so the countdown tracks vanilla ticks.
+    icons.held_name.observe(held, now);
+    if !visibility.hud_visible() || name.is_empty() {
+        return;
+    }
+    let alpha = icons.held_name.alpha(now);
+    if alpha == 0 {
+        return;
+    }
+    let lay = layout_with_setting(
+        ctx.screen_rect(),
+        ctx.pixels_per_point(),
+        state.selected_slot.min(8),
+        state.gui_scale_setting,
+    );
+    let pos = lay.held_name_pos
+        + vec2(
+            0.0,
+            if state.show_vitals {
+                0.0
+            } else {
+                14.0 * lay.unit
+            },
+        );
+    let mut painter = ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("mc189-hud")));
+    painter.multiply_opacity(f32::from(alpha) / 255.0);
+    icons.bitmap.ensure(ctx, assets_root, "mc189-hud-font");
+    icons.bitmap.draw_centered_top(
+        ctx,
+        &painter,
+        pos.x,
+        pos.y,
+        lay.unit,
+        name,
+        (255, 255, 255),
+        true,
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Chat (minimal local surface: lines + T input, no network)
 // ---------------------------------------------------------------------------
@@ -2063,6 +2190,44 @@ mod tests {
     }
 
     #[test]
+    fn held_name_alpha_table() {
+        // Vanilla min(255, ticks * 256 / 10): opaque until the last 10
+        // ticks, then linear to 0.
+        assert_eq!(held_name_alpha(0), 0);
+        assert_eq!(held_name_alpha(1), 25);
+        assert_eq!(held_name_alpha(5), 128);
+        assert_eq!(held_name_alpha(9), 230);
+        assert_eq!(held_name_alpha(10), 255);
+        assert_eq!(held_name_alpha(HELD_NAME_TICKS), 255);
+        assert_eq!(held_name_alpha(u32::MAX), 255);
+    }
+
+    #[test]
+    fn held_highlight_restarts_only_on_stack_change() {
+        let mut hl = HeldItemHighlight::default();
+        assert_eq!(hl.alpha(0.0), 0);
+        hl.observe(Some((1, 0)), 10.0);
+        assert_eq!(hl.alpha(10.0), 255);
+        assert_eq!(hl.alpha(11.0), 255); // 20 ticks left
+        assert_eq!(hl.alpha(11.6), 204); // 8 ticks left: fading
+        assert_eq!(hl.alpha(12.0), 0); // 2 s window over
+
+        // Same identity does not restart the countdown (vanilla
+        // compares item + damage, not the slot).
+        hl.observe(Some((1, 0)), 20.0);
+        assert_eq!(hl.alpha(20.0), 0);
+        // A different stack (damage counts) restarts it.
+        hl.observe(Some((1, 1)), 30.0);
+        assert_eq!(hl.alpha(30.0), 255);
+        // Empty hand hides the overlay immediately.
+        hl.observe(None, 31.0);
+        assert_eq!(hl.alpha(31.0), 0);
+        // Non-finite time never reads as a live overlay.
+        hl.observe(Some((2, 0)), 32.0);
+        assert_eq!(hl.alpha(f64::NAN), 0);
+    }
+
+    #[test]
     fn armor_points_table() {
         assert_eq!(armor_points([None; 4]), 0);
         assert_eq!(armor_points_for_item(298), 1); // leather helmet
@@ -2191,6 +2356,10 @@ mod tests {
         // Slots are 20px pitch starting 1px inside the frame.
         assert!(close(lay.slots[0].min.x, lay.hotbar.min.x + 3.0));
         assert!(close(lay.slots[8].max.x, lay.hotbar.max.x - 3.0));
+        // Held-item name: horizontally centred, 59 GUI px above the
+        // bottom (vanilla `scaledHeight - 59`).
+        assert!(close(lay.held_name_pos.x, 640.0));
+        assert!(close(lay.held_name_pos.y, (240.0 - 59.0) * 3.0));
     }
 
     #[test]

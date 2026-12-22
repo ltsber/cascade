@@ -1041,6 +1041,103 @@ fn lightmap_regen_needed(last_bucket: u8, last_option: f32, bucket: u8, option: 
 }
 
 // ---------------------------------------------------------------------------
+// Eye-in-fluid fog (vanilla 1.8.9 `EntityRenderer`)
+// ---------------------------------------------------------------------------
+
+/// Fluid whose material the camera eye is inside (vanilla
+/// `ActiveRenderInfo.getBlockAtEntityViewpoint` result).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum EyeFluid {
+    #[default]
+    Air,
+    Water,
+    Lava,
+}
+
+impl EyeFluid {
+    /// Material of a block id: water 8/9, lava 10/11, else air.
+    fn from_block_id(id: u16) -> Self {
+        match id {
+            8 | 9 => Self::Water,
+            10 | 11 => Self::Lava,
+            _ => Self::Air,
+        }
+    }
+}
+
+/// Fog override while the eye is inside a fluid.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FluidFog {
+    color: [f32; 3],
+    /// Linear-fog start in world units; negative encodes exponential
+    /// fog with density `-start` for the glow shader (vanilla GL_EXP).
+    start: f32,
+    /// Far cutoff where the exponential is ~99% opaque (kept finite
+    /// so linear-only backends still get a short range).
+    end: f32,
+}
+
+/// Vanilla `ActiveRenderInfo.getBlockAtEntityViewpoint` material for
+/// the eye: the eye block, unless the eye sits above the surface of a
+/// liquid inside it (`BlockLiquid.getLiquidHeightPercent = (meta+1)/9`,
+/// surface at `y + 1 - meta/9`; meta >= 8 reads as a source), where the
+/// block above counts instead.
+fn eye_fluid_at(eye_block: (u16, u8), eye_y_frac: f32, above_block: u16) -> EyeFluid {
+    let fluid = EyeFluid::from_block_id(eye_block.0);
+    if fluid == EyeFluid::Air {
+        return EyeFluid::Air;
+    }
+    let meta = if eye_block.1 >= 8 { 0 } else { eye_block.1 };
+    let surface = 1.0 - f32::from(meta) / 9.0;
+    if eye_y_frac >= surface {
+        EyeFluid::from_block_id(above_block)
+    } else {
+        fluid
+    }
+}
+
+/// Fog override for the eye's fluid. Colour: vanilla
+/// `EntityRenderer.updateFogColor` sets water `(0.02, 0.02, 0.2)` (plus a
+/// respiration/water-breathing term this slice does not model) and lava
+/// `(0.6, 0.1, 0.0)`. Range: `setupFog` switches to GL_EXP with density
+/// 0.1 in water and 2.0 in lava. Confidence: HIGH for the colour and
+/// density constants (read from the 1.8.9 client bytecode); the `end`
+/// cutoff is this port's linear-backend choice (99% opacity).
+fn eye_in_fluid(state: EyeFluid) -> Option<FluidFog> {
+    match state {
+        EyeFluid::Air => None,
+        EyeFluid::Water => Some(FluidFog {
+            color: [0.02, 0.02, 0.2],
+            start: -0.1,
+            end: 46.0,
+        }),
+        EyeFluid::Lava => Some(FluidFog {
+            color: [0.6, 0.1, 0.0],
+            start: -2.0,
+            end: 2.3,
+        }),
+    }
+}
+
+/// Eye-in-fluid fog for `world` at `eye` (world coordinates).
+fn fluid_fog_at(world: &VoxelWorld, eye: [f64; 3]) -> Option<FluidFog> {
+    if !eye.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let x = eye[0].floor() as i32;
+    let y = eye[1].floor() as i32;
+    let z = eye[2].floor() as i32;
+    let here = world.block(BlockPos::new(x, y, z));
+    let above = world.block(BlockPos::new(x, y + 1, z));
+    let frac = (eye[1] - eye[1].floor()) as f32;
+    eye_in_fluid(eye_fluid_at(
+        (u16::from(here.id().get()), here.meta()),
+        frac,
+        u16::from(above.id().get()),
+    ))
+}
+
+// ---------------------------------------------------------------------------
 // Settings persistence (`~/.config/cascade/settings.json`)
 // ---------------------------------------------------------------------------
 //
@@ -8100,10 +8197,18 @@ impl eframe::App for PlayApp {
             pitch: self.player.pitch.to_degrees(),
             fov: self.settings.fov,
         };
-        let env = Environment::at_world_time(
+        let mut env = Environment::at_world_time(
             effective_stream_radius(self.settings.render_distance) as u32,
             self.world_time,
         );
+        // Eye-in-fluid fog replaces the time-of-day colour/range with
+        // vanilla's water/lava values (exponential density encoded as
+        // a negative start; see `eye_in_fluid`).
+        if let Some(fog) = fluid_fog_at(&self.world, cam.pos) {
+            env.fog_color = fog.color;
+            env.fog_start = fog.start;
+            env.fog_end = fog.end;
+        }
         self.last_clear_color = [env.fog_color[0], env.fog_color[1], env.fog_color[2], 1.0];
         // Lightmap sky brightness follows the time of day, but the
         // 16x16 texture only regenerates when the quantized bucket
@@ -8382,6 +8487,21 @@ impl eframe::App for PlayApp {
         crate::hud::draw_with_visibility(
             ctx,
             &hud_state,
+            self.hud_visibility,
+            &self.assets_root,
+            &mut self.hud_icons,
+        );
+        // Held-item name above the hotbar (vanilla GuiIngame): a 2 s
+        // overlay restarted when the selected stack identity changes
+        // and faded over its last half second.
+        let held_stack = selected_stack(&self.inventory);
+        let held_ident = held_stack.map(|s| (s.id, s.damage));
+        let held_name = held_stack.map(stack_display_name);
+        crate::hud::draw_held_item_name(
+            ctx,
+            &hud_state,
+            held_ident,
+            held_name.as_deref().unwrap_or(""),
             self.hud_visibility,
             &self.assets_root,
             &mut self.hud_icons,
@@ -10593,6 +10713,44 @@ mod tests {
         assert_ne!(dark.texels, mid.texels);
         assert_ne!(mid.texels, bright.texels);
         assert_eq!(dark.texels, Lightmap16::generate(sky, 0.0).texels);
+    }
+
+    #[test]
+    fn eye_in_fluid_fog_table() {
+        // Above ground: no override, the time-of-day fog stays.
+        assert_eq!(eye_in_fluid(EyeFluid::Air), None);
+        // Water: vanilla `updateFogColor` colour, GL_EXP density 0.1
+        // encoded as start -0.1 with a 99%-opacity far cutoff.
+        let water = eye_in_fluid(EyeFluid::Water).unwrap();
+        assert_eq!(water.color, [0.02, 0.02, 0.2]);
+        assert_eq!((water.start, water.end), (-0.1, 46.0));
+        // Lava: orange, density 2.0.
+        let lava = eye_in_fluid(EyeFluid::Lava).unwrap();
+        assert_eq!(lava.color, [0.6, 0.1, 0.0]);
+        assert_eq!((lava.start, lava.end), (-2.0, 2.3));
+        // Exponential fade values at the shader level: water is ~63%
+        // fogged at 10 blocks, lava ~86% at 1.
+        let exp_fog = |d: f32, fog: FluidFog| 1.0 - (fog.start * d).exp();
+        assert!((exp_fog(10.0, water) - 0.632).abs() < 0.001);
+        assert!((exp_fog(1.0, lava) - 0.865).abs() < 0.001);
+    }
+
+    #[test]
+    fn eye_fluid_viewpoint_table() {
+        // Source water fills its block: the eye block wins at any height.
+        assert_eq!(eye_fluid_at((9, 0), 0.99, 0), EyeFluid::Water);
+        // Flowing water meta 7 has its surface at y+0.222: below it the
+        // eye is in water, above it the block above decides.
+        assert_eq!(eye_fluid_at((8, 7), 0.1, 0), EyeFluid::Water);
+        assert_eq!(eye_fluid_at((8, 7), 0.5, 0), EyeFluid::Air);
+        assert_eq!(eye_fluid_at((8, 7), 0.5, 9), EyeFluid::Water);
+        // Meta >= 8 reads as a source (vanilla getLiquidHeightPercent).
+        assert_eq!(eye_fluid_at((8, 8), 0.5, 0), EyeFluid::Water);
+        // Lava, including an eye above a flowing lava surface.
+        assert_eq!(eye_fluid_at((10, 0), 0.5, 0), EyeFluid::Lava);
+        assert_eq!(eye_fluid_at((11, 7), 0.9, 0), EyeFluid::Air);
+        // Air eye block ignores whatever is above it.
+        assert_eq!(eye_fluid_at((0, 0), 0.5, 9), EyeFluid::Air);
     }
 
     #[test]

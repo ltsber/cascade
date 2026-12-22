@@ -161,10 +161,18 @@ void main() {
     vec2 light_uv = clamp(v_light * 17.0, 0.0, 1.0);
     vec3 light = texture(u_lightmap, light_uv).rgb;
     vec3 rgb = col.rgb * light;
-    float denom = u_fog_end - u_fog_start;
-    float fog = denom > 0.0
-        ? clamp((v_dist - u_fog_start) / denom, 0.0, 1.0)
-        : step(u_fog_start, v_dist);
+    float fog;
+    if (u_fog_start < 0.0) {
+        // Dense media (underwater/lava): a negative start encodes
+        // exponential fog with density -start, vanilla GL_EXP
+        // `1 - exp(-density * distance)`.
+        fog = 1.0 - exp(u_fog_start * v_dist);
+    } else {
+        float denom = u_fog_end - u_fog_start;
+        fog = denom > 0.0
+            ? clamp((v_dist - u_fog_start) / denom, 0.0, 1.0)
+            : step(u_fog_start, v_dist);
+    }
     rgb = mix(rgb, u_fog_color, fog);
     out_color = vec4(rgb, col.a);
 }
@@ -256,14 +264,37 @@ void main() {
 }
 "#;
 
+/// Dense-media fog density encoded as a negative `fog_start`
+/// (`fog_start = -density`): the fragment shader then applies the
+/// vanilla GL_EXP curve `1 - exp(-density * distance)` instead of the
+/// linear ramp, and the day sky dome is suppressed (the sky is fully
+/// fogged out at these densities anyway).
+fn dense_media_fog_density(env: &Environment) -> Option<f32> {
+    (env.fog_start.is_finite() && env.fog_start < 0.0).then_some(-env.fog_start)
+}
+
+/// Whether the day sky dome (and its celestials) is drawn for this
+/// environment: only when fog is enabled by a finite `fog_end` anchor
+/// and the fog is not dense-media (underwater/lava), where the sky is
+/// fully fogged out.
+fn draws_sky(env: &Environment) -> bool {
+    dense_media_fog_density(env).is_none() && day_fog_range_for_end(env.fog_end).is_some()
+}
+
 /// Effective per-frame environment: a finite positive `fog_end`
 /// anchors the day fog range (see `day_fog_range_for_end`). The
 /// day fog colour is only derived when the caller carries no
 /// time-of-day state; with `sky` set, the caller's (time) fog
 /// colour passes through. Infinite/non-positive ends keep the
-/// caller's values untouched.
+/// caller's values untouched, and dense-media fog (negative
+/// `fog_start`, see [`dense_media_fog_density`]) passes through
+/// unchanged: its `fog_end` is a far cutoff, not a render-distance
+/// anchor.
 fn effective_environment(env: &Environment) -> Environment {
     let mut effective = *env;
+    if dense_media_fog_density(env).is_some() {
+        return effective;
+    }
     if let Some((fog_start, fog_end)) = day_fog_range_for_end(env.fog_end) {
         if env.sky.is_none() {
             effective.fog_color = DAY_FOG_COLOR;
@@ -3755,10 +3786,9 @@ impl Renderer for GlowRenderer {
             gl.depth_mask(true);
             gl.clear_color(env.fog_color[0], env.fog_color[1], env.fog_color[2], 1.0);
             gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
-            // Camera-centred sky dome behind all terrain. Only drawn
-            // when the day fog anchor is active (`fog_end` finite);
-            // title/other infinite-fog callers keep the plain clear.
-            let draw_sky = day_fog_range_for_end(env.fog_end).is_some();
+            // Camera-centred sky dome behind all terrain (see
+            // `draws_sky`): finite fog anchor, suppressed underwater.
+            let draw_sky = draws_sky(&env);
             if draw_sky {
                 // Time-of-day state for the dome/celestials: the
                 // caller's state when carried, else the fixed
@@ -4458,6 +4488,25 @@ mod tests {
         assert_eq!(eff_night.fog_color, night.fog_color);
         assert_eq!((eff_night.fog_start, eff_night.fog_end), (69.0, 89.0));
         assert_eq!(eff_night.sky, night.sky);
+
+        // Dense-media fog (negative start = -density) passes through
+        // unchanged: its finite end is a far cutoff, not an anchor.
+        let underwater = Environment {
+            fog_color: [0.02, 0.02, 0.2],
+            fog_start: -0.1,
+            fog_end: 46.0,
+            sky_brightness: 1.0,
+            sky: Some(sky_state(1000)),
+        };
+        assert_eq!(effective_environment(&underwater), underwater);
+        assert_eq!(dense_media_fog_density(&underwater), Some(0.1));
+        assert_eq!(dense_media_fog_density(&Environment::day(6)), None);
+        assert_eq!(dense_media_fog_density(&Environment::default()), None);
+        // The dome draws for air fog but never for dense media, even
+        // though the far cutoff is finite.
+        assert!(draws_sky(&Environment::day(6)));
+        assert!(!draws_sky(&underwater));
+        assert!(!draws_sky(&Environment::default()));
     }
 
     #[test]
