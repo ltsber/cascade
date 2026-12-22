@@ -23,8 +23,8 @@ use crate::screens_ui::{
 use crate::voxel::VoxelWorld;
 use crate::worlds::{PlayerSnapshot, SaveSession};
 use eframe::egui::{
-    vec2, Align2, Area, Color32, Context, CursorGrab, CursorIcon, Frame, Id, Key, Margin, Order,
-    PointerButton, Vec2, ViewportBuilder, ViewportCommand,
+    vec2, Align2, Area, Color32, Context, CursorGrab, CursorIcon, Frame, Id, Key, LayerId, Margin,
+    Order, PointerButton, Vec2, ViewportBuilder, ViewportCommand,
 };
 use mc189_core::{BlockId, BlockPos, BlockState, ChunkPos, ItemId};
 use mc189_java_math::JavaRandom;
@@ -45,8 +45,8 @@ use mc189_render::model_rabbit_squid_bat::{
     bat_model, bat_pose, rabbit_model, rabbit_pose, squid_model, squid_pose,
 };
 use mc189_render::{
-    lightmap_bucket, quantized_sky_brightness, sky_state, AtlasImage, Camera, Environment,
-    GenerationToken, GlowRenderer, GraphicsMode as RenderGraphics, Lightmap16, Mesh, MeshContext,
+    lightmap_bucket, quantized_sky_brightness, sky_state, AtlasImage, BackendRenderer, Camera,
+    Environment, GenerationToken, GraphicsMode as RenderGraphics, Lightmap16, Mesh, MeshContext,
     MeshJobKey, MeshWorkerPool, RenderLayer, RenderOpts, Renderer,
 };
 use mc189_sim::animal_goals::{species_scheduler, tamed_scheduler};
@@ -3359,6 +3359,52 @@ fn native_vsync_enabled(use_vsync_setting: bool, env_override: Option<bool>) -> 
     env_override.unwrap_or(use_vsync_setting)
 }
 
+/// GPU handle for the single-window root app: whichever integration
+/// eframe created the window with.
+#[derive(Clone)]
+pub(crate) enum RootGraphics {
+    /// OpenGL via glow (`eframe::Renderer::Glow`).
+    Glow(Arc<eframe::glow::Context>),
+    /// wgpu/Vulkan via egui-wgpu (`eframe::Renderer::Wgpu`); the render
+    /// state carries the shared device/queue/target format.
+    Wgpu(eframe::egui_wgpu::RenderState),
+}
+
+impl RootGraphics {
+    /// Build this frame's backend renderer from the root window's GPU
+    /// handle (glow context or shared wgpu render state).
+    pub(crate) fn create_renderer(&self) -> Result<BackendRenderer, mc189_render::RenderError> {
+        match self {
+            RootGraphics::Glow(gl) => mc189_render::backend::create_glow_backend(Some(gl.clone())),
+            RootGraphics::Wgpu(state) => {
+                mc189_render::backend::create_shared_backend(Some(state), None)
+            }
+        }
+    }
+}
+
+/// Which eframe renderer backs the root window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RootRenderer {
+    Glow,
+    Wgpu,
+}
+
+/// Choose the root window's eframe renderer. Vulkan runs on eframe's
+/// wgpu integration; OpenGL - and Vulkan when no usable adapter was
+/// found before the window exists - runs on glow. Pure so the
+/// fallback is testable without a display.
+pub(crate) fn root_renderer_choice(
+    kind: mc189_render::RendererKind,
+    vulkan_adapter_available: bool,
+) -> RootRenderer {
+    if kind == mc189_render::RendererKind::Vulkan && vulkan_adapter_available {
+        RootRenderer::Wgpu
+    } else {
+        RootRenderer::Glow
+    }
+}
+
 /// Software frame interval for the play loop, when pacing applies:
 /// the swap does not wait (vsync effectively off for this window)
 /// and the requested cap is finite and positive. Returns `None`
@@ -3543,7 +3589,7 @@ struct PlayApp {
     /// meshing). Declared first so it drops (joining its workers)
     /// before the renderer it never touches directly.
     mesh_pool: Option<MeshWorkerPool>,
-    renderer: GlowRenderer,
+    renderer: BackendRenderer,
     /// Voxel world / chunk-store owner (sibling `voxel` module).
     /// Store-level API needed by the mesher/probe paths is reached
     /// via `.store` (`&world.store`); gameplay routes via
@@ -3799,6 +3845,10 @@ struct PlayApp {
     /// see [`software_frame_interval`].
     launch_vsync: bool,
     fps: f32,
+    /// Last frame's fog colour as the egui pass clear colour (the
+    /// shared-pass backend paints no sky of its own, so the clear is
+    /// the sky/fog background behind terrain).
+    last_clear_color: [f32; 4],
     // Env-gated FPS probe (`CASCADE_FPS_LOG=1`): frames + summed raw
     // frame seconds since the last report. Inert when unset.
     fps_log: bool,
@@ -3809,7 +3859,7 @@ struct PlayApp {
 impl PlayApp {
     fn new_with_context(
         ctx: &eframe::egui::Context,
-        gl: Arc<eframe::glow::Context>,
+        graphics: RootGraphics,
         seed: i64,
         gamemode_arg: Option<GameMode>,
         save: Option<SaveSession>,
@@ -3830,7 +3880,7 @@ impl PlayApp {
         // stall persists with the window already active) and no
         // cursor grab (capture still happens only on click).
         ctx.request_repaint();
-        let mut renderer = GlowRenderer::new_with_context(gl)?;
+        let mut renderer = graphics.create_renderer()?;
         let (atlas_image, atlas_index, assets_root) = load_atlas();
         renderer.set_atlas(&atlas_image);
         renderer.set_atlas_index(atlas_index);
@@ -4265,6 +4315,7 @@ impl PlayApp {
             last_instant: Instant::now(),
             launch_vsync,
             fps: 0.0,
+            last_clear_color: [0.0, 0.0, 0.0, 1.0],
             fps_log: std::env::var("CASCADE_FPS_LOG").is_ok_and(|v| v == "1"),
             probe_frames: 0,
             probe_secs: 0.0,
@@ -5936,6 +5987,13 @@ impl PlayApp {
         }
         (states.len(), verts)
     }
+
+    /// Background colour for the egui pass clear: last frame's fog
+    /// colour (opaque), so the shared-pass world sits on sky-coloured
+    /// background instead of egui's default dark grey.
+    fn clear_color(&self) -> [f32; 4] {
+        self.last_clear_color
+    }
 }
 
 impl eframe::App for PlayApp {
@@ -6989,6 +7047,7 @@ impl eframe::App for PlayApp {
             effective_stream_radius(self.settings.render_distance) as u32,
             self.world_time,
         );
+        self.last_clear_color = [env.fog_color[0], env.fog_color[1], env.fog_color[2], 1.0];
         // Lightmap sky brightness follows the time of day, but the
         // 16x16 texture only regenerates when the quantized bucket
         // (or the brightness option) actually changed.
@@ -7107,6 +7166,13 @@ impl eframe::App for PlayApp {
         );
         self.renderer.draw_mesh(&hand_mesh, RenderLayer::Cutout);
         self.renderer.present();
+        // Shared-pass backends (wgpu/Vulkan) hand the frame back as an
+        // egui paint callback instead of submitting their own pass:
+        // add it on the background layer so the HUD paints over it.
+        if let Some(shape) = self.renderer.take_paint_callback(ctx.screen_rect()) {
+            ctx.layer_painter(LayerId::new(Order::Background, Id::new("cascade-world")))
+                .add(shape);
+        }
 
         // --- HUD (egui paints after our GL draws; crosshair is drawn
         // by hud::draw with invert blending) --------------------------
@@ -7458,40 +7524,53 @@ enum RootState {
     Play(Box<PlayApp>),
 }
 
+/// A state transition queued for the next frame. Swapping inside the
+/// frame that still paints the old state would free its egui textures
+/// before wgpu submits that frame's command buffer (`Texture with
+/// 'egui_texid_Managed(..)' has been destroyed` at Queue::submit);
+/// applying the swap at the top of the next update lets the old
+/// paint list retire first.
+enum RootSwap {
+    ToTitle,
+    ToPlay(crate::title::SingleplayerLaunch),
+}
+
 /// One-window app: title and play are states of a single eframe
 /// window. Transitions swap the inner app without closing or
 /// recreating the window (or the event loop).
 struct RootApp {
     state: RootState,
-    gl: Arc<eframe::glow::Context>,
+    graphics: RootGraphics,
     vsync: bool,
     quit_to_title: Arc<Mutex<bool>>,
+    pending_swap: Option<RootSwap>,
 }
 
 impl RootApp {
     fn new_title(
         ctx: &eframe::egui::Context,
-        gl: Arc<eframe::glow::Context>,
+        graphics: RootGraphics,
         vsync: bool,
         quit_to_title: Arc<Mutex<bool>>,
     ) -> Result<Self, mc189_render::RenderError> {
         let title = crate::title::TitleApp::new_with_context(
             ctx,
-            gl.clone(),
+            graphics.clone(),
             Arc::new(Mutex::new(crate::title::TitleOutcome::Quit)),
             true,
         )?;
         Ok(Self {
             state: RootState::Title(Box::new(title)),
-            gl,
+            graphics,
             vsync,
             quit_to_title,
+            pending_swap: None,
         })
     }
 
     fn new_play(
         ctx: &eframe::egui::Context,
-        gl: Arc<eframe::glow::Context>,
+        graphics: RootGraphics,
         seed: i64,
         gamemode: Option<GameMode>,
         save: Option<SaveSession>,
@@ -7500,7 +7579,7 @@ impl RootApp {
     ) -> Result<Self, mc189_render::RenderError> {
         let play = PlayApp::new_with_context(
             ctx,
-            gl.clone(),
+            graphics.clone(),
             seed,
             gamemode,
             save,
@@ -7509,9 +7588,10 @@ impl RootApp {
         )?;
         Ok(Self {
             state: RootState::Play(Box::new(play)),
-            gl,
+            graphics,
             vsync,
             quit_to_title,
+            pending_swap: None,
         })
     }
 
@@ -7536,7 +7616,7 @@ impl RootApp {
         }
         match PlayApp::new_with_context(
             ctx,
-            self.gl.clone(),
+            self.graphics.clone(),
             launch.seed,
             None,
             save,
@@ -7559,7 +7639,7 @@ impl RootApp {
         }
         match crate::title::TitleApp::new_with_context(
             ctx,
-            self.gl.clone(),
+            self.graphics.clone(),
             Arc::new(Mutex::new(crate::title::TitleOutcome::Quit)),
             true,
         ) {
@@ -7575,7 +7655,22 @@ impl RootApp {
 }
 
 impl eframe::App for RootApp {
+    fn clear_color(&self, _visuals: &eframe::egui::Visuals) -> [f32; 4] {
+        match &self.state {
+            RootState::Title(_) => [0.0, 0.0, 0.0, 1.0],
+            RootState::Play(play) => play.clear_color(),
+        }
+    }
+
     fn update(&mut self, ctx: &eframe::egui::Context, frame: &mut eframe::Frame) {
+        // Apply a swap queued last frame before painting anything:
+        // the previous frame's paint list (which still referenced the
+        // old state's egui textures) has been submitted by now.
+        match self.pending_swap.take() {
+            Some(RootSwap::ToTitle) => self.swap_to_title(ctx),
+            Some(RootSwap::ToPlay(launch)) => self.swap_to_play(ctx, launch),
+            None => {}
+        }
         match &mut self.state {
             RootState::Title(title) => {
                 title.update(ctx, frame);
@@ -7585,7 +7680,7 @@ impl eframe::App for RootApp {
                             ctx.send_viewport_cmd(eframe::egui::ViewportCommand::Close);
                         }
                         crate::title::TitleOutcome::LaunchSingleplayer(launch) => {
-                            self.swap_to_play(ctx, launch);
+                            self.pending_swap = Some(RootSwap::ToPlay(launch));
                         }
                     }
                 }
@@ -7602,7 +7697,7 @@ impl eframe::App for RootApp {
                     })
                     .unwrap_or(false);
                 if quit {
-                    self.swap_to_title(ctx);
+                    self.pending_swap = Some(RootSwap::ToTitle);
                 }
             }
         }
@@ -7624,11 +7719,31 @@ fn run_root(initial: RootInitial) -> i32 {
     if let Some(warning) = renderer_selection.warning() {
         eprintln!("cascade play: {warning}");
     }
-    if renderer_selection.kind == mc189_render::RendererKind::Vulkan {
-        eprintln!(
-            "cascade play: renderer \"vulkan\" selected but the wgpu/Vulkan backend is not yet wired into the HUD path; falling back to opengl"
-        );
-    }
+    // Backend selection is fixed before the window exists, like vsync:
+    // Vulkan needs eframe's wgpu integration at creation time, and an
+    // adapter-less machine falls back to OpenGL here - never after the
+    // window was created with one integration.
+    let vulkan_adapter_available = if renderer_selection.kind == mc189_render::RendererKind::Vulkan
+    {
+        match mc189_render::vulkan_renderer::probe_vulkan_adapter() {
+            Ok(info) => {
+                eprintln!(
+                    "cascade play: renderer \"vulkan\" adapter \"{}\" ({:?})",
+                    info.name, info.device_type
+                );
+                true
+            }
+            Err(e) => {
+                eprintln!(
+                    "cascade play: renderer \"vulkan\" unavailable ({e}); falling back to opengl"
+                );
+                false
+            }
+        }
+    } else {
+        false
+    };
+    let root_renderer = root_renderer_choice(renderer_selection.kind, vulkan_adapter_available);
     let quit_to_title: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
     // Initially active/visible, best-effort (see run_inner history):
     // the pre-frame `request_repaint` kick in the app constructors
@@ -7639,31 +7754,65 @@ fn run_root(initial: RootInitial) -> i32 {
         .with_inner_size(vec2(1280.0, 720.0))
         .with_active(true)
         .with_visible(true);
-    let options = eframe::NativeOptions {
-        viewport,
-        renderer: eframe::Renderer::Glow,
-        depth_buffer: 24,
-        vsync,
-        ..Default::default()
+    let options = match root_renderer {
+        RootRenderer::Wgpu => {
+            let wgpu_options = eframe::egui_wgpu::WgpuConfiguration {
+                // The selection named Vulkan: keep eframe from picking
+                // the GL backend of wgpu behind our back.
+                supported_backends: eframe::wgpu::Backends::VULKAN,
+                present_mode: if vsync {
+                    eframe::wgpu::PresentMode::AutoVsync
+                } else {
+                    eframe::wgpu::PresentMode::AutoNoVsync
+                },
+                ..Default::default()
+            };
+            eframe::NativeOptions {
+                viewport,
+                renderer: eframe::Renderer::Wgpu,
+                // egui-wgpu only attaches a depth buffer when asked;
+                // 32 bits (no stencil) is Depth32Float, exactly the
+                // Vulkan backend's pipeline depth format.
+                depth_buffer: 32,
+                vsync,
+                wgpu_options,
+                ..Default::default()
+            }
+        }
+        RootRenderer::Glow => eframe::NativeOptions {
+            viewport,
+            renderer: eframe::Renderer::Glow,
+            depth_buffer: 24,
+            vsync,
+            ..Default::default()
+        },
     };
     let flag = quit_to_title.clone();
     let result = eframe::run_native(
         TITLE,
         options,
         Box::new(move |cc| {
-            let gl = cc
-                .gl
-                .clone()
-                .ok_or_else(|| Box::<dyn std::error::Error + Send + Sync>::from("no GL context"))?;
+            let graphics = match root_renderer {
+                RootRenderer::Wgpu => {
+                    RootGraphics::Wgpu(cc.wgpu_render_state.clone().ok_or_else(|| {
+                        Box::<dyn std::error::Error + Send + Sync>::from("no wgpu render state")
+                    })?)
+                }
+                RootRenderer::Glow => RootGraphics::Glow(cc.gl.clone().ok_or_else(|| {
+                    Box::<dyn std::error::Error + Send + Sync>::from("no GL context")
+                })?),
+            };
             let built = match initial {
-                RootInitial::Title => RootApp::new_title(&cc.egui_ctx, gl, vsync, flag.clone()),
+                RootInitial::Title => {
+                    RootApp::new_title(&cc.egui_ctx, graphics, vsync, flag.clone())
+                }
                 RootInitial::Play {
                     seed,
                     gamemode,
                     save,
                 } => RootApp::new_play(
                     &cc.egui_ctx,
-                    gl,
+                    graphics,
                     seed,
                     gamemode,
                     save.map(|b| *b),
@@ -7694,6 +7843,18 @@ mod tests {
 
     fn cp(x: i32, z: i32) -> ChunkPos {
         ChunkPos::new(x, z)
+    }
+
+    #[test]
+    fn root_renderer_choice_table() {
+        use mc189_render::RendererKind::{OpenGl, Vulkan};
+        // OpenGL always runs the glow integration, adapter or not.
+        assert_eq!(root_renderer_choice(OpenGl, false), RootRenderer::Glow);
+        assert_eq!(root_renderer_choice(OpenGl, true), RootRenderer::Glow);
+        // Vulkan runs eframe's wgpu integration only when an adapter was
+        // found before the window; otherwise it falls back to glow.
+        assert_eq!(root_renderer_choice(Vulkan, true), RootRenderer::Wgpu);
+        assert_eq!(root_renderer_choice(Vulkan, false), RootRenderer::Glow);
     }
 
     #[test]

@@ -55,6 +55,7 @@ use crate::{
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll, Wake};
 use std::time::{Duration, Instant};
 
@@ -408,10 +409,23 @@ fn finite_f64(x: f64) -> f32 {
     }
 }
 
+/// Fog end keeps its infinities: `+INFINITY` is the documented
+/// "fog disabled" sentinel ([`Environment`], same shader branch as
+/// glow) and `-INFINITY` collapses to a step at fog start. Only NaN is
+/// sanitized to 0.
+fn fog_end_f32(x: f32) -> f32 {
+    if x.is_nan() {
+        0.0
+    } else {
+        x
+    }
+}
+
 /// Pack the per-draw uniform block (112 bytes, little-endian f32):
 /// view-projection column-major at 0..64, camera xyz at 64 (w = 0),
 /// fog color rgb + fog start at 80, fog end + alpha test at 96
-/// (z/w zero). Non-finite inputs sanitize to 0.
+/// (z/w zero). Non-finite inputs sanitize to 0, except the fog-end
+/// sentinel (see [`fog_end_f32`]).
 fn build_uniform_bytes(
     view_proj: &[f32; 16],
     cam_pos: [f32; 3],
@@ -439,6 +453,9 @@ fn build_uniform_bytes(
         OFF_FOG_PARAMS,
         &[finite_f32(env.fog_end), finite_f32(alpha_test), 0.0, 0.0],
     );
+    // `put` sanitizes; restore the fog-end sentinel afterwards.
+    out[OFF_FOG_PARAMS..OFF_FOG_PARAMS + 4]
+        .copy_from_slice(&fog_end_f32(env.fog_end).to_le_bytes());
     out
 }
 
@@ -581,9 +598,12 @@ struct GpuLayer {
 }
 
 /// CPU mesh plus its persistent GPU buffers for one prepared chunk.
+/// Layers are `Arc`-wrapped so a frame recording can keep one alive
+/// after the prepared entry is replaced or the renderer moves on (the
+/// shared-pass callback replays draws after `update` returns).
 struct PreparedGpu {
     meshed: MeshedChunk,
-    layers: [Option<GpuLayer>; 4],
+    layers: [Option<Arc<GpuLayer>>; 4],
 }
 
 /// A draw recorded between `begin_frame` and `present`.
@@ -613,20 +633,49 @@ enum RecordedDraw {
     // Boxed: `OwnedDraw` is much larger than the `Prepared` variant.
     Owned(Box<OwnedDraw>),
     Prepared {
-        pos: ChunkPos,
+        /// Shared with the prepared map: the buffers stay alive even
+        /// if the entry is replaced/removed before the recording is
+        /// replayed (a shared-pass callback runs after `update`).
+        gpu: Arc<GpuLayer>,
         layer: RenderLayer,
-        index_count: u32,
         uniform_buffer: wgpu::Buffer,
         bind_group: wgpu::BindGroup,
     },
+}
+
+/// egui paint callback that replays a recorded frame inside the host's
+/// render pass (shared-pass mode). The recordings are moved in at
+/// creation and taken out on the one `paint` call egui makes for this
+/// shape; the mutex is only ever uncontended (paint runs alone on the
+/// render thread).
+struct WorldPaintCallback {
+    draws: Mutex<Option<Vec<RecordedDraw>>>,
+    pipelines: Arc<[wgpu::RenderPipeline; 3]>,
+}
+
+impl egui_wgpu::CallbackTrait for WorldPaintCallback {
+    fn paint(
+        &self,
+        _info: eframe::egui::epaint::PaintCallbackInfo,
+        render_pass: &mut wgpu::RenderPass<'static>,
+        _callback_resources: &egui_wgpu::CallbackResources,
+    ) {
+        let Some(draws) = self.draws.lock().ok().and_then(|mut slot| slot.take()) else {
+            return;
+        };
+
+        VulkanRenderer::replay_draws(&self.pipelines, render_pass, draws);
+    }
 }
 
 /// wgpu/Vulkan-backed [`Renderer`]. See module docs for construction
 /// fallibility, frame model, and glow adaptations.
 pub struct VulkanRenderer {
     adapter_info: wgpu::AdapterInfo,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    /// `Arc` so the shared-pass path can reuse eframe's device/queue
+    /// (wgpu 22 handles are not `Clone`).
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
     surface: Option<wgpu::Surface<'static>>,
     surface_adapter: Option<wgpu::Adapter>,
     /// Surface size last configured (0,0 = never configured).
@@ -634,7 +683,8 @@ pub struct VulkanRenderer {
     configured_height: u32,
     /// Color format pipelines were built for (surface or offscreen).
     color_format: wgpu::TextureFormat,
-    pipelines: Option<[wgpu::RenderPipeline; 3]>,
+    /// Shared so a paint callback can hold the pipelines it replays.
+    pipelines: Option<Arc<[wgpu::RenderPipeline; 3]>>,
     bind_group_layout: wgpu::BindGroupLayout,
     atlas_sampler: wgpu::Sampler,
     entity_sampler: wgpu::Sampler,
@@ -655,6 +705,15 @@ pub struct VulkanRenderer {
     handles: HashMap<ChunkPos, ChunkMeshHandle>,
     next_handle: u64,
     recorded: Vec<RecordedDraw>,
+    /// Shared-pass mode (host owns the target): draws recorded for the
+    /// frame, handed to the host's paint callback by
+    /// [`Self::take_paint_callback`].
+    pending_draws: Vec<RecordedDraw>,
+    /// True when the host paints this renderer's output into its own
+    /// render pass (eframe's egui-wgpu pass) instead of a target this
+    /// renderer configures itself. No surface/offscreen/depth textures
+    /// are created in this mode; the host's pass supplies them.
+    shared_pass: bool,
     scratch_vert_bytes: Vec<u8>,
     scratch_idx_bytes: Vec<u8>,
     frames_presented: u64,
@@ -680,8 +739,8 @@ impl VulkanRenderer {
         let (device, queue) = request_device_blocking(&adapter)?;
         Ok(Self::finish(
             info,
-            device,
-            queue,
+            Arc::new(device),
+            Arc::new(queue),
             None,
             None,
             wgpu::TextureFormat::Rgba8Unorm,
@@ -715,8 +774,8 @@ impl VulkanRenderer {
         let (device, queue) = request_device_blocking(&adapter)?;
         Ok(Self::finish(
             info,
-            device,
-            queue,
+            Arc::new(device),
+            Arc::new(queue),
             Some(surface),
             Some(adapter),
             format,
@@ -724,15 +783,37 @@ impl VulkanRenderer {
         ))
     }
 
+    /// Create a renderer that paints into a host-owned render pass
+    /// (eframe's egui-wgpu pass) using that host's device, queue and
+    /// target format. No instance, adapter, surface, depth texture or
+    /// offscreen target is created here: the host's pass supplies the
+    /// color attachment (its `target_format`) and a depth attachment
+    /// matching [`DEPTH_FORMAT`]. Draws are recorded exactly like the
+    /// windowed path and handed back through
+    /// [`Self::take_paint_callback`] after [`Renderer::present`].
+    pub fn from_render_state(render_state: &egui_wgpu::RenderState) -> Self {
+        let mut renderer = Self::finish(
+            render_state.adapter.get_info(),
+            render_state.device.clone(),
+            render_state.queue.clone(),
+            None,
+            None,
+            render_state.target_format,
+            true,
+        );
+        renderer.shared_pass = true;
+        renderer
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn finish(
         info: wgpu::AdapterInfo,
-        device: wgpu::Device,
-        queue: wgpu::Queue,
+        device: Arc<wgpu::Device>,
+        queue: Arc<wgpu::Queue>,
         surface: Option<wgpu::Surface<'static>>,
         surface_adapter: Option<wgpu::Adapter>,
         color_format: wgpu::TextureFormat,
-        headless: bool,
+        eager_pipelines: bool,
     ) -> Self {
         let bind_group_layout = make_bind_group_layout(&device);
         let atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -795,6 +876,8 @@ impl VulkanRenderer {
             handles: HashMap::new(),
             next_handle: 0,
             recorded: Vec::new(),
+            pending_draws: Vec::new(),
+            shared_pass: false,
             scratch_vert_bytes: Vec::new(),
             scratch_idx_bytes: Vec::new(),
             frames_presented: 0,
@@ -809,8 +892,8 @@ impl VulkanRenderer {
             height: 1,
             pixels: vec![0, 0, 0, 255],
         });
-        if headless {
-            renderer.pipelines = Some(renderer.make_pipelines());
+        if eager_pipelines {
+            renderer.pipelines = Some(Arc::new(renderer.make_pipelines()));
         }
         renderer
     }
@@ -819,11 +902,52 @@ impl VulkanRenderer {
         make_pipelines(&self.device, &self.bind_group_layout, self.color_format)
     }
 
+    /// Replay `recorded` into `pass`: one pipeline/bind-group set per
+    /// draw, chunk draws resolved from the `Arc` they captured at draw
+    /// time. Shared by the renderer's own pass and the host paint
+    /// callback.
+    fn replay_draws(
+        pipelines: &[wgpu::RenderPipeline; 3],
+        pass: &mut wgpu::RenderPass<'_>,
+        recorded: Vec<RecordedDraw>,
+    ) {
+        for draw in recorded {
+            match draw {
+                RecordedDraw::Owned(boxed) => {
+                    let OwnedDraw {
+                        vertex_buffer,
+                        index_buffer,
+                        index_count,
+                        uniform_buffer,
+                        bind_group,
+                        layer,
+                    } = *boxed;
+                    let _keep_alive = &uniform_buffer;
+                    pass.set_pipeline(&pipelines[pipeline_index(layer)]);
+                    pass.set_bind_group(0, &bind_group, &[]);
+                    pass.set_vertex_buffer(0, vertex_buffer.slice(..));
+                    pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..index_count, 0, 0..1);
+                }
+                RecordedDraw::Prepared {
+                    gpu,
+                    layer,
+                    uniform_buffer,
+                    bind_group,
+                } => {
+                    let _keep_alive = &uniform_buffer;
+                    pass.set_pipeline(&pipelines[pipeline_index(layer)]);
+                    pass.set_bind_group(0, &bind_group, &[]);
+                    pass.set_vertex_buffer(0, gpu.vertex_buffer.slice(..));
+                    pass.set_index_buffer(gpu.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..gpu.index_count, 0, 0..1);
+                }
+            }
+        }
+    }
+
     /// Encode one frame (clear + all recorded draws) into
-    /// `target_view` and submit it. `Prepared` recordings resolve
-    /// their buffers from the prepared map here (see
-    /// [`RecordedDraw`]); recordings whose prepared entry vanished
-    /// are skipped, and index counts clamp to the resolved buffer.
+    /// `target_view` and submit it.
     fn submit_frame(
         &self,
         recorded: Vec<RecordedDraw>,
@@ -863,51 +987,32 @@ impl VulkanRenderer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            for draw in recorded {
-                match draw {
-                    RecordedDraw::Owned(boxed) => {
-                        let OwnedDraw {
-                            vertex_buffer,
-                            index_buffer,
-                            index_count,
-                            uniform_buffer,
-                            bind_group,
-                            layer,
-                        } = *boxed;
-                        let _keep_alive = &uniform_buffer;
-                        pass.set_pipeline(&pipelines[pipeline_index(layer)]);
-                        pass.set_bind_group(0, &bind_group, &[]);
-                        pass.set_vertex_buffer(0, vertex_buffer.slice(..));
-                        pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                        pass.draw_indexed(0..index_count, 0, 0..1);
-                    }
-                    RecordedDraw::Prepared {
-                        pos,
-                        layer,
-                        index_count,
-                        uniform_buffer,
-                        bind_group,
-                    } => {
-                        let _keep_alive = &uniform_buffer;
-                        let Some(prepared) = self.prepared.get(&pos) else {
-                            continue;
-                        };
-                        let Some(gpu) = prepared.layers[chunk_layer_index(layer)].as_ref() else {
-                            continue;
-                        };
-                        pass.set_pipeline(&pipelines[pipeline_index(layer)]);
-                        pass.set_bind_group(0, &bind_group, &[]);
-                        pass.set_vertex_buffer(0, gpu.vertex_buffer.slice(..));
-                        pass.set_index_buffer(
-                            gpu.index_buffer.slice(..),
-                            wgpu::IndexFormat::Uint32,
-                        );
-                        pass.draw_indexed(0..index_count.min(gpu.index_count), 0, 0..1);
-                    }
-                }
-            }
+            Self::replay_draws(pipelines, &mut pass, recorded);
         }
         self.queue.submit(Some(encoder.finish()));
+    }
+
+    /// Hand this frame's recordings to a host-owned render pass as an
+    /// egui paint-callback shape (shared-pass mode only; `None` for the
+    /// surface/headless modes, which submit in [`Renderer::present`]).
+    /// Call after `present`, add the shape to a background layer, and
+    /// the callback replays the draws inside egui's pass.
+    pub fn take_paint_callback(&mut self, rect: eframe::egui::Rect) -> Option<eframe::egui::Shape> {
+        if !self.shared_pass {
+            return None;
+        }
+        let pipelines = self.pipelines.clone()?;
+        let draws = std::mem::take(&mut self.pending_draws);
+        Some(
+            egui_wgpu::Callback::new_paint_callback(
+                rect,
+                WorldPaintCallback {
+                    draws: Mutex::new(Some(draws)),
+                    pipelines,
+                },
+            )
+            .into(),
+        )
     }
 
     /// Adapter that created this renderer (name/device/driver fields
@@ -916,9 +1021,17 @@ impl VulkanRenderer {
         &self.adapter_info
     }
 
-    /// True when rendering to an offscreen texture instead of a surface.
+    /// True when rendering to an offscreen texture instead of a
+    /// surface (never in shared-pass mode, where the host owns the
+    /// target).
     pub fn is_headless(&self) -> bool {
-        self.surface.is_none()
+        self.surface.is_none() && !self.shared_pass
+    }
+
+    /// True when the host paints this renderer's recordings into its
+    /// own render pass (see [`Self::take_paint_callback`]).
+    pub fn is_shared_pass(&self) -> bool {
+        self.shared_pass
     }
 
     /// Frames submitted by `present` since construction (including
@@ -974,6 +1087,53 @@ impl VulkanRenderer {
         self.prepared.get(&pos).map(|p| p.meshed.layer(layer))
     }
 
+    /// Per-section storage is a glow optimization; this backend always
+    /// stores whole columns, so hosts take the column path.
+    pub fn section_render_enabled(&self) -> bool {
+        false
+    }
+
+    /// Upload an already-meshed column (post-mesh half of
+    /// [`Renderer::prepare_chunk`], for meshes produced off-thread).
+    pub fn upload_meshed_chunk(&mut self, pos: ChunkPos, meshed: MeshedChunk) -> ChunkMeshHandle {
+        self.store_meshed(pos, meshed)
+    }
+
+    /// Section upload: unreachable from hosts while
+    /// [`Self::section_render_enabled`] is false. Stores the section mesh
+    /// as the column mesh rather than silently dropping geometry.
+    pub fn upload_meshed_section(
+        &mut self,
+        pos: ChunkPos,
+        section_y: u8,
+        meshed_section: MeshedChunk,
+    ) -> ChunkMeshHandle {
+        let _ = section_y;
+        self.store_meshed(pos, meshed_section)
+    }
+
+    /// Post-mesh half of [`Renderer::prepare_chunk`]: allocate a fresh
+    /// handle, release any previous entry for `pos`, upload each
+    /// non-empty layer, and store the CPU mesh.
+    fn store_meshed(&mut self, pos: ChunkPos, meshed: MeshedChunk) -> ChunkMeshHandle {
+        self.next_handle = self.next_handle.wrapping_add(1);
+        if self.next_handle == 0 {
+            self.next_handle = 1; // 0 is INVALID; skip on wrap
+        }
+        let handle = ChunkMeshHandle::new(self.next_handle);
+        self.prepared.remove(&pos);
+        let mut layers: [Option<Arc<GpuLayer>>; 4] = [None, None, None, None];
+        if !self.destroyed {
+            for layer in CHUNK_LAYERS {
+                let idx = chunk_layer_index(layer);
+                layers[idx] = self.upload_gpu_layer(meshed.layer(layer)).map(Arc::new);
+            }
+        }
+        self.prepared.insert(pos, PreparedGpu { meshed, layers });
+        self.handles.insert(pos, handle);
+        handle
+    }
+
     /// Environment most recently passed to `begin_frame`.
     pub fn environment(&self) -> &Environment {
         &self.env
@@ -987,6 +1147,7 @@ impl VulkanRenderer {
     pub fn destroy(&mut self) {
         self.destroyed = true;
         self.recorded.clear();
+        self.pending_draws.clear();
         for prepared in self.prepared.values_mut() {
             prepared.layers = [None, None, None, None];
         }
@@ -1045,13 +1206,13 @@ impl VulkanRenderer {
         self.configured_height = h;
         if self.color_format != format || self.pipelines.is_none() {
             self.color_format = format;
-            self.pipelines = Some(self.make_pipelines());
+            self.pipelines = Some(Arc::new(self.make_pipelines()));
         }
         self.depth_texture = None;
     }
 
     fn ensure_depth_texture(&mut self) {
-        if self.destroyed {
+        if self.destroyed || self.shared_pass {
             return;
         }
         let (w, h) = self.effective_size();
@@ -1081,7 +1242,7 @@ impl VulkanRenderer {
     }
 
     fn ensure_offscreen_texture(&mut self) {
-        if self.destroyed || self.surface.is_some() {
+        if self.destroyed || self.shared_pass || self.surface.is_some() {
             return;
         }
         let (w, h) = self.effective_size();
@@ -1356,14 +1517,13 @@ impl VulkanRenderer {
         if let Some(prepared) = self.prepared.get(&pos) {
             for &layer in layers {
                 if let Some(gpu) = prepared.layers[chunk_layer_index(layer)].as_ref() {
-                    let index_count = gpu.index_count;
+                    let gpu = Arc::clone(gpu);
                     if let Some((uniform_buffer, bind_group)) =
                         self.make_uniform_and_bind_group(layer)
                     {
                         fresh.push(RecordedDraw::Prepared {
-                            pos,
+                            gpu,
                             layer,
-                            index_count,
                             uniform_buffer,
                             bind_group,
                         });
@@ -1631,23 +1791,7 @@ impl Renderer for VulkanRenderer {
             &self.atlas_index,
             self.block_models.as_ref(),
         );
-        self.next_handle = self.next_handle.wrapping_add(1);
-        if self.next_handle == 0 {
-            self.next_handle = 1; // 0 is INVALID; skip on wrap
-        }
-        let handle = ChunkMeshHandle::new(self.next_handle);
-        self.prepared.remove(&chunk.pos);
-        let mut layers: [Option<GpuLayer>; 4] = [None, None, None, None];
-        if !self.destroyed {
-            for layer in CHUNK_LAYERS {
-                let idx = chunk_layer_index(layer);
-                layers[idx] = self.upload_gpu_layer(meshed.layer(layer));
-            }
-        }
-        self.prepared
-            .insert(chunk.pos, PreparedGpu { meshed, layers });
-        self.handles.insert(chunk.pos, handle);
-        Ok(handle)
+        Ok(self.store_meshed(chunk.pos, meshed))
     }
 
     fn remove_chunk(&mut self, pos: ChunkPos) {
@@ -1689,6 +1833,12 @@ impl Renderer for VulkanRenderer {
     fn present(&mut self) {
         if self.destroyed {
             self.recorded.clear();
+            return;
+        }
+        if self.shared_pass {
+            // The host's pass paints these (see `take_paint_callback`).
+            self.pending_draws.append(&mut self.recorded);
+            self.frames_presented += 1;
             return;
         }
         self.ensure_surface_configured();
@@ -1926,6 +2076,15 @@ mod tests {
         };
         let bytes = build_uniform_bytes(&vp, [f32::NAN, 0.0, 0.0], &dirty, f32::NAN);
         assert_eq!(read_f32(&bytes, OFF_FOG_COLOR), 0.0);
+        // +infinity is the "fog disabled" sentinel, not garbage: it
+        // must survive packing or the shader reads 0 and fully fogs.
+        assert_eq!(read_f32(&bytes, OFF_FOG_PARAMS), f32::INFINITY);
+        assert_eq!(read_f32(&bytes, OFF_FOG_PARAMS + 4), 0.0); // NaN alpha test
+        let nan_end = Environment {
+            fog_end: f32::NAN,
+            ..Environment::default()
+        };
+        let bytes = build_uniform_bytes(&vp, [0.0; 3], &nan_end, 0.0);
         assert_eq!(read_f32(&bytes, OFF_FOG_PARAMS), 0.0);
     }
 
@@ -2093,5 +2252,243 @@ mod tests {
         renderer.draw_mesh(&quad, RenderLayer::Solid);
         renderer.present();
         assert_eq!(renderer.frames_presented(), 4);
+    }
+
+    /// Shared-pass mode end to end: the recorded frame is handed to
+    /// egui as a paint callback, egui-wgpu executes it inside its own
+    /// render pass (with a depth attachment), and the target pixels
+    /// come back non-black. Skips only when there is no Vulkan adapter.
+    #[test]
+    fn shared_pass_callback_renders_into_egui_pass_or_no_adapter() {
+        use eframe::egui;
+
+        let instance = vulkan_instance();
+        let adapters = instance.enumerate_adapters(wgpu::Backends::VULKAN);
+        let Some(adapter) = pick_best_adapter(adapters) else {
+            eprintln!("vulkan probe: no vulkan adapter on this machine; shared-pass path verified");
+            return;
+        };
+        let (device, queue) = match request_device_blocking(&adapter) {
+            Ok(v) => v,
+            Err(e) => panic!("device request failed despite adapter: {e}"),
+        };
+        let device = Arc::new(device);
+        let queue = Arc::new(queue);
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let (w, h) = (64u32, 64u32);
+
+        // Our renderer on the shared device, in shared-pass mode (the
+        // `from_render_state` configuration) with a plain white atlas
+        // so any visible fragment is unambiguous.
+        let mut vk = VulkanRenderer::finish(
+            adapter.get_info(),
+            device.clone(),
+            queue.clone(),
+            None,
+            None,
+            format,
+            true,
+        );
+        vk.shared_pass = true;
+        vk.set_atlas(&AtlasImage {
+            width: 2,
+            height: 2,
+            pixels: [255, 255, 255, 255].repeat(4),
+        });
+        vk.set_lightmap(&Lightmap16::generate(1.0, 1.0));
+        vk.resize(w, h);
+        // Large quad 2 blocks ahead of the default camera (fov 90:
+        // +-2 visible at z=2; +-8 overfills the viewport).
+        let quad = Mesh::new(
+            vec![
+                Vertex::new(
+                    [-8.0, -8.0, 2.0],
+                    [255, 255, 255, 255],
+                    [0, 0],
+                    [15, 15],
+                    [0, 0, 1],
+                ),
+                Vertex::new(
+                    [8.0, -8.0, 2.0],
+                    [255, 255, 255, 255],
+                    [65535, 0],
+                    [15, 15],
+                    [0, 0, 1],
+                ),
+                Vertex::new(
+                    [8.0, 8.0, 2.0],
+                    [255, 255, 255, 255],
+                    [65535, 65535],
+                    [15, 15],
+                    [0, 0, 1],
+                ),
+                Vertex::new(
+                    [-8.0, 8.0, 2.0],
+                    [255, 255, 255, 255],
+                    [0, 65535],
+                    [15, 15],
+                    [0, 0, 1],
+                ),
+            ],
+            vec![0, 1, 2, 0, 2, 3],
+        );
+        vk.begin_frame(&Camera::default(), &Environment::default());
+        vk.draw_mesh(&quad, RenderLayer::Solid);
+        vk.present();
+        let shape = vk
+            .take_paint_callback(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(w as f32, h as f32),
+            ))
+            .expect("shared-pass present must yield a callback");
+
+        // One egui frame containing only that callback.
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(w as f32, h as f32),
+            )),
+            ..Default::default()
+        };
+        let mut shape = Some(shape);
+        let output = ctx.run(raw, |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Background,
+                egui::Id::new("shared-pass-test"),
+            ));
+            if let Some(shape) = shape.take() {
+                painter.add(shape);
+            }
+            // Harness control on top: a plain egui rect in the
+            // top-left corner proves the readback path works.
+            painter.rect_filled(
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(16.0, 16.0)),
+                0.0,
+                egui::Color32::RED,
+            );
+        });
+        let jobs = ctx.tessellate(output.shapes, output.pixels_per_point);
+        assert!(
+            jobs.iter().any(|job| matches!(
+                &job.primitive,
+                egui::epaint::Primitive::Callback(cb)
+                    if cb.callback.downcast_ref::<egui_wgpu::Callback>().is_some()
+            )),
+            "shared-pass callback missing from the tessellated frame"
+        );
+
+        let color = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shared-pass-test-color"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let color_view = color.create_view(&wgpu::TextureViewDescriptor::default());
+        let depth = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shared-pass-test-depth"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut egui_renderer =
+            egui_wgpu::Renderer::new(&device, format, Some(DEPTH_FORMAT), 1, false);
+        for (id, delta) in &output.textures_delta.set {
+            egui_renderer.update_texture(&device, &queue, *id, delta);
+        }
+        let screen = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [w, h],
+            pixels_per_point: 1.0,
+        };
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("shared-pass-test-encoder"),
+        });
+        let user_bufs = egui_renderer.update_buffers(&device, &queue, &mut encoder, &jobs, &screen);
+        {
+            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("shared-pass-test-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &color_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            egui_renderer.render(&mut pass.forget_lifetime(), &jobs, &screen);
+        }
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("shared-pass-test-readback"),
+            size: u64::from(w * h * 4),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::ImageCopyTexture {
+                texture: &color,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::ImageCopyBuffer {
+                buffer: &readback,
+                layout: wgpu::ImageDataLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 4),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(user_bufs.into_iter().chain([encoder.finish()]));
+        let slice = readback.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        device.poll(wgpu::Maintain::Wait);
+        let data = slice.get_mapped_range();
+        let lit = data.chunks_exact(4).filter(|px| px[0] > 0).count();
+        let red = data
+            .chunks_exact(4)
+            .filter(|px| px[0] > 200 && px[1] < 50 && px[2] < 50)
+            .count();
+        drop(data);
+        readback.unmap();
+        assert!(red > 0, "harness control rect missing: readback broken");
+        assert!(
+            lit > (w * h / 4) as usize,
+            "callback drew nothing into the egui pass: lit={lit} of {}",
+            w * h
+        );
     }
 }

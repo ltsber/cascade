@@ -353,6 +353,57 @@ impl BackendRenderer {
         }
     }
 
+    /// Whether the backend stores prepared meshes per section (glow
+    /// option) or per column (Vulkan always).
+    pub fn section_render_enabled(&self) -> bool {
+        match self {
+            BackendRenderer::Glow(gl) => gl.section_render_enabled(),
+            #[cfg(feature = "vulkan")]
+            BackendRenderer::Vulkan(vk) => vk.section_render_enabled(),
+        }
+    }
+
+    /// Upload an already-meshed column (post-mesh half of
+    /// [`Renderer::prepare_chunk`]).
+    pub fn upload_meshed_chunk(&mut self, pos: ChunkPos, meshed: MeshedChunk) -> ChunkMeshHandle {
+        match self {
+            BackendRenderer::Glow(gl) => gl.upload_meshed_chunk(pos, meshed),
+            #[cfg(feature = "vulkan")]
+            BackendRenderer::Vulkan(vk) => vk.upload_meshed_chunk(pos, meshed),
+        }
+    }
+
+    /// Upload an already-meshed section (only produced while
+    /// [`Self::section_render_enabled`] is true).
+    pub fn upload_meshed_section(
+        &mut self,
+        pos: ChunkPos,
+        section_y: u8,
+        meshed: MeshedChunk,
+    ) -> ChunkMeshHandle {
+        match self {
+            BackendRenderer::Glow(gl) => gl.upload_meshed_section(pos, section_y, meshed),
+            #[cfg(feature = "vulkan")]
+            BackendRenderer::Vulkan(vk) => vk.upload_meshed_section(pos, section_y, meshed),
+        }
+    }
+
+    /// Take the paint-callback shape for this frame's recordings, for
+    /// backends that paint into the host's render pass (shared-pass
+    /// Vulkan under eframe-wgpu). `None` for glow and for Vulkan modes
+    /// that own their target (those submit in [`Renderer::present`]).
+    /// Add the shape to a background layer after `present`.
+    pub fn take_paint_callback(&mut self, rect: eframe::egui::Rect) -> Option<eframe::egui::Shape> {
+        match self {
+            BackendRenderer::Glow(_) => {
+                let _ = rect;
+                None
+            }
+            #[cfg(feature = "vulkan")]
+            BackendRenderer::Vulkan(vk) => vk.take_paint_callback(rect),
+        }
+    }
+
     /// Release GPU resources. Idempotent; afterwards the renderer is
     /// inert (draws and uploads become no-ops) but still satisfies
     /// the trait. See each backend's own contract for the exact
@@ -397,6 +448,14 @@ impl Renderer for BackendRenderer {
             BackendRenderer::Glow(gl) => gl.set_lightmap(lightmap),
             #[cfg(feature = "vulkan")]
             BackendRenderer::Vulkan(vk) => vk.set_lightmap(lightmap),
+        }
+    }
+
+    fn set_sky_textures(&mut self, sun: &AtlasImage, moon: &AtlasImage) {
+        match self {
+            BackendRenderer::Glow(gl) => gl.set_sky_textures(sun, moon),
+            #[cfg(feature = "vulkan")]
+            BackendRenderer::Vulkan(vk) => vk.set_sky_textures(sun, moon),
         }
     }
 
@@ -500,6 +559,27 @@ pub fn create_backend(
             RendererKind::OpenGl => RenderError::NoGlContext,
             RendererKind::Vulkan => RenderError::NoVulkanAdapter,
         }),
+    }
+}
+
+/// Create a backend for eframe's wgpu integration: Vulkan sharing
+/// `render_state`'s device/queue when present, else glow from `gl`.
+/// The pre-window selection already decided which integration runs, so
+/// this only materializes it (no adapter probing here); with neither
+/// source it reports [`RenderError::NoGlContext`].
+#[cfg(feature = "vulkan")]
+pub fn create_shared_backend(
+    render_state: Option<&egui_wgpu::RenderState>,
+    gl: Option<std::sync::Arc<eframe::glow::Context>>,
+) -> Result<BackendRenderer, RenderError> {
+    match render_state {
+        Some(state) => Ok(BackendRenderer::Vulkan(Box::new(
+            crate::vulkan_renderer::VulkanRenderer::from_render_state(state),
+        ))),
+        None => match gl {
+            Some(gl) => Ok(BackendRenderer::Glow(Box::new(GlowRenderer::new(gl)?))),
+            None => Err(RenderError::NoGlContext),
+        },
     }
 }
 

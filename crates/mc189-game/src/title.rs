@@ -40,13 +40,14 @@ use eframe::egui::{
 use mc189_gui::font::{Font, GlyphPage};
 use mc189_gui::screens::{gui_scale, scaled_dimensions, GuiAction, GuiWidget, MainMenu};
 use mc189_gui::splash::{find_splashes_file, load_splashes, SplashPicker};
-use mc189_render::{Camera, Environment, GlowRenderer, Lightmap16, RenderLayer, Renderer};
+use mc189_render::{BackendRenderer, Camera, Environment, Lightmap16, RenderLayer, Renderer};
 use mc189_sim::gamemode::GameMode;
 
 use crate::panorama::PanoramaFaces;
 use crate::panorama_gl::{
     camera_pitch_degrees, camera_yaw_degrees, pack, panorama_fov_degrees, panorama_meshes,
 };
+use crate::play::RootGraphics;
 use crate::screens_ui::{GameSettings, LangMap, ScreensUi, UiAction, UiScreen};
 
 /// widgets.png button rows (texel y): disabled / normal / hover.
@@ -664,7 +665,7 @@ pub(crate) struct TitleApp {
     start: Instant,
     screen: TitleScreen,
     loading_started: Option<Instant>,
-    renderer: Option<GlowRenderer>,
+    renderer: Option<BackendRenderer>,
     panorama: Option<Vec<mc189_render::Mesh>>,
     assets_root: Option<PathBuf>,
     widgets_tex: Option<TextureHandle>,
@@ -710,7 +711,7 @@ pub(crate) struct TitleApp {
 impl TitleApp {
     pub(crate) fn new_with_context(
         ctx: &eframe::egui::Context,
-        gl: Arc<eframe::glow::Context>,
+        graphics: RootGraphics,
         outcome: Arc<Mutex<TitleOutcome>>,
         embedded: bool,
     ) -> Result<TitleApp, mc189_render::RenderError> {
@@ -719,7 +720,7 @@ impl TitleApp {
         ctx.send_viewport_cmd(ViewportCommand::CursorGrab(CursorGrab::None));
         ctx.send_viewport_cmd(ViewportCommand::CursorVisible(true));
 
-        let mut renderer = GlowRenderer::new_with_context(gl)?;
+        let mut renderer = graphics.create_renderer()?;
         let assets_root = resolve_assets_root();
         if assets_root.is_none() {
             eprintln!(
@@ -893,7 +894,7 @@ impl TitleApp {
         (scale, sw, sh, scale as f32 / ppp, fb_w, fb_h)
     }
 
-    fn draw_panorama(&mut self, fb_w: u32, fb_h: u32, sw: u32, sh: u32) {
+    fn draw_panorama(&mut self, ctx: &Context, fb_w: u32, fb_h: u32, sw: u32, sh: u32) {
         let (Some(renderer), Some(meshes)) = (self.renderer.as_mut(), self.panorama.as_ref())
         else {
             return;
@@ -918,6 +919,12 @@ impl TitleApp {
             renderer.draw_mesh(mesh, RenderLayer::Solid);
         }
         renderer.present();
+        // Shared-pass backends hand the frame back as an egui paint
+        // callback: background layer, under the title UI.
+        if let Some(shape) = renderer.take_paint_callback(ctx.screen_rect()) {
+            ctx.layer_painter(LayerId::new(Order::Background, Id::new("cascade-panorama")))
+                .add(shape);
+        }
     }
 
     fn gui_rect(x: f32, y: f32, w: f32, h: f32, unit: f32, min: Pos2) -> Rect {
@@ -2390,7 +2397,7 @@ impl eframe::App for TitleApp {
         });
 
         if panorama_visible(self.screen) {
-            self.draw_panorama(fb_w, fb_h, sw, sh);
+            self.draw_panorama(ctx, fb_w, fb_h, sw, sh);
         }
 
         let painter = ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("cascade-title")));
