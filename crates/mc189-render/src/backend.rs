@@ -404,6 +404,30 @@ impl BackendRenderer {
         }
     }
 
+    /// Draw the HUD crosshair through the backend's own pipeline.
+    /// The glow path paints it from an `egui_glow` callback in
+    /// `hud`, so this is a no-op for OpenGL; the Vulkan backend
+    /// records the same NDC quads with an invert-blend pipeline
+    /// (egui-wgpu cannot run glow callbacks). `arms` are egui-point
+    /// rects, `screen_px` the physical framebuffer size.
+    pub fn draw_crosshair(
+        &mut self,
+        arms: &[eframe::egui::Rect; 2],
+        screen_px: [f32; 2],
+        pixels_per_point: f32,
+    ) {
+        match self {
+            BackendRenderer::Glow(_) => {
+                let _ = (arms, screen_px, pixels_per_point);
+            }
+            #[cfg(feature = "vulkan")]
+            BackendRenderer::Vulkan(vk) => {
+                let arms = arms.map(|r| [r.min.x, r.min.y, r.max.x, r.max.y]);
+                vk.draw_crosshair(&arms, screen_px, pixels_per_point);
+            }
+        }
+    }
+
     /// Release GPU resources. Idempotent; afterwards the renderer is
     /// inert (draws and uploads become no-ops) but still satisfies
     /// the trait. See each backend's own contract for the exact

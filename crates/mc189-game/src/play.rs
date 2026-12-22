@@ -15,7 +15,7 @@ mod particles;
 
 use crate::hand::HandState;
 use crate::screens_ui::{
-    BitmapText, CloudsMode, ContainerKind, ContainerSlot, ContainerUiEvent,
+    AnvilPanel, BitmapText, CloudsMode, ContainerKind, ContainerSlot, ContainerUiEvent,
     Difficulty as SettingsDifficulty, GameSettings, GraphicsMode as SettingsGraphics,
     GuiScaleSetting, KeyBind, ParticlesMode, ScreenBackground, ScreensUi, SmoothLighting,
     SoundVolumes, UiAction, UiScreen,
@@ -56,6 +56,7 @@ use mc189_sim::animals::{
     AnimalEvent, AnimalKind, AnimalRenderState, AnimalTickInput, AnimalWorld, InteractOutcome,
     PlayerHit, PlayerHitOutcome, WalkBounds,
 };
+use mc189_sim::anvil::AnvilState;
 use mc189_sim::breaking::{BreakEvent, BreakTickInput, BreakingState, HeldTool};
 use mc189_sim::combat;
 use mc189_sim::gamemode::GameMode;
@@ -321,7 +322,10 @@ enum GuiBlockKind {
     TrappedChest,
     EnderChest,
     Furnace,
-    /// Enchanting/brewing/beacon/anvil/dispenser/dropper/hopper:
+    /// Anvil (repair / rename / combine; `ContainerRepair` model in
+    /// `mc189_sim::anvil`, screen `UiScreen::Anvil`).
+    Anvil,
+    /// Enchanting/brewing/beacon/dispenser/dropper/hopper:
     /// dispatch-log stub screen this lane (real screens next lane).
     Stub,
 }
@@ -334,7 +338,8 @@ fn gui_block_for(block_id: u16) -> Option<GuiBlockKind> {
         146 => GuiBlockKind::TrappedChest,
         130 => GuiBlockKind::EnderChest,
         61 | 62 => GuiBlockKind::Furnace,
-        116 | 117 | 145 | 138 | 23 | 158 | 154 => GuiBlockKind::Stub,
+        145 => GuiBlockKind::Anvil,
+        116 | 117 | 138 | 23 | 158 | 154 => GuiBlockKind::Stub,
         _ => return None,
     })
 }
@@ -650,6 +655,12 @@ enum OpenContainer {
     Furnace {
         pos: BlockPos,
         state: Box<mc189_sim::inventory::FurnaceState>,
+    },
+    /// Anvil inputs + name field (`ContainerRepair` has no tile entity:
+    /// the contents live in this transient container).
+    Anvil {
+        pos: BlockPos,
+        state: Box<AnvilState>,
     },
     Stub {
         pos: BlockPos,
@@ -5146,6 +5157,13 @@ impl PlayApp {
                     },
                 )
             }
+            GuiBlockKind::Anvil => (
+                UiScreen::Anvil,
+                OpenContainer::Anvil {
+                    pos,
+                    state: Box::new(AnvilState::new()),
+                },
+            ),
             GuiBlockKind::Stub => {
                 let title = block_display_name(block_id, 0);
                 let ckind = if block_id == 154 {
@@ -5238,6 +5256,22 @@ impl PlayApp {
                     clear_te_state(&mut self.world.store, *pos);
                 }
                 eprintln!("cascade-gui: close furnace pos={pos:?}");
+            }
+            OpenContainer::Anvil { pos, state } => {
+                // Vanilla drops the inputs on close; this slice returns
+                // them to the inventory (overflow dropped).
+                for stack in [state.left.clone(), state.right.clone()]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(rest) = self
+                        .inventory
+                        .insert_stack_into_inventory(stack, max_stack_for_id)
+                    {
+                        self.spawn_overflow_drop(rest);
+                    }
+                }
+                eprintln!("cascade-gui: close anvil pos={pos:?}");
             }
             OpenContainer::Stub { pos, block_id, .. } => {
                 eprintln!("cascade-gui: close stub pos={pos:?} block={block_id}");
@@ -5374,7 +5408,17 @@ impl PlayApp {
     /// intent (container/cursor transfers, result takes). Returns
     /// the screen's action (Done on Escape-close).
     fn draw_open_container(&mut self, ctx: &Context, digit: Option<usize>) -> Option<UiAction> {
-        let (kind, title, slots, result, burn, cook) = match &self.open_container {
+        let creative = self.gamemode == GameMode::Creative;
+        let anvil_default_name = match &self.open_container {
+            Some(OpenContainer::Anvil { state, .. }) => {
+                state.left.as_ref().map(stack_display_name).unwrap_or_default()
+            }
+            _ => String::new(),
+        };
+        if let Some(OpenContainer::Anvil { state, .. }) = self.open_container.as_mut() {
+            state.recompute(&anvil_default_name, creative);
+        }
+        let (kind, title, slots, result, burn, cook, anvil) = match &self.open_container {
             Some(OpenContainer::Crafting { grid, .. }) => (
                 ContainerKind::CraftingTable,
                 self.screens.lang().get("container.crafting").to_string(),
@@ -5382,6 +5426,7 @@ impl PlayApp {
                 mc189_sim::crafting::crafting_result(&grid[..], 3, 3),
                 0.0,
                 0.0,
+                None,
             ),
             Some(OpenContainer::Chest { state, .. }) => {
                 let title = if state.trapped {
@@ -5396,6 +5441,7 @@ impl PlayApp {
                     None,
                     0.0,
                     0.0,
+                    None,
                 )
             }
             Some(OpenContainer::Ender { state }) => (
@@ -5405,6 +5451,7 @@ impl PlayApp {
                 None,
                 0.0,
                 0.0,
+                None,
             ),
             Some(OpenContainer::Furnace { state, .. }) => (
                 ContainerKind::Furnace,
@@ -5417,6 +5464,27 @@ impl PlayApp {
                 state.result.clone(),
                 state.burn_progress(),
                 state.cook_progress(),
+                None,
+            ),
+            Some(OpenContainer::Anvil { state, .. }) => (
+                ContainerKind::Anvil,
+                self.screens
+                    .lang()
+                    .get_or("container.repair", "Repair & Name")
+                    .to_string(),
+                vec![state.left.clone(), state.right.clone()],
+                state.output.clone(),
+                0.0,
+                0.0,
+                Some(AnvilPanel {
+                    name: &state.name,
+                    cursor: state.name_cursor,
+                    focused: state.name_focused,
+                    cost: state.cost,
+                    has_output: state.output.is_some(),
+                    can_take: state.can_take(creative, None),
+                    creative,
+                }),
             ),
             Some(OpenContainer::Stub { kind, title, .. }) => {
                 let len = if *kind == ContainerKind::HopperLike {
@@ -5424,7 +5492,7 @@ impl PlayApp {
                 } else {
                     9
                 };
-                (*kind, title.clone(), vec![None; len], None, 0.0, 0.0)
+                (*kind, title.clone(), vec![None; len], None, 0.0, 0.0, None)
             }
             None => return None,
         };
@@ -5441,6 +5509,7 @@ impl PlayApp {
             digit.map(|d| d as u8),
             burn,
             cook,
+            anvil,
         );
         match event {
             Some(ContainerUiEvent::Click {
@@ -5496,6 +5565,26 @@ impl PlayApp {
                             state.result = arr[2].clone();
                             outcome
                         }
+                        Some(OpenContainer::Anvil { state, .. }) => {
+                            let mut arr = [state.left.clone(), state.right.clone()];
+                            let outcome = apply_container_click(
+                                &mut arr,
+                                &mut self.inventory,
+                                mode,
+                                button,
+                                slot,
+                                hotbar_key,
+                            );
+                            state.left = arr[0].clone();
+                            state.right = arr[1].clone();
+                            // Clicking anywhere but the field unfocuses it
+                            // (GuiTextField.canLoseFocus).
+                            state.set_focused(false);
+                            let default_name =
+                                state.left.as_ref().map(stack_display_name).unwrap_or_default();
+                            state.recompute(&default_name, creative);
+                            outcome
+                        }
                         Some(OpenContainer::Stub { block_id, .. }) => {
                             eprintln!(
                                 "cascade-gui: stub click ignored block={block_id} slot={slot:?} mode={mode:?} (screen lands next lane)"
@@ -5512,6 +5601,24 @@ impl PlayApp {
                     }
                     self.writeback_open_te();
                 }
+            }
+            Some(ContainerUiEvent::NameEdits(edits)) => {
+                if let Some(OpenContainer::Anvil { state, .. }) = self.open_container.as_mut() {
+                    for edit in &edits {
+                        state.apply_name_edit(edit);
+                    }
+                    state.recompute(&anvil_default_name, creative);
+                }
+            }
+            Some(ContainerUiEvent::NameFocus(focused)) => {
+                if let Some(OpenContainer::Anvil { state, .. }) = self.open_container.as_mut() {
+                    state.set_focused(focused);
+                }
+            }
+            Some(ContainerUiEvent::TakeResult)
+                if matches!(self.open_container, Some(OpenContainer::Anvil { .. })) =>
+            {
+                self.take_anvil_result();
             }
             Some(ContainerUiEvent::TakeResult) => {
                 match &mut self.open_container {
@@ -5564,8 +5671,71 @@ impl PlayApp {
         action
     }
 
+    /// Take the anvil result onto the cursor: checks that it fits,
+    /// consumes the inputs and rolls the 12% anvil wear. Player XP is not
+    /// modelled in this slice (the HUD hardcodes level 0), so the level
+    /// cost is reported in the log but not deducted.
+    fn take_anvil_result(&mut self) {
+        let creative = self.gamemode == GameMode::Creative;
+        let pos = {
+            let Some(OpenContainer::Anvil { pos, state }) = self.open_container.as_mut() else {
+                return;
+            };
+            let Some(out) = state.output.as_ref() else {
+                return;
+            };
+            let fits = match &self.inventory.cursor {
+                None => true,
+                Some(cursor) => {
+                    cursor.can_merge_with(out)
+                        && cursor.count.saturating_add(out.count) <= max_stack_for_id(out.id)
+                }
+            };
+            if !fits {
+                return;
+            }
+            let Some(take) = state.take(creative, None) else {
+                return;
+            };
+            match &mut self.inventory.cursor {
+                None => self.inventory.cursor = Some(take.result.clone()),
+                Some(cursor) => cursor.count = cursor.count.saturating_add(take.result.count),
+            }
+            eprintln!(
+                "cascade-anvil: took {}x{} damage={} xp_cost={} (no player XP state: not deducted)",
+                take.result.count, take.result.id, take.result.damage, take.xp_cost
+            );
+            *pos
+        };
+        // Anvil wear: 12% in survival, damage lives in meta bits 2-3
+        // (blocks.rs `AnvilDamage`); stage 3 breaks the block.
+        if creative || self.world.block(pos).id().get() != 145 {
+            return;
+        }
+        if self.drop_rng.next_float() >= 0.12 {
+            return;
+        }
+        let meta = self.world.block(pos).meta();
+        let damage = (meta >> 2) & 3;
+        if damage >= 2 {
+            let _ = self.world.set_block(pos, BlockState::AIR);
+            self.reprepare_block(pos);
+            eprintln!("cascade-anvil: anvil broke at {pos:?}");
+        } else {
+            let next_meta = (meta & 3) | ((damage + 1) << 2);
+            let _ = self
+                .world
+                .set_block(pos, BlockState::new(BlockId(145), next_meta));
+            self.reprepare_block(pos);
+            eprintln!(
+                "cascade-anvil: anvil damaged to stage {} at {pos:?}",
+                damage + 1
+            );
+        }
+    }
+
     /// `CASCADE_OPEN_GUI=<crafting|chest|trapped|ender|furnace|
-    /// hopper|dispenser>` capture affordance: place the block in
+    /// anvil|hopper|dispenser>` capture affordance: place the block in
     /// front of spawn, seed demo contents (sticks grid, chest
     /// apples, iron ore + coal in the furnace), open its screen.
     fn setup_gui_demo(&mut self, which: &str) {
@@ -5576,6 +5746,7 @@ impl PlayApp {
             "trapped" => (146, GuiBlockKind::TrappedChest),
             "ender" => (130, GuiBlockKind::EnderChest),
             "furnace" => (61, GuiBlockKind::Furnace),
+            "anvil" => (145, GuiBlockKind::Anvil),
             "hopper" => (154, GuiBlockKind::Stub),
             "dispenser" => (23, GuiBlockKind::Stub),
             other => {
@@ -5619,6 +5790,14 @@ impl PlayApp {
             if let Some(OpenContainer::Crafting { grid, .. }) = self.open_container.as_mut() {
                 grid[0] = Some(ItemStack::new(5, 1, 0));
                 grid[3] = Some(ItemStack::new(5, 1, 0));
+            }
+        }
+        if kind == GuiBlockKind::Anvil {
+            let creative = self.gamemode == GameMode::Creative;
+            if let Some(OpenContainer::Anvil { state, .. }) = self.open_container.as_mut() {
+                state.left = Some(ItemStack::new(276, 1, 900));
+                state.right = Some(ItemStack::new(276, 1, 900));
+                state.recompute("Diamond Sword", creative);
             }
         }
         eprintln!("cascade-gui-demo: opened {which} at {pos:?}");
@@ -6310,8 +6489,15 @@ impl eframe::App for PlayApp {
         }
         // E also closes an open container screen (vanilla closes
         // the current GUI on the inventory key), writing state back.
+        // The anvil keeps E for the name field while it is focused
+        // (`GuiTextField.textboxKeyTyped` consumes it first).
+        let anvil_typing = matches!(
+            &self.open_container,
+            Some(OpenContainer::Anvil { state, .. }) if state.name_focused
+        );
         if inv_pressed
             && !self.chat.is_open()
+            && !anvil_typing
             && self.open_container.is_some()
             && matches!(
                 self.screens.screen(),
@@ -6319,6 +6505,7 @@ impl eframe::App for PlayApp {
                     | UiScreen::Chest
                     | UiScreen::Furnace
                     | UiScreen::ContainerStub
+                    | UiScreen::Anvil
             )
         {
             self.close_open_container();
@@ -6563,6 +6750,7 @@ impl eframe::App for PlayApp {
                 | UiScreen::Chest
                 | UiScreen::Furnace
                 | UiScreen::ContainerStub
+                | UiScreen::Anvil
         );
         if furnace_sim_active {
             self.furnace_tick_acc += dt;
@@ -7165,6 +7353,31 @@ impl eframe::App for PlayApp {
             &crate::hand::arm_uvs(self.renderer.atlas_index()),
         );
         self.renderer.draw_mesh(&hand_mesh, RenderLayer::Cutout);
+        // Invert-blend crosshair: glow paints it from an egui_glow
+        // callback inside hud::draw; wgpu cannot run glow callbacks,
+        // so the Vulkan backend records the same NDC quads with an
+        // invert pipeline and the HUD callback is suppressed below.
+        let crosshair_visible = self.captured
+            && !self.screens.is_open()
+            && self.hud_visibility.hud_visible()
+            && !self.hud_visibility.debug_visible();
+        let wgpu_backend = self.renderer.active_kind() == mc189_render::RendererKind::Vulkan;
+        if wgpu_backend && crosshair_visible {
+            let screen = ctx.screen_rect();
+            let ppp = ctx.pixels_per_point();
+            let lay = crate::hud::layout_with_setting(
+                screen,
+                ppp,
+                self.inventory.selected.min(8),
+                self.settings.gui_scale.raw(),
+            );
+            let arms = crate::hud::crosshair_arms(screen.center(), lay.unit);
+            self.renderer.draw_crosshair(
+                &arms,
+                [screen.width() * ppp, screen.height() * ppp],
+                ppp,
+            );
+        }
         self.renderer.present();
         // Shared-pass backends (wgpu/Vulkan) hand the frame back as an
         // egui paint callback instead of submitting their own pass:
@@ -7280,10 +7493,7 @@ impl eframe::App for PlayApp {
             selected_slot: self.inventory.selected.min(8),
             hotbar,
             hotbar_damage,
-            show_crosshair: self.captured
-                && !self.screens.is_open()
-                && self.hud_visibility.hud_visible()
-                && !self.hud_visibility.debug_visible(),
+            show_crosshair: crosshair_visible && !wgpu_backend,
             poison: false,
             // Vanilla hides hearts/hunger and the XP strip in
             // Creative/Spectator.
@@ -7317,6 +7527,7 @@ impl eframe::App for PlayApp {
                     | UiScreen::Chest
                     | UiScreen::Furnace
                     | UiScreen::ContainerStub
+                    | UiScreen::Anvil
             );
             let action = if was_inventory {
                 let crafting_result = inventory_crafting_result(&self.inventory);
@@ -8999,7 +9210,8 @@ mod tests {
         assert_eq!(use_dispatch(130, false), Open(EnderChest));
         assert_eq!(use_dispatch(61, false), Open(Furnace));
         assert_eq!(use_dispatch(62, false), Open(Furnace));
-        for stub in [116u16, 117, 145, 138, 23, 158, 154] {
+        assert_eq!(use_dispatch(145, false), Open(Anvil));
+        for stub in [116u16, 117, 138, 23, 158, 154] {
             assert_eq!(use_dispatch(stub, false), Open(Stub), "block {stub}");
         }
         // Sneak bypasses activation (place instead) for every GUI block.

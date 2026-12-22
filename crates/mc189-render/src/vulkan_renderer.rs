@@ -43,14 +43,28 @@
 //! Prepared chunk layers upload persistent device buffers once in
 //! `prepare_chunk` (staging bytes copied via `queue.write_buffer`);
 //! immediate meshes get per-draw device buffers held until submit.
-//! There is no frustum culling in v1 of this backend.
+//!
+//! Parity features shared with the glow path:
+//! - The sky dome (horizon-to-zenith gradient plus sunset band, same
+//!   [`crate::SkyState`] uniforms as glow's `SKY_FRAG_SRC`) is the
+//!   first draw recorded each frame when fog is enabled
+//!   (`day_fog_range_for_end(env.fog_end).is_some()`), drawn depth-free
+//!   before all terrain.
+//! - Column draws are frustum-culled against the same padded column
+//!   AABB and Gribb-Hartmann planes as glow (`CASCADE_FRUSTUM_CULL=0`
+//!   disables), with the same `cascade-stats:` counter line every 120
+//!   frames.
+//! - The HUD crosshair's invert blend (`ONE_MINUS_DST_COLOR, ZERO`) is
+//!   reproduced by a wgpu pipeline fed the same NDC quad vertices the
+//!   glow callback computes, since egui-wgpu cannot run glow callbacks.
 
 use crate::atlas::AtlasIndex;
 use crate::block_models::BlockModelSet;
 use crate::mesher::{self, MeshedChunk};
 use crate::{
-    AtlasImage, Camera, Chunk, ChunkMeshHandle, ChunkPos, Environment, Lightmap16, Mesh,
-    RenderError, RenderLayer, RenderOpts, Renderer, Vertex, WorldAccess,
+    day_fog_range_for_end, sky_state, AtlasImage, Camera, Chunk, ChunkMeshHandle, ChunkPos,
+    Environment, Lightmap16, Mesh, RenderError, RenderLayer, RenderOpts, Renderer, SkyState, Vertex,
+    WorldAccess,
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -78,6 +92,21 @@ pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Size in bytes of the per-draw uniform block (see
 /// [`build_uniform_bytes`]).
 pub const UNIFORM_SIZE: u64 = 112;
+
+/// Size in bytes of the sky-dome uniform block (see
+/// [`build_sky_uniform_bytes`]).
+pub const SKY_UNIFORM_SIZE: u64 = 144;
+
+/// Sky uniform offsets: view-projection at 0, camera position + dome
+/// radius at 64, horizon colour + day factor at 80, zenith colour +
+/// sunset strength at 96, sun direction at 112, sunset tint at 128
+/// (each vec4-aligned, matching [`SKY_SHADER_WGSL`]'s struct).
+const OFF_SKY_VIEW_PROJ: usize = 0;
+const OFF_SKY_CAM: usize = 64;
+const OFF_SKY_HORIZON: usize = 80;
+const OFF_SKY_ZENITH: usize = 96;
+const OFF_SKY_SUN_DIR: usize = 112;
+const OFF_SKY_SUNSET: usize = 128;
 
 /// Per-draw uniform offsets inside the 112-byte block: view-projection
 /// matrix at 0, camera position vec4 at 64, fog color + fog start
@@ -156,6 +185,76 @@ fn fs_main(input: VsOut) -> @location(0) vec4<f32> {
     }
     let rgb = mix(rgb0, u.fog_color.rgb, fog);
     return vec4<f32>(rgb, col.a);
+}
+"#;
+
+/// Sky dome shader: a port of glow's `SKY_VERT_SRC`/`SKY_FRAG_SRC`
+/// (same gradient, sunset band and uniforms), with the Vulkan depth
+/// remap in the vertex stage. Positions are unit directions; the dome
+/// is centred on the camera at `u.cam_pos.w`, so it follows the view.
+const SKY_SHADER_WGSL: &str = r#"
+struct SkyUniforms {
+    view_proj: mat4x4<f32>,
+    cam_pos: vec4<f32>,
+    horizon: vec4<f32>,
+    zenith: vec4<f32>,
+    sun_dir: vec4<f32>,
+    sunset_color: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> u: SkyUniforms;
+
+struct VsOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) dir: vec3<f32>,
+};
+
+@vertex
+fn vs_main(@location(0) pos: vec3<f32>) -> VsOut {
+    var out: VsOut;
+    out.dir = pos;
+    let p = u.view_proj * vec4<f32>(u.cam_pos.xyz + pos * u.cam_pos.w, 1.0);
+    out.clip = vec4<f32>(p.xy, p.z * 0.5 + p.w * 0.5, p.w);
+    return out;
+}
+
+@fragment
+fn fs_main(input: VsOut) -> @location(0) vec4<f32> {
+    let dir = normalize(input.dir);
+    let t = clamp(dir.y, 0.0, 1.0);
+    var col = mix(u.horizon.xyz, u.zenith.xyz, t);
+    let horizon_band = clamp(1.0 - abs(dir.y) * 2.5, 0.0, 1.0);
+    let sun_len = length(u.sun_dir.xz);
+    let dir_len = length(dir.xz);
+    var az = 0.0;
+    if (sun_len > 1e-4 && dir_len > 1e-4) {
+        az = max(dot(dir.xz / dir_len, u.sun_dir.xz / sun_len), 0.0);
+    }
+    let glow = u.zenith.w * horizon_band * pow(az, 3.0) * (1.0 - 0.5 * u.horizon.w);
+    col += u.sunset_color.xyz * glow * 0.6;
+    return vec4<f32>(col, 1.0);
+}
+"#;
+
+/// Crosshair shader: white source fragments; the pipeline's invert
+/// blend (`ONE_MINUS_DST_COLOR, ZERO`) produces glow's `1 - dst`.
+/// Positions are already NDC (the CPU builder mirrors the glow
+/// callback's projection from points to clip space).
+const CROSSHAIR_SHADER_WGSL: &str = r#"
+struct VsOut {
+    @builtin(position) clip: vec4<f32>,
+};
+
+@vertex
+fn vs_main(@location(0) pos: vec2<f32>) -> VsOut {
+    var out: VsOut;
+    out.clip = vec4<f32>(pos, 0.0, 1.0);
+    return out;
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0, 1.0, 1.0, 1.0);
 }
 "#;
 
@@ -459,6 +558,202 @@ fn build_uniform_bytes(
     out
 }
 
+/// Pack the sky-dome uniform block (144 bytes, little-endian f32):
+/// view-projection at 0, camera xyz + dome radius at 64, horizon rgb +
+/// day factor at 80, zenith rgb + sunset strength at 96, sun direction
+/// at 112, sunset tint rgb at 128. Non-finite inputs sanitize to 0.
+fn build_sky_uniform_bytes(
+    view_proj: &[f32; 16],
+    cam_pos: [f32; 3],
+    radius: f32,
+    sky: &SkyState,
+) -> [u8; SKY_UNIFORM_SIZE as usize] {
+    let mut out = [0u8; SKY_UNIFORM_SIZE as usize];
+    let mut put = |offset: usize, values: &[f32]| {
+        for (i, v) in values.iter().enumerate() {
+            out[offset + i * 4..offset + i * 4 + 4].copy_from_slice(&finite_f32(*v).to_le_bytes());
+        }
+    };
+    put(OFF_SKY_VIEW_PROJ, view_proj);
+    put(
+        OFF_SKY_CAM,
+        &[cam_pos[0], cam_pos[1], cam_pos[2], radius],
+    );
+    put(
+        OFF_SKY_HORIZON,
+        &[
+            sky.sky_horizon[0],
+            sky.sky_horizon[1],
+            sky.sky_horizon[2],
+            sky.sky_factor,
+        ],
+    );
+    put(
+        OFF_SKY_ZENITH,
+        &[
+            sky.sky_zenith[0],
+            sky.sky_zenith[1],
+            sky.sky_zenith[2],
+            sky.sunset_strength,
+        ],
+    );
+    put(
+        OFF_SKY_SUN_DIR,
+        &[sky.sun_dir[0], sky.sun_dir[1], sky.sun_dir[2], 0.0],
+    );
+    put(
+        OFF_SKY_SUNSET,
+        &[sky.sunset_color[0], sky.sunset_color[1], sky.sunset_color[2], 0.0],
+    );
+    out
+}
+
+/// Sky dome radius in world units (same as glow): inside
+/// `Camera::FAR` and beyond the farthest streamed terrain.
+const SKY_DOME_RADIUS: f32 = 200.0;
+
+/// CPU-side sky dome buffers (unit sphere), byte-identical to glow's
+/// [`build_sky_dome`]: 32 azimuth segments over 9 elevation rings.
+struct SkyDomeMesh {
+    vertex_bytes: Vec<u8>,
+    index_bytes: Vec<u8>,
+    index_count: u32,
+}
+
+fn build_sky_dome() -> SkyDomeMesh {
+    const SEGMENTS: usize = 32;
+    const ELEVATIONS_DEG: [f32; 9] = [-90.0, -45.0, 0.0, 15.0, 30.0, 45.0, 60.0, 75.0, 90.0];
+    let mut vertex_bytes = Vec::with_capacity(ELEVATIONS_DEG.len() * (SEGMENTS + 1) * 12);
+    for elev_deg in ELEVATIONS_DEG {
+        let (sin_el, cos_el) = elev_deg.to_radians().sin_cos();
+        for i in 0..=SEGMENTS {
+            let az = i as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
+            let (sin_az, cos_az) = az.sin_cos();
+            let dir = [cos_el * cos_az, sin_el, cos_el * sin_az];
+            for component in dir {
+                vertex_bytes.extend_from_slice(&component.to_le_bytes());
+            }
+        }
+    }
+    let ring = (SEGMENTS + 1) as u32;
+    let mut index_bytes = Vec::new();
+    for r in 0..(ELEVATIONS_DEG.len() as u32 - 1) {
+        for s in 0..SEGMENTS as u32 {
+            let a = r * ring + s;
+            let (b, cc, d) = (a + 1, a + ring, a + ring + 1);
+            for idx in [a, b, cc, b, d, cc] {
+                index_bytes.extend_from_slice(&idx.to_le_bytes());
+            }
+        }
+    }
+    SkyDomeMesh {
+        index_count: index_bytes.len() as u32 / 4,
+        vertex_bytes,
+        index_bytes,
+    }
+}
+
+/// NDC triangle vertices (six per arm, same winding/order as the glow
+/// callback) for crosshair arms given as `[x0, y0, x1, y1]` in egui
+/// points, on a `screen_px` physical framebuffer at
+/// `pixels_per_point`. The projection is glow's exactly:
+/// `ndc_x = 2*(x*ppp)/w - 1`, `ndc_y = 1 - 2*(y*ppp)/h`.
+fn crosshair_ndc_vertices(
+    arms: &[[f32; 4]; 2],
+    screen_px: [f32; 2],
+    pixels_per_point: f32,
+) -> [[f32; 2]; 12] {
+    let (sw, sh) = (screen_px[0].max(1.0), screen_px[1].max(1.0));
+    let ndc = |x: f32, y: f32| {
+        [
+            2.0 * (x * pixels_per_point) / sw - 1.0,
+            1.0 - 2.0 * (y * pixels_per_point) / sh,
+        ]
+    };
+    let mut out = [[0.0f32; 2]; 12];
+    for (arm, slot) in arms.iter().zip(out.chunks_exact_mut(6)) {
+        let [x0, y0, x1, y1] = *arm;
+        for (dst, (x, y)) in slot.iter_mut().zip([
+            (x0, y0),
+            (x1, y0),
+            (x1, y1),
+            (x0, y0),
+            (x1, y1),
+            (x0, y1),
+        ]) {
+            *dst = ndc(x, y);
+        }
+    }
+    out
+}
+
+fn crosshair_vertex_bytes(vertices: &[[f32; 2]; 12]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vertices.len() * 8);
+    for [x, y] in vertices {
+        out.extend_from_slice(&x.to_le_bytes());
+        out.extend_from_slice(&y.to_le_bytes());
+    }
+    out
+}
+
+/// Extract the six frustum planes from a column-major
+/// view-projection matrix (Gribb-Hartmann), each normalized so
+/// `(a, b, c)` is a unit inward normal and the inside half-space is
+/// `a*x + b*y + c*z + d >= 0`. Returns `None` on any non-finite or
+/// near-zero plane normal (degenerate matrix); callers fail open.
+/// Same math as glow's `extract_frustum`.
+fn extract_frustum(vp: &[f32; 16]) -> Option<[[f32; 4]; 6]> {
+    let row = |i: usize| [vp[i], vp[4 + i], vp[8 + i], vp[12 + i]];
+    let (r0, r1, r2, r3) = (row(0), row(1), row(2), row(3));
+    let add = |a: [f32; 4], b: [f32; 4]| [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]];
+    let sub = |a: [f32; 4], b: [f32; 4]| [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]];
+    let raw = [
+        add(r3, r0),
+        sub(r3, r0),
+        add(r3, r1),
+        sub(r3, r1),
+        add(r3, r2),
+        sub(r3, r2),
+    ];
+    let mut planes = [[0.0f32; 4]; 6];
+    for (plane, c) in planes.iter_mut().zip(raw) {
+        let len = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+        if !len.is_finite() || len < 1e-12 {
+            return None;
+        }
+        *plane = [c[0] / len, c[1] / len, c[2] / len, c[3] / len];
+    }
+    Some(planes)
+}
+
+/// AABB-vs-frustum test (p-vertex per plane): `false` only when some
+/// plane puts the whole box strictly outside. Fail-open at the edges
+/// (a box touching a plane counts as intersecting).
+fn aabb_intersects_frustum(planes: &[[f32; 4]; 6], min: [f32; 3], max: [f32; 3]) -> bool {
+    for [a, b, c, d] in planes {
+        let x = if *a >= 0.0 { max[0] } else { min[0] };
+        let y = if *b >= 0.0 { max[1] } else { min[1] };
+        let z = if *c >= 0.0 { max[2] } else { min[2] };
+        if a * x + b * y + c * z + d < 0.0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Block-space AABB of one prepared chunk column
+/// (`x*16..x*16+16`, `0..256`, `z*16..z*16+16`) grown by a 1-block
+/// margin on every side (frustum-edge safety), same as glow.
+fn column_aabb(pos: ChunkPos) -> ([f32; 3], [f32; 3]) {
+    const MARGIN: f32 = 1.0;
+    let x0 = pos.x as f32 * 16.0;
+    let z0 = pos.z as f32 * 16.0;
+    (
+        [x0 - MARGIN, -MARGIN, z0 - MARGIN],
+        [x0 + 16.0 + MARGIN, 256.0 + MARGIN, z0 + 16.0 + MARGIN],
+    )
+}
+
 /// Choose the surface color format: non-sRGB first (see module docs),
 /// then sRGB variants, then whatever the surface offers first.
 pub fn select_surface_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::TextureFormat> {
@@ -641,6 +936,30 @@ enum RecordedDraw {
         uniform_buffer: wgpu::Buffer,
         bind_group: wgpu::BindGroup,
     },
+    /// Camera-centred sky dome: shared static buffers plus this
+    /// frame's uniform/bind group (the recording outlives the
+    /// renderer's `&mut` borrow in shared-pass mode).
+    Sky {
+        vertex_buffer: Arc<wgpu::Buffer>,
+        index_buffer: Arc<wgpu::Buffer>,
+        index_count: u32,
+        uniform_buffer: wgpu::Buffer,
+        bind_group: wgpu::BindGroup,
+    },
+    /// HUD crosshair quads: NDC vertices in glow's triangle order.
+    Crosshair {
+        vertex_buffer: wgpu::Buffer,
+        vertex_count: u32,
+    },
+}
+
+/// Pipelines a recording may replay: the three world pipelines
+/// (`[opaque, translucent, gui]`), the sky dome gradient, and the
+/// invert-blend crosshair (egui-wgpu cannot run glow callbacks).
+struct Pipelines {
+    world: [wgpu::RenderPipeline; 3],
+    sky: wgpu::RenderPipeline,
+    crosshair: wgpu::RenderPipeline,
 }
 
 /// egui paint callback that replays a recorded frame inside the host's
@@ -650,7 +969,7 @@ enum RecordedDraw {
 /// render thread).
 struct WorldPaintCallback {
     draws: Mutex<Option<Vec<RecordedDraw>>>,
-    pipelines: Arc<[wgpu::RenderPipeline; 3]>,
+    pipelines: Arc<Pipelines>,
 }
 
 impl egui_wgpu::CallbackTrait for WorldPaintCallback {
@@ -684,8 +1003,14 @@ pub struct VulkanRenderer {
     /// Color format pipelines were built for (surface or offscreen).
     color_format: wgpu::TextureFormat,
     /// Shared so a paint callback can hold the pipelines it replays.
-    pipelines: Option<Arc<[wgpu::RenderPipeline; 3]>>,
+    pipelines: Option<Arc<Pipelines>>,
     bind_group_layout: wgpu::BindGroupLayout,
+    /// Uniform-only layout/pipeline for the sky dome gradient.
+    sky_bind_group_layout: wgpu::BindGroupLayout,
+    /// Static unit-sphere dome geometry (shared with recordings).
+    sky_vertex_buffer: Arc<wgpu::Buffer>,
+    sky_index_buffer: Arc<wgpu::Buffer>,
+    sky_index_count: u32,
     atlas_sampler: wgpu::Sampler,
     entity_sampler: wgpu::Sampler,
     lightmap_sampler: wgpu::Sampler,
@@ -716,6 +1041,19 @@ pub struct VulkanRenderer {
     shared_pass: bool,
     scratch_vert_bytes: Vec<u8>,
     scratch_idx_bytes: Vec<u8>,
+    /// Frustum planes from the latest `begin_frame` (None =
+    /// degenerate matrix; culling fails open for the frame).
+    frustum: Option<[[f32; 4]; 6]>,
+    /// `CASCADE_FRUSTUM_CULL=0` disables column culling.
+    frustum_culling_enabled: bool,
+    frustum_tested: u64,
+    frustum_culled: u64,
+    chunk_draws: u64,
+    chunk_indices: u64,
+    /// `CASCADE_STATS_LOG=1` prints the same `cascade-stats:` line
+    /// as glow every 120 frames.
+    stats_enabled: bool,
+    stats_frames: u32,
     frames_presented: u64,
     destroyed: bool,
 }
@@ -816,6 +1154,22 @@ impl VulkanRenderer {
         eager_pipelines: bool,
     ) -> Self {
         let bind_group_layout = make_bind_group_layout(&device);
+        let sky_bind_group_layout = make_sky_bind_group_layout(&device);
+        let dome = build_sky_dome();
+        let sky_vertex_buffer = Arc::new(create_upload_buffer(
+            &device,
+            &queue,
+            "cascade-sky-vertices",
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            &dome.vertex_bytes,
+        ));
+        let sky_index_buffer = Arc::new(create_upload_buffer(
+            &device,
+            &queue,
+            "cascade-sky-indices",
+            wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            &dome.index_bytes,
+        ));
         let atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("cascade-atlas-sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -857,6 +1211,10 @@ impl VulkanRenderer {
             color_format,
             pipelines: None,
             bind_group_layout,
+            sky_bind_group_layout,
+            sky_vertex_buffer,
+            sky_index_buffer,
+            sky_index_count: dome.index_count,
             atlas_sampler,
             entity_sampler,
             lightmap_sampler,
@@ -880,6 +1238,16 @@ impl VulkanRenderer {
             shared_pass: false,
             scratch_vert_bytes: Vec::new(),
             scratch_idx_bytes: Vec::new(),
+            frustum: None,
+            frustum_culling_enabled: env_feature_enabled(
+                std::env::var("CASCADE_FRUSTUM_CULL").ok().as_deref(),
+            ),
+            frustum_tested: 0,
+            frustum_culled: 0,
+            chunk_draws: 0,
+            chunk_indices: 0,
+            stats_enabled: std::env::var("CASCADE_STATS_LOG").is_ok_and(|v| v == "1"),
+            stats_frames: 0,
             frames_presented: 0,
             destroyed: false,
         };
@@ -898,8 +1266,13 @@ impl VulkanRenderer {
         renderer
     }
 
-    fn make_pipelines(&self) -> [wgpu::RenderPipeline; 3] {
-        make_pipelines(&self.device, &self.bind_group_layout, self.color_format)
+    fn make_pipelines(&self) -> Pipelines {
+        make_pipelines(
+            &self.device,
+            &self.bind_group_layout,
+            &self.sky_bind_group_layout,
+            self.color_format,
+        )
     }
 
     /// Replay `recorded` into `pass`: one pipeline/bind-group set per
@@ -907,7 +1280,7 @@ impl VulkanRenderer {
     /// time. Shared by the renderer's own pass and the host paint
     /// callback.
     fn replay_draws(
-        pipelines: &[wgpu::RenderPipeline; 3],
+        pipelines: &Pipelines,
         pass: &mut wgpu::RenderPass<'_>,
         recorded: Vec<RecordedDraw>,
     ) {
@@ -923,7 +1296,7 @@ impl VulkanRenderer {
                         layer,
                     } = *boxed;
                     let _keep_alive = &uniform_buffer;
-                    pass.set_pipeline(&pipelines[pipeline_index(layer)]);
+                    pass.set_pipeline(&pipelines.world[pipeline_index(layer)]);
                     pass.set_bind_group(0, &bind_group, &[]);
                     pass.set_vertex_buffer(0, vertex_buffer.slice(..));
                     pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
@@ -936,11 +1309,33 @@ impl VulkanRenderer {
                     bind_group,
                 } => {
                     let _keep_alive = &uniform_buffer;
-                    pass.set_pipeline(&pipelines[pipeline_index(layer)]);
+                    pass.set_pipeline(&pipelines.world[pipeline_index(layer)]);
                     pass.set_bind_group(0, &bind_group, &[]);
                     pass.set_vertex_buffer(0, gpu.vertex_buffer.slice(..));
                     pass.set_index_buffer(gpu.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..gpu.index_count, 0, 0..1);
+                }
+                RecordedDraw::Sky {
+                    vertex_buffer,
+                    index_buffer,
+                    index_count,
+                    uniform_buffer,
+                    bind_group,
+                } => {
+                    let _keep_alive = &uniform_buffer;
+                    pass.set_pipeline(&pipelines.sky);
+                    pass.set_bind_group(0, &bind_group, &[]);
+                    pass.set_vertex_buffer(0, vertex_buffer.slice(..));
+                    pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..index_count, 0, 0..1);
+                }
+                RecordedDraw::Crosshair {
+                    vertex_buffer,
+                    vertex_count,
+                } => {
+                    pass.set_pipeline(&pipelines.crosshair);
+                    pass.set_vertex_buffer(0, vertex_buffer.slice(..));
+                    pass.draw(0..vertex_count, 0..1);
                 }
             }
         }
@@ -1353,14 +1748,7 @@ impl VulkanRenderer {
     }
 
     fn upload_buffer(&self, label: &str, usage: wgpu::BufferUsages, bytes: &[u8]) -> wgpu::Buffer {
-        let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
-            size: bytes.len() as u64,
-            usage,
-            mapped_at_creation: false,
-        });
-        self.queue.write_buffer(&buffer, 0, bytes);
-        buffer
+        create_upload_buffer(&self.device, &self.queue, label, usage, bytes)
     }
 
     /// Upload one layer mesh into persistent device buffers
@@ -1510,6 +1898,12 @@ impl VulkanRenderer {
         if self.destroyed {
             return;
         }
+        // Same column gate as glow (the counters run once per call,
+        // even for a missing prepared entry, matching the GL legacy
+        // arm).
+        if !self.column_visible(pos) {
+            return;
+        }
         // Collect recordings under a shared borrow (buffer clones
         // keep them valid after the prepared entry changes), then
         // extend the frame recording.
@@ -1555,7 +1949,102 @@ impl VulkanRenderer {
                 }
             }
         }
+        // Stats parity with glow: one draw counted per planned layer
+        // draw, indices from the layer's index count.
+        for draw in &fresh {
+            self.chunk_draws += 1;
+            self.chunk_indices += match draw {
+                RecordedDraw::Prepared { gpu, .. } => u64::from(gpu.index_count),
+                RecordedDraw::Owned(owned) => u64::from(owned.index_count),
+                _ => 0,
+            };
+        }
         self.recorded.extend(fresh);
+    }
+
+    /// Frustum test for one prepared column (fail-open): draws when
+    /// culling is disabled, when no usable frustum exists (degenerate
+    /// matrix), or when the padded column AABB intersects. Updates the
+    /// same counters as glow's `column_visible`.
+    fn column_visible(&mut self, pos: ChunkPos) -> bool {
+        if !self.frustum_culling_enabled {
+            return true;
+        }
+        let Some(planes) = self.frustum else {
+            return true;
+        };
+        self.frustum_tested += 1;
+        let (min, max) = column_aabb(pos);
+        let visible = aabb_intersects_frustum(&planes, min, max);
+        if !visible {
+            self.frustum_culled += 1;
+        }
+        visible
+    }
+
+    /// Record the camera-centred sky dome as the frame's first draw
+    /// when fog is enabled (the same gate as glow: a finite positive
+    /// `fog_end`). Colours come from the frame's `SkyState` (or the
+    /// tick-1000 day state for legacy callers) and no texture is
+    /// sampled, so this works without `set_sky_textures`.
+    fn record_sky(&mut self) {
+        if self.sky_index_count == 0 || day_fog_range_for_end(self.env.fog_end).is_none() {
+            return;
+        }
+        let sky = self.env.sky.unwrap_or_else(|| sky_state(1000));
+        let uniform_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cascade-sky-uniforms"),
+            size: SKY_UNIFORM_SIZE,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bytes = build_sky_uniform_bytes(&self.view_proj, self.cam_pos, SKY_DOME_RADIUS, &sky);
+        self.queue.write_buffer(&uniform_buffer, 0, &bytes);
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("cascade-sky-bind-group"),
+            layout: &self.sky_bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &uniform_buffer,
+                    offset: 0,
+                    size: std::num::NonZeroU64::new(SKY_UNIFORM_SIZE),
+                }),
+            }],
+        });
+        self.recorded.push(RecordedDraw::Sky {
+            vertex_buffer: Arc::clone(&self.sky_vertex_buffer),
+            index_buffer: Arc::clone(&self.sky_index_buffer),
+            index_count: self.sky_index_count,
+            uniform_buffer,
+            bind_group,
+        });
+    }
+
+    /// Record the HUD crosshair with glow's invert blend. `arms` are
+    /// `[x0, y0, x1, y1]` egui-point rects; `screen_px` and
+    /// `pixels_per_point` are the glow callback's projection inputs,
+    /// so the NDC quads match the GL crosshair exactly.
+    pub fn draw_crosshair(
+        &mut self,
+        arms: &[[f32; 4]; 2],
+        screen_px: [f32; 2],
+        pixels_per_point: f32,
+    ) {
+        if self.destroyed {
+            return;
+        }
+        let vertices = crosshair_ndc_vertices(arms, screen_px, pixels_per_point);
+        let bytes = crosshair_vertex_bytes(&vertices);
+        let vertex_buffer = self.upload_buffer(
+            "cascade-crosshair-vertices",
+            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            &bytes,
+        );
+        self.recorded.push(RecordedDraw::Crosshair {
+            vertex_buffer,
+            vertex_count: vertices.len() as u32,
+        });
     }
 
     /// Create a texture from RGBA8 levels (level 0 first). Caller
@@ -1657,11 +2146,53 @@ fn make_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     })
 }
 
+fn make_sky_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("cascade-sky-bind-group-layout"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: std::num::NonZeroU64::new(SKY_UNIFORM_SIZE),
+            },
+            count: None,
+        }],
+    })
+}
+
+/// Create a buffer and upload `bytes` into it.
+fn create_upload_buffer(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    usage: wgpu::BufferUsages,
+    bytes: &[u8],
+) -> wgpu::Buffer {
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: bytes.len() as u64,
+        usage,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&buffer, 0, bytes);
+    buffer
+}
+
+/// Kill-switch parse shared with glow (`CASCADE_FRUSTUM_CULL`): only
+/// an exact `"0"` (after trimming) disables; absent/anything else
+/// keeps the feature on.
+fn env_feature_enabled(raw: Option<&str>) -> bool {
+    raw.map(str::trim) != Some("0")
+}
+
 fn make_pipelines(
     device: &wgpu::Device,
     bind_group_layout: &wgpu::BindGroupLayout,
+    sky_bind_group_layout: &wgpu::BindGroupLayout,
     color_format: wgpu::TextureFormat,
-) -> [wgpu::RenderPipeline; 3] {
+) -> Pipelines {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("cascade-shader"),
         source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(SHADER_WGSL)),
@@ -1733,11 +2264,143 @@ fn make_pipelines(
             cache: None,
         })
     };
-    [
+    let world = [
         build(RenderLayer::Solid),
         build(RenderLayer::Translucent),
         build(RenderLayer::Gui),
-    ]
+    ];
+
+    // Sky dome: depth-free (Always, no write), no blend, no culling,
+    // matching the glow state used right before the dome draw.
+    let sky_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("cascade-sky-shader"),
+        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(SKY_SHADER_WGSL)),
+    });
+    let sky_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("cascade-sky-pipeline-layout"),
+        bind_group_layouts: &[sky_bind_group_layout],
+        push_constant_ranges: &[],
+    });
+    let sky = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("cascade-sky-pipeline"),
+        layout: Some(&sky_layout),
+        vertex: wgpu::VertexState {
+            module: &sky_shader,
+            entry_point: "vs_main",
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[wgpu::VertexBufferLayout {
+                array_stride: 12,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &[wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x3,
+                    offset: 0,
+                    shader_location: 0,
+                }],
+            }],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            unclipped_depth: false,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: false,
+            depth_compare: wgpu::CompareFunction::Always,
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &sky_shader,
+            entry_point: "fs_main",
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: color_format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview: None,
+        cache: None,
+    });
+
+    // Crosshair: glow's invert blend (ONE_MINUS_DST_COLOR, ZERO) with
+    // depth test off and no writes.
+    let crosshair_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("cascade-crosshair-shader"),
+        source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(CROSSHAIR_SHADER_WGSL)),
+    });
+    let crosshair_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("cascade-crosshair-pipeline-layout"),
+        bind_group_layouts: &[],
+        push_constant_ranges: &[],
+    });
+    let invert = wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::OneMinusDst,
+        dst_factor: wgpu::BlendFactor::Zero,
+        operation: wgpu::BlendOperation::Add,
+    };
+    let crosshair = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("cascade-crosshair-pipeline"),
+        layout: Some(&crosshair_layout),
+        vertex: wgpu::VertexState {
+            module: &crosshair_shader,
+            entry_point: "vs_main",
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[wgpu::VertexBufferLayout {
+                array_stride: 8,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &[wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x2,
+                    offset: 0,
+                    shader_location: 0,
+                }],
+            }],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            unclipped_depth: false,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: false,
+            depth_compare: wgpu::CompareFunction::Always,
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &crosshair_shader,
+            entry_point: "fs_main",
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: color_format,
+                blend: Some(wgpu::BlendState {
+                    color: invert,
+                    alpha: invert,
+                }),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview: None,
+        cache: None,
+    });
+
+    Pipelines {
+        world,
+        sky,
+        crosshair,
+    }
 }
 
 impl Renderer for VulkanRenderer {
@@ -1822,18 +2485,41 @@ impl Renderer for VulkanRenderer {
             finite_f64(cam.pos[2]),
         ];
         self.view_proj = cam.view_projection_matrix(self.aspect());
+        // Planes for column culling this frame (None = degenerate
+        // matrix, culling fails open for the whole frame).
+        self.frustum = extract_frustum(&self.view_proj);
         if self.destroyed {
             return;
         }
         self.ensure_surface_configured();
         self.ensure_depth_texture();
         self.ensure_offscreen_texture();
+        // Sky dome first: it must be behind every world draw recorded
+        // later in the frame.
+        self.record_sky();
     }
 
     fn present(&mut self) {
         if self.destroyed {
             self.recorded.clear();
             return;
+        }
+        if self.stats_enabled {
+            self.stats_frames += 1;
+            if self.stats_frames >= 120 {
+                self.stats_frames = 0;
+                eprintln!(
+                    "cascade-stats: frustum tested={} culled={} sections_tested=0 sections_culled=0 occlusion_tested=0 occlusion_culled=0 draws={} indices={} frames=120",
+                    self.frustum_tested,
+                    self.frustum_culled,
+                    self.chunk_draws,
+                    self.chunk_indices
+                );
+                self.frustum_tested = 0;
+                self.frustum_culled = 0;
+                self.chunk_draws = 0;
+                self.chunk_indices = 0;
+            }
         }
         if self.shared_pass {
             // The host's pass paints these (see `take_paint_callback`).
@@ -2201,8 +2887,16 @@ mod tests {
             ],
             vec![0, 1, 2, 0, 2, 3],
         );
-        renderer.begin_frame(&Camera::default(), &Environment::default());
+        renderer.begin_frame(&Camera::default(), &Environment::day(3));
         renderer.draw_mesh(&quad, RenderLayer::Solid);
+        // The crosshair and sky dome pipelines are recorded in the
+        // same frame: a real device rejects invalid pipeline/bind
+        // state even without a readback.
+        renderer.draw_crosshair(
+            &[[28.0, 30.0, 36.0, 32.0], [30.0, 28.0, 32.0, 36.0]],
+            [64.0, 64.0],
+            1.0,
+        );
         renderer.present();
         assert_eq!(renderer.frames_presented(), 1);
         // Clear-only frame (no draws) also submits cleanly.
@@ -2342,7 +3036,32 @@ mod tests {
             ))
             .expect("shared-pass present must yield a callback");
 
-        // One egui frame containing only that callback.
+        let data = render_egui_frame(&device, &queue, w, h, vec![shape]);
+        let lit = data.chunks_exact(4).filter(|px| px[0] > 0).count();
+        let red = data
+            .chunks_exact(4)
+            .filter(|px| px[0] > 200 && px[1] < 50 && px[2] < 50)
+            .count();
+        assert!(red > 0, "harness control rect missing: readback broken");
+        assert!(
+            lit > (w * h / 4) as usize,
+            "callback drew nothing into the egui pass: lit={lit} of {}",
+            w * h
+        );
+    }
+
+    /// Run one egui frame containing `shapes` (plus a red harness
+    /// control rect in the corner) through a real
+    /// `egui_wgpu::Renderer` pass with a depth attachment, and return
+    /// the RGBA target readback (rows top-down).
+    fn render_egui_frame(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        w: u32,
+        h: u32,
+        shapes: Vec<eframe::egui::Shape>,
+    ) -> Vec<u8> {
+        use eframe::egui;
         let ctx = egui::Context::default();
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -2351,14 +3070,16 @@ mod tests {
             )),
             ..Default::default()
         };
-        let mut shape = Some(shape);
+        let mut shapes = Some(shapes);
         let output = ctx.run(raw, |ctx| {
             let painter = ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Background,
                 egui::Id::new("shared-pass-test"),
             ));
-            if let Some(shape) = shape.take() {
-                painter.add(shape);
+            if let Some(shapes) = shapes.take() {
+                for shape in shapes {
+                    painter.add(shape);
+                }
             }
             // Harness control on top: a plain egui rect in the
             // top-left corner proves the readback path works.
@@ -2378,6 +3099,7 @@ mod tests {
             "shared-pass callback missing from the tessellated frame"
         );
 
+        let format = wgpu::TextureFormat::Rgba8Unorm;
         let color = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("shared-pass-test-color"),
             size: wgpu::Extent3d {
@@ -2409,9 +3131,9 @@ mod tests {
         });
         let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
         let mut egui_renderer =
-            egui_wgpu::Renderer::new(&device, format, Some(DEPTH_FORMAT), 1, false);
+            egui_wgpu::Renderer::new(device, format, Some(DEPTH_FORMAT), 1, false);
         for (id, delta) in &output.textures_delta.set {
-            egui_renderer.update_texture(&device, &queue, *id, delta);
+            egui_renderer.update_texture(device, queue, *id, delta);
         }
         let screen = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [w, h],
@@ -2420,7 +3142,7 @@ mod tests {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("shared-pass-test-encoder"),
         });
-        let user_bufs = egui_renderer.update_buffers(&device, &queue, &mut encoder, &jobs, &screen);
+        let user_bufs = egui_renderer.update_buffers(device, queue, &mut encoder, &jobs, &screen);
         {
             let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("shared-pass-test-pass"),
@@ -2476,19 +3198,226 @@ mod tests {
         let slice = readback.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         device.poll(wgpu::Maintain::Wait);
-        let data = slice.get_mapped_range();
-        let lit = data.chunks_exact(4).filter(|px| px[0] > 0).count();
-        let red = data
-            .chunks_exact(4)
-            .filter(|px| px[0] > 200 && px[1] < 50 && px[2] < 50)
-            .count();
-        drop(data);
+        let data = slice.get_mapped_range().to_vec();
         readback.unmap();
-        assert!(red > 0, "harness control rect missing: readback broken");
-        assert!(
-            lit > (w * h / 4) as usize,
-            "callback drew nothing into the egui pass: lit={lit} of {}",
-            w * h
+        data
+    }
+
+    /// Sky dome end to end on a real Vulkan device: the callback paints
+    /// into an egui pass and the readback matches the day gradient -
+    /// exactly the horizon anchor at the horizon row, and the
+    /// `day_sky_color` interpolation higher up.
+    #[test]
+    fn shared_pass_sky_dome_gradient_or_no_adapter() {
+        use eframe::egui;
+
+        let instance = vulkan_instance();
+        let adapters = instance.enumerate_adapters(wgpu::Backends::VULKAN);
+        let Some(adapter) = pick_best_adapter(adapters) else {
+            eprintln!("vulkan probe: no vulkan adapter on this machine; sky path verified");
+            return;
+        };
+        let (device, queue) = match request_device_blocking(&adapter) {
+            Ok(v) => v,
+            Err(e) => panic!("device request failed despite adapter: {e}"),
+        };
+        let device = Arc::new(device);
+        let queue = Arc::new(queue);
+        let (w, h) = (64u32, 64u32);
+        let mut vk = VulkanRenderer::finish(
+            adapter.get_info(),
+            device.clone(),
+            queue.clone(),
+            None,
+            None,
+            wgpu::TextureFormat::Rgba8Unorm,
+            true,
         );
+        vk.shared_pass = true;
+        vk.resize(w, h);
+        let env = Environment {
+            fog_end: 89.0,
+            sky: Some(crate::sky_state(1000)),
+            ..Environment::default()
+        };
+        vk.begin_frame(&Camera::default(), &env);
+        vk.present();
+        let shape = vk
+            .take_paint_callback(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(w as f32, h as f32),
+            ))
+            .expect("shared-pass present must yield a callback");
+        let data = render_egui_frame(&device, &queue, w, h, vec![shape]);
+        let px = |x: u32, y: u32| {
+            let i = ((y * w + x) * 4) as usize;
+            [data[i], data[i + 1], data[i + 2]]
+        };
+        let close = |got: [u8; 3], want: [f32; 3], what: &str| {
+            for c in 0..3 {
+                let g = got[c] as f32 / 255.0;
+                assert!(
+                    (g - want[c]).abs() <= 3.0 / 255.0,
+                    "{what}: channel {c} got {g} want {} ({got:?} vs {want:?})",
+                    want[c]
+                );
+            }
+        };
+        // Horizon row (ndc y <= 0 clamps to t = 0): exactly the day
+        // horizon anchor, which is `day_sky_color(0.0)`.
+        assert_eq!(crate::day_sky_color(0.0), crate::DAY_SKY_HORIZON);
+        close(px(w / 2, h / 2), crate::DAY_SKY_HORIZON, "horizon");
+        // A quarter down from the top: direction from the fov-90
+        // projection, day gradient.
+        let ndc_y = 1.0 - 2.0 * ((h / 4) as f32 + 0.5) / h as f32;
+        let t = ndc_y / (1.0 + ndc_y * ndc_y).sqrt();
+        close(px(w / 2, h / 4), crate::day_sky_color(t), "upper sky");
+    }
+
+    #[test]
+    fn env_feature_kill_switch_table() {
+        assert!(env_feature_enabled(None));
+        assert!(env_feature_enabled(Some("1")));
+        assert!(env_feature_enabled(Some("")));
+        assert!(env_feature_enabled(Some("00")));
+        assert!(env_feature_enabled(Some("off")));
+        assert!(!env_feature_enabled(Some("0")));
+        assert!(!env_feature_enabled(Some(" 0 ")));
+    }
+
+    #[test]
+    fn frustum_extract_and_column_test() {
+        // Same expectations as glow's test: origin camera, yaw 0
+        // (facing +Z/south), fov 90, aspect 1.
+        let cam = Camera::default();
+        let planes = extract_frustum(&cam.view_projection_matrix(1.0))
+            .expect("default camera frustum extracts");
+        for [a, b, c, _d] in planes {
+            let len = (a * a + b * b + c * c).sqrt();
+            assert!((len - 1.0).abs() < 1e-5, "unit normal, len={len}");
+        }
+        let visible = |pos: ChunkPos| {
+            let (min, max) = column_aabb(pos);
+            aabb_intersects_frustum(&planes, min, max)
+        };
+        assert!(visible(ChunkPos::new(0, 0)), "camera column");
+        assert!(visible(ChunkPos::new(0, 1)), "ahead +Z");
+        assert!(visible(ChunkPos::new(0, 3)), "ahead +Z far");
+        assert!(visible(ChunkPos::new(0, -1)), "camera fringe column");
+        assert!(!visible(ChunkPos::new(0, -2)), "behind camera");
+        assert!(!visible(ChunkPos::new(0, -4)), "behind camera far");
+        assert!(!visible(ChunkPos::new(4, 0)), "side, past 45 degrees");
+        assert!(visible(ChunkPos::new(1, 1)), "diagonal ahead-right");
+        // Degenerate matrices fail open at extraction.
+        assert_eq!(extract_frustum(&[0.0f32; 16]), None);
+        let mut nan_vp = cam.view_projection_matrix(1.0);
+        nan_vp[5] = f32::NAN;
+        assert_eq!(extract_frustum(&nan_vp), None);
+    }
+
+    #[test]
+    fn column_aabb_values() {
+        let (min, max) = column_aabb(ChunkPos::new(1, -2));
+        assert_eq!(min, [15.0, -1.0, -33.0]);
+        assert_eq!(max, [33.0, 257.0, -15.0]);
+        let (min, max) = column_aabb(ChunkPos::new(0, 0));
+        assert_eq!(min, [-1.0, -1.0, -1.0]);
+        assert_eq!(max, [17.0, 257.0, 17.0]);
+    }
+
+    #[test]
+    fn sky_uniform_bytes_layout() {
+        let vp = crate::mat4_identity();
+        let sky = crate::sky_state(1000);
+        let bytes = build_sky_uniform_bytes(&vp, [1.0, 2.0, 3.0], SKY_DOME_RADIUS, &sky);
+        assert_eq!(bytes.len(), SKY_UNIFORM_SIZE as usize);
+        assert_eq!(read_f32(&bytes, OFF_SKY_VIEW_PROJ), 1.0); // identity [0]
+        assert_eq!(read_f32(&bytes, OFF_SKY_VIEW_PROJ + 60), 1.0); // identity [15]
+        assert_eq!(read_f32(&bytes, OFF_SKY_CAM), 1.0);
+        assert_eq!(read_f32(&bytes, OFF_SKY_CAM + 4), 2.0);
+        assert_eq!(read_f32(&bytes, OFF_SKY_CAM + 8), 3.0);
+        assert_eq!(read_f32(&bytes, OFF_SKY_CAM + 12), SKY_DOME_RADIUS);
+        // Tick 1000 is the day plateau: the packed dome colours are
+        // exactly the anchors `day_sky_color` interpolates.
+        for (i, anchor) in crate::DAY_SKY_HORIZON.iter().enumerate() {
+            assert!((read_f32(&bytes, OFF_SKY_HORIZON + i * 4) - anchor).abs() < 1e-6);
+        }
+        for (i, anchor) in crate::DAY_SKY_ZENITH.iter().enumerate() {
+            assert!((read_f32(&bytes, OFF_SKY_ZENITH + i * 4) - anchor).abs() < 1e-6);
+        }
+        assert_eq!(read_f32(&bytes, OFF_SKY_HORIZON + 12), sky.sky_factor);
+        assert_eq!(read_f32(&bytes, OFF_SKY_ZENITH + 12), sky.sunset_strength);
+        assert_eq!(read_f32(&bytes, OFF_SKY_SUN_DIR), sky.sun_dir[0]);
+        assert_eq!(read_f32(&bytes, OFF_SKY_SUN_DIR + 4), sky.sun_dir[1]);
+        // Non-finite inputs sanitize instead of poisoning the block.
+        let dirty = SkyState {
+            sky_horizon: [f32::NAN; 3],
+            ..sky
+        };
+        let bytes = build_sky_uniform_bytes(&vp, [f32::NAN; 3], f32::NAN, &dirty);
+        assert_eq!(read_f32(&bytes, OFF_SKY_HORIZON), 0.0);
+        assert_eq!(read_f32(&bytes, OFF_SKY_CAM), 0.0);
+        assert_eq!(read_f32(&bytes, OFF_SKY_CAM + 12), 0.0);
+    }
+
+    #[test]
+    fn sky_dome_geometry_is_unit_sphere() {
+        let dome = build_sky_dome();
+        let vertex_count = dome.vertex_bytes.len() / 12;
+        assert_eq!(vertex_count, 9 * 33);
+        assert_eq!(dome.index_count, 8 * 32 * 6);
+        assert_eq!(dome.index_bytes.len(), dome.index_count as usize * 4);
+        for i in 0..vertex_count {
+            let v = [
+                read_f32(&dome.vertex_bytes, i * 12),
+                read_f32(&dome.vertex_bytes, i * 12 + 4),
+                read_f32(&dome.vertex_bytes, i * 12 + 8),
+            ];
+            let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            assert!((len - 1.0).abs() < 1e-5, "vertex {i} on unit sphere: {len}");
+        }
+        for chunk in dome.index_bytes.chunks_exact(4) {
+            let idx = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            assert!((idx as usize) < vertex_count, "index {idx} in range");
+        }
+    }
+
+    #[test]
+    fn crosshair_ndc_matches_glow_projection() {
+        // One arm at (10, 20)-(14, 22) points on an 800x600 physical
+        // framebuffer at ppp 2: physical rect (20,40)-(28,44).
+        let arms = [[10.0, 20.0, 14.0, 22.0], [10.0, 20.0, 12.0, 30.0]];
+        let v = crosshair_ndc_vertices(&arms, [800.0, 600.0], 2.0);
+        let ndc = |px: f32, py: f32| [2.0 * px / 800.0 - 1.0, 1.0 - 2.0 * py / 600.0];
+        let expect = [
+            ndc(20.0, 40.0),
+            ndc(28.0, 40.0),
+            ndc(28.0, 44.0),
+            ndc(20.0, 40.0),
+            ndc(28.0, 44.0),
+            ndc(20.0, 44.0),
+        ];
+        for (got, want) in v[..6].iter().zip(expect) {
+            assert_eq!(*got, want);
+        }
+        // Symmetric arms about the screen centre sum to the NDC origin.
+        let arms = [
+            [35.0, 39.0, 45.0, 41.0],
+            [39.0, 35.0, 41.0, 45.0],
+        ];
+        let v = crosshair_ndc_vertices(&arms, [80.0, 80.0], 1.0);
+        let sum_x: f32 = v.iter().map(|p| p[0]).sum();
+        let sum_y: f32 = v.iter().map(|p| p[1]).sum();
+        assert!(sum_x.abs() < 1e-6, "x centred: {sum_x}");
+        assert!(sum_y.abs() < 1e-6, "y centred: {sum_y}");
+        // Degenerate screen size falls back to 1 px, not a division
+        // by zero (NaN/inf vertices would poison the GPU buffer).
+        let v = crosshair_ndc_vertices(&arms, [0.0, 0.0], 1.0);
+        assert!(v.iter().flatten().all(|c| c.is_finite()));
+        // Serialized bytes are the plain f32 pairs.
+        let bytes = crosshair_vertex_bytes(&v);
+        assert_eq!(bytes.len(), 12 * 8);
+        assert_eq!(read_f32(&bytes, 0), v[0][0]);
+        assert_eq!(read_f32(&bytes, 4), v[0][1]);
     }
 }

@@ -1443,8 +1443,11 @@ pub enum UiScreen {
     Chest,
     /// Furnace container (input/fuel/result).
     Furnace,
+    /// Anvil container (repair / rename / combine). Drawn by
+    /// [`ScreensUi::draw_with_container`] with an [`AnvilPanel`].
+    Anvil,
     /// Dispatch-log stub container for GUI blocks whose screens
-    /// land in a later lane (enchanting, brewing, beacon, anvil,
+    /// land in a later lane (enchanting, brewing, beacon,
     /// dispenser/dropper, hopper).
     ContainerStub,
 }
@@ -1526,6 +1529,8 @@ pub struct ScreensUi {
     dispenser_bg_tried: bool,
     hopper_bg: Option<TextureHandle>,
     hopper_bg_tried: bool,
+    anvil_bg: Option<TextureHandle>,
+    anvil_bg_tried: bool,
     /// Creative-grid page (45 entries per page, wheel-scrolled).
     inv_creative_page: usize,
     // Runtime-loaded locale.
@@ -1571,6 +1576,8 @@ impl ScreensUi {
             dispenser_bg_tried: false,
             hopper_bg: None,
             hopper_bg_tried: false,
+            anvil_bg: None,
+            anvil_bg_tried: false,
             inv_creative_page: 0,
             lang: LangMap::new("en_US"),
             lang_loaded_locale: String::new(),
@@ -1700,6 +1707,15 @@ impl ScreensUi {
                 "mc189-screens-hopper",
                 assets_root,
                 "gui/container/hopper.png",
+            );
+        }
+        if !self.anvil_bg_tried {
+            self.anvil_bg_tried = true;
+            self.anvil_bg = load_texture_from(
+                ctx,
+                "mc189-screens-anvil",
+                assets_root,
+                "gui/container/anvil.png",
             );
         }
         if !self.lang_tried || self.lang_loaded_locale != locale {
@@ -3083,18 +3099,23 @@ pub enum ContainerKind {
     EnderChest,
     Furnace,
     /// Dispenser/dropper-geometry stub (also used for the
-    /// enchanting/brewing/beacon/anvil stubs).
+    /// enchanting/brewing/beacon stubs).
     DispenserLike,
     /// Hopper-geometry stub.
     HopperLike,
+    /// Anvil (repair / rename / combine). Draws the anvil panel
+    /// extras (name field, cost text, arrow overlay) when
+    /// [`ScreensUi::draw_with_container`] is given an [`AnvilPanel`].
+    Anvil,
 }
 
 /// Panel size (GUI px) per container kind.
 pub fn container_panel_size(kind: ContainerKind) -> (f32, f32) {
     match kind {
-        ContainerKind::CraftingTable | ContainerKind::Furnace | ContainerKind::DispenserLike => {
-            (176.0, 166.0)
-        }
+        ContainerKind::CraftingTable
+        | ContainerKind::Furnace
+        | ContainerKind::DispenserLike
+        | ContainerKind::Anvil => (176.0, 166.0),
         ContainerKind::Chest | ContainerKind::EnderChest => (176.0, 168.0),
         ContainerKind::HopperLike => (176.0, 133.0),
     }
@@ -3222,6 +3243,31 @@ pub fn container_cells(kind: ContainerKind, bg_min: Pos2) -> Vec<ContainerCell> 
                 ContainerSlot::Result,
             ));
         }
+        ContainerKind::Anvil => {
+            // ContainerRepair slots (27,47) (76,47) (134,47);
+            // cells are the 18x18 pattern bounds (slot - 1).
+            cells.push(container_cell(
+                bg_min,
+                26.0,
+                46.0,
+                INV_PITCH,
+                ContainerSlot::Container(0),
+            ));
+            cells.push(container_cell(
+                bg_min,
+                75.0,
+                46.0,
+                INV_PITCH,
+                ContainerSlot::Container(1),
+            ));
+            cells.push(container_cell(
+                bg_min,
+                133.0,
+                46.0,
+                INV_PITCH,
+                ContainerSlot::Result,
+            ));
+        }
         ContainerKind::Chest | ContainerKind::EnderChest => {
             for i in 0..27 {
                 let (cx, cy) = (
@@ -3273,6 +3319,26 @@ pub fn container_slot_at(cells: &[ContainerCell], pos: Pos2) -> Option<Container
     cells.iter().find(|c| c.rect.contains(pos)).map(|c| c.slot)
 }
 
+/// Live anvil panel data for [`ScreensUi::draw_with_container`]: the
+/// name field contents plus the recomputed cost the screen displays.
+#[derive(Clone, Copy, Debug)]
+pub struct AnvilPanel<'a> {
+    /// Name-field text.
+    pub name: &'a str,
+    /// Cursor as a character index into `name`.
+    pub cursor: usize,
+    /// Whether the field owns keyboard input (click to focus).
+    pub focused: bool,
+    /// Level cost (`0` hides the cost line).
+    pub cost: i32,
+    /// Whether the result slot holds a stack.
+    pub has_output: bool,
+    /// Whether the result can be taken now (affordability/cap rules).
+    pub can_take: bool,
+    /// Creative ignores the 40-level cap (cost line stays green).
+    pub creative: bool,
+}
+
 /// Click intent returned by [`ScreensUi::draw_with_container`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum ContainerUiEvent {
@@ -3285,6 +3351,10 @@ pub enum ContainerUiEvent {
     },
     /// Result slot clicked: take the result onto the cursor.
     TakeResult,
+    /// Anvil name-field edits, in event order.
+    NameEdits(Vec<mc189_sim::anvil::NameEdit>),
+    /// Anvil name-field focus changed (click inside/outside the field).
+    NameFocus(bool),
 }
 
 /// Resolve one container-screen click (same precedence as
@@ -3353,6 +3423,120 @@ pub fn container_click_intent(
     }
 }
 
+/// Anvil name-field rect in screen points (`GuiRepair`: 62,24 103x12
+/// relative to the panel origin). The texture's field background is the
+/// 110x16 graphic at (59,20).
+pub fn anvil_name_field_rect(bg_min: Pos2) -> Rect {
+    Rect::from_min_size(pos2(bg_min.x + 62.0, bg_min.y + 24.0), vec2(103.0, 12.0))
+}
+
+/// Text-field edits decoded from this frame's egui events
+/// (`GuiTextField.textboxKeyTyped` subset: text, backspace, delete and
+/// cursor movement). Empty when the field is not focused.
+fn anvil_name_edits(ctx: &Context, focused: bool) -> Vec<mc189_sim::anvil::NameEdit> {
+    use mc189_sim::anvil::NameEdit;
+    if !focused {
+        return Vec::new();
+    }
+    ctx.input(|input| {
+        let mut edits = Vec::new();
+        for event in &input.events {
+            match event {
+                Event::Text(text) => edits.push(NameEdit::Insert(text.clone())),
+                Event::Key {
+                    key,
+                    pressed: true,
+                    ..
+                } => match key {
+                    Key::Backspace => edits.push(NameEdit::Backspace),
+                    Key::Delete => edits.push(NameEdit::Delete),
+                    Key::ArrowLeft => edits.push(NameEdit::Left),
+                    Key::ArrowRight => edits.push(NameEdit::Right),
+                    Key::Home => edits.push(NameEdit::Home),
+                    Key::End => edits.push(NameEdit::End),
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        edits
+    })
+}
+
+/// Visible name slice that keeps the cursor in view inside `max_width`,
+/// plus the cursor's x offset (the `GuiTextField.lineScrollOffset` rule
+/// without selection).
+fn anvil_visible_text(
+    bitmap: &BitmapText,
+    text: &str,
+    cursor: usize,
+    max_width: f32,
+) -> (String, f32) {
+    let chars: Vec<char> = text.chars().collect();
+    let cursor = cursor.min(chars.len());
+    let mut start = 0;
+    while start < cursor {
+        let before: String = chars[start..cursor].iter().collect();
+        if bitmap.width(&before) <= max_width {
+            break;
+        }
+        start += 1;
+    }
+    let mut visible = String::new();
+    for c in &chars[start..] {
+        let mut candidate = visible.clone();
+        candidate.push(*c);
+        if bitmap.width(&candidate) > max_width {
+            break;
+        }
+        visible = candidate;
+    }
+    let before: String = chars[start..cursor].iter().collect();
+    (visible, bitmap.width(&before).min(max_width))
+}
+
+/// Vanilla `GuiTextField` cursor blink (6 ticks on, 6 off at 20 tps).
+fn anvil_cursor_blink(ctx: &Context) -> bool {
+    let time = ctx.input(|input| input.time);
+    ((time * 10.0 / 3.0) as i64) % 2 == 0
+}
+
+/// Cost line drawn by the anvil screen: `None` when hidden, else the
+/// text and colour. Mirrors `GuiRepair.drawGuiContainerForegroundLayer`:
+/// 40+ levels in survival always show "Too Expensive!" in red; otherwise
+/// the cost shows only when the result slot holds a stack, green when it
+/// can be taken and red when it cannot.
+pub fn anvil_cost_line(
+    lang: &LangMap,
+    cost: i32,
+    has_output: bool,
+    can_take: bool,
+    creative: bool,
+) -> Option<(String, (u8, u8, u8))> {
+    if cost <= 0 {
+        return None;
+    }
+    if cost >= mc189_sim::anvil::ANVIL_COST_LIMIT && !creative {
+        return Some((
+            lang.get_or("container.repair.expensive", "Too Expensive!")
+                .to_string(),
+            (255, 96, 96),
+        ));
+    }
+    if !has_output {
+        return None;
+    }
+    Some((
+        lang.get_or("container.repair.cost", "Enchantment Cost: %1$d")
+            .replace("%1$d", &cost.to_string()),
+        if can_take {
+            (128, 255, 32)
+        } else {
+            (255, 96, 96)
+        },
+    ))
+}
+
 impl ScreensUi {
     /// Draw a container screen (crafting/chest/furnace/stub) over
     /// the live world and return at most one click intent.
@@ -3376,6 +3560,7 @@ impl ScreensUi {
         hotbar_key: Option<u8>,
         burn_progress: f32,
         cook_progress: f32,
+        anvil: Option<AnvilPanel<'_>>,
     ) -> (Option<ContainerUiEvent>, Option<UiAction>) {
         self.ensure_assets(ctx, assets_root, &settings.language.clone());
         self.bitmap.ensure(ctx, assets_root, "mc189-screens-font");
@@ -3400,7 +3585,29 @@ impl ScreensUi {
             middle_pressed: input.middle_pressed,
             shift: input.shift,
         };
-        let event = container_click_intent(&cells_layout, bg_rect, hotbar_key, &pointer_frame);
+        let mut event = container_click_intent(&cells_layout, bg_rect, hotbar_key, &pointer_frame);
+        // Anvil name field: typed text wins over a same-frame click; a
+        // click in the field focuses it, any other panel click unfocuses
+        // (GuiTextField.canLoseFocus) through the slot event handler.
+        if kind == ContainerKind::Anvil {
+            if let Some(panel) = anvil {
+                let can_type = panel.focused && container_slots.first().is_some_and(|s| s.is_some());
+                let edits = anvil_name_edits(ctx, can_type);
+                if !edits.is_empty() {
+                    event = Some(ContainerUiEvent::NameEdits(edits));
+                } else if input.primary_pressed {
+                    match input.pointer {
+                        Some(p) if anvil_name_field_rect(bg_min).contains(p) => {
+                            event = Some(ContainerUiEvent::NameFocus(true));
+                        }
+                        Some(_) if event.is_none() => {
+                            event = Some(ContainerUiEvent::NameFocus(false));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
         // --- panel background --------------------------------------
         let bg_tex = match kind {
             ContainerKind::CraftingTable => self.crafting_bg.clone(),
@@ -3408,6 +3615,7 @@ impl ScreensUi {
             ContainerKind::Furnace => self.furnace_bg.clone(),
             ContainerKind::DispenserLike => self.dispenser_bg.clone(),
             ContainerKind::HopperLike => self.hopper_bg.clone(),
+            ContainerKind::Anvil => self.anvil_bg.clone(),
         };
         match bg_tex {
             Some(tex) => {
@@ -3473,9 +3681,58 @@ impl ScreensUi {
                 }
             }
         }
+        // Anvil extras (GuiRepair): name-field background at (59,20)
+        // (enabled graphic y=166, disabled y=182) and the arrow overlay
+        // at (99,45) while an input exists and the result is empty.
+        if kind == ContainerKind::Anvil {
+            if let Some(tex) = self.anvil_bg.clone() {
+                let tex_w = tex.size_vec2().x.max(1.0);
+                let tex_h = tex.size_vec2().y.max(1.0);
+                let has_left = container_slots.first().is_some_and(|s| s.is_some());
+                let field_v = if has_left { 166.0 } else { 182.0 };
+                let field_uv = Rect::from_min_max(
+                    pos2(0.0, field_v / tex_h),
+                    pos2(110.0 / tex_w, (field_v + 16.0) / tex_h),
+                );
+                painter.image(
+                    tex.id(),
+                    Rect::from_min_size(pos2(bg_min.x + 59.0, bg_min.y + 20.0), vec2(110.0, 16.0)),
+                    field_uv,
+                    Color32::WHITE,
+                );
+                let has_right = container_slots.get(1).is_some_and(|s| s.is_some());
+                if (has_left || has_right) && result.is_none() {
+                    let arrow_uv = Rect::from_min_max(
+                        pos2(176.0 / tex_w, 0.0),
+                        pos2(204.0 / tex_w, 21.0 / tex_h),
+                    );
+                    painter.image(
+                        tex.id(),
+                        Rect::from_min_size(
+                            pos2(bg_min.x + 99.0, bg_min.y + 45.0),
+                            vec2(28.0, 21.0),
+                        ),
+                        arrow_uv,
+                        Color32::WHITE,
+                    );
+                }
+            }
+        }
         // --- titles --------------------------------------------------
         let title_rgb = (63, 63, 63);
-        if kind == ContainerKind::Furnace {
+        if kind == ContainerKind::Anvil {
+            // GuiRepair draws the title at (60,6), colour 4210752.
+            self.bitmap.draw_left_top(
+                ctx,
+                &painter,
+                bg_min.x + 60.0,
+                bg_min.y + 6.0,
+                1.0,
+                title,
+                (64, 64, 64),
+                false,
+            );
+        } else if kind == ContainerKind::Furnace {
             shadowed_text(
                 &mut self.bitmap,
                 ctx,
@@ -3496,7 +3753,7 @@ impl ScreensUi {
                 false,
             );
         }
-        if kind != ContainerKind::HopperLike {
+        if kind != ContainerKind::HopperLike && kind != ContainerKind::Anvil {
             let main_y = match kind {
                 ContainerKind::Chest | ContainerKind::EnderChest => 85.0,
                 _ => 83.0,
@@ -3511,6 +3768,66 @@ impl ScreensUi {
                 title_rgb,
                 false,
             );
+        }
+        // Anvil name text and level cost (GuiRepair foreground layer:
+        // field text at (62,24), cost right-aligned at y=67 with a
+        // three-pass shadow).
+        if kind == ContainerKind::Anvil {
+            if let Some(panel) = anvil {
+                let field_pos = pos2(bg_min.x + 62.0, bg_min.y + 24.0);
+                let (visible, cursor_x) =
+                    anvil_visible_text(&self.bitmap, panel.name, panel.cursor, 103.0);
+                self.bitmap.draw_left_top(
+                    ctx,
+                    &painter,
+                    field_pos.x,
+                    field_pos.y,
+                    1.0,
+                    &visible,
+                    (255, 255, 255),
+                    true,
+                );
+                if panel.focused && anvil_cursor_blink(ctx) {
+                    painter.rect_filled(
+                        Rect::from_min_size(
+                            pos2(field_pos.x + cursor_x, field_pos.y),
+                            vec2(1.0, 9.0),
+                        ),
+                        Rounding::ZERO,
+                        Color32::from_rgb(212, 212, 212),
+                    );
+                }
+                if let Some((cost_text, color)) = anvil_cost_line(
+                    &self.lang,
+                    panel.cost,
+                    panel.has_output,
+                    panel.can_take,
+                    panel.creative,
+                ) {
+                    let x = bg_min.x + bg_w - 8.0 - self.bitmap.width(&cost_text);
+                    let y = bg_min.y + 67.0;
+                    let shadow = (
+                        (color.0 & 0xFC) >> 2,
+                        (color.1 & 0xFC) >> 2,
+                        (color.2 & 0xFC) >> 2,
+                    );
+                    for (dx, dy) in [(0.0, 1.0), (1.0, 0.0), (1.0, 1.0)] {
+                        self.bitmap.draw_left_top(
+                            ctx,
+                            &painter,
+                            x + dx,
+                            y + dy,
+                            1.0,
+                            &cost_text,
+                            shadow,
+                            false,
+                        );
+                    }
+                    self.bitmap.draw_left_top(
+                        ctx, &painter, x, y, 1.0, &cost_text, color, false,
+                    );
+                }
+            }
         }
         // --- stacks --------------------------------------------------
         let stack_at = |slot: ContainerSlot| -> Option<mc189_sim::inventory::ItemStack> {
@@ -3531,7 +3848,9 @@ impl ScreensUi {
             if input.pointer.is_some_and(|p| cell.rect.contains(p)) {
                 hovered_stack = Some(stack.clone());
             }
-            let icon_rect = if cell.slot == ContainerSlot::Result {
+            let icon_rect = if cell.slot == ContainerSlot::Result
+                && kind != ContainerKind::Anvil
+            {
                 Rect::from_min_size(
                     pos2(cell.rect.min.x + 5.0, cell.rect.min.y + 5.0),
                     vec2(16.0, 16.0),
@@ -3687,6 +4006,68 @@ mod container_geometry_tests {
         assert_eq!(
             rect_of(&hopper, ContainerSlot::PlayerMain(9)).min,
             pos2(7.0, 50.0)
+        );
+    }
+
+    #[test]
+    fn anvil_layout_matches_texture() {
+        let cells = container_cells(ContainerKind::Anvil, Pos2::ZERO);
+        // ContainerRepair slots (27,47) (76,47) (134,47), pattern
+        // bounds at -1; the anvil result slot is a normal 18x18.
+        assert_eq!(
+            rect_of(&cells, ContainerSlot::Container(0)).min,
+            pos2(26.0, 46.0)
+        );
+        assert_eq!(
+            rect_of(&cells, ContainerSlot::Container(1)).min,
+            pos2(75.0, 46.0)
+        );
+        let result = rect_of(&cells, ContainerSlot::Result);
+        assert_eq!(result.min, pos2(133.0, 46.0));
+        assert_eq!(result.size(), vec2(18.0, 18.0));
+        assert_eq!(
+            rect_of(&cells, ContainerSlot::PlayerMain(9)).min,
+            pos2(7.0, 83.0)
+        );
+        assert_eq!(
+            rect_of(&cells, ContainerSlot::PlayerHotbar(8)).min,
+            pos2(151.0, 141.0)
+        );
+        assert_eq!(container_panel_size(ContainerKind::Anvil), (176.0, 166.0));
+        assert_eq!(
+            container_texture_uv(ContainerKind::Anvil),
+            (0.0, 0.0, 176.0, 166.0)
+        );
+        assert_eq!(
+            anvil_name_field_rect(Pos2::ZERO),
+            Rect::from_min_size(pos2(62.0, 24.0), vec2(103.0, 12.0))
+        );
+    }
+
+    #[test]
+    fn anvil_cost_line_rules() {
+        let lang = LangMap::new("en_US");
+        // No cost / no output hides the line.
+        assert_eq!(anvil_cost_line(&lang, 0, false, false, false), None);
+        assert_eq!(anvil_cost_line(&lang, 3, false, false, false), None);
+        // Affordable result: green.
+        let (text, color) = anvil_cost_line(&lang, 3, true, true, false).expect("cost line");
+        assert_eq!(text, "Enchantment Cost: 3");
+        assert_eq!(color, (128, 255, 32));
+        // Result that cannot be taken: red.
+        assert_eq!(
+            anvil_cost_line(&lang, 3, true, false, false).map(|line| line.1),
+            Some((255, 96, 96))
+        );
+        // 40+ in survival: "Too Expensive!" even without an output.
+        let (text, color) = anvil_cost_line(&lang, 40, false, false, false).expect("expensive");
+        assert_eq!(text, "Too Expensive!");
+        assert_eq!(color, (255, 96, 96));
+        // Creative ignores the cap.
+        assert_eq!(anvil_cost_line(&lang, 40, false, true, true), None);
+        assert_eq!(
+            anvil_cost_line(&lang, 40, true, true, true).map(|line| line.1),
+            Some((128, 255, 32))
         );
     }
 
@@ -3860,7 +4241,8 @@ impl ScreensUi {
             UiScreen::CraftingTable
             | UiScreen::Chest
             | UiScreen::Furnace
-            | UiScreen::ContainerStub => None,
+            | UiScreen::ContainerStub
+            | UiScreen::Anvil => None,
         }
     }
 

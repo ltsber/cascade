@@ -3,6 +3,7 @@
 //! Modules:
 //! - [`collision`] — axis-separated AABB entity movement against
 //!   [`player::BlockWorld`] (`move_entity` / `move_entity_sneak`).
+//! - [`anvil`] — anvil repair/rename/combine container model.
 //! - [`inventory`] — inventory and item-stack handling.
 //! - [`entities`] — entity core types and AI goals.
 //! - [`redstone`] — redstone power model.
@@ -20,6 +21,7 @@ pub mod animal_rabbit_squid_bat;
 pub mod animal_sounds;
 pub mod animal_spawn;
 pub mod animals;
+pub mod anvil;
 pub mod breaking;
 pub mod collision;
 pub mod combat;
