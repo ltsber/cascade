@@ -487,8 +487,9 @@ fn norm_u16(x: f32) -> u16 {
 /// Vertex UV for unit-quad coords (`cu`, `cv`, cv=0 at sprite
 /// bottom) inside pixel rect `[x, y, w, h]`. Mirrors
 /// `mesher::sprite_uv`: half-texel inset, v flipped for the glow
-/// backend's vertical upload flip.
-fn uv_in_rect(rect: [u16; 4], aw: u32, ah: u32, cu: f32, cv: f32) -> [u16; 2] {
+/// backend's vertical upload flip. Shared with the world item-entity
+/// mesh builder (`item_entity`).
+pub(crate) fn uv_in_rect(rect: [u16; 4], aw: u32, ah: u32, cu: f32, cv: f32) -> [u16; 2] {
     let aw = aw.max(1) as f32;
     let ah = ah.max(1) as f32;
     let (x, y, w, h) = (

@@ -22,6 +22,7 @@
 // fixes it, rather than adding allows inside `screens_ui.rs`.
 mod hand;
 mod hud;
+mod item_entity;
 #[allow(dead_code)]
 mod panorama;
 mod panorama_gl;
