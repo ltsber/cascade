@@ -16,8 +16,11 @@
 //! | heart container | (16, 0, 9, 9) | 54 | `(40,40,40)` x34, black x20 |
 //! | heart full | (52, 0, 9, 9) | 34 | `(255,19,19)` x26, `(187,19,19)` x7 |
 //! | heart half | (61, 0, 9, 9) | 20 | `(255,19,19)` x15 (left half) |
-//! | poison heart full | (70, 0, 9, 9) | 34 | `(255,161,161)` x26, `(222,161,161)` x7 |
-//! | poison heart half | (79, 0, 9, 9) | 20 | `(255,161,161)` x15 (left half) |
+//! | poison heart full | (88, 0, 9, 9) | 34 | `(148,120,24)` x16, `(139,135,18)` x10 |
+//! | poison heart half | (97, 0, 9, 9) | 20 | `(148,120,24)` x9, `(139,135,18)` x6 |
+//! | blink overlay full/half | (70, 0, 9, 9)/(79, 0, 9, 9) | 34/20 | `(255,161,161)` x26/x15 |
+//! | armor empty/half/full | (16, 9, 9, 9)/(25, 9, 9, 9)/(34, 9, 9, 9) | 61/63/63 | grey/silver outline |
+//! | air bubble full/pop | (16, 18, 9, 9)/(25, 18, 9, 9) | 39/23 | blue `(0,148,255)`, black rim |
 //! | hunger container | (16, 27, 9, 9) | 41 | black x21, `(40,40,40)` x20 |
 //! | hunger full | (52, 27, 9, 9) | 20 | meat `(212,42,42)`/`(184,132,88)`, bone tip white |
 //! | hunger half | (61, 27, 9, 9) | 14 | `(178,24,24)` x4, `(212,42,42)` x2 |
@@ -26,21 +29,20 @@
 //! | hotbar frame | (0, 0, 182, 22) in `widgets.png` | 4004/4004 | black rows y0/y21 x182, slot `(39,37,5,186)` x1167 |
 //! | hotbar selection | (0, 22, 24, 24) in `widgets.png` | 320 | black outer frame, white/grey border, transparent centre |
 //!
-//! Cross-check vs the remembered 1.8.9 layout: heart container/full/half,
-//! hunger container/full/half, XP strips at y64/y69, hotbar and selection
-//! in `widgets.png` all MATCH. Poison hearts are the pale-pink pair at
-//! (70, 0)/(79, 0): the container row shows the poison offset directly —
-//! normal container (16, 0), blink container (25, 0), poison container
-//! (34, 0), poison blink (43, 0) — i.e. +18 texels for poison, and the
-//! foreground pairs follow the same +18 (52→70 full, 61→79 half). The
-//! orange-brown pair at (88, 9)/(97, 9) in the y=9 row (whose half mask
-//! is a *right* half, and whose row duplicates the heart containers at
-//! (52, 9)) belongs to the mount-health group, not the player poison
-//! hearts, and is left unused. Template matching also found the unused
-//! effect-tinted foreground pairs in row y=0 (olive (88, 0), tan
-//! (106, 0), near-black (124, 0), grey (142, 0)), gold absorbing hearts
-//! at (160, 0), the matching drumstick effect pairs in row y=27, and a
-//! darker hardcore row at y=45; none are used (no state for them in
+//! Cross-check vs the 1.8.9 sources (`GuiIngame.renderPlayerStats`):
+//! heart container/full/half, hunger container/full/half, XP strips at
+//! y64/y69, hotbar and selection in `widgets.png` all MATCH. The heart
+//! container is always (16, 0) — or (25, 0) while the post-damage blink
+//! flag is set, no poison offset there; the foreground is (52, 0)/
+//! (61, 0) normally, (88, 0)/(97, 0) under poison and (124, 0)/
+//! (133, 0) under wither. The blink overlay of the previous health uses
+//! (70, 0)/(79, 0), (106, 0)/(115, 0) and (142, 0)/(151, 0) resp.; gold
+//! absorbing hearts are at (144, 0)/(153, 0) full/half and (160, 0)
+//! when odd. Armor icons are (16, 9)/(25, 9)/(34, 9) (empty/half/full),
+//! air bubbles (16, 18) full and (25, 18) popping, and the mount-health
+//! pair is (88, 9)/(97, 9). The matching drumstick effect pairs sit in
+//! row y=27 and a darker hardcore row at y=45; the wither/absorption/
+//! mount/effect sprites are not drawn yet (no state for them in
 //! [`HudState`]).
 //!
 //! # Layout and scale
@@ -130,14 +132,29 @@ impl SpriteRect {
 
 /// `icons.png` heart container (dark outline heart, drawn under every slot).
 pub const HEART_CONTAINER: SpriteRect = SpriteRect::new(16, 0, 9, 9);
+/// `icons.png` heart container while the post-damage blink flag is set.
+pub const HEART_CONTAINER_BLINK: SpriteRect = SpriteRect::new(25, 0, 9, 9);
 /// `icons.png` full red heart.
 pub const HEART_FULL: SpriteRect = SpriteRect::new(52, 0, 9, 9);
 /// `icons.png` half red heart (left half).
 pub const HEART_HALF: SpriteRect = SpriteRect::new(61, 0, 9, 9);
-/// `icons.png` full poison heart (pale-pink pair, +18 from normal).
-pub const HEART_POISON_FULL: SpriteRect = SpriteRect::new(70, 0, 9, 9);
-/// `icons.png` half poison heart (left half, like the normal half).
-pub const HEART_POISON_HALF: SpriteRect = SpriteRect::new(79, 0, 9, 9);
+/// `icons.png` full poison heart (sickly olive pair).
+pub const HEART_POISON_FULL: SpriteRect = SpriteRect::new(88, 0, 9, 9);
+/// `icons.png` half poison heart.
+pub const HEART_POISON_HALF: SpriteRect = SpriteRect::new(97, 0, 9, 9);
+/// `icons.png` blink overlay of the previous health: normal full/half.
+pub const HEART_BLINK_FULL: SpriteRect = SpriteRect::new(70, 0, 9, 9);
+pub const HEART_BLINK_HALF: SpriteRect = SpriteRect::new(79, 0, 9, 9);
+/// `icons.png` blink overlay of the previous health: poison full/half.
+pub const HEART_BLINK_POISON_FULL: SpriteRect = SpriteRect::new(106, 0, 9, 9);
+pub const HEART_BLINK_POISON_HALF: SpriteRect = SpriteRect::new(115, 0, 9, 9);
+/// `icons.png` armor icons: empty, half, full.
+pub const ARMOR_EMPTY: SpriteRect = SpriteRect::new(16, 9, 9, 9);
+pub const ARMOR_HALF: SpriteRect = SpriteRect::new(25, 9, 9, 9);
+pub const ARMOR_FULL: SpriteRect = SpriteRect::new(34, 9, 9, 9);
+/// `icons.png` air bubbles: full and popping.
+pub const AIR_BUBBLE: SpriteRect = SpriteRect::new(16, 18, 9, 9);
+pub const AIR_BUBBLE_POP: SpriteRect = SpriteRect::new(25, 18, 9, 9);
 /// `icons.png` hunger drumstick container.
 pub const HUNGER_CONTAINER: SpriteRect = SpriteRect::new(16, 27, 9, 9);
 /// `icons.png` full hunger drumstick.
@@ -198,6 +215,27 @@ pub struct HudState {
     /// shared rule by [`gui_scale_for_setting`] so the HUD matches
     /// the egui zoom the screens use.
     pub gui_scale_setting: u8,
+    /// Saturation (vanilla `FoodStats.getSaturationLevel()`). With no
+    /// saturation left the drumstick row jitters on vanilla's
+    /// food-dependent period (see [`hunger_shaking`]).
+    pub saturation: f32,
+    /// Post-damage heart blink flag (vanilla `healthUpdateCounter`
+    /// phase): uses the white-outline container and overlays
+    /// `last_health`. The integrator alternates it every 3 ticks while
+    /// `hurt_resistant_time > 0`.
+    pub heart_blink: bool,
+    /// Health before the last change, drawn under the current hearts
+    /// while `heart_blink` is set (vanilla `lastPlayerHealth`).
+    pub last_health: f32,
+    /// Equipped armor pieces in feet..head order (item ids; only the
+    /// item type counts, durability is ignored). Drives the armor row.
+    pub armor: [Option<u16>; 4],
+    /// Remaining air ticks and the max (vanilla 300).
+    pub air: u32,
+    pub max_air: u32,
+    /// Whether the player's head is in water: air bubbles draw
+    /// right-aligned on the armor row only while underwater.
+    pub underwater: bool,
 }
 
 impl HudState {
@@ -216,6 +254,13 @@ impl HudState {
             show_vitals: true,
             show_xp: true,
             gui_scale_setting: 0,
+            saturation: 5.0,
+            heart_blink: false,
+            last_health: 20.0,
+            armor: [None; 4],
+            air: 300,
+            max_air: 300,
+            underwater: false,
         }
     }
 
@@ -346,27 +391,126 @@ pub fn hunger_for_level(food: u32) -> [HungerKind; 10] {
     out
 }
 
-/// Hearts jitter when health is at most 6 (3 hearts); NaN never shakes.
+/// Hearts jitter when `ceil(health) <= 4` (vanilla `i <= 4`, i.e. at
+/// most 2 hearts); NaN never shakes.
 pub fn hearts_shaking(health: f32) -> bool {
-    health.is_finite() && health.clamp(0.0, 20.0) <= 6.0
+    health.is_finite() && health.clamp(0.0, 20.0).ceil() <= 4.0
 }
 
-/// Drumsticks jitter when food is at most 6.
-pub fn hunger_shaking(food: u32) -> bool {
-    food.min(20) <= 6
+/// Vanilla hunger jitter: only with no saturation left and when the
+/// 20 Hz tick hits the food-dependent period
+/// (`updateCounter % (food * 3 + 1) == 0`).
+pub fn hunger_shaking(food: u32, saturation: f32, time_secs: f64) -> bool {
+    if saturation.is_nan() || saturation > 0.0 || !time_secs.is_finite() {
+        return false;
+    }
+    let period = i64::from(food.min(20) * 3 + 1);
+    hud_tick(time_secs) % period == 0
+}
+
+/// 20 Hz tick counter from egui seconds (0 for non-finite input).
+fn hud_tick(time_secs: f64) -> i64 {
+    if time_secs.is_finite() {
+        (time_secs * 20.0).floor() as i64
+    } else {
+        0
+    }
 }
 
 /// Deterministic jitter in `[-unit, unit]`: a cheap stand-in for
-/// vanilla's per-frame `Random` picks (vanilla draws a random 0/1px
-/// offset, so the row vibrates rather than drifting). `unit` is points
-/// per vanilla pixel (see [`HudLayout::unit`]).
+/// vanilla's per-frame `Random` picks (the hunger row draws
+/// `nextInt(3) - 1`, so the row vibrates rather than drifting). `unit`
+/// is points per vanilla pixel (see [`HudLayout::unit`]).
 pub fn shake_offset(time_secs: f64, index: usize, unit: f32) -> f32 {
     if !time_secs.is_finite() || !unit.is_finite() {
         return 0.0;
     }
-    let tick = (time_secs * 20.0).floor() as i64;
+    let tick = hud_tick(time_secs);
     let step = (tick.wrapping_mul(31).wrapping_add(index as i64 * 17)).rem_euclid(3) - 1;
     step as f32 * unit
+}
+
+/// Heart jitter in `[0, unit]`: vanilla uses `rand.nextInt(2)` (0 or 1,
+/// never negative) for the heart row, unlike hunger's
+/// `nextInt(3) - 1` in [`shake_offset`].
+pub fn heart_shake_offset(time_secs: f64, index: usize, unit: f32) -> f32 {
+    if !time_secs.is_finite() || !unit.is_finite() {
+        return 0.0;
+    }
+    let tick = hud_tick(time_secs);
+    let step = (tick.wrapping_mul(31).wrapping_add(index as i64 * 17)).rem_euclid(2);
+    step as f32 * unit
+}
+
+/// Vanilla armor points for one wearable item
+/// (`ItemArmor.damageReduceAmount`): across the four pieces leather
+/// totals 7, chain 12, gold 11, iron 15 and diamond 20.
+pub fn armor_points_for_item(item_id: u16) -> u32 {
+    match item_id {
+        // leather helmet/chest/legs/boots
+        298 => 1,
+        299 => 3,
+        300 => 2,
+        301 => 1,
+        // chain
+        302 => 2,
+        303 => 5,
+        304 => 4,
+        305 => 1,
+        // iron
+        306 => 2,
+        307 => 6,
+        308 => 5,
+        309 => 2,
+        // diamond
+        310 => 3,
+        311 => 8,
+        312 => 6,
+        313 => 3,
+        // gold
+        314 => 2,
+        315 => 5,
+        316 => 3,
+        317 => 1,
+        _ => 0,
+    }
+}
+
+/// Total armor points for equipped pieces in feet..head order
+/// (vanilla `EntityPlayer.getTotalArmorValue`, max 20).
+pub fn armor_points(pieces: [Option<u16>; 4]) -> u32 {
+    pieces
+        .iter()
+        .flatten()
+        .map(|&id| armor_points_for_item(id))
+        .sum()
+}
+
+/// Air bubbles `(full, popping)` for the remaining air ticks, vanilla
+/// `renderAir`: 10 full bubbles at max air; as air runs out the
+/// rightmost bubble pops first. `max_air == 0` yields none.
+pub fn air_bubbles(air: u32, max_air: u32) -> (u32, u32) {
+    if max_air == 0 {
+        return (0, 0);
+    }
+    let air = air.min(max_air) as f64;
+    let max = f64::from(max_air);
+    let full = (((air - 2.0) * 10.0 / max).ceil() as i64).clamp(0, 10) as u32;
+    let total = ((air * 10.0 / max).ceil() as i64).clamp(0, 10) as u32;
+    (full, total.saturating_sub(full))
+}
+
+/// Blink-overlay foreground sprite for the previous health of one heart
+/// slot: vanilla draws `lastPlayerHealth` under the current hearts
+/// while the container flashes (pale-pink pair for the normal case).
+pub fn blink_overlay_sprite(kind: HeartKind) -> Option<SpriteRect> {
+    match kind {
+        HeartKind::Full => Some(HEART_BLINK_FULL),
+        HeartKind::Half => Some(HEART_BLINK_HALF),
+        HeartKind::PoisonFull => Some(HEART_BLINK_POISON_FULL),
+        HeartKind::PoisonHalf => Some(HEART_BLINK_POISON_HALF),
+        HeartKind::Empty => None,
+    }
 }
 
 /// Vanilla "auto" GUI scale: the single shared ceiling-division rule
@@ -464,6 +608,12 @@ pub struct HudLayout {
     pub selection: Rect,
     pub hearts: [Rect; 10],
     pub hunger: [Rect; 10],
+    /// Armor icons left-aligned on the row 10 GUI px above the hearts
+    /// (vanilla `height - 49` for one health row).
+    pub armor: [Rect; 10],
+    /// Air bubbles right-aligned on the armor row, index 0 rightmost
+    /// (vanilla `renderAir`).
+    pub air: [Rect; 10],
     pub xp_bar: Rect,
     /// Centre point for the XP level number (just above the XP bar).
     pub xp_level_pos: Pos2,
@@ -544,6 +694,18 @@ pub fn layout_with_setting(
     let xp_bar = rect_v(hotbar_left, scaled_h - 29.0, 182.0, 5.0);
     let xp_level_pos = at(scaled_w / 2.0, scaled_h - 34.0);
 
+    // Armor and air share the row 10 GUI px above the hearts (one
+    // health row; vanilla `k1 - (rows-1)*pitch - 10`).
+    let armor_top = scaled_h - 49.0;
+    let mut armor = [Rect::from_min_size(pos2(0.0, 0.0), Vec2::ZERO); 10];
+    for (i, slot) in armor.iter_mut().enumerate() {
+        *slot = rect_v(hotbar_left + (i * 8) as f32, armor_top, 9.0, 9.0);
+    }
+    let mut air = [Rect::from_min_size(pos2(0.0, 0.0), Vec2::ZERO); 10];
+    for (i, bubble) in air.iter_mut().enumerate() {
+        *bubble = rect_v(hotbar_right - (i * 8) as f32 - 9.0, armor_top, 9.0, 9.0);
+    }
+
     HudLayout {
         scale,
         unit,
@@ -552,6 +714,8 @@ pub fn layout_with_setting(
         selection,
         hearts,
         hunger,
+        armor,
+        air,
         xp_bar,
         xp_level_pos,
     }
@@ -1014,9 +1178,10 @@ fn draw_block_icon_iso(
 /// Draw the crosshair with invert blending. egui/epaint/egui_glow
 /// 0.29.1 export no `BlendMode` type and shapes carry no blend mode
 /// (checked in the registry sources), so this registers a glow
-/// `PaintCallback` that draws the two arm quads with
-/// `ONE_MINUS_DST_COLOR, ZERO` (source white -> `1 - dst`, the
-/// vanilla invert result measured on the original capture);
+/// `PaintCallback` that draws the two arm quads with vanilla's exact
+/// factors `tryBlendFuncSeparate(ONE_MINUS_DST_COLOR, ONE_MINUS_SRC_COLOR,
+/// ONE, ZERO)` and a white source — i.e. `1 - dst` on the opaque arms,
+/// the invert result measured on the original capture;
 /// `egui_glow` restores its own state after every callback.
 /// Fallback: if the tiny shader program ever fails to compile or
 /// link, the failure is logged once and no crosshair is drawn —
@@ -1160,8 +1325,8 @@ fn draw_crosshair_gl(
         gl.blend_equation_separate(glow::FUNC_ADD, glow::FUNC_ADD);
         gl.blend_func_separate(
             glow::ONE_MINUS_DST_COLOR,
-            glow::ZERO,
-            glow::ONE_MINUS_DST_COLOR,
+            glow::ONE_MINUS_SRC_COLOR,
+            glow::ONE,
             glow::ZERO,
         );
         // egui_glow sets the viewport to this callback's rect before
@@ -1284,25 +1449,47 @@ pub fn draw_with_visibility(
     // Creative/Spectator hide both vitals rows (see `show_vitals`).
     if state.show_vitals {
         let heart_kinds = hearts_for_health(state.health, state.poison);
+        // Vanilla overlays the previous health while the container
+        // flashes after a damage change.
+        let blink_kinds = if state.heart_blink {
+            Some(hearts_for_health(state.last_health, state.poison))
+        } else {
+            None
+        };
         let shake = hearts_shaking(state.health);
         for (i, (rect, kind)) in lay.hearts.iter().zip(heart_kinds.iter()).enumerate() {
             let rect = if shake {
-                rect.translate(vec2(shake_offset(time, i, unit), 0.0))
+                rect.translate(vec2(heart_shake_offset(time, i, unit), 0.0))
             } else {
                 *rect
             };
             draw_sprite(
                 &painter,
                 icons_tex.as_ref(),
-                HEART_CONTAINER,
+                if state.heart_blink {
+                    HEART_CONTAINER_BLINK
+                } else {
+                    HEART_CONTAINER
+                },
                 rect,
                 Color32::from_rgb(40, 40, 40),
             );
+            if let Some(blink) = blink_kinds {
+                if let Some(sprite) = blink_overlay_sprite(blink[i]) {
+                    draw_sprite(
+                        &painter,
+                        icons_tex.as_ref(),
+                        sprite,
+                        rect,
+                        Color32::from_rgb(255, 161, 161),
+                    );
+                }
+            }
             let (sprite, fallback) = match kind {
                 HeartKind::Full => (HEART_FULL, Color32::from_rgb(255, 19, 19)),
                 HeartKind::Half => (HEART_HALF, Color32::from_rgb(255, 19, 19)),
-                HeartKind::PoisonFull => (HEART_POISON_FULL, Color32::from_rgb(255, 161, 161)),
-                HeartKind::PoisonHalf => (HEART_POISON_HALF, Color32::from_rgb(255, 161, 161)),
+                HeartKind::PoisonFull => (HEART_POISON_FULL, Color32::from_rgb(148, 120, 24)),
+                HeartKind::PoisonHalf => (HEART_POISON_HALF, Color32::from_rgb(148, 120, 24)),
                 HeartKind::Empty => continue,
             };
             // Half sprites are already half-filled 9x9 cells (left half
@@ -1313,7 +1500,7 @@ pub fn draw_with_visibility(
 
         // --- Hunger (right-aligned above hotbar) -------------------------------
         let hunger_kinds = hunger_for_level(state.hunger);
-        let shake = hunger_shaking(state.hunger);
+        let shake = hunger_shaking(state.hunger, state.saturation, time);
         for (i, (rect, kind)) in lay.hunger.iter().zip(hunger_kinds.iter()).enumerate() {
             let rect = if shake {
                 rect.translate(vec2(shake_offset(time, i + 100, unit), 0.0))
@@ -1333,6 +1520,38 @@ pub fn draw_with_visibility(
                 HungerKind::Empty => continue,
             };
             draw_sprite(&painter, icons_tex.as_ref(), sprite, rect, fallback);
+        }
+
+        // --- Armor (left) + air bubbles (right), row above hearts ---------
+        let points = armor_points(state.armor);
+        if points > 0 {
+            for (i, rect) in lay.armor.iter().enumerate() {
+                let (sprite, fallback) = if i as u32 * 2 + 1 < points {
+                    (ARMOR_FULL, Color32::from_rgb(184, 185, 196))
+                } else if i as u32 * 2 + 1 == points {
+                    (ARMOR_HALF, Color32::from_rgb(184, 185, 196))
+                } else {
+                    (ARMOR_EMPTY, Color32::from_rgb(61, 61, 61))
+                };
+                draw_sprite(&painter, icons_tex.as_ref(), sprite, *rect, fallback);
+            }
+        }
+        if state.underwater {
+            let (full, popping) = air_bubbles(state.air, state.max_air);
+            for i in 0..(full + popping) as usize {
+                let sprite = if (i as u32) < full {
+                    AIR_BUBBLE
+                } else {
+                    AIR_BUBBLE_POP
+                };
+                draw_sprite(
+                    &painter,
+                    icons_tex.as_ref(),
+                    sprite,
+                    lay.air[i],
+                    Color32::from_rgb(0, 148, 255),
+                );
+            }
         }
     } // show_vitals
 
@@ -1816,21 +2035,113 @@ mod tests {
 
     #[test]
     fn shake_predicates_and_bounds() {
-        assert!(hearts_shaking(6.0));
+        // Vanilla hearts jitter at ceil(health) <= 4.
+        assert!(hearts_shaking(4.0));
+        assert!(hearts_shaking(3.9));
         assert!(hearts_shaking(0.0));
-        assert!(!hearts_shaking(6.5));
+        assert!(!hearts_shaking(4.1));
         assert!(!hearts_shaking(20.0));
         assert!(!hearts_shaking(f32::NAN));
-        assert!(hunger_shaking(6));
-        assert!(hunger_shaking(0));
-        assert!(!hunger_shaking(7));
+        // Vanilla hunger jitter: zero saturation only, on the
+        // food-dependent 20 Hz tick period.
+        assert!(hunger_shaking(20, 0.0, 0.0)); // tick 0
+        assert!(!hunger_shaking(20, 0.0, 0.05)); // tick 1
+        assert!(hunger_shaking(20, 0.0, 3.075)); // tick 61 = period
+        assert!(!hunger_shaking(20, 0.5, 0.0)); // saturation remains
+        assert!(hunger_shaking(0, 0.0, 0.05)); // period 1: every tick
+        assert!(!hunger_shaking(20, f32::NAN, 0.0));
         for time in [0.0, 0.37, 1.9, 123.456] {
             for i in 0..10 {
                 let off = shake_offset(time, i, 3.0);
                 assert!(off.abs() <= 3.0, "offset {off} out of bounds");
+                let heart = heart_shake_offset(time, i, 3.0);
+                assert!((0.0..=3.0).contains(&heart), "heart offset {heart}");
             }
         }
         assert_eq!(shake_offset(f64::NAN, 0, 3.0), 0.0);
+        assert_eq!(heart_shake_offset(f64::NAN, 0, 3.0), 0.0);
+    }
+
+    #[test]
+    fn armor_points_table() {
+        assert_eq!(armor_points([None; 4]), 0);
+        assert_eq!(armor_points_for_item(298), 1); // leather helmet
+        assert_eq!(armor_points_for_item(311), 8); // diamond chestplate
+        assert_eq!(armor_points_for_item(260), 0); // not armor
+                                                   // Full sets match vanilla totals (10 full icons at 20).
+        assert_eq!(
+            armor_points([Some(313), Some(312), Some(311), Some(310)]),
+            20
+        );
+        assert_eq!(
+            armor_points([Some(309), Some(308), Some(307), Some(306)]),
+            15
+        );
+        assert_eq!(
+            armor_points([Some(301), Some(300), Some(299), Some(298)]),
+            7
+        );
+        assert_eq!(
+            armor_points([Some(305), Some(304), Some(303), Some(302)]),
+            12
+        );
+        assert_eq!(
+            armor_points([Some(317), Some(316), Some(315), Some(314)]),
+            11
+        );
+    }
+
+    #[test]
+    fn air_bubbles_table() {
+        assert_eq!(air_bubbles(300, 300), (10, 0));
+        assert_eq!(air_bubbles(400, 300), (10, 0)); // clamped to max
+        assert_eq!(air_bubbles(299, 300), (10, 0));
+        assert_eq!(air_bubbles(271, 300), (9, 1));
+        assert_eq!(air_bubbles(270, 300), (9, 0));
+        assert_eq!(air_bubbles(30, 300), (1, 0));
+        assert_eq!(air_bubbles(2, 300), (0, 1));
+        assert_eq!(air_bubbles(1, 300), (0, 1));
+        assert_eq!(air_bubbles(0, 300), (0, 0));
+        assert_eq!(air_bubbles(150, 0), (0, 0)); // no max: no bubbles
+                                                 // Never more than ten bubbles in total.
+        for air in (0..=300).step_by(7) {
+            let (full, popping) = air_bubbles(air, 300);
+            assert!(full + popping <= 10, "air {air}");
+        }
+    }
+
+    #[test]
+    fn blink_overlay_maps_previous_health() {
+        assert_eq!(
+            blink_overlay_sprite(HeartKind::Full),
+            Some(HEART_BLINK_FULL)
+        );
+        assert_eq!(
+            blink_overlay_sprite(HeartKind::Half),
+            Some(HEART_BLINK_HALF)
+        );
+        assert_eq!(
+            blink_overlay_sprite(HeartKind::PoisonFull),
+            Some(HEART_BLINK_POISON_FULL)
+        );
+        assert_eq!(
+            blink_overlay_sprite(HeartKind::PoisonHalf),
+            Some(HEART_BLINK_POISON_HALF)
+        );
+        assert_eq!(blink_overlay_sprite(HeartKind::Empty), None);
+    }
+
+    #[test]
+    fn hud_state_vitals_defaults() {
+        let state = HudState::new();
+        assert_eq!(state.saturation, 5.0);
+        assert!(!state.heart_blink);
+        assert_eq!(state.last_health, 20.0);
+        assert_eq!(state.armor, [None; 4]);
+        assert_eq!(
+            (state.air, state.max_air, state.underwater),
+            (300, 300, false)
+        );
     }
 
     #[test]
@@ -1861,6 +2172,14 @@ mod tests {
         // Hunger right edge aligns with the hotbar's right edge.
         assert!(close(lay.hunger[9].max.x, lay.hotbar.max.x));
         assert!(lay.hunger[0].min.x > lay.hearts[9].max.x);
+        // Armor and air share the row 10 px above the hearts.
+        assert!(close(lay.armor[0].min.x, lay.hotbar.min.x));
+        assert!(close(lay.armor[0].min.y, (240.0 - 49.0) * 3.0));
+        assert!(close(lay.armor[1].min.x - lay.armor[0].min.x, 24.0));
+        assert!(close(lay.air[0].max.x, lay.hotbar.max.x));
+        assert!(close(lay.air[0].min.y, lay.armor[0].min.y));
+        // 8 GUI px pitch, 9 px sprites: neighbouring bubbles overlap 1 px.
+        assert!(close(lay.air[0].min.x - lay.air[1].min.x, 24.0));
         // XP bar spans the hotbar width, 29px above the bottom.
         assert!(close(lay.xp_bar.min.x, lay.hotbar.min.x));
         assert!(close(lay.xp_bar.width(), lay.hotbar.width()));
@@ -1904,10 +2223,20 @@ mod tests {
     fn sprite_uvs_inside_sheet() {
         for sprite in [
             HEART_CONTAINER,
+            HEART_CONTAINER_BLINK,
             HEART_FULL,
             HEART_HALF,
             HEART_POISON_FULL,
             HEART_POISON_HALF,
+            HEART_BLINK_FULL,
+            HEART_BLINK_HALF,
+            HEART_BLINK_POISON_FULL,
+            HEART_BLINK_POISON_HALF,
+            ARMOR_EMPTY,
+            ARMOR_HALF,
+            ARMOR_FULL,
+            AIR_BUBBLE,
+            AIR_BUBBLE_POP,
             HUNGER_CONTAINER,
             HUNGER_FULL,
             HUNGER_HALF,
@@ -2007,9 +2336,15 @@ mod tests {
         let container = colour_counts(pxs, w, HEART_CONTAINER);
         assert_eq!(container.get(&[40, 40, 40, 255]), Some(&34));
         let poison = colour_counts(pxs, w, HEART_POISON_FULL);
-        assert_eq!(poison.get(&[255, 161, 161, 255]), Some(&26));
+        assert_eq!(poison.get(&[148, 120, 24, 255]), Some(&16));
         let poison_half = colour_counts(pxs, w, HEART_POISON_HALF);
-        assert_eq!(poison_half.get(&[255, 161, 161, 255]), Some(&15));
+        assert_eq!(poison_half.get(&[148, 120, 24, 255]), Some(&9));
+        let blink = colour_counts(pxs, w, HEART_BLINK_FULL);
+        assert_eq!(blink.get(&[255, 161, 161, 255]), Some(&26));
+        let armor_full = colour_counts(pxs, w, ARMOR_FULL);
+        assert_eq!(armor_full.get(&[184, 185, 196, 255]), Some(&28));
+        let bubble = colour_counts(pxs, w, AIR_BUBBLE);
+        assert_eq!(bubble.get(&[0, 148, 255, 255]), Some(&9));
         let hunger_full = colour_counts(pxs, w, HUNGER_FULL);
         assert!(hunger_full.get(&[212, 42, 42, 255]).copied().unwrap_or(0) >= 1);
         let hunger_container = colour_counts(pxs, w, HUNGER_CONTAINER);
