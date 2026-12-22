@@ -34,7 +34,11 @@
 //!
 //! The enchanting table (116) has no typed state here: it stores
 //! no items and no counters; its power is derived from the
-//! surrounding block layout at interaction time. The anvil (145)
+//! surrounding block layout at interaction time. Its helpers live in
+//! this module anyway so the whole container-block data set is in one
+//! place: [`bookshelf_power`] scans the shelf ring, [`enchant_offer_levels`]
+//! rolls the three row levels, and [`select_enchantments`] rebuilds the
+//! 1.8.9 weighted enchantment list. The anvil (145)
 //! likewise has no tile entity — its damage stage lives in block
 //! metadata bits 2–3 (`(meta >> 2) & 3`, see the registry drop
 //! rule), with facing in the low two bits.
@@ -737,6 +741,821 @@ fn jukebox_from(tag: &Tag) -> JukeboxState {
     JukeboxState { record }
 }
 
+// ---------------------------------------------------------------------
+// Enchanting table helpers
+//
+// Block 116 has no tile entity. The container holds two transient slots
+// (item + lapis), and the three offers are a pure function of the
+// bookshelf ring, the item's enchantability and a per-player seed. This
+// mirrors `ContainerEnchantment` (slots 15,47 / 35,47) and
+// `EnchantmentHelper` from 1.8.9: the offer levels use
+// `calcItemStackEnchantability`, and applying a row rebuilds
+// `buildEnchantmentList` and merges every entry into the item.
+// ---------------------------------------------------------------------
+
+/// Enchantability of an item (0 = not enchantable). 1.8.9 values:
+/// wood tools 15, stone 5, iron 14, diamond 10, gold 22; armour
+/// leather 15, chain 12, iron 9, diamond 10, gold 25; bow / fishing
+/// rod / book 1. Hoes and shears have no override in 1.8.9, so 0.
+pub fn item_enchantability(item_id: u16) -> i32 {
+    match item_id {
+        268..=271 => 15,             // wood sword/shovel/pickaxe/axe
+        272..=275 => 5,              // stone
+        267 | 256 | 257 | 258 => 14, // iron
+        276..=279 => 10,             // diamond
+        283..=286 => 22,             // gold
+        298..=301 => 15,             // leather armour
+        302..=305 => 12,             // chain armour
+        306..=309 => 9,              // iron armour
+        310..=313 => 10,             // diamond armour
+        314..=317 => 25,             // gold armour
+        261 | 346 | 340 => 1,        // bow, fishing rod, book
+        _ => 0,
+    }
+}
+
+/// Bookshelf power of the enchanting table at `(x, y, z)`: the
+/// vanilla count of bookshelves in the 5x5x2 shell around it (each
+/// shelf needs air in front of it at the table's level and one above),
+/// clamped to 15. `block_id_at` returns the block id at world
+/// coordinates (0 = air, 47 = bookshelf).
+pub fn bookshelf_power<F>(mut block_id_at: F, x: i32, y: i32, z: i32) -> i32
+where
+    F: FnMut(i32, i32, i32) -> u16,
+{
+    const BOOKSHELF: u16 = 47;
+    let mut shelves = 0;
+    for j in -1..=1i32 {
+        for k in -1..=1i32 {
+            if j == 0 && k == 0 {
+                continue;
+            }
+            // The table-to-shelf line must be clear at both heights.
+            if block_id_at(x + k, y, z + j) != 0 || block_id_at(x + k, y + 1, z + j) != 0 {
+                continue;
+            }
+            if block_id_at(x + k * 2, y, z + j * 2) == BOOKSHELF {
+                shelves += 1;
+            }
+            if block_id_at(x + k * 2, y + 1, z + j * 2) == BOOKSHELF {
+                shelves += 1;
+            }
+            if k != 0 && j != 0 {
+                for (dx, dz) in [(k * 2, j), (k, j * 2)] {
+                    if block_id_at(x + dx, y, z + dz) == BOOKSHELF {
+                        shelves += 1;
+                    }
+                    if block_id_at(x + dx, y + 1, z + dz) == BOOKSHELF {
+                        shelves += 1;
+                    }
+                }
+            }
+        }
+    }
+    shelves.min(15)
+}
+
+/// The three offer levels for one table open, exactly
+/// `EnchantmentHelper.calcItemStackEnchantability` per row (the
+/// caller seeds `rand` with the player's XP seed first). Rows whose
+/// level falls below `row + 1` are zeroed, as the container does.
+pub fn enchant_offer_levels(rand: &mut JavaRandom, shelves: i32, item_id: u16) -> [i32; 3] {
+    if item_enchantability(item_id) <= 0 {
+        return [0; 3];
+    }
+    let power = shelves.clamp(0, 15);
+    let j = rand.next_int_bound(8) + 1 + (power >> 1) + rand.next_int_bound(power + 1);
+    let mut levels = [(j / 3).max(1), j * 2 / 3 + 1, j.max(power * 2)];
+    for (row, level) in levels.iter_mut().enumerate() {
+        if *level < row as i32 + 1 {
+            *level = 0;
+        }
+    }
+    levels
+}
+
+const C_SWORD: u16 = 1 << 0;
+const C_AXE: u16 = 1 << 1;
+const C_PICKAXE: u16 = 1 << 2;
+const C_SHOVEL: u16 = 1 << 3;
+const C_HOE: u16 = 1 << 4;
+const C_BOW: u16 = 1 << 5;
+const C_FISHING: u16 = 1 << 6;
+const C_HELMET: u16 = 1 << 7;
+const C_CHEST: u16 = 1 << 8;
+const C_LEGS: u16 = 1 << 9;
+const C_BOOTS: u16 = 1 << 10;
+const C_SHEARS: u16 = 1 << 11;
+const C_ARMOR: u16 = C_HELMET | C_CHEST | C_LEGS | C_BOOTS;
+/// `EnumEnchantmentType.DIGGER` covers `ItemTool` only: axe, pickaxe,
+/// shovel (hoes and shears are not `ItemTool` in 1.8.9).
+const C_DIGGER: u16 = C_AXE | C_PICKAXE | C_SHOVEL;
+
+/// One 1.8.9 enchantment as the table's selection sees it.
+struct TableEnchant {
+    id: i16,
+    /// Vanilla rarity weight (10 common .. 1 very rare).
+    weight: u8,
+    max_level: i16,
+    /// Item classes this enchantment applies to.
+    applies: u16,
+    /// `min_enchantability(level) = base + (level - 1) * step`.
+    base: i32,
+    step: i32,
+    /// `max_enchantability(level) = min + window`.
+    window: i32,
+    /// Enchantment ids this one cannot coexist with.
+    conflicts: &'static [i16],
+    /// `EnumEnchantmentType.BREAKABLE`: any item with durability.
+    durability_only: bool,
+}
+
+const TABLE_ENCHANTS: &[TableEnchant] = &[
+    // Armour.
+    TableEnchant {
+        id: 0,
+        weight: 10,
+        max_level: 4,
+        applies: C_ARMOR,
+        base: 1,
+        step: 11,
+        window: 20,
+        conflicts: &[1, 3, 4],
+        durability_only: false,
+    },
+    TableEnchant {
+        id: 1,
+        weight: 5,
+        max_level: 4,
+        applies: C_ARMOR,
+        base: 10,
+        step: 8,
+        window: 12,
+        conflicts: &[0, 3, 4],
+        durability_only: false,
+    },
+    TableEnchant {
+        id: 2,
+        weight: 5,
+        max_level: 4,
+        applies: C_BOOTS,
+        base: 5,
+        step: 6,
+        window: 10,
+        conflicts: &[],
+        durability_only: false,
+    },
+    TableEnchant {
+        id: 3,
+        weight: 2,
+        max_level: 4,
+        applies: C_ARMOR,
+        base: 5,
+        step: 8,
+        window: 12,
+        conflicts: &[0, 1, 4],
+        durability_only: false,
+    },
+    TableEnchant {
+        id: 4,
+        weight: 5,
+        max_level: 4,
+        applies: C_ARMOR,
+        base: 3,
+        step: 6,
+        window: 15,
+        conflicts: &[0, 1, 3],
+        durability_only: false,
+    },
+    TableEnchant {
+        id: 5,
+        weight: 2,
+        max_level: 3,
+        applies: C_HELMET,
+        base: 10,
+        step: 10,
+        window: 30,
+        conflicts: &[],
+        durability_only: false,
+    },
+    TableEnchant {
+        id: 6,
+        weight: 2,
+        max_level: 1,
+        applies: C_HELMET,
+        base: 1,
+        step: 0,
+        window: 40,
+        conflicts: &[],
+        durability_only: false,
+    },
+    TableEnchant {
+        id: 7,
+        weight: 1,
+        max_level: 3,
+        applies: C_CHEST,
+        base: 10,
+        step: 20,
+        window: 50,
+        conflicts: &[],
+        durability_only: false,
+    },
+    TableEnchant {
+        id: 8,
+        weight: 2,
+        max_level: 3,
+        applies: C_BOOTS,
+        base: 10,
+        step: 10,
+        window: 15,
+        conflicts: &[],
+        durability_only: false,
+    },
+    // Weapons.
+    TableEnchant {
+        id: 16,
+        weight: 10,
+        max_level: 5,
+        applies: C_SWORD,
+        base: 1,
+        step: 11,
+        window: 20,
+        conflicts: &[17, 18],
+        durability_only: false,
+    },
+    TableEnchant {
+        id: 17,
+        weight: 5,
+        max_level: 5,
+        applies: C_SWORD,
+        base: 5,
+        step: 8,
+        window: 20,
+        conflicts: &[16, 18],
+        durability_only: false,
+    },
+    TableEnchant {
+        id: 18,
+        weight: 5,
+        max_level: 5,
+        applies: C_SWORD,
+        base: 5,
+        step: 8,
+        window: 20,
+        conflicts: &[16, 17],
+        durability_only: false,
+    },
+    TableEnchant {
+        id: 19,
+        weight: 5,
+        max_level: 2,
+        applies: C_SWORD,
+        base: 5,
+        step: 20,
+        window: 50,
+        conflicts: &[],
+        durability_only: false,
+    },
+    TableEnchant {
+        id: 20,
+        weight: 2,
+        max_level: 2,
+        applies: C_SWORD,
+        base: 10,
+        step: 20,
+        window: 50,
+        conflicts: &[],
+        durability_only: false,
+    },
+    TableEnchant {
+        id: 21,
+        weight: 2,
+        max_level: 3,
+        applies: C_SWORD,
+        base: 15,
+        step: 9,
+        window: 50,
+        conflicts: &[],
+        durability_only: false,
+    },
+    // Tools.
+    TableEnchant {
+        id: 32,
+        weight: 10,
+        max_level: 5,
+        applies: C_DIGGER,
+        base: 1,
+        step: 10,
+        window: 50,
+        conflicts: &[],
+        durability_only: false,
+    },
+    TableEnchant {
+        id: 33,
+        weight: 1,
+        max_level: 1,
+        applies: C_DIGGER,
+        base: 15,
+        step: 0,
+        window: 50,
+        conflicts: &[35],
+        durability_only: false,
+    },
+    TableEnchant {
+        id: 34,
+        weight: 5,
+        max_level: 3,
+        applies: 0,
+        base: 5,
+        step: 8,
+        window: 50,
+        conflicts: &[],
+        durability_only: true,
+    },
+    TableEnchant {
+        id: 35,
+        weight: 2,
+        max_level: 3,
+        applies: C_DIGGER,
+        base: 15,
+        step: 9,
+        window: 50,
+        conflicts: &[33],
+        durability_only: false,
+    },
+    // Bow.
+    TableEnchant {
+        id: 48,
+        weight: 10,
+        max_level: 5,
+        applies: C_BOW,
+        base: 1,
+        step: 10,
+        window: 15,
+        conflicts: &[],
+        durability_only: false,
+    },
+    TableEnchant {
+        id: 49,
+        weight: 2,
+        max_level: 2,
+        applies: C_BOW,
+        base: 12,
+        step: 20,
+        window: 25,
+        conflicts: &[],
+        durability_only: false,
+    },
+    TableEnchant {
+        id: 50,
+        weight: 2,
+        max_level: 1,
+        applies: C_BOW,
+        base: 20,
+        step: 0,
+        window: 30,
+        conflicts: &[],
+        durability_only: false,
+    },
+    TableEnchant {
+        id: 51,
+        weight: 1,
+        max_level: 1,
+        applies: C_BOW,
+        base: 20,
+        step: 0,
+        window: 30,
+        conflicts: &[],
+        durability_only: false,
+    },
+    // Fishing rod.
+    TableEnchant {
+        id: 61,
+        weight: 2,
+        max_level: 3,
+        applies: C_FISHING,
+        base: 15,
+        step: 9,
+        window: 50,
+        conflicts: &[],
+        durability_only: false,
+    },
+    TableEnchant {
+        id: 62,
+        weight: 2,
+        max_level: 3,
+        applies: C_FISHING,
+        base: 15,
+        step: 9,
+        window: 50,
+        conflicts: &[],
+        durability_only: false,
+    },
+];
+
+/// Coarse item classification used for enchantment applicability
+/// (`EnumEnchantmentType.canEnchantItem`).
+fn table_item_class(item_id: u16) -> u16 {
+    match item_id {
+        267 | 268 | 272 | 276 | 283 => C_SWORD,
+        258 | 271 | 275 | 279 | 286 => C_AXE,
+        257 | 270 | 274 | 278 | 285 => C_PICKAXE,
+        256 | 269 | 273 | 277 | 284 => C_SHOVEL,
+        290..=294 => C_HOE,
+        261 => C_BOW,
+        346 => C_FISHING,
+        298 | 302 | 306 | 310 | 314 => C_HELMET,
+        299 | 303 | 307 | 311 | 315 => C_CHEST,
+        300 | 304 | 308 | 312 | 316 => C_LEGS,
+        301 | 305 | 309 | 313 | 317 => C_BOOTS,
+        359 => C_SHEARS,
+        _ => 0,
+    }
+}
+
+fn table_enchant_applies(def: &TableEnchant, item_id: u16) -> bool {
+    // A plain book accepts every enchantment (`mapEnchantmentData`).
+    if item_id == 340 {
+        return true;
+    }
+    if def.durability_only {
+        return crate::anvil::max_damage(item_id).is_some();
+    }
+    let class = table_item_class(item_id);
+    class != 0 && def.applies & class != 0
+}
+
+fn table_enchant_conflicts(id: i16, other: i16) -> bool {
+    if id == other {
+        return true;
+    }
+    TABLE_ENCHANTS.iter().any(|def| {
+        (def.id == id && def.conflicts.contains(&other))
+            || (def.id == other && def.conflicts.contains(&id))
+    })
+}
+
+/// Candidate `(id, level, weight)` list for a table power, in
+/// ascending enchantment id (the original's `HashMap` iteration is
+/// bucket-ordered; ascending id is the documented approximation).
+/// One entry per enchantment: the highest level whose enchantability
+/// window contains `power`, exactly as the original map overwrite.
+fn table_enchant_candidates(power: i32, item_id: u16) -> Vec<(i16, i16, u8)> {
+    use std::collections::BTreeMap;
+    let mut map: BTreeMap<i16, (i16, u8)> = BTreeMap::new();
+    for def in TABLE_ENCHANTS {
+        if !table_enchant_applies(def, item_id) {
+            continue;
+        }
+        for level in 1..=def.max_level {
+            let min = def.base + (i32::from(level) - 1) * def.step;
+            if power >= min && power <= min + def.window {
+                map.insert(def.id, (level, def.weight));
+            }
+        }
+    }
+    map.into_iter()
+        .map(|(id, (level, weight))| (id, level, weight))
+        .collect()
+}
+
+fn weighted_enchant_pick(
+    rand: &mut JavaRandom,
+    candidates: &[(i16, i16, u8)],
+) -> Option<(i16, i16)> {
+    let total: i32 = candidates.iter().map(|c| i32::from(c.2)).sum();
+    if total <= 0 {
+        return None;
+    }
+    let mut roll = rand.next_int_bound(total);
+    for &(id, level, weight) in candidates {
+        let weight = i32::from(weight);
+        if roll < weight {
+            return Some((id, level));
+        }
+        roll -= weight;
+    }
+    None
+}
+
+/// Rebuild `EnchantmentHelper.buildEnchantmentList` for `item_id` at a
+/// table power: rarity-weighted picks with the 50% escalation loop and
+/// mutual-exclusion filtering. Empty for non-enchantable items.
+pub fn select_enchantments(rand: &mut JavaRandom, item_id: u16, level: i32) -> Vec<(i16, i16)> {
+    let enchantability = item_enchantability(item_id);
+    if enchantability <= 0 {
+        return Vec::new();
+    }
+    let half = enchantability / 2;
+    let spread = 1 + rand.next_int_bound((half >> 1) + 1) + rand.next_int_bound((half >> 1) + 1);
+    let j = spread + level;
+    let f = (rand.next_float() + rand.next_float() - 1.0) * 0.15;
+    let k = ((j as f32) * (1.0 + f) + 0.5) as i32;
+    let k = k.max(1);
+    let mut candidates = table_enchant_candidates(k, item_id);
+    let mut chosen: Vec<(i16, i16)> = Vec::new();
+    let Some(first) = weighted_enchant_pick(rand, &candidates) else {
+        return chosen;
+    };
+    chosen.push(first);
+    let mut l = k;
+    while rand.next_int_bound(50) <= l {
+        candidates.retain(|&(id, _, _)| {
+            chosen
+                .iter()
+                .all(|&(picked, _)| !table_enchant_conflicts(id, picked))
+        });
+        let Some(next) = weighted_enchant_pick(rand, &candidates) else {
+            break;
+        };
+        chosen.push(next);
+        l >>= 1;
+    }
+    chosen
+}
+
+// ---------------------------------------------------------------------
+// Potion helpers (brewing stand)
+//
+// 1.8.9 encodes a potion entirely in the item damage value and brews by
+// bit-flag strings (`PotionHelper.applyIngredient`). This port keeps the
+// same damage encoding instead of NBT: bits 0..=4 select the effect,
+// bit 5 is level II, bit 6 is extended duration, bit 14 is splash.
+// ---------------------------------------------------------------------
+
+fn brew_bit_ops(mut damage: i32, bit: i32, clear: bool, toggle: bool, require: bool) -> i32 {
+    if require {
+        if damage & (1 << bit) == 0 {
+            return 0;
+        }
+    } else if clear {
+        damage &= !(1 << bit);
+    } else if toggle {
+        damage ^= 1 << bit;
+    } else {
+        damage |= 1 << bit;
+    }
+    damage
+}
+
+/// Port of `PotionHelper.applyIngredient`: apply one ingredient flag
+/// string to a potion damage value (masked to 15 bits at the end).
+pub fn apply_potion_ingredient(damage: i32, effect: &str) -> i32 {
+    let mut damage = damage;
+    let mut digits = 0;
+    let mut has_digits = false;
+    let mut toggle = false;
+    let mut clear = false;
+    let mut require = false;
+    let flush = |damage: &mut i32, digits: i32, clear: bool, toggle: bool, require: bool| {
+        *damage = brew_bit_ops(*damage, digits, clear, toggle, require);
+    };
+    for c in effect.chars() {
+        match c {
+            '0'..='9' => {
+                digits = digits * 10 + (c as i32 - '0' as i32);
+                has_digits = true;
+            }
+            '!' | '-' | '+' | '&' => {
+                if has_digits {
+                    flush(&mut damage, digits, clear, toggle, require);
+                    toggle = false;
+                    clear = false;
+                    require = false;
+                    has_digits = false;
+                    digits = 0;
+                }
+                match c {
+                    '!' => toggle = true,
+                    '-' => clear = true,
+                    '&' => require = true,
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    if has_digits {
+        flush(&mut damage, digits, clear, toggle, require);
+    }
+    damage & 32767
+}
+
+/// The `PotionHelper` effect string an item contributes as a brewing
+/// ingredient, or `None` when it is not one. Item ids are 1.8.9.
+pub fn potion_ingredient_effect(item_id: u16, damage: u16) -> Option<&'static str> {
+    Some(match (item_id, damage) {
+        (372, _) => "+4",              // nether wart -> Awkward
+        (353, _) => "-0+1-2-3&4-4+13", // sugar
+        (370, _) => "+0-1-2-3&4-4+13", // ghast tear
+        (375, _) => "-0-1+2-3&4-4+13", // spider eye
+        (376, _) => "-0+3-4+13",       // fermented spider eye
+        (382, _) => "+0-1+2-3&4-4+13", // glistering melon
+        (377, _) => "+0-1-2+3&4-4+13", // blaze powder
+        (378, _) => "+0+1-2-3&4-4+13", // magma cream
+        (331, _) => "-5+6-7",          // redstone
+        (348, _) => "+5-6-7",          // glowstone dust
+        (289, _) => "+14&13-13",       // gunpowder (splash)
+        (396, _) => "-0+1+2-3+13&4-4", // golden carrot
+        (349, 3) => "+0-1+2+3+13&4-4", // pufferfish
+        (414, _) => "+0+1-2+3&4-4+13", // rabbit's foot
+        _ => return None,
+    })
+}
+
+/// Resulting damage when `ingredient` is brewed onto a potion with
+/// `meta`, or `None` when the recipe does not change the potion.
+pub fn potion_result_damage(meta: u16, ingredient_id: u16, ingredient_damage: u16) -> Option<u16> {
+    let effect = potion_ingredient_effect(ingredient_id, ingredient_damage)?;
+    let out = apply_potion_ingredient(i32::from(meta), effect);
+    u16::try_from(out).ok().filter(|&out| out != meta)
+}
+
+/// Whether a potion damage value is a splash potion (bit 14).
+pub fn potion_is_splash(meta: u16) -> bool {
+    meta & 16384 != 0
+}
+
+/// One brewing-machine step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrewTick {
+    /// Nothing brewing and no valid recipe.
+    Idle,
+    /// A recipe was found and the 400-tick timer started.
+    Started,
+    /// Timer counted down, still brewing.
+    Progress,
+    /// Timer hit zero: bottles transformed, ingredient and fuel used.
+    Completed,
+}
+
+impl BrewingStandState {
+    /// Whether a brew can run: a valid ingredient, modelled blaze
+    /// powder fuel, and at least one bottle the ingredient changes.
+    pub fn can_brew(&self) -> bool {
+        let Some(ingredient) = self.slots.get(BREW_INGREDIENT_SLOT) else {
+            return false;
+        };
+        if self.fuel_count() == 0 {
+            return false;
+        }
+        if potion_ingredient_effect(ingredient.id, ingredient.damage).is_none() {
+            return false;
+        }
+        (0..3).any(|i| match self.slots.get(i) {
+            Some(bottle) if bottle.id == 373 => {
+                potion_result_damage(bottle.damage, ingredient.id, ingredient.damage).is_some()
+            }
+            _ => false,
+        })
+    }
+
+    /// One tick of the brewing machine (the original's
+    /// `TileEntityBrewingStand.update` timer, plus the 5-slot fuel
+    /// model this state already carries). The caller owns the 20 Hz
+    /// pacing, exactly like the furnace loop.
+    pub fn brew_tick(&mut self) -> BrewTick {
+        if self.brew_time > 0 {
+            self.brew_time -= 1;
+            if self.brew_time == 0 {
+                self.finish_brew();
+                return BrewTick::Completed;
+            }
+            if !self.can_brew() {
+                self.brew_time = 0;
+                return BrewTick::Idle;
+            }
+            BrewTick::Progress
+        } else if self.can_brew() {
+            self.brew_time = BREW_TICKS;
+            BrewTick::Started
+        } else {
+            BrewTick::Idle
+        }
+    }
+
+    /// Transform every bottle slot, then consume one ingredient and
+    /// one blaze powder (the fuel slot is this crate's model; the
+    /// 1.8.9 stand has no fuel slot).
+    fn finish_brew(&mut self) {
+        let Some(ingredient) = self.slots.get(BREW_INGREDIENT_SLOT).cloned() else {
+            return;
+        };
+        for i in 0..3 {
+            if let Some(bottle) = self.slots.get_mut(i) {
+                if bottle.id == 373 {
+                    if let Some(out) =
+                        potion_result_damage(bottle.damage, ingredient.id, ingredient.damage)
+                    {
+                        bottle.damage = out;
+                    }
+                }
+            }
+        }
+        let ingredient_left = self
+            .slots
+            .get(BREW_INGREDIENT_SLOT)
+            .map_or(0, |s| s.count.saturating_sub(1));
+        if ingredient_left == 0 {
+            self.slots.set(BREW_INGREDIENT_SLOT, None);
+        } else if let Some(slot) = self.slots.get_mut(BREW_INGREDIENT_SLOT) {
+            slot.count = ingredient_left;
+        }
+        let fuel_left = self
+            .slots
+            .get(BREW_FUEL_SLOT)
+            .filter(|s| s.id == 377)
+            .map_or(0, |s| s.count.saturating_sub(1));
+        if fuel_left == 0 {
+            self.slots.set(BREW_FUEL_SLOT, None);
+        } else if let Some(slot) = self.slots.get_mut(BREW_FUEL_SLOT) {
+            slot.count = fuel_left;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Beacon helpers
+//
+// Effects come in four rows unlocked by the pyramid level
+// (`TileEntityBeacon.effectsList`): speed/haste, resistance/jump boost,
+// strength, regeneration. The pyramid itself is counted by
+// [`scan_beacon_levels`]; applying the effects to players is the
+// caller's seam (no player potion-effect system exists in this crate).
+// ---------------------------------------------------------------------
+
+/// Effect buttons per row, in texture order.
+pub const BEACON_EFFECT_ROWS: [&[i32]; 4] = [
+    &[EFFECT_SPEED, EFFECT_HASTE],
+    &[EFFECT_RESISTANCE, EFFECT_JUMP_BOOST],
+    &[EFFECT_STRENGTH],
+    &[EFFECT_REGENERATION],
+];
+
+/// Payment items the beacon accepts (1.8.9: emerald, diamond, gold
+/// ingot, iron ingot).
+pub fn beacon_accepts_payment(item_id: u16) -> bool {
+    matches!(item_id, 264 | 265 | 266 | 388)
+}
+
+/// Row of an effect in [`BEACON_EFFECT_ROWS`].
+pub fn beacon_effect_row(effect: i32) -> Option<usize> {
+    BEACON_EFFECT_ROWS
+        .iter()
+        .position(|row| row.contains(&effect))
+}
+
+/// Whether `row`'s buttons are enabled at `levels` pyramid layers
+/// (row 0 needs 1 level, row 3 needs 4).
+pub fn beacon_row_unlocked(levels: u8, row: usize) -> bool {
+    u8::try_from(row).is_ok_and(|row| levels > row)
+}
+
+/// Whether an effect can be selected at `levels` layers.
+pub fn beacon_effect_available(levels: u8, effect: i32) -> bool {
+    beacon_effect_row(effect).is_some_and(|row| beacon_row_unlocked(levels, row))
+}
+
+impl HopperState {
+    /// Push at most one hopper stack into `dest` (merge first, then
+    /// empty slots); returns whether any item moved. World callers
+    /// tick the cooldown around this with [`Self::tick_cooldown`] /
+    /// [`Self::arm_cooldown`].
+    pub fn push_into<const N: usize>(&mut self, dest: &mut SlotGrid<N>, max_stack: u8) -> bool {
+        for slot in self.slots.slots.iter_mut() {
+            let Some(stack) = slot.take() else {
+                continue;
+            };
+            let before = stack.count;
+            let remainder = dest.insert(stack, max_stack);
+            let leftover = remainder.as_ref().map_or(0, |r| r.count);
+            *slot = remainder;
+            if leftover < before {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Pull at most one source stack into the hopper; returns whether
+    /// any item moved.
+    pub fn pull_from<const N: usize>(&mut self, src: &mut SlotGrid<N>, max_stack: u8) -> bool {
+        for slot in src.slots.iter_mut() {
+            let Some(stack) = slot.take() else {
+                continue;
+            };
+            let before = stack.count;
+            let remainder = self.slots.insert(stack, max_stack);
+            let leftover = remainder.as_ref().map_or(0, |r| r.count);
+            *slot = remainder;
+            if leftover < before {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -954,6 +1773,35 @@ mod tests {
     }
 
     #[test]
+    fn beacon_scan_anchor_four_layers_and_hole() {
+        // Full pyramid under beacon (0, 70, 0): layers of 3x3 at
+        // y=69 up to 9x9 at y=66.
+        let full = |x: i32, y: i32, z: i32| -> u8 {
+            let layer = 70 - y;
+            if (1..=4).contains(&layer) && x.abs() <= layer && z.abs() <= layer {
+                42
+            } else {
+                0
+            }
+        };
+        assert_eq!(scan_beacon_levels(full, 0, 70, 0), 4);
+        // One hole in layer 3 caps the count at 2 even though layer 4
+        // is complete: layers must be contiguous from the top.
+        let hole = |x: i32, y: i32, z: i32| -> u8 {
+            let layer = 70 - y;
+            if !(1..=4).contains(&layer) || x.abs() > layer || z.abs() > layer {
+                return 0;
+            }
+            if layer == 3 && x == 0 && z == 0 {
+                0
+            } else {
+                42
+            }
+        };
+        assert_eq!(scan_beacon_levels(hole, 0, 70, 0), 2);
+    }
+
+    #[test]
     fn jukebox_insert_ejects_previous() {
         let mut jukebox = JukeboxState::new();
         assert_eq!(jukebox.eject(), None);
@@ -1059,5 +1907,233 @@ mod tests {
             TileEntityState::from_nbt_compound(&te.to_nbt_compound(pos)),
             Some((pos, te))
         );
+    }
+
+    #[test]
+    fn bookshelf_power_counts_ring_and_clamps() {
+        // Full ring at both heights: 8 positions x (1 base pair + 2 extra
+        // pairs for the diagonals) x 2 heights = 8 * 6 = 48 shelves ->
+        // clamped to 15.
+        let full = |x: i32, y: i32, z: i32| -> u16 {
+            if x.abs().max(z.abs()) == 2 && (y == 64 || y == 65) {
+                47
+            } else {
+                0
+            }
+        };
+        assert_eq!(bookshelf_power(full, 0, 64, 0), 15);
+        // One shelf directly behind (+x at radius 2) counts twice (both
+        // heights) when the gap cells are air.
+        let one = |x: i32, y: i32, z: i32| -> u16 {
+            if (x, z) == (2, 0) && (y == 64 || y == 65) {
+                47
+            } else {
+                0
+            }
+        };
+        assert_eq!(bookshelf_power(one, 0, 64, 0), 2);
+        // A blocked shelf line (non-air in the gap) counts nothing.
+        let blocked = |x: i32, y: i32, z: i32| -> u16 {
+            if (x, z) == (2, 0) && (y == 64 || y == 65) {
+                47
+            } else if (x, z) == (1, 0) {
+                1 // stone in front of the shelf
+            } else {
+                0
+            }
+        };
+        assert_eq!(bookshelf_power(blocked, 0, 64, 0), 0);
+        assert_eq!(bookshelf_power(|_, _, _| 0, 0, 64, 0), 0);
+    }
+
+    #[test]
+    fn enchant_offers_use_shelves_and_item_enchantability() {
+        // Non-enchantable item: every row stays 0.
+        let mut rand = JavaRandom::new(7);
+        assert_eq!(enchant_offer_levels(&mut rand, 15, 1), [0; 3]);
+        // Same seed, more shelves: the third row reaches the 30 cap.
+        let mut low = JavaRandom::new(42);
+        let low_levels = enchant_offer_levels(&mut low, 0, 276);
+        let mut high = JavaRandom::new(42);
+        let high_levels = enchant_offer_levels(&mut high, 15, 276);
+        assert_eq!(high_levels[2], 30);
+        assert!(
+            low_levels[2] < high_levels[2],
+            "{low_levels:?} vs {high_levels:?}"
+        );
+        // Rows below their index+1 are zeroed.
+        for levels in [low_levels, high_levels] {
+            for (row, level) in levels.iter().enumerate() {
+                assert!(*level == 0 || *level > row as i32, "{levels:?}");
+            }
+        }
+        // Enchantability table spot checks.
+        assert_eq!(item_enchantability(276), 10); // diamond sword
+        assert_eq!(item_enchantability(306), 9); // iron helmet
+        assert_eq!(item_enchantability(261), 1); // bow
+        assert_eq!(item_enchantability(292), 0); // iron hoe: no override in 1.8.9
+    }
+
+    #[test]
+    fn enchant_selection_is_seeded_and_applicable() {
+        // Diamond sword at power 30: always produces at least one
+        // applicable entry, deterministic for a seed.
+        let mut a = JavaRandom::new(1234);
+        let first = select_enchantments(&mut a, 276, 30);
+        assert!(!first.is_empty());
+        let mut b = JavaRandom::new(1234);
+        assert_eq!(first, select_enchantments(&mut b, 276, 30));
+        // Different seeds give different lists over enough rolls, and
+        // every picked id is a sword enchantment, never a duplicate.
+        let mut saw_difference = false;
+        for seed in 0..32 {
+            let mut rand = JavaRandom::new(seed);
+            let rolled = select_enchantments(&mut rand, 276, 30);
+            if rolled != first {
+                saw_difference = true;
+            }
+            let mut ids: Vec<i16> = rolled.iter().map(|&(id, _)| id).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            assert_eq!(ids.len(), rolled.len(), "duplicates in {rolled:?}");
+            for (id, level) in rolled {
+                let def = TABLE_ENCHANTS
+                    .iter()
+                    .find(|d| d.id == id)
+                    .expect("known id");
+                assert!(
+                    level >= 1 && level <= def.max_level,
+                    "id {id} level {level}"
+                );
+                assert!(table_enchant_applies(def, 276), "id {id} not for swords");
+            }
+        }
+        assert!(saw_difference);
+        // Books accept protection (armour-only) as well.
+        let mut rand = JavaRandom::new(9);
+        let book = select_enchantments(&mut rand, 340, 30);
+        assert!(!book.is_empty());
+    }
+
+    #[test]
+    fn potion_ingredient_strings_match_vanilla_recipes() {
+        // Water + nether wart -> awkward (bit 4).
+        assert_eq!(apply_potion_ingredient(0, "+4"), 16);
+        // Awkward + sugar -> speed.
+        assert_eq!(apply_potion_ingredient(16, "-0+1-2-3&4-4+13"), 8194);
+        // Speed + redstone extends, + glowstone amplifies, + gunpowder
+        // makes it splash, + fermented spider eye corrupts to slowness.
+        assert_eq!(apply_potion_ingredient(8194, "-5+6-7"), 8258);
+        assert_eq!(apply_potion_ingredient(8194, "+5-6-7"), 8226);
+        assert_eq!(apply_potion_ingredient(8194, "+14&13-13"), 16386);
+        assert_eq!(apply_potion_ingredient(8194, "-0+3-4+13"), 8202);
+        assert!(potion_is_splash(16386));
+        assert!(!potion_is_splash(8194));
+        // Ingredient table spot checks.
+        assert_eq!(potion_ingredient_effect(372, 0), Some("+4"));
+        assert_eq!(potion_ingredient_effect(349, 3), Some("+0-1+2+3+13&4-4"));
+        assert_eq!(potion_ingredient_effect(349, 0), None);
+        assert_eq!(potion_ingredient_effect(1, 0), None);
+        assert_eq!(potion_result_damage(0, 372, 0), Some(16));
+        assert_eq!(potion_result_damage(16, 372, 0), None);
+    }
+
+    #[test]
+    fn brewing_machine_runs_400_ticks_and_transforms() {
+        let mut stand = BrewingStandState::new();
+        stand.slots.set(0, Some(stack(373, 1, 0))); // water bottle
+        stand.slots.set(3, Some(stack(372, 2, 0))); // nether wart
+        stand.slots.set(BREW_FUEL_SLOT, Some(stack(377, 3, 0)));
+        assert!(stand.can_brew());
+        assert_eq!(stand.brew_tick(), BrewTick::Started);
+        assert_eq!(stand.brew_time, BREW_TICKS);
+        for _ in 0..BREW_TICKS - 1 {
+            assert_eq!(stand.brew_tick(), BrewTick::Progress);
+        }
+        assert_eq!(stand.brew_time, 1);
+        assert_eq!(stand.brew_tick(), BrewTick::Completed);
+        assert_eq!(stand.brew_time, 0);
+        // Water bottle became awkward; one wart and one blaze powder used.
+        assert_eq!(stand.slots.get(0), Some(&stack(373, 1, 16)));
+        assert_eq!(stand.slots.get(3), Some(&stack(372, 1, 0)));
+        assert_eq!(stand.slots.get(BREW_FUEL_SLOT), Some(&stack(377, 2, 0)));
+        // The remaining wart cannot brew the now-awkward bottle again.
+        assert_eq!(stand.slots.get(3), Some(&stack(372, 1, 0)));
+        assert!(!stand.can_brew(), "wart does not change awkward");
+    }
+
+    #[test]
+    fn brewing_does_not_start_without_recipe_or_fuel() {
+        // No fuel.
+        let mut stand = BrewingStandState::new();
+        stand.slots.set(0, Some(stack(373, 1, 0)));
+        stand.slots.set(3, Some(stack(372, 1, 0)));
+        assert!(!stand.can_brew());
+        assert_eq!(stand.brew_tick(), BrewTick::Idle);
+        assert_eq!(stand.brew_time, 0);
+        // Fuel but no bottle the ingredient changes (wart on awkward).
+        let mut stand = BrewingStandState::new();
+        stand.slots.set(0, Some(stack(373, 1, 16)));
+        stand.slots.set(3, Some(stack(372, 1, 0)));
+        stand.slots.set(BREW_FUEL_SLOT, Some(stack(377, 1, 0)));
+        assert!(!stand.can_brew());
+        // Removing the ingredient mid-brew aborts the timer.
+        let mut stand = BrewingStandState::new();
+        stand.slots.set(0, Some(stack(373, 1, 0)));
+        stand.slots.set(3, Some(stack(372, 1, 0)));
+        stand.slots.set(BREW_FUEL_SLOT, Some(stack(377, 1, 0)));
+        assert_eq!(stand.brew_tick(), BrewTick::Started);
+        stand.slots.set(3, None);
+        assert_eq!(stand.brew_tick(), BrewTick::Idle);
+        assert_eq!(stand.brew_time, 0);
+        assert_eq!(stand.slots.get(0), Some(&stack(373, 1, 0)), "unchanged");
+    }
+
+    #[test]
+    fn beacon_effect_rows_gate_by_levels() {
+        assert_eq!(BEACON_EFFECT_ROWS.len(), 4);
+        assert_eq!(beacon_effect_row(EFFECT_SPEED), Some(0));
+        assert_eq!(beacon_effect_row(EFFECT_REGENERATION), Some(3));
+        assert_eq!(beacon_effect_row(2), None);
+        // Level 1 unlocks only speed/haste; 3 adds strength; 4 the
+        // secondary regeneration row.
+        assert!(beacon_effect_available(1, EFFECT_SPEED));
+        assert!(beacon_effect_available(1, EFFECT_HASTE));
+        assert!(!beacon_effect_available(1, EFFECT_RESISTANCE));
+        assert!(beacon_effect_available(3, EFFECT_STRENGTH));
+        assert!(!beacon_effect_available(3, EFFECT_REGENERATION));
+        assert!(beacon_effect_available(4, EFFECT_REGENERATION));
+        assert!(!beacon_effect_available(0, EFFECT_SPEED));
+        // Payment whitelist.
+        for id in [264u16, 265, 266, 388] {
+            assert!(beacon_accepts_payment(id), "{id}");
+        }
+        assert!(!beacon_accepts_payment(1));
+        assert!(!beacon_accepts_payment(373));
+    }
+
+    #[test]
+    fn hopper_push_and_pull_move_one_stack() {
+        let mut hopper = HopperState::new();
+        hopper.slots.set(0, Some(stack(260, 10, 0)));
+        let mut dest: SlotGrid<3> = SlotGrid::new();
+        dest.set(1, Some(stack(260, 60, 0)));
+        assert!(hopper.push_into(&mut dest, 64));
+        // Merged 4 into slot 1 and spilled 6 into the first empty slot.
+        assert_eq!(dest.get(1), Some(&stack(260, 64, 0)));
+        assert_eq!(dest.get(0), Some(&stack(260, 6, 0)));
+        assert_eq!(hopper.slots.get(0), None);
+        // Full destination: nothing moves, the hopper keeps its stack.
+        hopper.slots.set(2, Some(stack(1, 1, 0)));
+        let mut full: SlotGrid<1> = SlotGrid::new();
+        full.set(0, Some(stack(1, 64, 0)));
+        assert!(!hopper.push_into(&mut full, 64));
+        assert_eq!(hopper.slots.get(2), Some(&stack(1, 1, 0)));
+        // Pull from a source grid.
+        let mut src: SlotGrid<2> = SlotGrid::new();
+        src.set(0, Some(stack(263, 5, 0)));
+        assert!(hopper.pull_from(&mut src, 64));
+        assert_eq!(hopper.slots.get(0), Some(&stack(263, 5, 0)));
+        assert_eq!(src.get(0), None);
     }
 }

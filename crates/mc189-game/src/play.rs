@@ -14,11 +14,12 @@
 mod particles;
 
 use crate::hand::HandState;
+use crate::item_entity;
 use crate::screens_ui::{
-    AnvilPanel, BitmapText, CloudsMode, ContainerKind, ContainerSlot, ContainerUiEvent,
-    Difficulty as SettingsDifficulty, GameSettings, GraphicsMode as SettingsGraphics,
-    GuiScaleSetting, KeyBind, ParticlesMode, ScreenBackground, ScreensUi, SmoothLighting,
-    SoundVolumes, UiAction, UiScreen,
+    AnvilPanel, BeaconPanel, BitmapText, CloudsMode, ContainerExtras, ContainerKind, ContainerSlot,
+    ContainerUiEvent, Difficulty as SettingsDifficulty, EnchantingPanel, GameSettings,
+    GraphicsMode as SettingsGraphics, GuiScaleSetting, KeyBind, ParticlesMode, ScreenBackground,
+    ScreensUi, SmoothLighting, SoundVolumes, UiAction, UiScreen,
 };
 use crate::voxel::VoxelWorld;
 use crate::worlds::{PlayerSnapshot, SaveSession};
@@ -267,15 +268,15 @@ fn credit_dropped_item(inv: &mut Inventory, item: u16, damage: u16, count: u32) 
     credited
 }
 
-/// Credit every entry of a completed break's rolled drops into
-/// the live inventory (see [`credit_dropped_item`]). Returns the
-/// total number of individual items credited across all entries.
-fn credit_completion_drops(inv: &mut Inventory, drops: &[ItemStack]) -> u32 {
-    let mut credited = 0u32;
-    for drop in drops {
-        credited += credit_dropped_item(inv, drop.id, drop.damage, u32::from(drop.count));
-    }
-    credited
+/// World spawn position for a broken block's drop entities: the
+/// block's centre (the shared `DropStore` then settles them onto the
+/// ground below).
+fn drop_spawn_pos(pos: BlockPos) -> [f64; 3] {
+    [
+        f64::from(pos.x) + 0.5,
+        f64::from(pos.y) + 0.5,
+        f64::from(pos.z) + 0.5,
+    ]
 }
 
 /// Close-time cursor rule (vanilla): a cursor stack carried when
@@ -325,9 +326,18 @@ enum GuiBlockKind {
     /// Anvil (repair / rename / combine; `ContainerRepair` model in
     /// `mc189_sim::anvil`, screen `UiScreen::Anvil`).
     Anvil,
-    /// Enchanting/brewing/beacon/dispenser/dropper/hopper:
-    /// dispatch-log stub screen this lane (real screens next lane).
-    Stub,
+    /// Enchanting table (116): transient item + lapis slots, three
+    /// offer rows.
+    Enchanting,
+    /// Brewing stand (117): typed `BrewingStandState` from the TE store.
+    Brewing,
+    /// Beacon (138): typed `BeaconState`, payment + effect rows.
+    Beacon,
+    /// Dispenser (23) and dropper (158): typed `DispenserState`.
+    Dispenser,
+    Dropper,
+    /// Hopper (154): typed `HopperState`.
+    Hopper,
 }
 
 /// Block -> GUI kind for use-press dispatch (`None` = no GUI).
@@ -339,7 +349,12 @@ fn gui_block_for(block_id: u16) -> Option<GuiBlockKind> {
         130 => GuiBlockKind::EnderChest,
         61 | 62 => GuiBlockKind::Furnace,
         145 => GuiBlockKind::Anvil,
-        116 | 117 | 138 | 23 | 158 | 154 => GuiBlockKind::Stub,
+        116 => GuiBlockKind::Enchanting,
+        117 => GuiBlockKind::Brewing,
+        138 => GuiBlockKind::Beacon,
+        23 => GuiBlockKind::Dispenser,
+        158 => GuiBlockKind::Dropper,
+        154 => GuiBlockKind::Hopper,
         _ => return None,
     })
 }
@@ -635,6 +650,83 @@ fn apply_container_click(
     }
 }
 
+/// Apply one container click but revert everything when a restricted
+/// slot ends up holding something its slot does not accept (the
+/// vanilla `Slot.isItemValid` / stack-limit refusal). Pickups that
+/// empty a restricted slot always pass.
+fn restricted_click(
+    slots: &mut [Option<ItemStack>],
+    inv: &mut Inventory,
+    mode: ClickMode,
+    button: u8,
+    slot: ContainerSlot,
+    hotbar_key: u8,
+    valid: impl Fn(usize, &ItemStack) -> bool,
+) -> ClickOutcome {
+    let slots_before = slots.to_vec();
+    let inv_before = inv.clone();
+    let outcome = apply_container_click(slots, inv, mode, button, slot, hotbar_key);
+    let accepted = slots.iter().enumerate().all(|(index, stack)| match stack {
+        None => true,
+        Some(stack) => valid(index, stack),
+    });
+    if !accepted {
+        slots.clone_from_slice(&slots_before);
+        *inv = inv_before;
+        return ClickOutcome::None;
+    }
+    outcome
+}
+
+/// Enchanting-table slot rules (`ContainerEnchantment`): the item slot
+/// holds at most one item; the lapis slot only lapis lazuli (351:4).
+fn enchanting_slot_valid(index: usize, stack: &ItemStack) -> bool {
+    match index {
+        0 => stack.count <= 1,
+        1 => stack.id == 351 && stack.damage == 4,
+        _ => false,
+    }
+}
+
+/// Brewing-stand slot rules (`ContainerBrewingStand` + the typed state's
+/// fuel slot): bottles hold one potion or glass bottle, the ingredient
+/// slot takes potion ingredients, the fuel slot blaze powder.
+fn brewing_slot_valid(index: usize, stack: &ItemStack) -> bool {
+    match index {
+        0..=2 => (stack.id == 373 || stack.id == 374) && stack.count <= 1,
+        mc189_sim::tile_entities::BREW_INGREDIENT_SLOT => {
+            mc189_sim::tile_entities::potion_ingredient_effect(stack.id, stack.damage).is_some()
+        }
+        mc189_sim::tile_entities::BREW_FUEL_SLOT => stack.id == 377,
+        _ => false,
+    }
+}
+
+/// Beacon payment slot (`ContainerBeacon.BeaconSlot`): one emerald,
+/// diamond, gold ingot or iron ingot.
+fn beacon_slot_valid(_index: usize, stack: &ItemStack) -> bool {
+    mc189_sim::tile_entities::beacon_accepts_payment(stack.id) && stack.count <= 1
+}
+
+/// Seeded per-row enchantment list (`ContainerEnchantment.func_178148_a`):
+/// a plain book drops one random entry when several were rolled. The
+/// returned random continues where the list build stopped (the preview
+/// pick uses it).
+fn roll_enchant_row(
+    seed: i32,
+    row: usize,
+    item_id: u16,
+    level: i32,
+) -> (Vec<(i16, i16)>, JavaRandom) {
+    let mut rand = JavaRandom::new(i64::from(seed.wrapping_add(row as i32)));
+    let mut list = mc189_sim::tile_entities::select_enchantments(&mut rand, item_id, level);
+    if item_id == 340 && list.len() > 1 {
+        let index = rand.next_int_bound(list.len() as i32) as usize;
+        list.remove(index);
+    }
+    (list, rand)
+}
+
 /// Live container state while a container screen is open. Typed
 /// states are loaded from the chunk tile-entity store on open and
 /// written back on every mutation and on close; ender contents are
@@ -662,11 +754,38 @@ enum OpenContainer {
         pos: BlockPos,
         state: Box<AnvilState>,
     },
-    Stub {
+    /// Enchanting table: transient item + lapis slots (no tile entity),
+    /// the three rolled offers and the seed they came from.
+    Enchanting {
         pos: BlockPos,
-        block_id: u16,
-        kind: ContainerKind,
-        title: String,
+        item: Option<ItemStack>,
+        lapis: Option<ItemStack>,
+        xp_seed: i32,
+        offers: [i32; 3],
+        enchant_ids: [i32; 3],
+    },
+    /// Brewing stand: typed state ticked while open.
+    Brewing {
+        pos: BlockPos,
+        state: Box<mc189_sim::tile_entities::BrewingStandState>,
+    },
+    /// Beacon: typed state plus the screen's effect selection.
+    Beacon {
+        pos: BlockPos,
+        state: Box<mc189_sim::tile_entities::BeaconState>,
+        primary_sel: i32,
+        secondary_sel: i32,
+    },
+    /// Dispenser (23) / dropper (158): identical storage shape.
+    Dispenser {
+        pos: BlockPos,
+        state: Box<mc189_sim::tile_entities::DispenserState>,
+        dropper: bool,
+    },
+    /// Hopper: typed state with its transfer cooldown.
+    Hopper {
+        pos: BlockPos,
+        state: Box<mc189_sim::tile_entities::HopperState>,
     },
 }
 
@@ -3746,7 +3865,8 @@ struct PlayApp {
     /// pick-block and the debug give replace the selected slot.
     inventory: Inventory,
     /// Open container state (crafting grid / chest / furnace /
-    /// ender / stub) while a container screen is up.
+    /// ender / anvil / enchanting / brewing / beacon / dispenser /
+    /// hopper) while a container screen is up.
     open_container: Option<OpenContainer>,
     /// Personal ender-chest contents (27 slots): every ender chest
     /// shares this store (documented simplification of the
@@ -5109,6 +5229,17 @@ impl PlayApp {
     /// from the bridge breeding sweep (verified in
     /// `mc189-sim` `tick_with_input` — the sweep installs it), so
     /// they are *not* re-installed here; only the spawn-order id
+    /// Complete pyramid layers under the beacon at `pos` (0..=4),
+    /// scanned from the live world block ids.
+    fn scan_beacon_at(&self, pos: BlockPos) -> u8 {
+        mc189_sim::tile_entities::scan_beacon_levels(
+            |x, y, z| self.world.block(BlockPos::new(x, y, z)).id().get(),
+            pos.x,
+            pos.y,
+            pos.z,
+        )
+    }
+
     /// Open a container screen for the GUI block at `pos`: load
     /// typed state from the chunk tile-entity store (or the
     /// personal ender store) and switch the UI screen. The caller
@@ -5164,20 +5295,74 @@ impl PlayApp {
                     state: Box::new(AnvilState::new()),
                 },
             ),
-            GuiBlockKind::Stub => {
-                let title = block_display_name(block_id, 0);
-                let ckind = if block_id == 154 {
-                    ContainerKind::HopperLike
-                } else {
-                    ContainerKind::DispenserLike
+            GuiBlockKind::Enchanting => {
+                let xp_seed = self.drop_rng.next_int() & !15;
+                (
+                    UiScreen::Container,
+                    OpenContainer::Enchanting {
+                        pos,
+                        item: None,
+                        lapis: None,
+                        xp_seed,
+                        offers: [0; 3],
+                        enchant_ids: [-1; 3],
+                    },
+                )
+            }
+            GuiBlockKind::Brewing => {
+                let state = match load_te_state(&self.world.store, pos) {
+                    Some(TileEntityState::BrewingStand(s)) => s,
+                    _ => mc189_sim::tile_entities::BrewingStandState::new(),
                 };
                 (
-                    UiScreen::ContainerStub,
-                    OpenContainer::Stub {
+                    UiScreen::Container,
+                    OpenContainer::Brewing {
                         pos,
-                        block_id,
-                        kind: ckind,
-                        title,
+                        state: Box::new(state),
+                    },
+                )
+            }
+            GuiBlockKind::Beacon => {
+                let mut state = match load_te_state(&self.world.store, pos) {
+                    Some(TileEntityState::Beacon(b)) => b,
+                    _ => mc189_sim::tile_entities::BeaconState::new(),
+                };
+                state.levels = self.scan_beacon_at(pos);
+                (
+                    UiScreen::Container,
+                    OpenContainer::Beacon {
+                        pos,
+                        primary_sel: state.primary_effect,
+                        secondary_sel: state.secondary_effect,
+                        state: Box::new(state),
+                    },
+                )
+            }
+            GuiBlockKind::Dispenser | GuiBlockKind::Dropper => {
+                let dropper = kind == GuiBlockKind::Dropper;
+                let state = match load_te_state(&self.world.store, pos) {
+                    Some(TileEntityState::Dispenser(s)) | Some(TileEntityState::Dropper(s)) => s,
+                    _ => mc189_sim::tile_entities::DispenserState::new(),
+                };
+                (
+                    UiScreen::Container,
+                    OpenContainer::Dispenser {
+                        pos,
+                        state: Box::new(state),
+                        dropper,
+                    },
+                )
+            }
+            GuiBlockKind::Hopper => {
+                let state = match load_te_state(&self.world.store, pos) {
+                    Some(TileEntityState::Hopper(h)) => h,
+                    _ => mc189_sim::tile_entities::HopperState::new(),
+                };
+                (
+                    UiScreen::Container,
+                    OpenContainer::Hopper {
+                        pos,
+                        state: Box::new(state),
                     },
                 )
             }
@@ -5210,6 +5395,22 @@ impl PlayApp {
             );
         }
         id
+    }
+
+    /// Throw one item stack as a world item entity (Q): spawned
+    /// 1.5 blocks along the eye look direction, with the shared
+    /// store's seeded velocity, so it arcs to the ground ahead of
+    /// the player instead of vanishing. Returns the entity id.
+    fn spawn_thrown_drop(&mut self, stack: &ItemStack) -> u32 {
+        let dir = self.player.look_dir();
+        let eye = self.player.eye_pos();
+        let pos = [
+            eye[0] + dir[0] * 1.5,
+            eye[1] + dir[1] * 1.5,
+            eye[2] + dir[2] * 1.5,
+        ];
+        self.animals
+            .spawn_dropped_stack(pos, stack, max_stack_for_id(stack.id), &mut self.drop_rng)
     }
 
     /// Close the open container: write typed state back to the
@@ -5273,8 +5474,76 @@ impl PlayApp {
                 }
                 eprintln!("cascade-gui: close anvil pos={pos:?}");
             }
-            OpenContainer::Stub { pos, block_id, .. } => {
-                eprintln!("cascade-gui: close stub pos={pos:?} block={block_id}");
+            OpenContainer::Enchanting {
+                pos, item, lapis, ..
+            } => {
+                // No tile entity: the table's two slots go back to the
+                // player on close (overflow dropped).
+                for stack in [item.clone(), lapis.clone()].into_iter().flatten() {
+                    if let Some(rest) = self
+                        .inventory
+                        .insert_stack_into_inventory(stack, max_stack_for_id)
+                    {
+                        self.spawn_overflow_drop(rest);
+                    }
+                }
+                eprintln!("cascade-gui: close enchanting pos={pos:?}");
+            }
+            OpenContainer::Brewing { pos, state } => {
+                if self.world.block(*pos).id().get() == 117 {
+                    self.world
+                        .store_te_state(*pos, &TileEntityState::BrewingStand((**state).clone()));
+                } else {
+                    clear_te_state(&mut self.world.store, *pos);
+                }
+                eprintln!("cascade-gui: close brewing pos={pos:?}");
+            }
+            OpenContainer::Beacon { pos, state, .. } => {
+                // The payment goes back to the player on close
+                // (ContainerBeacon.onContainerClosed); powers and the
+                // scanned pyramid level stay in the tile entity.
+                if self.world.block(*pos).id().get() == 138 {
+                    let mut state = (**state).clone();
+                    let payment = state.payment.take();
+                    self.world
+                        .store_te_state(*pos, &TileEntityState::Beacon(state));
+                    if let Some(stack) = payment {
+                        if let Some(rest) = self
+                            .inventory
+                            .insert_stack_into_inventory(stack, max_stack_for_id)
+                        {
+                            self.spawn_overflow_drop(rest);
+                        }
+                    }
+                } else {
+                    clear_te_state(&mut self.world.store, *pos);
+                }
+                eprintln!("cascade-gui: close beacon pos={pos:?}");
+            }
+            OpenContainer::Dispenser {
+                pos,
+                state,
+                dropper,
+            } => {
+                let block = self.world.block(*pos).id().get();
+                if block == if *dropper { 158 } else { 23 } {
+                    let state = if *dropper {
+                        TileEntityState::Dropper((**state).clone())
+                    } else {
+                        TileEntityState::Dispenser((**state).clone())
+                    };
+                    self.world.store_te_state(*pos, &state);
+                } else {
+                    clear_te_state(&mut self.world.store, *pos);
+                }
+            }
+            OpenContainer::Hopper { pos, state } => {
+                if self.world.block(*pos).id().get() == 154 {
+                    self.world
+                        .store_te_state(*pos, &TileEntityState::Hopper((**state).clone()));
+                } else {
+                    clear_te_state(&mut self.world.store, *pos);
+                }
             }
         }
         if let Some(rest) = stash_cursor_into_inventory(&mut self.inventory) {
@@ -5297,6 +5566,28 @@ impl PlayApp {
             }
             Some(OpenContainer::Furnace { pos, state }) => {
                 Wb::Te(*pos, Box::new(TileEntityState::Furnace((**state).clone())))
+            }
+            Some(OpenContainer::Brewing { pos, state }) => Wb::Te(
+                *pos,
+                Box::new(TileEntityState::BrewingStand((**state).clone())),
+            ),
+            Some(OpenContainer::Beacon { pos, state, .. }) => {
+                Wb::Te(*pos, Box::new(TileEntityState::Beacon((**state).clone())))
+            }
+            Some(OpenContainer::Dispenser {
+                pos,
+                state,
+                dropper,
+            }) => Wb::Te(
+                *pos,
+                Box::new(if *dropper {
+                    TileEntityState::Dropper((**state).clone())
+                } else {
+                    TileEntityState::Dispenser((**state).clone())
+                }),
+            ),
+            Some(OpenContainer::Hopper { pos, state }) => {
+                Wb::Te(*pos, Box::new(TileEntityState::Hopper((**state).clone())))
             }
             Some(OpenContainer::Ender { state }) => Wb::Ender(Box::new((**state).clone())),
             _ => Wb::None,
@@ -5404,21 +5695,89 @@ impl PlayApp {
         }
     }
 
+    /// Advance every brewing stand tile entity in loaded chunks by one
+    /// tick (the furnace loop's pattern): scan the TE store for
+    /// `BrewingStand`, run the 400-tick brew machine, persist when
+    /// changed, log completions. The open stand ticks its live state.
+    fn tick_brewing_stands(&mut self) {
+        use mc189_sim::tile_entities::{BrewTick, TileEntityState};
+        let open_pos = match &self.open_container {
+            Some(OpenContainer::Brewing { pos, .. }) => Some(*pos),
+            _ => None,
+        };
+        let mut positions: Vec<BlockPos> = Vec::new();
+        for cpos in self.world.store.loaded_positions() {
+            let Some(chunk) = self.world.store.chunk_if_loaded(cpos) else {
+                continue;
+            };
+            for (p, tag) in chunk.tile_entities() {
+                if tag.get("id").and_then(|t| t.as_str()) == Some("BrewingStand") {
+                    positions.push(p);
+                }
+            }
+        }
+        for pos in positions {
+            if Some(pos) == open_pos {
+                continue;
+            }
+            if self.world.block(pos).id().get() != 117 {
+                clear_te_state(&mut self.world.store, pos);
+                continue;
+            }
+            let Some(TileEntityState::BrewingStand(mut state)) =
+                load_te_state(&self.world.store, pos)
+            else {
+                continue;
+            };
+            let before = state.clone();
+            let step = state.brew_tick();
+            if state == before {
+                continue;
+            }
+            self.world
+                .store_te_state(pos, &TileEntityState::BrewingStand(state));
+            if step == BrewTick::Completed {
+                eprintln!("cascade-brewing: brewed at {pos:?}");
+            }
+        }
+        let open_step = match &mut self.open_container {
+            Some(OpenContainer::Brewing { pos, state }) => {
+                let before = (**state).clone();
+                let step = state.brew_tick();
+                if **state == before {
+                    None
+                } else {
+                    Some((*pos, (**state).clone(), step))
+                }
+            }
+            _ => None,
+        };
+        if let Some((pos, state, step)) = open_step {
+            self.world
+                .store_te_state(pos, &TileEntityState::BrewingStand(state));
+            if step == BrewTick::Completed {
+                eprintln!("cascade-brewing: brewed at {pos:?}");
+            }
+        }
+    }
+
     /// Draw the open container screen and apply at most one click
     /// intent (container/cursor transfers, result takes). Returns
     /// the screen's action (Done on Escape-close).
     fn draw_open_container(&mut self, ctx: &Context, digit: Option<usize>) -> Option<UiAction> {
         let creative = self.gamemode == GameMode::Creative;
         let anvil_default_name = match &self.open_container {
-            Some(OpenContainer::Anvil { state, .. }) => {
-                state.left.as_ref().map(stack_display_name).unwrap_or_default()
-            }
+            Some(OpenContainer::Anvil { state, .. }) => state
+                .left
+                .as_ref()
+                .map(stack_display_name)
+                .unwrap_or_default(),
             _ => String::new(),
         };
         if let Some(OpenContainer::Anvil { state, .. }) = self.open_container.as_mut() {
             state.recompute(&anvil_default_name, creative);
         }
-        let (kind, title, slots, result, burn, cook, anvil) = match &self.open_container {
+        let (kind, title, slots, result, burn, cook, extras) = match &self.open_container {
             Some(OpenContainer::Crafting { grid, .. }) => (
                 ContainerKind::CraftingTable,
                 self.screens.lang().get("container.crafting").to_string(),
@@ -5426,7 +5785,7 @@ impl PlayApp {
                 mc189_sim::crafting::crafting_result(&grid[..], 3, 3),
                 0.0,
                 0.0,
-                None,
+                ContainerExtras::default(),
             ),
             Some(OpenContainer::Chest { state, .. }) => {
                 let title = if state.trapped {
@@ -5441,7 +5800,7 @@ impl PlayApp {
                     None,
                     0.0,
                     0.0,
-                    None,
+                    ContainerExtras::default(),
                 )
             }
             Some(OpenContainer::Ender { state }) => (
@@ -5451,7 +5810,7 @@ impl PlayApp {
                 None,
                 0.0,
                 0.0,
-                None,
+                ContainerExtras::default(),
             ),
             Some(OpenContainer::Furnace { state, .. }) => (
                 ContainerKind::Furnace,
@@ -5464,7 +5823,7 @@ impl PlayApp {
                 state.result.clone(),
                 state.burn_progress(),
                 state.cook_progress(),
-                None,
+                ContainerExtras::default(),
             ),
             Some(OpenContainer::Anvil { state, .. }) => (
                 ContainerKind::Anvil,
@@ -5476,24 +5835,116 @@ impl PlayApp {
                 state.output.clone(),
                 0.0,
                 0.0,
-                Some(AnvilPanel {
-                    name: &state.name,
-                    cursor: state.name_cursor,
-                    focused: state.name_focused,
-                    cost: state.cost,
-                    has_output: state.output.is_some(),
-                    can_take: state.can_take(creative, None),
-                    creative,
-                }),
+                ContainerExtras {
+                    anvil: Some(AnvilPanel {
+                        name: &state.name,
+                        cursor: state.name_cursor,
+                        focused: state.name_focused,
+                        cost: state.cost,
+                        has_output: state.output.is_some(),
+                        can_take: state.can_take(creative, None),
+                        creative,
+                    }),
+                    ..ContainerExtras::default()
+                },
             ),
-            Some(OpenContainer::Stub { kind, title, .. }) => {
-                let len = if *kind == ContainerKind::HopperLike {
-                    5
+            Some(OpenContainer::Enchanting {
+                item,
+                lapis,
+                offers,
+                enchant_ids,
+                ..
+            }) => (
+                ContainerKind::Enchanting,
+                self.screens
+                    .lang()
+                    .get_or("container.enchant", "Enchant")
+                    .to_string(),
+                vec![item.clone(), lapis.clone()],
+                None,
+                0.0,
+                0.0,
+                ContainerExtras {
+                    enchanting: Some(EnchantingPanel {
+                        offers,
+                        enchant_ids,
+                        lapis: lapis.as_ref().map_or(0, |s| s.count),
+                        // No player XP state in this slice: costs are
+                        // displayed and logged, never deducted.
+                        xp_levels: None,
+                        creative,
+                    }),
+                    ..ContainerExtras::default()
+                },
+            ),
+            Some(OpenContainer::Brewing { state, .. }) => (
+                ContainerKind::BrewingStand,
+                self.screens
+                    .lang()
+                    .get_or("container.brewing", "Brewing Stand")
+                    .to_string(),
+                state.slots.slots.to_vec(),
+                None,
+                0.0,
+                state.brew_progress(),
+                ContainerExtras {
+                    brew_time: state.brew_time,
+                    ..ContainerExtras::default()
+                },
+            ),
+            Some(OpenContainer::Beacon {
+                state,
+                primary_sel,
+                secondary_sel,
+                ..
+            }) => (
+                ContainerKind::Beacon,
+                self.screens
+                    .lang()
+                    .get_or("container.beacon", "Beacon")
+                    .to_string(),
+                vec![state.payment.clone()],
+                None,
+                0.0,
+                0.0,
+                ContainerExtras {
+                    beacon: Some(BeaconPanel {
+                        levels: state.levels,
+                        primary: *primary_sel,
+                        secondary: *secondary_sel,
+                        has_payment: state.payment.is_some(),
+                    }),
+                    ..ContainerExtras::default()
+                },
+            ),
+            Some(OpenContainer::Dispenser { state, dropper, .. }) => (
+                ContainerKind::DispenserLike,
+                if *dropper {
+                    self.screens.lang().get_or("container.dropper", "Dropper")
                 } else {
-                    9
-                };
-                (*kind, title.clone(), vec![None; len], None, 0.0, 0.0, None)
-            }
+                    self.screens
+                        .lang()
+                        .get_or("container.dispenser", "Dispenser")
+                }
+                .to_string(),
+                state.slots.slots.to_vec(),
+                None,
+                0.0,
+                0.0,
+                ContainerExtras::default(),
+            ),
+            Some(OpenContainer::Hopper { state, .. }) => (
+                ContainerKind::HopperLike,
+                self.screens
+                    .lang()
+                    .get_or("container.hopper", "Item Hopper")
+                    .to_string(),
+                state.slots.slots.to_vec(),
+                None,
+                0.0,
+                0.0,
+                ContainerExtras::default(),
+            ),
             None => return None,
         };
         let (event, action) = self.screens.draw_with_container(
@@ -5509,7 +5960,7 @@ impl PlayApp {
             digit.map(|d| d as u8),
             burn,
             cook,
-            anvil,
+            extras,
         );
         match event {
             Some(ContainerUiEvent::Click {
@@ -5580,16 +6031,84 @@ impl PlayApp {
                             // Clicking anywhere but the field unfocuses it
                             // (GuiTextField.canLoseFocus).
                             state.set_focused(false);
-                            let default_name =
-                                state.left.as_ref().map(stack_display_name).unwrap_or_default();
+                            let default_name = state
+                                .left
+                                .as_ref()
+                                .map(stack_display_name)
+                                .unwrap_or_default();
                             state.recompute(&default_name, creative);
                             outcome
                         }
-                        Some(OpenContainer::Stub { block_id, .. }) => {
-                            eprintln!(
-                                "cascade-gui: stub click ignored block={block_id} slot={slot:?} mode={mode:?} (screen lands next lane)"
+                        Some(OpenContainer::Enchanting { item, lapis, .. }) => {
+                            let mut arr = [item.clone(), lapis.clone()];
+                            let outcome = restricted_click(
+                                &mut arr,
+                                &mut self.inventory,
+                                mode,
+                                button,
+                                slot,
+                                hotbar_key,
+                                enchanting_slot_valid,
                             );
-                            ClickOutcome::None
+                            *item = arr[0].clone();
+                            *lapis = arr[1].clone();
+                            outcome
+                        }
+                        Some(OpenContainer::Brewing { state, .. }) => {
+                            let mut arr = state.slots.slots.clone();
+                            let outcome = restricted_click(
+                                &mut arr,
+                                &mut self.inventory,
+                                mode,
+                                button,
+                                slot,
+                                hotbar_key,
+                                brewing_slot_valid,
+                            );
+                            state.slots.slots = arr;
+                            outcome
+                        }
+                        Some(OpenContainer::Beacon { state, .. }) => {
+                            let mut arr = [state.payment.clone()];
+                            let outcome = restricted_click(
+                                &mut arr,
+                                &mut self.inventory,
+                                mode,
+                                button,
+                                slot,
+                                hotbar_key,
+                                beacon_slot_valid,
+                            );
+                            state.payment = arr[0].clone();
+                            outcome
+                        }
+                        Some(OpenContainer::Dispenser { state, .. }) => {
+                            let mut arr = state.slots.slots.clone();
+                            let outcome = apply_container_click(
+                                &mut arr,
+                                &mut self.inventory,
+                                mode,
+                                button,
+                                slot,
+                                hotbar_key,
+                            );
+                            state.slots.slots = arr;
+                            outcome
+                        }
+                        Some(OpenContainer::Hopper { state, .. }) => {
+                            // Same click semantics as the chest: items move
+                            // between the block's slots and the inventory.
+                            let mut arr = state.slots.slots.clone();
+                            let outcome = apply_container_click(
+                                &mut arr,
+                                &mut self.inventory,
+                                mode,
+                                button,
+                                slot,
+                                hotbar_key,
+                            );
+                            state.slots.slots = arr;
+                            outcome
                         }
                         None => ClickOutcome::None,
                     };
@@ -5600,6 +6119,9 @@ impl PlayApp {
                         );
                     }
                     self.writeback_open_te();
+                    if matches!(self.open_container, Some(OpenContainer::Enchanting { .. })) {
+                        self.refresh_enchant_offers();
+                    }
                 }
             }
             Some(ContainerUiEvent::NameEdits(edits)) => {
@@ -5666,9 +6188,192 @@ impl PlayApp {
                 }
                 self.writeback_open_te();
             }
+            Some(ContainerUiEvent::Enchant(row)) => self.apply_enchant_row(usize::from(row)),
+            Some(ContainerUiEvent::BeaconSelect { row, effect }) => {
+                if let Some(OpenContainer::Beacon {
+                    primary_sel,
+                    secondary_sel,
+                    ..
+                }) = self.open_container.as_mut()
+                {
+                    if row < 3 {
+                        *primary_sel = effect;
+                    } else {
+                        *secondary_sel = effect;
+                    }
+                }
+            }
+            Some(ContainerUiEvent::BeaconConfirm) => {
+                if self.confirm_beacon() {
+                    self.screens.done_target();
+                    return Some(UiAction::Done);
+                }
+            }
+            Some(ContainerUiEvent::BeaconCancel) => {
+                self.screens.done_target();
+                return Some(UiAction::Done);
+            }
             None => {}
         }
         action
+    }
+
+    /// Recompute the enchanting offers from the item in slot 0, the
+    /// bookshelf ring around the table and the stored seed
+    /// (`ContainerEnchantment.onCraftMatrixChanged`).
+    fn refresh_enchant_offers(&mut self) {
+        let (pos, item_id) = match &self.open_container {
+            Some(OpenContainer::Enchanting {
+                pos,
+                item: Some(stack),
+                ..
+            }) => (*pos, stack.id),
+            _ => {
+                if let Some(OpenContainer::Enchanting {
+                    offers,
+                    enchant_ids,
+                    ..
+                }) = self.open_container.as_mut()
+                {
+                    *offers = [0; 3];
+                    *enchant_ids = [-1; 3];
+                }
+                return;
+            }
+        };
+        let shelves = mc189_sim::tile_entities::bookshelf_power(
+            |x, y, z| self.world.block(BlockPos::new(x, y, z)).id().get().into(),
+            pos.x,
+            pos.y,
+            pos.z,
+        );
+        let Some(OpenContainer::Enchanting {
+            xp_seed,
+            offers,
+            enchant_ids,
+            ..
+        }) = self.open_container.as_mut()
+        else {
+            return;
+        };
+        let seed = *xp_seed;
+        let mut rand = JavaRandom::new(i64::from(seed));
+        *offers = mc189_sim::tile_entities::enchant_offer_levels(&mut rand, shelves, item_id);
+        for row in 0..3 {
+            let level = offers[row];
+            if level <= 0 {
+                enchant_ids[row] = -1;
+                continue;
+            }
+            let (list, mut row_rand) = roll_enchant_row(seed, row, item_id, level);
+            enchant_ids[row] = if list.is_empty() {
+                -1
+            } else {
+                let (id, lvl) = list[row_rand.next_int_bound(list.len() as i32) as usize];
+                i32::from(id) | (i32::from(lvl) << 8)
+            };
+        }
+    }
+
+    /// Apply enchanting row `row` (`ContainerEnchantment.enchantItem`):
+    /// rebuild the seeded list, merge it into the item, consume
+    /// `row + 1` lapis and reroll the seed. Player XP is not modelled in
+    /// this slice: the `row + 1` level deduction is logged, not applied
+    /// (same seam as the anvil).
+    fn apply_enchant_row(&mut self, row: usize) {
+        let seed = {
+            let Some(OpenContainer::Enchanting {
+                item: Some(stack),
+                lapis,
+                offers,
+                xp_seed,
+                ..
+            }) = self.open_container.as_mut()
+            else {
+                return;
+            };
+            if row >= 3 || offers[row] <= 0 {
+                return;
+            }
+            let lapis_count = lapis
+                .as_ref()
+                .filter(|s| s.id == 351 && s.damage == 4)
+                .map_or(0, |s| s.count);
+            if lapis_count < row as u8 + 1 {
+                return;
+            }
+            let (rolled, _) = roll_enchant_row(*xp_seed, row, stack.id, offers[row]);
+            if rolled.is_empty() {
+                return;
+            }
+            if stack.id == 340 {
+                stack.id = 403; // book -> enchanted book
+            }
+            let mut ench = mc189_sim::anvil::enchantments(stack);
+            for &(id, level) in &rolled {
+                match ench.get(&id) {
+                    Some(&old) if old >= level => {}
+                    _ => {
+                        ench.insert(id, level);
+                    }
+                }
+            }
+            mc189_sim::anvil::write_enchantments(stack, &ench);
+            if let Some(slot) = lapis.as_mut() {
+                slot.count -= row as u8 + 1;
+                if slot.count == 0 {
+                    *lapis = None;
+                }
+            }
+            eprintln!(
+                "cascade-enchant: row={row} offer={} rolled={rolled:?} xp_cost={} (no player XP state: not deducted)",
+                offers[row],
+                row + 1
+            );
+            self.drop_rng.next_int() & !15
+        };
+        if let Some(OpenContainer::Enchanting { xp_seed, .. }) = self.open_container.as_mut() {
+            *xp_seed = seed;
+        }
+        self.refresh_enchant_offers();
+    }
+
+    /// Apply the beacon screen's selection (`GuiBeacon` confirm):
+    /// consume one payment item, store the powers, log the effect
+    /// application seam (no player potion-effect state exists here).
+    fn confirm_beacon(&mut self) -> bool {
+        let (pos, snapshot, levels, primary, secondary) = {
+            let Some(OpenContainer::Beacon {
+                pos,
+                state,
+                primary_sel,
+                secondary_sel,
+            }) = self.open_container.as_mut()
+            else {
+                return false;
+            };
+            if state.payment.is_none() || *primary_sel == 0 {
+                return false;
+            }
+            state.primary_effect = *primary_sel;
+            state.secondary_effect = *secondary_sel;
+            state.payment = None;
+            (
+                *pos,
+                (**state).clone(),
+                state.levels,
+                state.primary_effect,
+                state.secondary_effect,
+            )
+        };
+        self.world.store_te_state(
+            pos,
+            &mc189_sim::tile_entities::TileEntityState::Beacon(snapshot),
+        );
+        eprintln!(
+            "cascade-beacon: applied primary={primary} secondary={secondary} levels={levels} at {pos:?} (player effect state not modeled)"
+        );
+        true
     }
 
     /// Take the anvil result onto the cursor: checks that it fits,
@@ -5735,11 +6440,17 @@ impl PlayApp {
     }
 
     /// `CASCADE_OPEN_GUI=<crafting|chest|trapped|ender|furnace|
-    /// anvil|hopper|dispenser>` capture affordance: place the block in
-    /// front of spawn, seed demo contents (sticks grid, chest
-    /// apples, iron ore + coal in the furnace), open its screen.
+    /// anvil|hopper|dispenser|dropper|enchanting|brewing|beacon>`
+    /// capture affordance: place the block in front of spawn, seed
+    /// demo contents (sticks grid, chest apples, iron ore + coal in the
+    /// furnace, bottles + wart + blaze powder in the stand, a shelf ring
+    /// around the table, pyramid layers under the beacon), open its
+    /// screen.
     fn setup_gui_demo(&mut self, which: &str) {
-        use mc189_sim::tile_entities::{ChestState, TileEntityState};
+        use mc189_sim::tile_entities::{
+            BeaconState, BrewingStandState, ChestState, DispenserState, HopperState,
+            TileEntityState,
+        };
         let (block_id, kind) = match which {
             "crafting" => (58u16, GuiBlockKind::CraftingTable),
             "chest" => (54, GuiBlockKind::Chest),
@@ -5747,8 +6458,12 @@ impl PlayApp {
             "ender" => (130, GuiBlockKind::EnderChest),
             "furnace" => (61, GuiBlockKind::Furnace),
             "anvil" => (145, GuiBlockKind::Anvil),
-            "hopper" => (154, GuiBlockKind::Stub),
-            "dispenser" => (23, GuiBlockKind::Stub),
+            "hopper" => (154, GuiBlockKind::Hopper),
+            "dispenser" => (23, GuiBlockKind::Dispenser),
+            "dropper" => (158, GuiBlockKind::Dropper),
+            "enchanting" => (116, GuiBlockKind::Enchanting),
+            "brewing" => (117, GuiBlockKind::Brewing),
+            "beacon" => (138, GuiBlockKind::Beacon),
             other => {
                 eprintln!("cascade-gui-demo: unknown CASCADE_OPEN_GUI={other}");
                 return;
@@ -5783,6 +6498,70 @@ impl PlayApp {
                 self.ender_chest
                     .set_slot(0, Some(ItemStack::new(297, 2, 0)));
             }
+            GuiBlockKind::Brewing => {
+                let mut stand = BrewingStandState::new();
+                stand.slots.set(0, Some(ItemStack::new(373, 1, 0)));
+                stand.slots.set(3, Some(ItemStack::new(372, 4, 0)));
+                stand.slots.set(4, Some(ItemStack::new(377, 8, 0)));
+                self.world
+                    .store_te_state(pos, &TileEntityState::BrewingStand(stand));
+            }
+            GuiBlockKind::Beacon => {
+                // Two pyramid layers under the beacon so more than the
+                // first effect row unlocks, plus one payment item.
+                for layer in 1..=2i32 {
+                    for dx in -layer..=layer {
+                        for dz in -layer..=layer {
+                            let p = BlockPos::new(pos.x + dx, pos.y - layer, pos.z + dz);
+                            let _ = self.world.set_block(p, BlockState::new(BlockId(42), 0));
+                            self.reprepare_block(p);
+                        }
+                    }
+                }
+                let beacon = BeaconState {
+                    payment: Some(ItemStack::new(388, 1, 0)),
+                    ..BeaconState::new()
+                };
+                self.world
+                    .store_te_state(pos, &TileEntityState::Beacon(beacon));
+            }
+            GuiBlockKind::Dispenser | GuiBlockKind::Dropper => {
+                let mut state = DispenserState::new();
+                state.slots.set(0, Some(ItemStack::new(262, 16, 0)));
+                state.slots.set(4, Some(ItemStack::new(344, 4, 0)));
+                let te = if kind == GuiBlockKind::Dropper {
+                    TileEntityState::Dropper(state)
+                } else {
+                    TileEntityState::Dispenser(state)
+                };
+                self.world.store_te_state(pos, &te);
+            }
+            GuiBlockKind::Hopper => {
+                let mut state = HopperState::new();
+                state.slots.set(0, Some(ItemStack::new(265, 5, 0)));
+                state.slots.set(4, Some(ItemStack::new(263, 3, 0)));
+                self.world
+                    .store_te_state(pos, &TileEntityState::Hopper(state));
+            }
+            GuiBlockKind::Enchanting => {
+                // Bookshelf ring at radius 2 (both heights) so the table
+                // rolls full-power offers.
+                for dx in -2..=2i32 {
+                    for dz in -2..=2i32 {
+                        if dx.abs().max(dz.abs()) != 2 {
+                            continue;
+                        }
+                        for dy in 0..2i32 {
+                            let shelf = BlockPos::new(pos.x + dx, pos.y + dy, pos.z + dz);
+                            if self.world.block(shelf).id().get() == 0 {
+                                let _ =
+                                    self.world.set_block(shelf, BlockState::new(BlockId(47), 0));
+                                self.reprepare_block(shelf);
+                            }
+                        }
+                    }
+                }
+            }
             _ => {}
         }
         self.open_gui_container(pos, kind);
@@ -5799,6 +6578,15 @@ impl PlayApp {
                 state.right = Some(ItemStack::new(276, 1, 900));
                 state.recompute("Diamond Sword", creative);
             }
+        }
+        if kind == GuiBlockKind::Enchanting {
+            if let Some(OpenContainer::Enchanting { item, lapis, .. }) =
+                self.open_container.as_mut()
+            {
+                *item = Some(ItemStack::new(276, 1, 0));
+                *lapis = Some(ItemStack::new(351, 30, 4));
+            }
+            self.refresh_enchant_offers();
         }
         eprintln!("cascade-gui-demo: opened {which} at {pos:?}");
     }
@@ -6036,8 +6824,10 @@ impl PlayApp {
         // and apply each via `set_block_and_relight`, then the
         // player-edit `reprepare_block` path (border-aware
         // re-mesh; light recompute is idempotent but rare here);
-        // (b) collect dropped items at the player and credit a
-        // matching hotbar stack (see `credit_dropped_item`).
+        // (b) collect dropped items at the player, crediting only what
+        // the live inventory can actually take: zero credit leaves the
+        // entity in the world, partial credit keeps the remainder
+        // (see `DropStore::collect_with`).
         for change in self.animals.take_pending_block_changes() {
             let pos = BlockPos::new(change.pos.0, change.pos.1, change.pos.2);
             if self.world.set_block_and_relight(pos, change.state).is_ok() {
@@ -6054,24 +6844,36 @@ impl PlayApp {
                 );
             }
         }
-        for dropped in self.animals.collect_dropped_items(self.player.pos) {
-            let credited = credit_dropped_item(
-                &mut self.inventory,
-                dropped.item,
-                0,
-                u32::from(dropped.count),
-            );
-            if credited == u32::from(dropped.count) {
+        let player_pos = self.player.pos;
+        let inventory = &mut self.inventory;
+        let picked = self
+            .animals
+            .collect_dropped_items_with(player_pos, |dropped| {
+                credit_dropped_item(
+                    inventory,
+                    dropped.item,
+                    dropped.damage,
+                    u32::from(dropped.count),
+                )
+            });
+        for dropped in picked {
+            let left = self
+                .animals
+                .dropped_items()
+                .iter()
+                .find(|e| e.id == dropped.id)
+                .map_or(0, |e| e.count);
+            if left == 0 {
                 if self.animals_log {
                     eprintln!(
-                        "cascade-animals: pickup item={} count={} credited to inventory",
-                        dropped.item, dropped.count
+                        "cascade-animals: pickup id={} item={} damage={} count={} credited to inventory",
+                        dropped.id, dropped.item, dropped.damage, dropped.count
                     );
                 }
             } else {
                 eprintln!(
-                    "cascade-animals: pickup item={} count={} credited={} (remainder did not fit; inventory full)",
-                    dropped.item, dropped.count, credited
+                    "cascade-animals: pickup id={} item={} damage={} credited={} remaining={} (inventory full)",
+                    dropped.id, dropped.item, dropped.damage, dropped.count, left
                 );
             }
         }
@@ -6165,6 +6967,56 @@ impl PlayApp {
             self.renderer.draw_mesh(mesh, RenderLayer::Entity);
         }
         (states.len(), verts)
+    }
+
+    /// Build and draw this frame's dropped-item entity meshes: the
+    /// nearest entities under the visibility cap, one mesh each (mini
+    /// block cube or camera-facing item sprite), merged into a single
+    /// batched `CutoutMipped` submission. The block atlas carries both
+    /// the `blocks/` and `items/` sprites, so one layer covers every
+    /// drop. Returns `(entities drawn, vertices)`.
+    fn build_drop_meshes(&mut self, cam: [f64; 3]) -> (usize, usize) {
+        let drops = self.animals.dropped_items();
+        if drops.is_empty() {
+            return (0, 0);
+        }
+        let visible = item_entity::select_visible(
+            drops,
+            cam,
+            item_entity::DROP_RENDER_DISTANCE,
+            item_entity::DROP_VISIBLE_CAP,
+        );
+        if visible.is_empty() {
+            return (0, 0);
+        }
+        let basis = crate::hand::camera_basis(self.player.yaw, self.player.pitch);
+        let atlas = self.renderer.atlas_index();
+        let mut meshes: Vec<Mesh> = Vec::with_capacity(visible.len());
+        let mut verts = 0usize;
+        for &i in &visible {
+            let entity = &drops[i];
+            let cell = BlockPos::new(
+                entity.pos[0].floor() as i32,
+                entity.pos[1].floor() as i32,
+                entity.pos[2].floor() as i32,
+            );
+            let light = [
+                self.world.store.block_light(cell),
+                self.world.store.sky_light(cell),
+            ];
+            let mesh = item_entity::build_drop_mesh(
+                entity,
+                item_entity::drop_age_ticks(entity.despawn_ticks_left),
+                basis,
+                light,
+                atlas,
+            );
+            verts += mesh.vertices.len();
+            meshes.push(mesh);
+        }
+        let refs: Vec<&Mesh> = meshes.iter().collect();
+        self.renderer.draw_meshes(&refs, RenderLayer::CutoutMipped);
+        (meshes.len(), verts)
     }
 
     /// Background colour for the egui pass clear: last frame's fog
@@ -6504,7 +7356,7 @@ impl eframe::App for PlayApp {
                 UiScreen::CraftingTable
                     | UiScreen::Chest
                     | UiScreen::Furnace
-                    | UiScreen::ContainerStub
+                    | UiScreen::Container
                     | UiScreen::Anvil
             )
         {
@@ -6514,15 +7366,19 @@ impl eframe::App for PlayApp {
             grab_cursor(ctx);
             screens_active = true;
         }
-        // Q drop: throw one item from the selected hotbar slot
-        // (thrown stacks are logged; no item entities yet).
+        // Q drop: throw one item from the selected hotbar slot as a
+        // world item entity (the shared DropStore owns physics and
+        // pickup; it renders with the other dropped items).
         if drop_pressed && self.captured && !screens_active {
             if let Some(thrown) = throw_selected_one(&mut self.inventory) {
+                let (count, item_id) = (thrown.count, thrown.id);
+                let id = self.spawn_thrown_drop(&thrown);
                 eprintln!(
-                    "cascade-drop: threw {}x{} from slot {}",
-                    thrown.count,
-                    thrown.id,
-                    self.inventory.selected + 1
+                    "cascade-drop: threw {}x{} from slot {} as item entity id={}",
+                    count,
+                    item_id,
+                    self.inventory.selected + 1,
+                    id
                 );
             }
         }
@@ -6739,24 +7595,25 @@ impl eframe::App for PlayApp {
         if ticks == 4 || screens_active {
             self.accumulator = 0.0;
         }
-        // Furnace ticking at 20 Hz over loaded-chunk tile entities.
-        // Runs under container screens (furnaces keep smelting
-        // while their GUI is up, as in vanilla) but freezes under
-        // pause/other screens with the rest of the sim.
-        let furnace_sim_active = matches!(
+        // Furnace/brewing ticking at 20 Hz over loaded-chunk tile
+        // entities. Runs under container screens (machines keep
+        // working while their GUI is up, as in vanilla) but freezes
+        // under pause/other screens with the rest of the sim.
+        let container_sim_active = matches!(
             self.screens.screen(),
             UiScreen::None
                 | UiScreen::CraftingTable
                 | UiScreen::Chest
                 | UiScreen::Furnace
-                | UiScreen::ContainerStub
+                | UiScreen::Container
                 | UiScreen::Anvil
         );
-        if furnace_sim_active {
+        if container_sim_active {
             self.furnace_tick_acc += dt;
             while self.furnace_tick_acc >= TICK_SECS as f32 {
                 self.furnace_tick_acc -= TICK_SECS as f32;
                 self.tick_furnaces();
+                self.tick_brewing_stands();
             }
         } else {
             self.furnace_tick_acc = 0.0;
@@ -6803,11 +7660,8 @@ impl eframe::App for PlayApp {
         // particle burst, and no drops — creative breaks drop
         // nothing); survival timed breaking runs on the held attack
         // bind via the `tick_breaking` tick after this chain (see
-        // `particles::breaking_info_from_registry`), crediting its
-        // rolled drops to matching hotbar stacks on completion.
-        // Item entities are not spawned or rendered for drops:
-        // credited drops appear only as hotbar counts, uncredited
-        // ones only in the completion log line.
+        // `particles::breaking_info_from_registry`), spawning its
+        // rolled drops as world item entities on completion.
         let can_act = was_captured && !escape && !screens_active;
         // Voxel raycast (voxel module; dedupe). `RayHit`
         // carries `dist`, which the edit path ignores; call-site
@@ -7111,15 +7965,25 @@ impl eframe::App for PlayApp {
                                 if self.world.set_block(c.pos, BlockState::AIR).is_ok() {
                                     self.reprepare_block(c.pos);
                                     clear_te_state(&mut self.world.store, c.pos);
-                                    // Hotbar-only inventory: credit
-                                    // each rolled drop to a matching
-                                    // stack. A credited total below
-                                    // the rolled total means the
-                                    // remainder had no matching stack;
-                                    // it exists only in this log line
-                                    // (no item entities are rendered).
-                                    let credited =
-                                        credit_completion_drops(&mut self.inventory, &c.drops);
+                                    // Spawn each rolled drop as a world
+                                    // item entity at the broken block's
+                                    // centre: the shared DropStore owns
+                                    // physics, merge, rendering and the
+                                    // pickup tick that credits the
+                                    // inventory.
+                                    let spawn_pos = drop_spawn_pos(c.pos);
+                                    let mut spawned = Vec::new();
+                                    for drop in &c.drops {
+                                        let id = self.animals.spawn_dropped_stack(
+                                            spawn_pos,
+                                            drop,
+                                            max_stack_for_id(drop.id),
+                                            &mut self.drop_rng,
+                                        );
+                                        if id != 0 {
+                                            spawned.push(id);
+                                        }
+                                    }
                                     if !c.drops.is_empty() {
                                         let summary = c
                                             .drops
@@ -7127,12 +7991,17 @@ impl eframe::App for PlayApp {
                                             .map(|d| format!("({},{})", d.id, d.count))
                                             .collect::<Vec<_>>()
                                             .join(",");
+                                        let ids = spawned
+                                            .iter()
+                                            .map(|id| id.to_string())
+                                            .collect::<Vec<_>>()
+                                            .join(",");
                                         eprintln!(
-                                            "cascade-drops: pos={:?} block={} drops=[{}] credited={}",
+                                            "cascade-drops: pos={:?} block={} drops=[{}] entity_ids=[{}]",
                                             c.pos,
                                             c.target.id().get(),
                                             summary,
-                                            credited
+                                            ids
                                         );
                                     }
                                     let n = self.particles.spawn_burst(
@@ -7275,6 +8144,10 @@ impl eframe::App for PlayApp {
         {
             let _animal_mesh_stats = self.build_animal_meshes(cam.pos);
         }
+        // Dropped item entities (break drops, eggs, container
+        // overflow): mini block cubes / camera-facing item sprites on
+        // the block atlas, one batched CutoutMipped draw.
+        let _drop_mesh_stats = self.build_drop_meshes(cam.pos);
         // Crit/death particles on the entity atlas (injected at
         // load), drawn with the animals on the Entity layer.
         if !self.crit_particles.is_empty() {
@@ -7372,11 +8245,8 @@ impl eframe::App for PlayApp {
                 self.settings.gui_scale.raw(),
             );
             let arms = crate::hud::crosshair_arms(screen.center(), lay.unit);
-            self.renderer.draw_crosshair(
-                &arms,
-                [screen.width() * ppp, screen.height() * ppp],
-                ppp,
-            );
+            self.renderer
+                .draw_crosshair(&arms, [screen.width() * ppp, screen.height() * ppp], ppp);
         }
         self.renderer.present();
         // Shared-pass backends (wgpu/Vulkan) hand the frame back as an
@@ -7500,6 +8370,14 @@ impl eframe::App for PlayApp {
             show_vitals: self.gamemode.hunger_affects(),
             show_xp: self.gamemode.hunger_affects(),
             gui_scale_setting: self.settings.gui_scale.raw(),
+            saturation: self.food.saturation,
+            armor: std::array::from_fn(|i| self.inventory.armor[i].as_ref().map(|s| s.id)),
+            // Air supply/drowning is not modelled yet: full air, and
+            // the bubble row shows while the body is in water.
+            air: 300,
+            max_air: 300,
+            underwater: self.player.in_water,
+            ..crate::hud::HudState::new()
         };
         crate::hud::draw_with_visibility(
             ctx,
@@ -7526,7 +8404,7 @@ impl eframe::App for PlayApp {
                 UiScreen::CraftingTable
                     | UiScreen::Chest
                     | UiScreen::Furnace
-                    | UiScreen::ContainerStub
+                    | UiScreen::Container
                     | UiScreen::Anvil
             );
             let action = if was_inventory {
@@ -9144,42 +10022,9 @@ mod tests {
     }
 
     #[test]
-    fn credit_completion_drops_credits_matching_stacks() {
-        let mut inv = default_inventory();
-        // Dirt merges into slot 3, eggs into slot 13, cobble into
-        // slot 1, and diamond (no matching stack) lands in the
-        // first empty slot: every item is credited.
-        let drops = [
-            ItemStack::new(3, 1, 0),
-            ItemStack::new(344, 2, 0),
-            ItemStack::new(4, 1, 0),
-            ItemStack::new(264, 1, 0),
-        ];
-        assert_eq!(credit_completion_drops(&mut inv, &drops), 5);
-        assert_eq!(inv.slots[3], Some(ItemStack::new(3, 2, 0)), "dirt credited");
-        assert_eq!(
-            inv.slots[13],
-            Some(ItemStack::new(344, 3, 0)),
-            "eggs credited"
-        );
-        assert_eq!(
-            inv.slots[1],
-            Some(ItemStack::new(4, 2, 0)),
-            "cobblestone credited"
-        );
-        assert_eq!(
-            inv.slots[14],
-            Some(ItemStack::new(264, 1, 0)),
-            "diamond inserted"
-        );
-        assert_eq!(
-            inv.slots[0],
-            Some(ItemStack::new(1, 1, 0)),
-            "stone untouched"
-        );
-        let before = inv.clone();
-        assert_eq!(credit_completion_drops(&mut inv, &[]), 0);
-        assert_eq!(inv, before);
+    fn drop_spawn_pos_is_block_center() {
+        assert_eq!(drop_spawn_pos(BlockPos::new(3, 64, -2)), [3.5, 64.5, -1.5]);
+        assert_eq!(drop_spawn_pos(BlockPos::new(0, 0, 0)), [0.5, 0.5, 0.5]);
     }
 
     #[test]
@@ -9211,9 +10056,12 @@ mod tests {
         assert_eq!(use_dispatch(61, false), Open(Furnace));
         assert_eq!(use_dispatch(62, false), Open(Furnace));
         assert_eq!(use_dispatch(145, false), Open(Anvil));
-        for stub in [116u16, 117, 138, 23, 158, 154] {
-            assert_eq!(use_dispatch(stub, false), Open(Stub), "block {stub}");
-        }
+        assert_eq!(use_dispatch(116, false), Open(Enchanting));
+        assert_eq!(use_dispatch(117, false), Open(Brewing));
+        assert_eq!(use_dispatch(138, false), Open(Beacon));
+        assert_eq!(use_dispatch(23, false), Open(Dispenser));
+        assert_eq!(use_dispatch(158, false), Open(Dropper));
+        assert_eq!(use_dispatch(154, false), Open(Hopper));
         // Sneak bypasses activation (place instead) for every GUI block.
         for gui in [
             58u16, 54, 146, 130, 61, 62, 116, 117, 145, 138, 23, 158, 154,
@@ -9225,6 +10073,89 @@ mod tests {
             assert_eq!(use_dispatch(plain, false), PassThrough, "block {plain}");
             assert_eq!(use_dispatch(plain, true), PassThrough, "block {plain}");
         }
+    }
+
+    #[test]
+    fn restricted_click_keeps_brewing_slots_typed() {
+        let mut inv = Inventory::new();
+        let mut slots: [Option<ItemStack>; 5] = std::array::from_fn(|_| None);
+        // Stone is refused by the bottle slot; cursor reverts.
+        inv.cursor = Some(ItemStack::new(1, 4, 0));
+        restricted_click(
+            &mut slots,
+            &mut inv,
+            ClickMode::Pickup,
+            0,
+            ContainerSlot::Container(0),
+            0,
+            brewing_slot_valid,
+        );
+        assert_eq!(slots[0], None);
+        assert_eq!(inv.cursor, Some(ItemStack::new(1, 4, 0)));
+        // A potion is accepted (one per bottle slot).
+        inv.cursor = Some(ItemStack::new(373, 1, 0));
+        restricted_click(
+            &mut slots,
+            &mut inv,
+            ClickMode::Pickup,
+            0,
+            ContainerSlot::Container(0),
+            0,
+            brewing_slot_valid,
+        );
+        assert_eq!(slots[0], Some(ItemStack::new(373, 1, 0)));
+        assert_eq!(inv.cursor, None);
+        // Blaze powder only into the fuel slot.
+        inv.cursor = Some(ItemStack::new(377, 3, 0));
+        restricted_click(
+            &mut slots,
+            &mut inv,
+            ClickMode::Pickup,
+            0,
+            ContainerSlot::Container(1),
+            0,
+            brewing_slot_valid,
+        );
+        assert_eq!(slots[1], None);
+        restricted_click(
+            &mut slots,
+            &mut inv,
+            ClickMode::Pickup,
+            0,
+            ContainerSlot::Container(4),
+            0,
+            brewing_slot_valid,
+        );
+        assert_eq!(slots[4], Some(ItemStack::new(377, 3, 0)));
+    }
+
+    #[test]
+    fn restricted_click_beacon_payment_whitelist() {
+        let mut inv = Inventory::new();
+        let mut slots: [Option<ItemStack>; 1] = [None];
+        inv.cursor = Some(ItemStack::new(1, 1, 0));
+        restricted_click(
+            &mut slots,
+            &mut inv,
+            ClickMode::Pickup,
+            0,
+            ContainerSlot::Container(0),
+            0,
+            beacon_slot_valid,
+        );
+        assert_eq!(slots[0], None);
+        assert_eq!(inv.cursor, Some(ItemStack::new(1, 1, 0)));
+        inv.cursor = Some(ItemStack::new(388, 1, 0));
+        restricted_click(
+            &mut slots,
+            &mut inv,
+            ClickMode::Pickup,
+            0,
+            ContainerSlot::Container(0),
+            0,
+            beacon_slot_valid,
+        );
+        assert_eq!(slots[0], Some(ItemStack::new(388, 1, 0)));
     }
 
     #[test]

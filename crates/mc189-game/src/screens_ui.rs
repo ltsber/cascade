@@ -1447,10 +1447,10 @@ pub enum UiScreen {
     /// Anvil container (repair / rename / combine). Drawn by
     /// [`ScreensUi::draw_with_container`] with an [`AnvilPanel`].
     Anvil,
-    /// Dispatch-log stub container for GUI blocks whose screens
-    /// land in a later lane (enchanting, brewing, beacon,
-    /// dispenser/dropper, hopper).
-    ContainerStub,
+    /// Generic container screen: the open container in
+    /// `PlayApp::open_container` selects the panel kind (dispenser,
+    /// dropper, hopper, enchanting table, brewing stand, beacon).
+    Container,
 }
 
 /// Intent returned to the integrator. Navigation variants are
@@ -1532,6 +1532,12 @@ pub struct ScreensUi {
     hopper_bg_tried: bool,
     anvil_bg: Option<TextureHandle>,
     anvil_bg_tried: bool,
+    enchanting_bg: Option<TextureHandle>,
+    enchanting_bg_tried: bool,
+    brewing_bg: Option<TextureHandle>,
+    brewing_bg_tried: bool,
+    beacon_bg: Option<TextureHandle>,
+    beacon_bg_tried: bool,
     /// Creative-grid page (45 entries per page, wheel-scrolled).
     inv_creative_page: usize,
     // Runtime-loaded locale.
@@ -1579,6 +1585,12 @@ impl ScreensUi {
             hopper_bg_tried: false,
             anvil_bg: None,
             anvil_bg_tried: false,
+            enchanting_bg: None,
+            enchanting_bg_tried: false,
+            brewing_bg: None,
+            brewing_bg_tried: false,
+            beacon_bg: None,
+            beacon_bg_tried: false,
             inv_creative_page: 0,
             lang: LangMap::new("en_US"),
             lang_loaded_locale: String::new(),
@@ -1717,6 +1729,33 @@ impl ScreensUi {
                 "mc189-screens-anvil",
                 assets_root,
                 "gui/container/anvil.png",
+            );
+        }
+        if !self.enchanting_bg_tried {
+            self.enchanting_bg_tried = true;
+            self.enchanting_bg = load_texture_from(
+                ctx,
+                "mc189-screens-enchanting",
+                assets_root,
+                "gui/container/enchanting_table.png",
+            );
+        }
+        if !self.brewing_bg_tried {
+            self.brewing_bg_tried = true;
+            self.brewing_bg = load_texture_from(
+                ctx,
+                "mc189-screens-brewing",
+                assets_root,
+                "gui/container/brewing_stand.png",
+            );
+        }
+        if !self.beacon_bg_tried {
+            self.beacon_bg_tried = true;
+            self.beacon_bg = load_texture_from(
+                ctx,
+                "mc189-screens-beacon",
+                assets_root,
+                "gui/container/beacon.png",
             );
         }
         if !self.lang_tried || self.lang_loaded_locale != locale {
@@ -3089,7 +3128,8 @@ impl ScreensUi {
 }
 
 // ---------------------------------------------------------------------------
-// Container screens (crafting table, chest family, furnace, stubs)
+// Container screens (crafting table, chest family, furnace, dispenser,
+// hopper, enchanting table, brewing stand, beacon, anvil)
 // ---------------------------------------------------------------------------
 //
 // Geometry measured from the local-assets background textures
@@ -3105,22 +3145,29 @@ impl ScreensUi {
 // texture positions.
 
 /// Which container panel a [`ScreensUi::draw_with_container`] draw
-/// uses. Stub kinds are dispatch-log screens for GUI blocks whose
-/// real screens land in a later lane.
+/// uses. The panel's slot geometry and background sheet come from
+/// this kind; live contents and per-screen extras are separate
+/// arguments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContainerKind {
     CraftingTable,
     Chest,
     EnderChest,
     Furnace,
-    /// Dispenser/dropper-geometry stub (also used for the
-    /// enchanting/brewing/beacon stubs).
+    /// Dispenser (23) / dropper (158): 9-slot 3x3, shared geometry.
     DispenserLike,
-    /// Hopper-geometry stub.
+    /// Hopper (154): 5-slot row, shorter panel.
     HopperLike,
+    /// Enchanting table (116): item + lapis slots and three offer
+    /// buttons. Draws extras from an [`EnchantingPanel`].
+    Enchanting,
+    /// Brewing stand (117): three bottle slots, ingredient and fuel.
+    BrewingStand,
+    /// Beacon (138): 230x219 panel, payment slot, effect buttons.
+    Beacon,
     /// Anvil (repair / rename / combine). Draws the anvil panel
-    /// extras (name field, cost text, arrow overlay) when
-    /// [`ScreensUi::draw_with_container`] is given an [`AnvilPanel`].
+    /// extras (name field, cost text, arrow overlay) from
+    /// [`ContainerExtras::anvil`].
     Anvil,
 }
 
@@ -3130,9 +3177,12 @@ pub fn container_panel_size(kind: ContainerKind) -> (f32, f32) {
         ContainerKind::CraftingTable
         | ContainerKind::Furnace
         | ContainerKind::DispenserLike
+        | ContainerKind::Enchanting
+        | ContainerKind::BrewingStand
         | ContainerKind::Anvil => (176.0, 166.0),
         ContainerKind::Chest | ContainerKind::EnderChest => (176.0, 168.0),
         ContainerKind::HopperLike => (176.0, 133.0),
+        ContainerKind::Beacon => (230.0, 219.0),
     }
 }
 
@@ -3142,6 +3192,7 @@ pub fn container_texture_uv(kind: ContainerKind) -> (f32, f32, f32, f32) {
     match kind {
         ContainerKind::Chest | ContainerKind::EnderChest => (0.0, 54.0, 176.0, 222.0),
         ContainerKind::HopperLike => (0.0, 0.0, 176.0, 133.0),
+        ContainerKind::Beacon => (0.0, 0.0, 230.0, 219.0),
         _ => (0.0, 0.0, 176.0, 166.0),
     }
 }
@@ -3175,10 +3226,16 @@ fn container_cell(base: Pos2, x: f32, y: f32, size: f32, slot: ContainerSlot) ->
     }
 }
 
-fn player_container_cells(base: Pos2, main_y: f32, hotbar_y: f32, cells: &mut Vec<ContainerCell>) {
+fn player_container_cells(
+    base: Pos2,
+    x0: f32,
+    main_y: f32,
+    hotbar_y: f32,
+    cells: &mut Vec<ContainerCell>,
+) {
     for i in 0..27 {
         let (cx, cy) = (
-            7.0 + (i % 9) as f32 * INV_PITCH,
+            x0 + (i % 9) as f32 * INV_PITCH,
             main_y + (i / 9) as f32 * INV_PITCH,
         );
         cells.push(container_cell(
@@ -3192,7 +3249,7 @@ fn player_container_cells(base: Pos2, main_y: f32, hotbar_y: f32, cells: &mut Ve
     for i in 0..9 {
         cells.push(container_cell(
             base,
-            7.0 + i as f32 * INV_PITCH,
+            x0 + i as f32 * INV_PITCH,
             hotbar_y,
             INV_PITCH,
             ContainerSlot::PlayerHotbar(i),
@@ -3202,15 +3259,17 @@ fn player_container_cells(base: Pos2, main_y: f32, hotbar_y: f32, cells: &mut Ve
 
 /// Slot layout for a container panel whose top-left is `bg_min`
 /// (pure geometry; tested). Player rows: crafting/furnace/
-/// dispenser main y=83, hotbar y=141; chest (bottom-aligned in
-/// `generic_54.png`) main y=85, hotbar y=143; hopper main y=50,
-/// hotbar y=108.
+/// dispenser/enchanting/brewing main y=83, hotbar y=141; chest
+/// (bottom-aligned in `generic_54.png`) main y=85, hotbar y=143;
+/// hopper main y=50, hotbar y=108; beacon main y=136, hotbar y=194
+/// with the 36px column offset of `ContainerBeacon`.
 pub fn container_cells(kind: ContainerKind, bg_min: Pos2) -> Vec<ContainerCell> {
     let mut cells = Vec::new();
-    let (main_y, hotbar_y) = match kind {
-        ContainerKind::Chest | ContainerKind::EnderChest => (85.0, 143.0),
-        ContainerKind::HopperLike => (50.0, 108.0),
-        _ => (83.0, 141.0),
+    let (player_x, main_y, hotbar_y) = match kind {
+        ContainerKind::Chest | ContainerKind::EnderChest => (7.0, 85.0, 143.0),
+        ContainerKind::HopperLike => (7.0, 50.0, 108.0),
+        ContainerKind::Beacon => (35.0, 136.0, 194.0),
+        _ => (7.0, 83.0, 141.0),
     };
     match kind {
         ContainerKind::CraftingTable => {
@@ -3283,6 +3342,55 @@ pub fn container_cells(kind: ContainerKind, bg_min: Pos2) -> Vec<ContainerCell> 
                 ContainerSlot::Result,
             ));
         }
+        ContainerKind::Enchanting => {
+            // ContainerEnchantment slots (15,47) and (35,47).
+            cells.push(container_cell(
+                bg_min,
+                14.0,
+                46.0,
+                INV_PITCH,
+                ContainerSlot::Container(0),
+            ));
+            cells.push(container_cell(
+                bg_min,
+                34.0,
+                46.0,
+                INV_PITCH,
+                ContainerSlot::Container(1),
+            ));
+        }
+        ContainerKind::BrewingStand => {
+            // ContainerBrewingStand: bottles (56,46) (79,53) (102,46),
+            // ingredient (79,17), fuel slot kept from the typed state.
+            for (i, (x, y)) in [
+                (56.0, 46.0),
+                (79.0, 53.0),
+                (102.0, 46.0),
+                (79.0, 17.0),
+                (17.0, 17.0),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                cells.push(container_cell(
+                    bg_min,
+                    x - 1.0,
+                    y - 1.0,
+                    INV_PITCH,
+                    ContainerSlot::Container(i),
+                ));
+            }
+        }
+        ContainerKind::Beacon => {
+            // ContainerBeacon slot (136,110); pattern bounds at -1.
+            cells.push(container_cell(
+                bg_min,
+                135.0,
+                109.0,
+                INV_PITCH,
+                ContainerSlot::Container(0),
+            ));
+        }
         ContainerKind::Chest | ContainerKind::EnderChest => {
             for i in 0..27 {
                 let (cx, cy) = (
@@ -3325,13 +3433,122 @@ pub fn container_cells(kind: ContainerKind, bg_min: Pos2) -> Vec<ContainerCell> 
             }
         }
     }
-    player_container_cells(bg_min, main_y, hotbar_y, &mut cells);
+    player_container_cells(bg_min, player_x, main_y, hotbar_y, &mut cells);
     cells
 }
 
 /// Window slot of the container cell containing `pos`, if any.
 pub fn container_slot_at(cells: &[ContainerCell], pos: Pos2) -> Option<ContainerSlot> {
     cells.iter().find(|c| c.rect.contains(pos)).map(|c| c.slot)
+}
+
+/// Enchanting offer button `row` (108x19 at (60, 14 + 19*row), the
+/// `GuiButtonEnchantment` placement over `enchanting_table.png`).
+pub fn enchanting_button_rect(bg_min: Pos2, row: usize) -> Rect {
+    Rect::from_min_size(
+        pos2(bg_min.x + 60.0, bg_min.y + 14.0 + 19.0 * row as f32),
+        vec2(108.0, 19.0),
+    )
+}
+
+/// Beacon power-button rect: rows 0..=2 are the primary tiers at
+/// y=22/47/72, row 3 is the secondary row at y=47. `index` is the
+/// position within the row; the secondary row holds regeneration at
+/// index 0 and repeats the primary effect at index 1 when one is
+/// selected. `primary` is the currently selected primary effect.
+pub fn beacon_power_rect(bg_min: Pos2, row: usize, index: usize, primary: i32) -> Option<Rect> {
+    let effects = *mc189_sim::tile_entities::BEACON_EFFECT_ROWS.get(row)?;
+    let (x, y) = if row < 3 {
+        let count = effects.len();
+        let width = count as f32 * 22.0 + (count as f32 - 1.0) * 2.0;
+        (
+            76.0 + index as f32 * 24.0 - width / 2.0,
+            22.0 + row as f32 * 25.0,
+        )
+    } else {
+        match index {
+            0 => (144.0, 47.0),
+            1 if primary > 0 => (168.0, 47.0),
+            _ => return None,
+        }
+    };
+    Some(Rect::from_min_size(
+        pos2(bg_min.x + x, bg_min.y + y),
+        vec2(22.0, 22.0),
+    ))
+}
+
+/// Beacon confirm (check) button at (164,107), 22x22.
+pub fn beacon_confirm_rect(bg_min: Pos2) -> Rect {
+    Rect::from_min_size(pos2(bg_min.x + 164.0, bg_min.y + 107.0), vec2(22.0, 22.0))
+}
+
+/// Beacon cancel (X) button at (190,107), 22x22.
+pub fn beacon_cancel_rect(bg_min: Pos2) -> Rect {
+    Rect::from_min_size(pos2(bg_min.x + 190.0, bg_min.y + 107.0), vec2(22.0, 22.0))
+}
+
+/// Inventory-sheet icon cell (column, row) for a beacon effect's
+/// 18x18 potion icon (`Potion.getStatusIconIndex`, drawn at
+/// `(col*18, 198 + row*18)` of `inventory.png`).
+pub fn beacon_effect_icon(effect: i32) -> Option<(usize, usize)> {
+    use mc189_sim::tile_entities as te;
+    Some(match effect {
+        te::EFFECT_SPEED => (0, 0),
+        te::EFFECT_HASTE => (2, 0),
+        te::EFFECT_STRENGTH => (4, 0),
+        te::EFFECT_REGENERATION => (7, 0),
+        te::EFFECT_JUMP_BOOST => (2, 1),
+        te::EFFECT_RESISTANCE => (6, 1),
+        _ => return None,
+    })
+}
+
+/// Display name of an enchantment id (`enchantment.*` lang keys).
+pub fn enchantment_lang_key(id: i16) -> Option<&'static str> {
+    Some(match id {
+        0 => "enchantment.protect.all",
+        1 => "enchantment.protect.fire",
+        2 => "enchantment.protect.fall",
+        3 => "enchantment.protect.explosion",
+        4 => "enchantment.protect.projectile",
+        5 => "enchantment.oxygen",
+        6 => "enchantment.waterWorker",
+        7 => "enchantment.thorns",
+        8 => "enchantment.waterWalker",
+        16 => "enchantment.damage.all",
+        17 => "enchantment.damage.undead",
+        18 => "enchantment.damage.arthropods",
+        19 => "enchantment.knockback",
+        20 => "enchantment.fire",
+        21 => "enchantment.lootBonus",
+        32 => "enchantment.digging",
+        33 => "enchantment.untouching",
+        34 => "enchantment.durability",
+        35 => "enchantment.lootBonusDigger",
+        48 => "enchantment.arrowDamage",
+        49 => "enchantment.arrowKnockback",
+        50 => "enchantment.arrowFire",
+        51 => "enchantment.arrowInfinite",
+        61 => "enchantment.lootBonusFishing",
+        62 => "enchantment.fishingSpeed",
+        _ => return None,
+    })
+}
+
+/// Preview line for a packed `effectId | level << 8` enchantment id
+/// (the enchanting table's per-row tooltip), e.g. "Efficiency III".
+pub fn enchantment_preview_line(lang: &LangMap, packed: i32) -> Option<String> {
+    if packed < 0 {
+        return None;
+    }
+    let id = (packed & 255) as i16;
+    let level = (packed >> 8) & 255;
+    let name = lang.get_or(enchantment_lang_key(id)?, "Enchantment");
+    let level_key = format!("enchantment.level.{level}");
+    let level_default = level.to_string();
+    let level_text = lang.get_or(&level_key, &level_default);
+    Some(format!("{name} {level_text}"))
 }
 
 /// Live anvil panel data for [`ScreensUi::draw_with_container`]: the
@@ -3354,6 +3571,83 @@ pub struct AnvilPanel<'a> {
     pub creative: bool,
 }
 
+/// Live enchanting-table data for [`ScreensUi::draw_with_container`].
+#[derive(Clone, Copy, Debug)]
+pub struct EnchantingPanel<'a> {
+    /// Offer level per row (`0` = no offer).
+    pub offers: &'a [i32; 3],
+    /// Preview enchantment per row (`effectId | level << 8`, -1 none).
+    pub enchant_ids: &'a [i32; 3],
+    /// Lapis in the lapis slot.
+    pub lapis: u8,
+    /// Player XP levels. `None` means this slice has no player XP
+    /// state: costs are displayed and logged but not deducted.
+    pub xp_levels: Option<i32>,
+    /// Creative ignores the level requirements.
+    pub creative: bool,
+}
+
+impl EnchantingPanel<'_> {
+    /// Whether `row` can be clicked: an offer exists, the lapis cost
+    /// (row + 1) is covered, and the level requirements hold (row + 1
+    /// and the offer level; the XP-cost check is the documented seam
+    /// when `xp_levels` is `None`).
+    pub fn row_enabled(&self, row: usize) -> bool {
+        let Some(&level) = self.offers.get(row) else {
+            return false;
+        };
+        if level <= 0 {
+            return false;
+        }
+        if i32::from(self.lapis) < row as i32 + 1 {
+            return false;
+        }
+        if self.creative {
+            return true;
+        }
+        match self.xp_levels {
+            Some(xp) => xp > row as i32 && xp >= level,
+            None => true,
+        }
+    }
+}
+
+/// Live beacon data for [`ScreensUi::draw_with_container`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BeaconPanel {
+    /// Completed pyramid layers (0..=4).
+    pub levels: u8,
+    /// Selected primary effect id (0 = none).
+    pub primary: i32,
+    /// Selected secondary effect id (0 = none).
+    pub secondary: i32,
+    /// Whether the payment slot holds an accepted item.
+    pub has_payment: bool,
+}
+
+impl BeaconPanel {
+    /// Whether a power button is enabled (row gated by level).
+    pub fn row_unlocked(&self, row: usize) -> bool {
+        mc189_sim::tile_entities::beacon_row_unlocked(self.levels, row)
+    }
+
+    /// Confirm is enabled when there is payment and a primary effect.
+    pub fn confirm_enabled(&self) -> bool {
+        self.has_payment && self.primary > 0
+    }
+}
+
+/// Optional per-screen extras for [`ScreensUi::draw_with_container`]
+/// (each kind reads only its own field).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ContainerExtras<'a> {
+    pub anvil: Option<AnvilPanel<'a>>,
+    pub enchanting: Option<EnchantingPanel<'a>>,
+    pub beacon: Option<BeaconPanel>,
+    /// Brewing stand timer (`0` = idle), drives the bubble animation.
+    pub brew_time: u16,
+}
+
 /// Click intent returned by [`ScreensUi::draw_with_container`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum ContainerUiEvent {
@@ -3370,6 +3664,14 @@ pub enum ContainerUiEvent {
     NameEdits(Vec<mc189_sim::anvil::NameEdit>),
     /// Anvil name-field focus changed (click inside/outside the field).
     NameFocus(bool),
+    /// Enchanting offer row clicked (0..=2).
+    Enchant(u8),
+    /// Beacon power clicked: `row` 0..=3 and the potion effect id.
+    BeaconSelect { row: u8, effect: i32 },
+    /// Beacon confirm clicked (payment consumed, powers stored).
+    BeaconConfirm,
+    /// Beacon cancel clicked (close without applying).
+    BeaconCancel,
 }
 
 /// Resolve one container-screen click (same precedence as
@@ -3459,9 +3761,7 @@ fn anvil_name_edits(ctx: &Context, focused: bool) -> Vec<mc189_sim::anvil::NameE
             match event {
                 Event::Text(text) => edits.push(NameEdit::Insert(text.clone())),
                 Event::Key {
-                    key,
-                    pressed: true,
-                    ..
+                    key, pressed: true, ..
                 } => match key {
                     Key::Backspace => edits.push(NameEdit::Backspace),
                     Key::Delete => edits.push(NameEdit::Delete),
@@ -3553,13 +3853,15 @@ pub fn anvil_cost_line(
 }
 
 impl ScreensUi {
-    /// Draw a container screen (crafting/chest/furnace/stub) over
-    /// the live world and return at most one click intent.
+    /// Draw a container screen (crafting/chest/furnace/dispenser/
+    /// hopper/enchanting/brewing/beacon/anvil) over the live world and
+    /// return at most one click intent.
     /// `container_slots` holds the container's own slots (for a
     /// furnace: input, fuel, result — the result cell draws from
     /// `result`); `burn_progress`/`cook_progress` are the furnace
-    /// flame/arrow fractions (ignored for other kinds). Escape
-    /// closes via the returned `Done` action.
+    /// flame/arrow fractions (brewing draws its bubbles from
+    /// [`ContainerExtras::brew_time`] instead). Escape closes via the
+    /// returned `Done` action.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_with_container(
         &mut self,
@@ -3575,7 +3877,7 @@ impl ScreensUi {
         hotbar_key: Option<u8>,
         burn_progress: f32,
         cook_progress: f32,
-        anvil: Option<AnvilPanel<'_>>,
+        extras: ContainerExtras<'_>,
     ) -> (Option<ContainerUiEvent>, Option<UiAction>) {
         self.ensure_assets(ctx, assets_root, &settings.language.clone());
         self.bitmap.ensure(ctx, assets_root, "mc189-screens-font");
@@ -3605,8 +3907,9 @@ impl ScreensUi {
         // click in the field focuses it, any other panel click unfocuses
         // (GuiTextField.canLoseFocus) through the slot event handler.
         if kind == ContainerKind::Anvil {
-            if let Some(panel) = anvil {
-                let can_type = panel.focused && container_slots.first().is_some_and(|s| s.is_some());
+            if let Some(panel) = extras.anvil {
+                let can_type =
+                    panel.focused && container_slots.first().is_some_and(|s| s.is_some());
                 let edits = anvil_name_edits(ctx, can_type);
                 if !edits.is_empty() {
                     event = Some(ContainerUiEvent::NameEdits(edits));
@@ -3623,6 +3926,62 @@ impl ScreensUi {
                 }
             }
         }
+        // Enchanting offer bars: a click on a bar is a button event (the
+        // bars are not slots).
+        if kind == ContainerKind::Enchanting && input.primary_pressed {
+            if let (Some(p), Some(panel)) = (input.pointer, extras.enchanting) {
+                for row in 0..3 {
+                    if enchanting_button_rect(bg_min, row).contains(p) {
+                        if panel.row_enabled(row) {
+                            event = Some(ContainerUiEvent::Enchant(row as u8));
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        // Beacon power/confirm/cancel buttons (before slot handling;
+        // all are inside the panel and none overlaps a slot).
+        if kind == ContainerKind::Beacon && input.primary_pressed {
+            if let (Some(p), Some(panel)) = (input.pointer, extras.beacon) {
+                if beacon_confirm_rect(bg_min).contains(p) {
+                    if panel.confirm_enabled() {
+                        event = Some(ContainerUiEvent::BeaconConfirm);
+                    }
+                } else if beacon_cancel_rect(bg_min).contains(p) {
+                    event = Some(ContainerUiEvent::BeaconCancel);
+                } else {
+                    'rows: for row in 0..4 {
+                        if !panel.row_unlocked(row) {
+                            continue;
+                        }
+                        let effects = mc189_sim::tile_entities::BEACON_EFFECT_ROWS[row];
+                        for (index, &effect) in effects.iter().enumerate() {
+                            if beacon_power_rect(bg_min, row, index, panel.primary)
+                                .is_some_and(|rect| rect.contains(p))
+                            {
+                                event = Some(ContainerUiEvent::BeaconSelect {
+                                    row: row as u8,
+                                    effect,
+                                });
+                                break 'rows;
+                            }
+                        }
+                        if row == 3
+                            && panel.primary > 0
+                            && beacon_power_rect(bg_min, 3, 1, panel.primary)
+                                .is_some_and(|rect| rect.contains(p))
+                        {
+                            event = Some(ContainerUiEvent::BeaconSelect {
+                                row: 3,
+                                effect: panel.primary,
+                            });
+                            break 'rows;
+                        }
+                    }
+                }
+            }
+        }
         // --- panel background --------------------------------------
         let bg_tex = match kind {
             ContainerKind::CraftingTable => self.crafting_bg.clone(),
@@ -3631,6 +3990,9 @@ impl ScreensUi {
             ContainerKind::DispenserLike => self.dispenser_bg.clone(),
             ContainerKind::HopperLike => self.hopper_bg.clone(),
             ContainerKind::Anvil => self.anvil_bg.clone(),
+            ContainerKind::Enchanting => self.enchanting_bg.clone(),
+            ContainerKind::BrewingStand => self.brewing_bg.clone(),
+            ContainerKind::Beacon => self.beacon_bg.clone(),
         };
         match bg_tex {
             Some(tex) => {
@@ -3696,6 +4058,289 @@ impl ScreensUi {
                 }
             }
         }
+        // Brewing stand bubbles (GuiBrewingStand): the 9x28 bubble
+        // column at (97,16) filled by brew progress and the animated
+        // 12px bubble strip at (65, ...) keyed on the timer.
+        if kind == ContainerKind::BrewingStand {
+            // The 1.8.9 texture has no fuel slot graphic; the typed
+            // state models one (slot 4), so draw its frame.
+            if let Some(cell) = cells_layout
+                .iter()
+                .find(|c| c.slot == ContainerSlot::Container(4))
+            {
+                painter.rect_filled(cell.rect, Rounding::ZERO, Color32::from_rgb(139, 139, 139));
+                painter.rect_stroke(
+                    cell.rect,
+                    Rounding::ZERO,
+                    eframe::egui::Stroke::new(1.0_f32, Color32::from_rgb(55, 55, 55)),
+                );
+            }
+            if let Some(tex) = self.brewing_bg.clone() {
+                let tex_w = tex.size_vec2().x.max(1.0);
+                let tex_h = tex.size_vec2().y.max(1.0);
+                let brew_time = extras.brew_time;
+                if brew_time > 0 {
+                    let filled = (28.0 * (1.0 - f32::from(brew_time) / 400.0)) as i32;
+                    if filled > 0 {
+                        let h = filled as f32;
+                        painter.image(
+                            tex.id(),
+                            Rect::from_min_size(
+                                pos2(bg_min.x + 97.0, bg_min.y + 16.0),
+                                vec2(9.0, h),
+                            ),
+                            Rect::from_min_max(
+                                pos2(176.0 / tex_w, 0.0),
+                                pos2(185.0 / tex_w, h / tex_h),
+                            ),
+                            Color32::WHITE,
+                        );
+                    }
+                    let anim = match (brew_time / 2) % 7 {
+                        0 => 29,
+                        1 => 24,
+                        2 => 20,
+                        3 => 16,
+                        4 => 11,
+                        5 => 6,
+                        _ => 0,
+                    };
+                    if anim > 0 {
+                        let h = anim as f32;
+                        painter.image(
+                            tex.id(),
+                            Rect::from_min_size(
+                                pos2(bg_min.x + 65.0, bg_min.y + 14.0 + 29.0 - h),
+                                vec2(12.0, h),
+                            ),
+                            Rect::from_min_max(
+                                pos2(185.0 / tex_w, (29.0 - h) / tex_h),
+                                pos2(197.0 / tex_w, 29.0 / tex_h),
+                            ),
+                            Color32::WHITE,
+                        );
+                    }
+                }
+            }
+        }
+        // Enchanting offer bars: the strip rows at y=166+19i overlay
+        // the baked-in bars for rows with an offer; the level number
+        // sits at the right edge (green when selectable).
+        let mut hovered_text: Option<String> = None;
+        if kind == ContainerKind::Enchanting {
+            if let Some(panel) = extras.enchanting {
+                if let Some(tex) = self.enchanting_bg.clone() {
+                    let tex_w = tex.size_vec2().x.max(1.0);
+                    let tex_h = tex.size_vec2().y.max(1.0);
+                    for row in 0..3 {
+                        let level = panel.offers[row];
+                        if level <= 0 {
+                            continue;
+                        }
+                        let rect = enchanting_button_rect(bg_min, row);
+                        let enabled = panel.row_enabled(row);
+                        let hovered = input.pointer.is_some_and(|p| rect.contains(p));
+                        let v = 166.0 + 19.0 * row as f32;
+                        let tint = if hovered && enabled {
+                            Color32::WHITE
+                        } else if enabled {
+                            Color32::from_white_alpha(220)
+                        } else {
+                            Color32::from_white_alpha(120)
+                        };
+                        painter.image(
+                            tex.id(),
+                            rect,
+                            Rect::from_min_max(
+                                pos2(0.0, v / tex_h),
+                                pos2(108.0 / tex_w, (v + 19.0) / tex_h),
+                            ),
+                            tint,
+                        );
+                        let color = if enabled {
+                            (128, 255, 32)
+                        } else {
+                            (255, 96, 96)
+                        };
+                        self.bitmap.draw_right_bottom(
+                            ctx,
+                            &painter,
+                            pos2(rect.max.x - 2.0, rect.max.y - 4.0),
+                            1.0,
+                            &level.to_string(),
+                            color,
+                            true,
+                        );
+                        if hovered {
+                            hovered_text =
+                                enchantment_preview_line(&self.lang, panel.enchant_ids[row]);
+                        }
+                    }
+                }
+            }
+        }
+        // Beacon extras (GuiBeacon): the two power titles, the accepted
+        // payment icons, the four power rows and the confirm/cancel
+        // buttons. All sprites come from beacon.png; effect icons are
+        // the 18x18 cells of inventory.png.
+        if kind == ContainerKind::Beacon {
+            if let Some(panel) = extras.beacon {
+                self.bitmap.draw_centered_top(
+                    ctx,
+                    &painter,
+                    bg_min.x + 62.0,
+                    bg_min.y + 10.0,
+                    1.0,
+                    self.lang.get_or("tile.beacon.primary", "Primary Power"),
+                    (224, 224, 224),
+                    false,
+                );
+                self.bitmap.draw_centered_top(
+                    ctx,
+                    &painter,
+                    bg_min.x + 169.0,
+                    bg_min.y + 10.0,
+                    1.0,
+                    self.lang.get_or("tile.beacon.secondary", "Secondary Power"),
+                    (224, 224, 224),
+                    false,
+                );
+                for (i, id) in [388u16, 264, 266, 265].into_iter().enumerate() {
+                    draw_inv_stack(
+                        ctx,
+                        &painter,
+                        Rect::from_min_size(
+                            pos2(bg_min.x + 42.0 + 22.0 * i as f32, bg_min.y + 109.0),
+                            vec2(16.0, 16.0),
+                        ),
+                        &mc189_sim::inventory::ItemStack::new(id, 1, 0),
+                        assets_root,
+                        icons,
+                        &mut self.bitmap,
+                    );
+                }
+                let beacon_tex = self.beacon_bg.clone();
+                let inv_tex = self.inventory_bg.clone();
+                for row in 0..4 {
+                    let effects = mc189_sim::tile_entities::BEACON_EFFECT_ROWS[row];
+                    let row_effects: Vec<i32> = if row < 3 {
+                        effects.to_vec()
+                    } else {
+                        let mut list = vec![mc189_sim::tile_entities::EFFECT_REGENERATION];
+                        if panel.primary > 0 {
+                            list.push(panel.primary);
+                        }
+                        list
+                    };
+                    for (index, effect) in row_effects.into_iter().enumerate() {
+                        let Some(rect) = beacon_power_rect(bg_min, row, index, panel.primary)
+                        else {
+                            continue;
+                        };
+                        let unlocked = panel.row_unlocked(row);
+                        let selected = if row < 3 {
+                            panel.primary == effect
+                        } else {
+                            panel.secondary == effect
+                        };
+                        let hovered = input.pointer.is_some_and(|p| rect.contains(p));
+                        if let Some(tex) = &beacon_tex {
+                            let u = if !unlocked {
+                                44.0
+                            } else if selected {
+                                22.0
+                            } else if hovered {
+                                66.0
+                            } else {
+                                0.0
+                            };
+                            let tex_size = tex.size_vec2();
+                            painter.image(
+                                tex.id(),
+                                rect,
+                                Rect::from_min_max(
+                                    pos2(u / tex_size.x, 219.0 / tex_size.y),
+                                    pos2((u + 22.0) / tex_size.x, 241.0 / tex_size.y),
+                                ),
+                                Color32::WHITE,
+                            );
+                        }
+                        if let (Some(tex), Some((col, icon_row))) =
+                            (&inv_tex, beacon_effect_icon(effect))
+                        {
+                            let tex_size = tex.size_vec2();
+                            painter.image(
+                                tex.id(),
+                                Rect::from_min_size(
+                                    pos2(rect.min.x + 2.0, rect.min.y + 2.0),
+                                    vec2(18.0, 18.0),
+                                ),
+                                Rect::from_min_max(
+                                    pos2(
+                                        col as f32 * 18.0 / tex_size.x,
+                                        (198.0 + icon_row as f32 * 18.0) / tex_size.y,
+                                    ),
+                                    pos2(
+                                        (col as f32 * 18.0 + 18.0) / tex_size.x,
+                                        (198.0 + icon_row as f32 * 18.0 + 18.0) / tex_size.y,
+                                    ),
+                                ),
+                                if unlocked {
+                                    Color32::WHITE
+                                } else {
+                                    Color32::from_white_alpha(90)
+                                },
+                            );
+                        }
+                    }
+                }
+                // Confirm / cancel.
+                let confirm = beacon_confirm_rect(bg_min);
+                let cancel = beacon_cancel_rect(bg_min);
+                let buttons = [
+                    (confirm, panel.confirm_enabled(), (90.0, 220.0)),
+                    (cancel, true, (112.0, 220.0)),
+                ];
+                for (rect, enabled, (icon_u, icon_v)) in buttons {
+                    let hovered = input.pointer.is_some_and(|p| rect.contains(p));
+                    if let Some(tex) = &beacon_tex {
+                        let tex_size = tex.size_vec2();
+                        let u = if !enabled {
+                            44.0
+                        } else if hovered {
+                            66.0
+                        } else {
+                            0.0
+                        };
+                        painter.image(
+                            tex.id(),
+                            rect,
+                            Rect::from_min_max(
+                                pos2(u / tex_size.x, 219.0 / tex_size.y),
+                                pos2((u + 22.0) / tex_size.x, 241.0 / tex_size.y),
+                            ),
+                            Color32::WHITE,
+                        );
+                        painter.image(
+                            tex.id(),
+                            Rect::from_min_size(
+                                pos2(rect.min.x + 2.0, rect.min.y + 2.0),
+                                vec2(18.0, 18.0),
+                            ),
+                            Rect::from_min_max(
+                                pos2(icon_u / tex_size.x, icon_v / tex_size.y),
+                                pos2((icon_u + 18.0) / tex_size.x, (icon_v + 18.0) / tex_size.y),
+                            ),
+                            if enabled {
+                                Color32::WHITE
+                            } else {
+                                Color32::from_white_alpha(120)
+                            },
+                        );
+                    }
+                }
+            }
+        }
         // Anvil extras (GuiRepair): name-field background at (59,20)
         // (enabled graphic y=166, disabled y=182) and the arrow overlay
         // at (99,45) while an input exists and the result is empty.
@@ -3747,14 +4392,39 @@ impl ScreensUi {
                 (64, 64, 64),
                 false,
             );
-        } else if kind == ContainerKind::Furnace {
+        } else if matches!(
+            kind,
+            ContainerKind::Furnace | ContainerKind::BrewingStand | ContainerKind::DispenserLike
+        ) {
+            // Centred container titles (GuiFurnace / GuiBrewingStand /
+            // GuiDispenser draw at xSize/2, y=6).
             shadowed_text(
                 &mut self.bitmap,
                 ctx,
                 &painter,
-                pos2(bg_min.x + bg_w / 2.0, bg_min.y + 10.0),
+                pos2(
+                    bg_min.x + bg_w / 2.0,
+                    bg_min.y
+                        + if kind == ContainerKind::Furnace {
+                            10.0
+                        } else {
+                            6.0
+                        },
+                ),
                 title,
                 title_rgb,
+            );
+        } else if kind == ContainerKind::Enchanting {
+            // GuiEnchantment: title at (12,5).
+            self.bitmap.draw_left_top(
+                ctx,
+                &painter,
+                bg_min.x + 12.0,
+                bg_min.y + 5.0,
+                1.0,
+                title,
+                title_rgb,
+                false,
             );
         } else {
             self.bitmap.draw_left_top(
@@ -3768,9 +4438,13 @@ impl ScreensUi {
                 false,
             );
         }
-        if kind != ContainerKind::HopperLike && kind != ContainerKind::Anvil {
+        // Player-inventory label (`GuiContainer` draws it at
+        // ySize - 96 + 2 for every container that has player rows; the
+        // anvil and beacon screens do not draw it).
+        if !matches!(kind, ContainerKind::Anvil | ContainerKind::Beacon) {
             let main_y = match kind {
                 ContainerKind::Chest | ContainerKind::EnderChest => 85.0,
+                ContainerKind::HopperLike => 50.0,
                 _ => 83.0,
             };
             self.bitmap.draw_left_top(
@@ -3788,7 +4462,7 @@ impl ScreensUi {
         // field text at (62,24), cost right-aligned at y=67 with a
         // three-pass shadow).
         if kind == ContainerKind::Anvil {
-            if let Some(panel) = anvil {
+            if let Some(panel) = extras.anvil {
                 let field_pos = pos2(bg_min.x + 62.0, bg_min.y + 24.0);
                 let (visible, cursor_x) =
                     anvil_visible_text(&self.bitmap, panel.name, panel.cursor, 103.0);
@@ -3838,9 +4512,8 @@ impl ScreensUi {
                             false,
                         );
                     }
-                    self.bitmap.draw_left_top(
-                        ctx, &painter, x, y, 1.0, &cost_text, color, false,
-                    );
+                    self.bitmap
+                        .draw_left_top(ctx, &painter, x, y, 1.0, &cost_text, color, false);
                 }
             }
         }
@@ -3863,9 +4536,7 @@ impl ScreensUi {
             if input.pointer.is_some_and(|p| cell.rect.contains(p)) {
                 hovered_stack = Some(stack.clone());
             }
-            let icon_rect = if cell.slot == ContainerSlot::Result
-                && kind != ContainerKind::Anvil
-            {
+            let icon_rect = if cell.slot == ContainerSlot::Result && kind != ContainerKind::Anvil {
                 Rect::from_min_size(
                     pos2(cell.rect.min.x + 5.0, cell.rect.min.y + 5.0),
                     vec2(16.0, 16.0),
@@ -3902,25 +4573,29 @@ impl ScreensUi {
                 );
             }
         }
-        if let (Some(stack), Some(p)) = (hovered_stack, input.pointer) {
-            let name = self.stack_display_name(&stack);
-            let w = self.bitmap.width(&name) + 8.0;
-            let tip = Rect::from_min_size(pos2(p.x + 12.0, p.y + 12.0), vec2(w, 18.0));
-            painter.rect_filled(
-                tip,
-                Rounding::ZERO,
-                Color32::from_rgba_unmultiplied(16, 0, 16, 220),
-            );
-            self.bitmap.draw_left_top(
-                ctx,
-                &painter,
-                tip.min.x + 4.0,
-                tip.min.y + 5.0,
-                1.0,
-                &name,
-                (255, 255, 255),
-                false,
-            );
+        if let Some(name) = hovered_stack
+            .map(|stack| self.stack_display_name(&stack))
+            .or(hovered_text)
+        {
+            if let Some(p) = input.pointer {
+                let w = self.bitmap.width(&name) + 8.0;
+                let tip = Rect::from_min_size(pos2(p.x + 12.0, p.y + 12.0), vec2(w, 18.0));
+                painter.rect_filled(
+                    tip,
+                    Rounding::ZERO,
+                    Color32::from_rgba_unmultiplied(16, 0, 16, 220),
+                );
+                self.bitmap.draw_left_top(
+                    ctx,
+                    &painter,
+                    tip.min.x + 4.0,
+                    tip.min.y + 5.0,
+                    1.0,
+                    &name,
+                    (255, 255, 255),
+                    false,
+                );
+            }
         }
         (event, None)
     }
@@ -4008,7 +4683,7 @@ mod container_geometry_tests {
             container_panel_size(ContainerKind::EnderChest),
             (176.0, 168.0)
         );
-        // Hopper stub row is centred with five slots.
+        // Hopper row is centred with five slots.
         let hopper = container_cells(ContainerKind::HopperLike, Pos2::ZERO);
         assert_eq!(
             rect_of(&hopper, ContainerSlot::Container(0)).min,
@@ -4057,6 +4732,162 @@ mod container_geometry_tests {
             anvil_name_field_rect(Pos2::ZERO),
             Rect::from_min_size(pos2(62.0, 24.0), vec2(103.0, 12.0))
         );
+    }
+
+    #[test]
+    fn enchanting_and_brewing_layouts_match_texture() {
+        let cells = container_cells(ContainerKind::Enchanting, Pos2::ZERO);
+        // ContainerEnchantment slots (15,47) and (35,47), pattern -1.
+        assert_eq!(
+            rect_of(&cells, ContainerSlot::Container(0)).min,
+            pos2(14.0, 46.0)
+        );
+        assert_eq!(
+            rect_of(&cells, ContainerSlot::Container(1)).min,
+            pos2(34.0, 46.0)
+        );
+        assert_eq!(
+            rect_of(&cells, ContainerSlot::PlayerMain(9)).min,
+            pos2(7.0, 83.0)
+        );
+        assert_eq!(
+            rect_of(&cells, ContainerSlot::PlayerHotbar(8)).min,
+            pos2(151.0, 141.0)
+        );
+        assert_eq!(
+            enchanting_button_rect(Pos2::ZERO, 0),
+            Rect::from_min_size(pos2(60.0, 14.0), vec2(108.0, 19.0))
+        );
+        assert_eq!(enchanting_button_rect(Pos2::ZERO, 2).min, pos2(60.0, 52.0));
+
+        let cells = container_cells(ContainerKind::BrewingStand, Pos2::ZERO);
+        // ContainerBrewingStand: bottles (56,46) (79,53) (102,46),
+        // ingredient (79,17), fuel kept from the typed state.
+        for (slot, min) in [
+            (0, pos2(55.0, 45.0)),
+            (1, pos2(78.0, 52.0)),
+            (2, pos2(101.0, 45.0)),
+            (3, pos2(78.0, 16.0)),
+            (4, pos2(16.0, 16.0)),
+        ] {
+            assert_eq!(rect_of(&cells, ContainerSlot::Container(slot)).min, min);
+        }
+        assert_eq!(
+            rect_of(&cells, ContainerSlot::PlayerMain(9)).min,
+            pos2(7.0, 83.0)
+        );
+        assert_eq!(
+            container_panel_size(ContainerKind::BrewingStand),
+            (176.0, 166.0)
+        );
+    }
+
+    #[test]
+    fn beacon_layout_matches_texture() {
+        let cells = container_cells(ContainerKind::Beacon, Pos2::ZERO);
+        // ContainerBeacon slot (136,110); player rows at x=36,
+        // y=137/195, pattern bounds at -1.
+        assert_eq!(
+            rect_of(&cells, ContainerSlot::Container(0)).min,
+            pos2(135.0, 109.0)
+        );
+        assert_eq!(
+            rect_of(&cells, ContainerSlot::PlayerMain(9)).min,
+            pos2(35.0, 136.0)
+        );
+        assert_eq!(
+            rect_of(&cells, ContainerSlot::PlayerHotbar(8)).min,
+            pos2(179.0, 194.0)
+        );
+        assert_eq!(container_panel_size(ContainerKind::Beacon), (230.0, 219.0));
+        assert_eq!(
+            container_texture_uv(ContainerKind::Beacon),
+            (0.0, 0.0, 230.0, 219.0)
+        );
+        // Primary rows centre their buttons at x=76: two buttons at
+        // 53/77, the lone strength button at 65; the secondary row has
+        // regeneration at 144 and repeats the primary at 168.
+        use mc189_sim::tile_entities::{EFFECT_REGENERATION, EFFECT_RESISTANCE, EFFECT_SPEED};
+        assert_eq!(
+            beacon_power_rect(Pos2::ZERO, 0, 0, 0).unwrap().min,
+            pos2(53.0, 22.0)
+        );
+        assert_eq!(
+            beacon_power_rect(Pos2::ZERO, 0, 1, 0).unwrap().min,
+            pos2(77.0, 22.0)
+        );
+        assert_eq!(
+            beacon_power_rect(Pos2::ZERO, 1, 0, 0).unwrap().min,
+            pos2(53.0, 47.0)
+        );
+        assert_eq!(
+            beacon_power_rect(Pos2::ZERO, 2, 0, 0).unwrap().min,
+            pos2(65.0, 72.0)
+        );
+        assert_eq!(
+            beacon_power_rect(Pos2::ZERO, 3, 0, 0).unwrap().min,
+            pos2(144.0, 47.0)
+        );
+        assert_eq!(beacon_power_rect(Pos2::ZERO, 3, 1, 0), None);
+        assert_eq!(
+            beacon_power_rect(Pos2::ZERO, 3, 1, EFFECT_SPEED)
+                .unwrap()
+                .min,
+            pos2(168.0, 47.0)
+        );
+        assert_eq!(
+            beacon_confirm_rect(Pos2::ZERO),
+            Rect::from_min_size(pos2(164.0, 107.0), vec2(22.0, 22.0))
+        );
+        assert_eq!(beacon_cancel_rect(Pos2::ZERO).min, pos2(190.0, 107.0));
+        assert_eq!(beacon_effect_icon(EFFECT_SPEED), Some((0, 0)));
+        assert_eq!(beacon_effect_icon(EFFECT_REGENERATION), Some((7, 0)));
+        assert_eq!(beacon_effect_icon(EFFECT_RESISTANCE), Some((6, 1)));
+        assert_eq!(beacon_effect_icon(2), None);
+    }
+
+    #[test]
+    fn enchanting_row_enable_rules() {
+        let offers = [7, 14, 30];
+        let ids = [32, 34, -1];
+        let mut panel = EnchantingPanel {
+            offers: &offers,
+            enchant_ids: &ids,
+            lapis: 3,
+            xp_levels: Some(30),
+            creative: false,
+        };
+        assert!(panel.row_enabled(0) && panel.row_enabled(1) && panel.row_enabled(2));
+        // Lapis cost is row + 1.
+        panel.lapis = 1;
+        assert!(panel.row_enabled(0));
+        assert!(!panel.row_enabled(1));
+        panel.lapis = 3;
+        // Needs both row + 1 and the offer level.
+        panel.xp_levels = Some(10);
+        assert!(panel.row_enabled(0));
+        assert!(!panel.row_enabled(1), "offer level 14 not affordable");
+        // No XP state: the cost is shown but not deducted (seam).
+        panel.xp_levels = None;
+        assert!(panel.row_enabled(2));
+        // Creative ignores requirements; a zero offer is never enabled
+        // and rows past the offer array are not buttons.
+        panel.xp_levels = Some(0);
+        panel.creative = true;
+        assert!(panel.row_enabled(2));
+        assert!(!panel.row_enabled(3));
+        // Preview line from the packed id: the id resolves to a lang
+        // key, and with the real en_US.lang it renders the full name.
+        assert_eq!(enchantment_lang_key(32), Some("enchantment.digging"));
+        assert_eq!(enchantment_preview_line(&LangMap::new("en_US"), -1), None);
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local-assets/vanilla-1.8.9");
+        if root.join("assets/minecraft/lang/en_US.lang").is_file() {
+            let lang = LangMap::load("en_US", find_lang_dir(&root).as_deref());
+            assert_eq!(
+                enchantment_preview_line(&lang, 32 | 3 << 8).as_deref(),
+                Some("Efficiency III")
+            );
+        }
     }
 
     #[test]
@@ -4256,7 +5087,7 @@ impl ScreensUi {
             UiScreen::CraftingTable
             | UiScreen::Chest
             | UiScreen::Furnace
-            | UiScreen::ContainerStub
+            | UiScreen::Container
             | UiScreen::Anvil => None,
         }
     }
