@@ -6286,21 +6286,18 @@ mod tests {
         // One vanilla dim pass at t=0.05 composites to ~(56, 62, 74).
         // Two overlapping passes (the old per-row band draw) give
         // ~(26, 27, 30) - the measured "~48 too dark" failure.
-        let backdrop = (178.0f32, 205.0, 255.0);
-        let orig = (54.0f32, 60.0, 72.0);
+        let backdrop = [178.0f32, 205.0, 255.0];
+        let orig = [54.0f32, 60.0, 72.0];
         let (r, g, b, a) = dim_gradient_rgba(0.05);
         let a = a as f32 / 255.0;
-        let once = [r as f32, g as f32, b as f32]
-            .iter()
-            .zip([backdrop.0, backdrop.1, backdrop.2])
-            .map(|(&src, dst)| src * a + dst * (1.0 - a))
-            .collect::<Vec<_>>();
+        let src = [r as f32, g as f32, b as f32];
+        let once: Vec<f32> = (0..3)
+            .map(|i| src[i] * a + backdrop[i] * (1.0 - a))
+            .collect();
         let twice_alpha = 1.0 - (1.0 - a) * (1.0 - a);
-        let twice = [r as f32, g as f32, b as f32]
-            .iter()
-            .zip([backdrop.0, backdrop.1, backdrop.2])
-            .map(|(&src, dst)| src * twice_alpha + dst * (1.0 - twice_alpha))
-            .collect::<Vec<_>>();
+        let twice: Vec<f32> = (0..3)
+            .map(|i| src[i] * twice_alpha + backdrop[i] * (1.0 - twice_alpha))
+            .collect();
         for (i, &o) in orig.iter().enumerate() {
             assert!(
                 (once[i] - o).abs() <= 4.0,
