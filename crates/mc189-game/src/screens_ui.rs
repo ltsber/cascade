@@ -129,9 +129,10 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use eframe::egui::epaint::{Vertex, WHITE_UV};
 use eframe::egui::{
-    pos2, vec2, Align2, Color32, ColorImage, Context, Event, FontId, Id, Key, LayerId, Order,
-    Painter, Pos2, Rect, Rounding, TextureHandle, TextureId, TextureOptions,
+    pos2, vec2, Align2, Color32, ColorImage, Context, Event, FontId, Id, Key, LayerId, Mesh, Order,
+    Painter, Pos2, Rect, Rounding, Shape, TextureHandle, TextureId, TextureOptions,
 };
 use mc189_gui::font::{
     glyph_dest_scale, glyph_left_trim, section_color, shadow_rgb, Font, GlyphPage, GLYPH_HEIGHT_PX,
@@ -2158,6 +2159,35 @@ pub fn dim_gradient_rgba(t: f32) -> (u8, u8, u8, u8) {
     (lerp(16, 16), lerp(16, 16), lerp(16, 16), lerp(192, 208))
 }
 
+/// The in-world dim as a single gouraud-shaded quad: epaint's
+/// equivalent of vanilla `Gui.drawGradientRect` with `0xC0101010`
+/// on the top edge and `0xD0101010` on the bottom. Drawing it as
+/// one mesh (per-vertex colour, linear interpolation) is required:
+/// a stack of per-row bands overlaps by a pixel, so every shared
+/// row blends twice and the backdrop comes out roughly one full dim
+/// too dark.
+pub fn dim_gradient_mesh(screen: Rect) -> Mesh {
+    let (r, g, b, a_top) = dim_gradient_rgba(0.0);
+    let (_, _, _, a_bottom) = dim_gradient_rgba(1.0);
+    let top = Color32::from_rgba_unmultiplied(r, g, b, a_top);
+    let bottom = Color32::from_rgba_unmultiplied(r, g, b, a_bottom);
+    let vertex = |pos: Pos2, color: Color32| Vertex {
+        pos,
+        uv: WHITE_UV,
+        color,
+    };
+    Mesh {
+        indices: vec![0, 1, 2, 0, 2, 3],
+        vertices: vec![
+            vertex(screen.left_top(), top),
+            vertex(screen.right_top(), top),
+            vertex(screen.right_bottom(), bottom),
+            vertex(screen.left_bottom(), bottom),
+        ],
+        texture_id: TextureId::default(),
+    }
+}
+
 /// Vanilla text shadow colour: `(c & 0xFCFCFC) >> 2` per channel.
 pub fn shadow_color(rgb: (u8, u8, u8)) -> Color32 {
     Color32::from_rgb(
@@ -2451,25 +2481,10 @@ fn draw_background(
             }
         },
         ScreenBackground::DimGradient => {
-            // Vanilla in-world backdrop: one gradient rect from
-            // 0xC0101010 (top) to 0xD0101010 (bottom). Banded per
-            // screen point row here (centre-interpolated), which is
-            // indistinguishable from the single quad at 1pt rows.
-            let bands = (screen.height().ceil() as usize).clamp(1, 1024);
-            let band_h = screen.height() / bands as f32;
-            for i in 0..bands {
-                let t = (i as f32 + 0.5) / bands as f32;
-                let (r, g, b, a) = dim_gradient_rgba(t);
-                let rect = Rect::from_min_size(
-                    pos2(screen.min.x, screen.min.y + band_h * i as f32),
-                    vec2(screen.width(), band_h + 1.0),
-                );
-                painter.rect_filled(
-                    rect,
-                    Rounding::ZERO,
-                    Color32::from_rgba_unmultiplied(r, g, b, a),
-                );
-            }
+            // Vanilla in-world backdrop: one quad from 0xC0101010
+            // (top) to 0xD0101010 (bottom) with per-vertex colour,
+            // interpolated by the rasterizer.
+            painter.add(Shape::mesh(dim_gradient_mesh(screen)));
         }
     }
 }
@@ -6235,6 +6250,67 @@ mod tests {
         // Out-of-range clamps.
         assert_eq!(dim_gradient_rgba(-1.0), dim_gradient_rgba(0.0));
         assert_eq!(dim_gradient_rgba(2.0), dim_gradient_rgba(1.0));
+    }
+
+    #[test]
+    fn dim_gradient_mesh_is_one_quad_with_vanilla_endpoints() {
+        // One quad (4 vertices, 2 triangles) covering the screen
+        // exactly: no overlapping bands, so every pixel is dimmed
+        // once. Top edge 0xC0101010, bottom edge 0xD0101010.
+        let screen = Rect::from_min_size(pos2(10.0, 20.0), vec2(320.0, 240.0));
+        let mesh = dim_gradient_mesh(screen);
+        assert_eq!(mesh.indices, vec![0, 1, 2, 0, 2, 3]);
+        let corners = [
+            pos2(10.0, 20.0),
+            pos2(330.0, 20.0),
+            pos2(330.0, 260.0),
+            pos2(10.0, 260.0),
+        ];
+        assert_eq!(mesh.vertices.len(), corners.len());
+        for (v, corner) in mesh.vertices.iter().zip(corners) {
+            assert_eq!(v.pos, corner);
+        }
+        let top = Color32::from_rgba_unmultiplied(16, 16, 16, 192);
+        let bottom = Color32::from_rgba_unmultiplied(16, 16, 16, 208);
+        assert_eq!(mesh.vertices[0].color, top);
+        assert_eq!(mesh.vertices[1].color, top);
+        assert_eq!(mesh.vertices[2].color, bottom);
+        assert_eq!(mesh.vertices[3].color, bottom);
+    }
+
+    #[test]
+    fn dim_once_matches_orig_pause_backdrop() {
+        // Original 1.8.9 pause capture (regenerated reference
+        // 13-pause-menu.png): the dimmed pale fog band near the top is
+        // (54, 60, 72); the undimmed fog/horizon is (178, 205, 255).
+        // One vanilla dim pass at t=0.05 composites to ~(56, 62, 74).
+        // Two overlapping passes (the old per-row band draw) give
+        // ~(26, 27, 30) - the measured "~48 too dark" failure.
+        let backdrop = (178.0f32, 205.0, 255.0);
+        let orig = (54.0f32, 60.0, 72.0);
+        let (r, g, b, a) = dim_gradient_rgba(0.05);
+        let a = a as f32 / 255.0;
+        let once = [r as f32, g as f32, b as f32]
+            .iter()
+            .zip([backdrop.0, backdrop.1, backdrop.2])
+            .map(|(&src, dst)| src * a + dst * (1.0 - a))
+            .collect::<Vec<_>>();
+        let twice_alpha = 1.0 - (1.0 - a) * (1.0 - a);
+        let twice = [r as f32, g as f32, b as f32]
+            .iter()
+            .zip([backdrop.0, backdrop.1, backdrop.2])
+            .map(|(&src, dst)| src * twice_alpha + dst * (1.0 - twice_alpha))
+            .collect::<Vec<_>>();
+        for (i, &o) in orig.iter().enumerate() {
+            assert!(
+                (once[i] - o).abs() <= 4.0,
+                "single dim pass {once:?} should match orig {orig:?}"
+            );
+            assert!(
+                (twice[i] - o).abs() >= 20.0,
+                "double dim pass {twice:?} must be far from orig {orig:?}"
+            );
+        }
     }
 
     #[test]

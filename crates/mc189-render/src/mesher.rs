@@ -1553,6 +1553,16 @@ fn color8(tint: [f32; 3], factor: f32) -> [u8; 4] {
     [c(tint[0]), c(tint[1]), c(tint[2]), 255]
 }
 
+/// Vertex alpha for water quads: `0.82 x 255 = 209`. Vanilla draws
+/// water in the translucent layer with an effective alpha of ~0.56
+/// (the `water_still` texture's own mean alpha is 0.703), measured
+/// from the original 1.8.9 water plateau `(85,107,244)` over the
+/// fogged deep floor. Hard-coded 255 left water at ~0.686 effective
+/// and the plateau at `(64,87,230)` (cycle2-sky-live §S2). Only the
+/// top-surface plateau is measured; the same layer alpha is applied
+/// to every water face. Lava stays opaque.
+pub const WATER_VERTEX_ALPHA: u8 = 209;
+
 // ---------------------------------------------------------------------------
 // Opacity / layers (local placeholders until registry lands)
 // ---------------------------------------------------------------------------
@@ -3415,9 +3425,13 @@ impl<'a> Mesher<'a> {
         // One UV rect for every fluid vertex of this block.
         let rect = self.intern_rect(tex);
         let mk = |p: [f32; 3], uv: [f32; 2], normal: [i8; 3], shade: f32, light: (f32, f32)| {
+            let mut color = color8(tint, shade);
+            if family == 8 {
+                color[3] = WATER_VERTEX_ALPHA;
+            }
             Vertex::new(
                 p,
-                color8(tint, shade),
+                color,
                 sprite_uv_rect(rect, uv[0], uv[1]),
                 Self::light_nibbles(light.0, light.1),
                 normal,
@@ -4075,6 +4089,26 @@ mod tests {
         // 1 top + 1 bottom + 4 sides x 1 (single-sided;
         // the reversed back quads double-blended under no-cull) = 6.
         assert_eq!(quads(&out.translucent), 6);
+        // Every water vertex carries the translucent-layer alpha
+        // (0.82 x 255); the texture supplies the rest (~0.703).
+        assert!(
+            out.translucent
+                .vertices
+                .iter()
+                .all(|v| v.color[3] == WATER_VERTEX_ALPHA),
+            "water vertex alpha must be {WATER_VERTEX_ALPHA}"
+        );
+    }
+
+    #[test]
+    fn lava_faces_stay_opaque() {
+        let mut c = Chunk::new(ChunkPos::new(0, 0));
+        c.set(8, 10, 8, BlockState::new(BlockId::new(10), 0))
+            .unwrap();
+        let world = TestWorld::new(c.clone());
+        let out = mesh_chunk(&c, &world, &RenderOpts::default(), &test_atlas());
+        assert!(!out.translucent.is_empty());
+        assert!(out.translucent.vertices.iter().all(|v| v.color[3] == 255));
     }
 
     /// World backed by two chunks side by side (x = 0..32), so

@@ -1710,6 +1710,11 @@ struct OcclusionScratch {
     /// Per cell: `(x, y, z)` packed as `x | y << 21 | z << 42`, so the
     /// BFS needs no integer divisions to recover coordinates.
     coords: Vec<u64>,
+    /// Grid dimensions `coords` was built for. The cell count alone is
+    /// not a shape key: two frames can have the same volume with
+    /// different `nx/ny/nz`, and reusing a stale coordinate table then
+    /// decodes indices outside the new grid.
+    dims: [usize; 3],
     /// Cells to visit (monotone head index; a cell is re-queued
     /// each time it gains an entry bit).
     queue: Vec<u32>,
@@ -1788,8 +1793,16 @@ fn build_occlusion_frame_into(
         min_sy = 0;
         max_sy = 0;
     }
-    let mut min = [min_cx - 1, (min_sy - 1).max(0), min_cz - 1];
-    let mut max = [max_cx + 1, (max_sy + 1).min(15), max_cz + 1];
+    let mut min = [
+        min_cx.saturating_sub(1),
+        (min_sy - 1).max(0),
+        min_cz.saturating_sub(1),
+    ];
+    let mut max = [
+        max_cx.saturating_add(1),
+        (max_sy + 1).min(15),
+        max_cz.saturating_add(1),
+    ];
     for axis in 0..3 {
         min[axis] = min[axis].min(camera_section[axis]);
         max[axis] = max[axis].max(camera_section[axis]);
@@ -1802,6 +1815,13 @@ fn build_occlusion_frame_into(
     if dims.iter().any(|&d| d <= 0) {
         return true;
     }
+    // The packed coordinate table reserves COORD_BITS per axis. The
+    // volume bound below keeps every axis far smaller, but fail open
+    // explicitly instead of letting a future cap change silently
+    // alias axes through the mask.
+    if dims.iter().any(|&d| d >= 1 << COORD_BITS) {
+        return false;
+    }
     if dims[0].saturating_mul(dims[1]).saturating_mul(dims[2]) > MAX_FLOOD_VOLUME {
         return false;
     }
@@ -1809,14 +1829,16 @@ fn build_occlusion_frame_into(
     let ny = dims[1] as usize;
     let nz = dims[2] as usize;
     let total = nx * ny * nz;
-    if scratch.vis.len() != total {
+    if scratch.vis.len() != total || scratch.dims != [nx, ny, nz] {
         scratch.vis.resize(total, ALL_ROWS);
         scratch.incoming.resize(total, 0);
         scratch.propagated.resize(total, 0);
         scratch.coords.resize(total, 0);
         // Packed coordinates are dimension-only, so build them once
         // per grid shape (21 bits per axis: a bounded grid is at most
-        // MAX_FLOOD_VOLUME cells, well below 2^21 per axis).
+        // MAX_FLOOD_VOLUME cells, well below 2^21 per axis). Keyed on
+        // the shape, not just the cell count: equal-volume frames with
+        // different dimensions must not reuse the old table.
         for y in 0..ny {
             for z in 0..nz {
                 for x in 0..nx {
@@ -1825,6 +1847,7 @@ fn build_occlusion_frame_into(
                 }
             }
         }
+        scratch.dims = [nx, ny, nz];
     }
     scratch.vis.fill(ALL_ROWS);
     scratch.incoming.fill(0);
@@ -1867,9 +1890,9 @@ fn build_occlusion_frame_into(
         for dy in -1..=1 {
             for dz in -1..=1 {
                 for dx in -1..=1 {
-                    let x = camera_section[0] + dx;
+                    let x = camera_section[0].saturating_add(dx);
                     let y = camera_section[1] + dy;
-                    let z = camera_section[2] + dz;
+                    let z = camera_section[2].saturating_add(dz);
                     if x < min[0]
                         || x > max[0]
                         || y < min[1]
@@ -1915,15 +1938,26 @@ fn build_occlusion_frame_into(
         while dirs != 0 {
             let dir = dirs.trailing_zeros() as usize;
             dirs &= dirs - 1;
+            // The decoded coordinates index the current grid, so the
+            // guarded step stays inside it by construction. Keep the
+            // arithmetic checked anyway (and re-check the result): any
+            // future coordinate inconsistency skips one expansion
+            // direction instead of panicking mid-stream.
             let neighbor = match dir {
-                0 if x > 0 => cell - 1,
-                1 if x + 1 < nx => cell + 1,
-                2 if y > 0 => cell - y_stride,
-                3 if y + 1 < ny => cell + y_stride,
-                4 if z > 0 => cell - nx,
-                5 if z + 1 < nz => cell + nx,
-                _ => continue,
+                0 if x > 0 => cell.checked_sub(1),
+                1 if x + 1 < nx => cell.checked_add(1),
+                2 if y > 0 => cell.checked_sub(y_stride),
+                3 if y + 1 < ny => cell.checked_add(y_stride),
+                4 if z > 0 => cell.checked_sub(nx),
+                5 if z + 1 < nz => cell.checked_add(nx),
+                _ => None,
             };
+            let Some(neighbor) = neighbor else {
+                continue;
+            };
+            if neighbor >= total {
+                continue;
+            }
             let entry_bit = 1u8 << vis_opposite_face(dir);
             let slot = &mut scratch.incoming[neighbor];
             if *slot & entry_bit == 0 {
@@ -5275,6 +5309,41 @@ mod tests {
             target_bit(&map, target_col, 1),
             "missing neighbours never block the flood"
         );
+    }
+
+    /// Regression: the flood's packed-coordinate table is
+    /// shape-dependent, but scratch reuse was keyed only on the cell
+    /// count. Two frames with the same cell count but different grid
+    /// dimensions left stale coordinates behind, so a decoded `y`
+    /// outside the new grid made `cell - y_stride` underflow (debug)
+    /// or index out of bounds (release) while expanding neighbours.
+    #[test]
+    fn occlusion_flood_rebuilds_coords_when_reused_scratch_changes_shape() {
+        let air = SectionOcclusion::all_air();
+        let mut scratch = OcclusionScratch::default();
+        // Shape A: one column with sections sy0..=2 → grid 3×4×3 = 36.
+        let mut a = HashMap::new();
+        a.insert(
+            ChunkPos::new(0, 0),
+            occlusion_test_column(&[(0, Some(air)), (1, Some(air)), (2, Some(air))]),
+        );
+        assert!(build_occlusion_frame_into(&a, [0, 1, 0], &mut scratch));
+        // Shape B: four columns in x with only sy0 → grid 6×2×3 = 36,
+        // the same cell count with different dimensions.
+        let mut b = HashMap::new();
+        for x in 0..4 {
+            b.insert(
+                ChunkPos::new(x, 0),
+                occlusion_test_column(&[(0, Some(air))]),
+            );
+        }
+        assert!(build_occlusion_frame_into(&b, [0, 1, 0], &mut scratch));
+        for x in 0..4 {
+            assert!(
+                target_bit(&scratch.map, ChunkPos::new(x, 0), 0),
+                "all-air column {x} sy0 must stay visible after the shape change"
+            );
+        }
     }
 
     #[test]
