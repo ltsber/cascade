@@ -10,7 +10,17 @@ description = "Minecraft 1.8.9 audio: sounds.json registry, gain/pitch math and 
 default = []
 # Reserved for real decode/output (symphonia ogg/vorbis decode + cpal
 # output). Intentionally dependency-free in v1: enabling this feature
-# currently changes nothing. See the feature-gate plan in lib.rs docs.
+# currently changes nothing so the crate builds fully offline.
+#
+# OFFLINE BLOCKER: `symphonia` is not in the local cargo registry cache
+# (nor extracted, nor in the index), so it cannot be added without
+# network access. `cpal-0.16.0` is cached but useless without a decoder,
+# and its full Linux dep tree is unverified offline.
+#
+# Intended entry once vendored + MSRV/lockfile decision made:
+#   playback = ["dep:symphonia", "dep:cpal"]
+# with optional `[dependencies.symphonia]` / `[dependencies.cpal]`.
+# See src/playback.rs for the full unblock steps.
 playback = []
 
 [dependencies]

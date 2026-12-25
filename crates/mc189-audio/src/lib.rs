@@ -40,6 +40,14 @@
 pub mod mixer;
 pub mod registry;
 
+/// Stub playback backend (decode/output design placeholder).
+///
+/// Only compiled when the `playback` feature is on. It is a deliberate
+/// no-op today because `symphonia`/`cpal` are not available offline;
+/// see [`crate::playback`] for the blocker details and unblock steps.
+#[cfg(feature = "playback")]
+pub mod playback;
+
 pub use mc189_java_math::JavaRandom;
 
 pub use mixer::{
