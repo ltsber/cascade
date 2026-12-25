@@ -539,6 +539,51 @@ fn build_star_mesh() -> CelestialMesh {
     }
 }
 
+/// Cloud layer plane: a flat grid on the XZ plane at `CLOUD_LAYER_Y`,
+/// centred on the origin, subdivided so the Fancy pass can alpha-blend
+/// per-quad. Vertices use the celestial 24-byte stride (pos+color+uv).
+const CLOUD_LAYER_Y: f32 = 128.0;
+const CLOUD_GRID: usize = 8; // quads per axis (8x8 = 64 quads)
+const CLOUD_SIZE: f32 = CELESTIAL_RADIUS; // covers the visible sky
+
+fn build_cloud_plane() -> CelestialMesh {
+    let step = CLOUD_SIZE * 2.0 / CLOUD_GRID as f32;
+    let half = CLOUD_SIZE;
+    let mut vertex_bytes = Vec::with_capacity(((CLOUD_GRID + 1) * (CLOUD_GRID + 1)) * CELESTIAL_STRIDE as usize);
+    let mut index_bytes = Vec::new();
+    for gy in 0..=CLOUD_GRID {
+        let v = -half + gy as f32 * step;
+        for gx in 0..=CLOUD_GRID {
+            let u = -half + gx as f32 * step;
+            push_celestial_vertex(
+                &mut vertex_bytes,
+                [u, CLOUD_LAYER_Y, v],
+                [255, 255, 255, 255],
+                [
+                    u / (CLOUD_SIZE * 2.0) + 0.5,
+                    v / (CLOUD_SIZE * 2.0) + 0.5,
+                ],
+            );
+        }
+    }
+    for gy in 0..CLOUD_GRID {
+        for gx in 0..CLOUD_GRID {
+            let a = (gy * (CLOUD_GRID + 1) + gx) as u32;
+            let b = a + 1;
+            let c = a + (CLOUD_GRID + 1) as u32;
+            let d = c + 1;
+            for idx in [a, b, d, a, d, c] {
+                index_bytes.extend_from_slice(&idx.to_le_bytes());
+            }
+        }
+    }
+    CelestialMesh {
+        index_count: index_bytes.len() as u32 / 4,
+        vertex_bytes,
+        index_bytes,
+    }
+}
+
 /// Column-major rotation about world Z by `2*pi*angle`: maps the
 /// local sun direction +Y to `crate::sun_direction(angle)`.
 fn celestial_rotation(angle: f32) -> [f32; 9] {
@@ -1534,6 +1579,14 @@ pub struct GlowRenderer {
     moon_vbo: Option<glow::Buffer>,
     moon_ebo: Option<glow::Buffer>,
     moon_index_count: u32,
+    /// Cloud layer plane (flat, TEXTURE2 clouds.png when set, else
+    /// procedural white). Drawn after the sky dome/celestials and
+    /// before terrain when `settings.clouds != Off`.
+    cloud_vao: Option<glow::VertexArray>,
+    cloud_vbo: Option<glow::Buffer>,
+    cloud_ebo: Option<glow::Buffer>,
+    cloud_index_count: u32,
+    cloud_texture: Option<glow::Texture>,
     u_cel_view_proj: Option<glow::UniformLocation>,
     u_cel_cam_pos: Option<glow::UniformLocation>,
     u_cel_radius: Option<glow::UniformLocation>,
@@ -2229,6 +2282,13 @@ impl GlowRenderer {
             let (vao, vbo, ebo) = build_celestial_buffers(&gl, celestial_program, &moon_quad)?;
             (Some(vao), Some(vbo), Some(ebo), moon_quad.index_count)
         };
+        // Cloud layer plane (procedural grid; TEXTURE2 bound at draw time).
+        let cloud_plane = build_cloud_plane();
+        let (cloud_vao, cloud_vbo, cloud_ebo) = unsafe {
+            let (vao, vbo, ebo) = build_celestial_buffers(&gl, celestial_program, &cloud_plane)?;
+            (Some(vao), Some(vbo), Some(ebo))
+        };
+        let cloud_index_count = cloud_plane.index_count;
 
         let mut renderer = Self {
             gl,
@@ -2275,6 +2335,10 @@ impl GlowRenderer {
             moon_vbo,
             moon_ebo,
             moon_index_count,
+            cloud_vao,
+            cloud_vbo,
+            cloud_ebo,
+            cloud_index_count,
             u_cel_view_proj,
             u_cel_cam_pos,
             u_cel_radius,
@@ -2285,6 +2349,7 @@ impl GlowRenderer {
             u_cel_uv_scale,
             sun_texture: None,
             moon_texture: None,
+            cloud_texture: None,
             white_texture: None,
             a_pos,
             a_color,
@@ -2539,6 +2604,84 @@ impl GlowRenderer {
     /// The block-model set currently used by `prepare_chunk`, if any.
     pub fn block_models(&self) -> Option<&BlockModelSet> {
         self.block_models.as_ref()
+    }
+
+    /// Set the cloud layer texture (TEXTURE2). `None` keeps any
+    /// current cloud texture; invalid input keeps the previous one.
+    pub fn set_cloud_texture(&mut self, image: Option<&AtlasImage>) {
+        // Safety: live context; upload_sky_texture validates internally.
+        if let Some(image) = image {
+            unsafe {
+                let gl = &*self.gl;
+                if let Some(texture) = upload_sky_texture(gl, image) {
+                    if let Some(old) = self.cloud_texture.replace(texture) {
+                        gl.delete_texture(old);
+                    }
+                }
+            }
+        }
+        self.invalidate_state_cache();
+    }
+
+    /// Draw the cloud layer plane at [`CLOUD_LAYER_Y`] after the sky
+    /// dome/celestials and before terrain. Skipped when `draw` is
+    /// false.
+    pub fn draw_clouds(
+        &mut self,
+        view_proj: &[f32; 16],
+        cam_pos: [f32; 3],
+        cloud_offset: [f32; 2],
+        alpha: f32,
+        draw: bool,
+    ) {
+        if !draw {
+            return;
+        }
+        let (Some(vao), Some(vbo), Some(ebo), Some(program)) =
+            (self.cloud_vao, self.cloud_vbo, self.cloud_ebo, self.celestial_program)
+        else {
+            return;
+        };
+        // Safety: live context; celestial program binds TEXTURE2.
+        unsafe {
+            let gl = &*self.gl;
+            gl.bind_vertex_array(Some(vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
+            gl.use_program(Some(program));
+            gl.uniform_matrix_4_f32_slice(self.u_cel_view_proj.as_ref(), false, view_proj);
+            gl.uniform_3_f32(self.u_cel_cam_pos.as_ref(), cam_pos[0], cam_pos[1], cam_pos[2]);
+            gl.uniform_1_f32(self.u_cel_radius.as_ref(), CELESTIAL_RADIUS);
+            gl.uniform_matrix_3_f32_slice(self.u_cel_rot.as_ref(), false, &celestial_rotation(0.0));
+            gl.uniform_1_i32(self.u_cel_texture.as_ref(), 2);
+            gl.active_texture(glow::TEXTURE0 + 2);
+            gl.bind_texture(glow::TEXTURE_2D, self.cloud_texture);
+            gl.uniform_4_f32(
+                self.u_cel_tint.as_ref(),
+                1.0,
+                1.0,
+                1.0,
+                alpha.clamp(0.0, 1.0),
+            );
+            gl.uniform_2_f32(self.u_cel_uv_offset.as_ref(), cloud_offset[0], cloud_offset[1]);
+            gl.uniform_2_f32(self.u_cel_uv_scale.as_ref(), 1.0, 1.0);
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+            gl.disable(glow::DEPTH_TEST);
+            gl.depth_mask(false);
+            gl.disable(glow::CULL_FACE);
+            gl.draw_elements(
+                glow::TRIANGLES,
+                self.cloud_index_count as i32,
+                glow::UNSIGNED_INT,
+                0,
+            );
+            gl.bind_vertex_array(None);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.disable(glow::BLEND);
+            gl.enable(glow::DEPTH_TEST);
+            gl.depth_mask(true);
+        }
     }
 
     /// CPU-side per-layer meshes stored for `pos`: for a

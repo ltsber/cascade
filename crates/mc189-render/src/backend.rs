@@ -337,6 +337,38 @@ impl BackendRenderer {
         }
     }
 
+    /// Set the cloud layer texture (Glow only; Vulkan no-op).
+    pub fn set_cloud_texture(&mut self, image: Option<&AtlasImage>) {
+        match self {
+            BackendRenderer::Glow(gl) => gl.set_cloud_texture(image),
+            #[cfg(feature = "vulkan")]
+            BackendRenderer::Vulkan(_vk) => {}
+        }
+    }
+
+    /// Draw the cloud layer plane after the sky/celestials and before
+    /// terrain (Glow only; Vulkan no-op).
+    pub fn draw_clouds(
+        &mut self,
+        view_proj: &[f32; 16],
+        cam_pos: [f32; 3],
+        cloud_offset: [f32; 2],
+        alpha: f32,
+        draw: bool,
+    ) {
+        match self {
+            BackendRenderer::Glow(gl) => gl.draw_clouds(
+                view_proj,
+                cam_pos,
+                cloud_offset,
+                alpha,
+                draw,
+            ),
+            #[cfg(feature = "vulkan")]
+            BackendRenderer::Vulkan(_vk) => {}
+        }
+    }
+
     /// CPU-side meshes currently stored by `prepare_chunk`.
     pub fn mesh_count(&self) -> usize {
         match self {

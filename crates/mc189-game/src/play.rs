@@ -4329,6 +4329,9 @@ impl PlayApp {
                 sky_sun.width, sky_sun.height, sky_moon.width, sky_moon.height
             );
         }
+        // Cloud layer texture (clouds.png); procedural white plane when absent.
+        let sky_clouds = assets_root.as_deref().and_then(|p| load_sky_texture(p, "clouds.png"));
+        renderer.set_cloud_texture(sky_clouds.as_ref());
         let mut animals = AnimalWorld::new(seed);
         let mut animal_first_pig: Option<u32> = None;
         // Spawn-order id list for `pick_animal` (see field docs);
@@ -8244,6 +8247,23 @@ impl eframe::App for PlayApp {
             ));
         }
         self.renderer.begin_frame(&cam, &env);
+        // Cloud layer (after sky dome/celestials, before terrain): Fast is
+        // an opaque white plane, Fancy blends the clouds texture alpha;
+        // both scroll horizontally with world time for wind drift.
+        if self.settings.clouds != CloudsMode::Off {
+            let screen = ctx.screen_rect();
+            let aspect = screen.width() / screen.height();
+            let view_proj = cam.view_projection_matrix(aspect as f32);
+            let drift = (self.world_time as f32) * 0.0015;
+            let offset = [drift % 1.0, (drift * 0.5) % 1.0];
+            let alpha = match self.settings.clouds {
+                CloudsMode::Fancy => 0.75,
+                CloudsMode::Fast => 1.0,
+                CloudsMode::Off => 0.0,
+            };
+            self.renderer
+                .draw_clouds(&view_proj, [cam.pos[0] as f32, cam.pos[1] as f32, cam.pos[2] as f32], offset, alpha, true);
+        }
         // Two-pass translucent: opaque
         // layers for every prepared chunk first, then the
         // Translucent layer back-to-front by chunk-centre distance
