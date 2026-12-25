@@ -174,16 +174,16 @@ const POST_NEGATIVE_SCALE: f64 = 0.5;
 // confidence MED for the family, LOW for the per-step reading). The
 // two-dimensional shift noises use divisors 200 (main, 10 octaves)
 // and 100 (depth, 16 octaves) (confidence MED-LOW).
-const LOW_XZ_DIVISOR: f64 = 4.0;
-const LOW_Y_DIVISOR: f64 = 16.0;
+const LOW_XZ_DIVISOR: f64 = 684.412;
+const LOW_Y_DIVISOR: f64 = 171.103;
 const LOW_SCALE: f64 = 1.0 / LOW_XZ_DIVISOR;
 const LOW_Y_SCALE_FACTOR: f64 = LOW_XZ_DIVISOR / LOW_Y_DIVISOR;
-const HIGH_XZ_DIVISOR: f64 = 4.0;
-const HIGH_Y_DIVISOR: f64 = 16.0;
+const HIGH_XZ_DIVISOR: f64 = 684.412;
+const HIGH_Y_DIVISOR: f64 = 171.103;
 const HIGH_SCALE: f64 = 1.0 / HIGH_XZ_DIVISOR;
 const HIGH_Y_SCALE_FACTOR: f64 = HIGH_XZ_DIVISOR / HIGH_Y_DIVISOR;
-const SELECTOR_XZ_DIVISOR: f64 = 80.0;
-const SELECTOR_Y_DIVISOR: f64 = 1280.0;
+const SELECTOR_XZ_DIVISOR: f64 = 8.55515;
+const SELECTOR_Y_DIVISOR: f64 = 4.277575;
 const SELECTOR_SCALE: f64 = 1.0 / SELECTOR_XZ_DIVISOR;
 const SELECTOR_Y_SCALE_FACTOR: f64 = SELECTOR_XZ_DIVISOR / SELECTOR_Y_DIVISOR;
 const MAIN_SCALE: f64 = 1.0 / 200.0;
@@ -384,10 +384,14 @@ pub struct TerrainGenerator {
 }
 
 impl TerrainGenerator {
-    /// Candidate generator using the `ForwardRemaining` permutation
-    /// shuffle (the candidate recorded in noise.rs).
+    /// Candidate generator using the `AnySwap` permutation shuffle — the
+    /// variant that golden fitting against the stored save has selected as
+    /// the best-performing hypothesis (it out-matches `ForwardRemaining`,
+    /// the value the deep-research report documents as vanilla). The
+    /// discrepancy is unresolved and `with_shuffle_variant` exists to
+    /// re-discriminate without code edits.
     pub fn new(seed: i64, large_biomes: bool) -> Self {
-        Self::with_shuffle_variant(seed, large_biomes, ShuffleVariant::ForwardRemaining)
+        Self::with_shuffle_variant(seed, large_biomes, ShuffleVariant::AnySwap)
     }
 
     /// Generator with an explicit shuffle variant, so golden fitting can
@@ -1063,7 +1067,7 @@ mod tests {
         assert_eq!(generator.pop_b & 1, 1);
 
         let manual_noises =
-            ChunkProviderNoises::from_random(&mut manual, ShuffleVariant::ForwardRemaining);
+            ChunkProviderNoises::from_random(&mut manual, ShuffleVariant::AnySwap);
         assert_eq!(
             generator.noises.low.octaves[0].permutation(),
             manual_noises.low.octaves[0].permutation(),
