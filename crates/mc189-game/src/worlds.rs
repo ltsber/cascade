@@ -10,6 +10,13 @@
 //!   cascade-player.json  sidecar (format 1, below)
 //! ```
 //!
+//! All three files are replaced via a same-directory staging file,
+//! fsynced and atomically renamed over the previous file, so a crash
+//! mid-write never truncates an existing save. A corrupt chunk record
+//! inside a region file is skipped on load (logged once per chunk) and
+//! regenerated; a corrupt `level.dat` marks the world unreadable and
+//! `SaveSession::open` refuses it.
+//!
 //! `level.dat` carries the vanilla `Data` fields (`RandomSeed`,
 //! `SpawnX/Y/Z`, `GameType`, `LevelName`, `LastPlayed`, ...). The
 //! chunk tile-entity store rides inside each chunk `Level` compound
@@ -33,12 +40,13 @@
 //! shaped `Data.Player` compound mirror, but the sidecar is
 //! authoritative for restoring the player.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mc189_anvil::{
-    read_level_dat, read_region_file, write_level_dat, write_region_file, LevelData,
+    read_level_dat, read_region_file_recovering, write_file_atomic, write_level_dat,
+    write_region_file, LevelData,
 };
 use mc189_core::ChunkPos;
 use mc189_nbt::Tag;
@@ -628,25 +636,46 @@ pub fn player_nbt(snap: &PlayerSnapshot) -> Tag {
     ])
 }
 
+/// Chunk position for `slot` inside region `(rx, rz)`.
+fn chunk_pos_for_region_slot((rx, rz): (i32, i32), slot: usize) -> ChunkPos {
+    ChunkPos::new(
+        rx.wrapping_mul(32).wrapping_add((slot % 32) as i32),
+        rz.wrapping_mul(32).wrapping_add((slot / 32) as i32),
+    )
+}
+
 /// An opened world save: parsed `level.dat` plus a per-region chunk
 /// cache so repeated `load_chunk` calls in one region read the
-/// `.mca` file once.
+/// `.mca` file once. Corrupt per-chunk records and unreadable region
+/// files are logged once each so fallback generation stays quiet.
 #[derive(Debug)]
 pub struct SaveSession {
     dir: PathBuf,
     level: LevelData,
     region_cache: HashMap<(i32, i32), BTreeMap<ChunkPos, Chunk>>,
+    failed_regions: HashSet<(i32, i32)>,
+    corrupt_chunks: HashSet<ChunkPos>,
 }
 
 impl SaveSession {
-    /// Open the world at `dir` (reads its `level.dat`).
+    /// Open the world at `dir` (reads its `level.dat`). A missing or
+    /// corrupt `level.dat` is refused with a clear log, never a panic.
     pub fn open(dir: &Path) -> Result<SaveSession, String> {
-        let level = read_level_dat(&dir.join("level.dat"))
-            .map_err(|e| format!("cannot read {}: {e}", dir.join("level.dat").display()))?;
+        let path = dir.join("level.dat");
+        let level = read_level_dat(&path).map_err(|e| {
+            let msg = format!("cannot read {}: {e}", path.display());
+            eprintln!(
+                "cascade-save: refusing to open world {}: {msg}",
+                dir.display()
+            );
+            msg
+        })?;
         Ok(SaveSession {
             dir: dir.to_path_buf(),
             level,
             region_cache: HashMap::new(),
+            failed_regions: HashSet::new(),
+            corrupt_chunks: HashSet::new(),
         })
     }
 
@@ -690,22 +719,38 @@ impl SaveSession {
         self.dir.join(format!("region/r.{rx}.{rz}.mca"))
     }
 
-    /// Saved chunk at `pos`, if its region file holds one. A region
-    /// file that fails to parse is logged and treated as absent
-    /// (the caller then generates; the corrupt file is only
-    /// overwritten when that chunk is next saved).
+    /// Saved chunk at `pos`, if its region file holds one. A
+    /// corrupt/truncated chunk record is logged once (per chunk) and
+    /// omitted from the cache, so the caller falls back to generated
+    /// terrain while valid chunks in the same region still load. A
+    /// region file that fails to parse as a whole is logged once (per
+    /// region) and treated as absent; it is only overwritten when
+    /// that region is next saved.
     pub fn load_chunk(&mut self, pos: ChunkPos) -> Option<Chunk> {
         let key = pos.region_pos();
         if !self.region_cache.contains_key(&key) {
             let path = self.region_path_for(pos);
             let map = if path.is_file() {
-                match read_region_file(&path) {
-                    Ok(map) => map,
+                match read_region_file_recovering(&path) {
+                    Ok((map, errors)) => {
+                        for (slot, e) in errors {
+                            let cpos = chunk_pos_for_region_slot(key, slot as usize);
+                            if self.corrupt_chunks.insert(cpos) {
+                                eprintln!(
+                                    "cascade-save: corrupt chunk {cpos:?} in {}: {e} (regenerating)",
+                                    path.display()
+                                );
+                            }
+                        }
+                        map
+                    }
                     Err(e) => {
-                        eprintln!(
-                            "cascade-save: cannot read {}: {e} (chunk {pos:?} will regenerate on load)",
-                            path.display()
-                        );
+                        if self.failed_regions.insert(key) {
+                            eprintln!(
+                                "cascade-save: cannot read region {}: {e} (chunks will regenerate on load)",
+                                path.display()
+                            );
+                        }
                         BTreeMap::new()
                     }
                 }
@@ -764,9 +809,11 @@ impl SaveSession {
         PlayerSnapshot::from_json(&text)
     }
 
+    /// Atomically replace the sidecar via a same-directory staging
+    /// file, so a crash mid-write leaves the prior player state intact.
     pub fn save_player_sidecar(&self, snap: &PlayerSnapshot) -> Result<(), String> {
         let path = self.sidecar_path();
-        std::fs::write(&path, snap.to_json())
+        write_file_atomic(&path, snap.to_json().as_bytes())
             .map_err(|e| format!("cannot write {}: {e}", path.display()))
     }
 }
@@ -816,6 +863,45 @@ mod tests {
             std::process::id()
         ));
         root.join("saves")
+    }
+
+    fn fnv1a(bytes: &[u8], mut h: u64) -> u64 {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100_0000_01b3);
+        }
+        h
+    }
+
+    /// FNV-1a over every block state plus every tile-entity compound
+    /// in a chunk, used to detect silent drift across save/reload.
+    fn chunk_fingerprint(chunk: &Chunk) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for y in 0..256u16 {
+            for z in 0..16u8 {
+                for x in 0..16u8 {
+                    h = fnv1a(&chunk.get(x, y, z).raw().to_le_bytes(), h);
+                }
+            }
+        }
+        for (pos, tag) in chunk.tile_entities() {
+            h = fnv1a(&pos.x.to_le_bytes(), h);
+            h = fnv1a(&pos.y.to_le_bytes(), h);
+            h = fnv1a(&pos.z.to_le_bytes(), h);
+            if let Ok(bytes) = mc189_nbt::write_root("", tag) {
+                h = fnv1a(&bytes, h);
+            }
+        }
+        h
+    }
+
+    fn staging_leftovers(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".cascade-tmp-"))
+            .collect()
     }
 
     #[test]
@@ -1097,9 +1183,18 @@ mod tests {
         inv.slots[0] = Some(ItemStack::new(1, 1, 0));
         let snap =
             PlayerSnapshot::from_player(&PlayerBody::new([8.5, 72.5, 8.5]), &inv, 1, 20.0, 18000);
+        let before = chunk_fingerprint(
+            world
+                .store
+                .chunk_if_loaded(ChunkPos::new(0, 0))
+                .expect("loaded chunk"),
+        );
         let written = world.save_to_session(&snap).unwrap();
         assert_eq!(written, 1);
         assert!(!world.is_dirty());
+        let world_dir = root.join("Persist Test");
+        assert!(staging_leftovers(&world_dir).is_empty());
+        assert!(staging_leftovers(&world_dir.join("region")).is_empty());
 
         // Fresh session + world: load_chunk must serve the saved
         // region before generating.
@@ -1120,8 +1215,312 @@ mod tests {
         use mc189_world::WorldAccess;
         let chunk2 = world2.store.chunk_if_loaded(ChunkPos::new(0, 0)).unwrap();
         assert_eq!(chunk2.tile_entity(chest_pos), Some(&chest));
+        assert_eq!(chunk_fingerprint(chunk2), before);
         // The saved-first load is clean (no phantom dirty chunk).
         assert!(!world2.is_dirty());
+
+        // Autosave-under-edit: a second edit is committed, a third is not.
+        let p2 = BlockPos::new(10, 200, 8);
+        world2
+            .set_block(p2, BlockState::new(BlockId(3), 0))
+            .unwrap();
+        assert!(world2.is_dirty());
+        let snap2 =
+            PlayerSnapshot::from_player(&PlayerBody::new([9.0, 72.5, 8.5]), &inv, 1, 19.0, 24_000);
+        world2.save_to_session(&snap2).unwrap();
+        assert!(!world2.is_dirty());
+        let unsaved = BlockPos::new(11, 200, 8);
+        world2
+            .set_block(unsaved, BlockState::new(BlockId(5), 0))
+            .unwrap();
+        assert!(world2.is_dirty());
+
+        let session3 = SaveSession::open(&root.join("Persist Test")).unwrap();
+        assert_eq!(session3.level().time, 24_000);
+        assert_eq!(session3.player_snapshot().unwrap().world_time, 24_000);
+        let mut world3 = crate::voxel::VoxelWorld::new();
+        world3.bind_save(session3);
+        assert!(world3.load_chunk(&gen, ChunkPos::new(0, 0)));
+        assert_eq!(world3.block(BlockPos::new(8, 200, 8)), placed);
+        assert_eq!(world3.block(chest_pos), BlockState::new(BlockId(54), 0));
+        assert_eq!(world3.block(p2), BlockState::new(BlockId(3), 0));
+        assert_eq!(world3.block(unsaved), BlockState::AIR);
+        let chunk3 = world3.store.chunk_if_loaded(ChunkPos::new(0, 0)).unwrap();
+        assert_eq!(chunk3.tile_entity(chest_pos), Some(&chest));
+        assert!(!world3.is_dirty());
+
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn autosave_under_edit_preserves_committed_state() {
+        let root = temp_saves("autosave");
+        let session = create_save(&root, "Autosave Test", "42", true, 1_700_000_000_000).unwrap();
+        let world_dir = session.dir().to_path_buf();
+        let gen = mc189_worldgen::terrain::TerrainGenerator::new(session.seed(), false);
+        let mut world = crate::voxel::VoxelWorld::new();
+        world.bind_save(session);
+        assert!(world.load_chunk(&gen, ChunkPos::new(0, 0)));
+
+        let body = PlayerBody::new([8.5, 72.5, 8.5]);
+        let inv = Inventory::new();
+        let mut snap = PlayerSnapshot::from_player(&body, &inv, 1, 20.0, 1000);
+
+        // First autosave: placed block + chest TE.
+        let p1 = BlockPos::new(2, 200, 2);
+        world.set_block(p1, BlockState::new(BlockId(1), 1)).unwrap();
+        assert!(autosave_due(
+            Instant::now() - AUTOSAVE_INTERVAL,
+            Instant::now(),
+            world.is_dirty(),
+            AUTOSAVE_INTERVAL
+        ));
+        let chest_pos = BlockPos::new(3, 200, 2);
+        let chest = Tag::Compound(vec![
+            ("x".into(), Tag::Int(chest_pos.x)),
+            ("y".into(), Tag::Int(chest_pos.y)),
+            ("z".into(), Tag::Int(chest_pos.z)),
+            ("id".into(), Tag::Str("Chest".into())),
+        ]);
+        world
+            .store
+            .chunk_mut(ChunkPos::new(0, 0))
+            .unwrap()
+            .set_tile_entity(chest_pos, chest.clone());
+        world.mark_chunk_dirty(ChunkPos::new(0, 0));
+        snap.world_time = 6000;
+        assert_eq!(world.save_to_session(&snap).unwrap(), 1);
+        assert!(!world.is_dirty());
+        assert!(!autosave_due(
+            Instant::now() - AUTOSAVE_INTERVAL,
+            Instant::now(),
+            world.is_dirty(),
+            AUTOSAVE_INTERVAL
+        ));
+        let hash1 = chunk_fingerprint(
+            world
+                .store
+                .chunk_if_loaded(ChunkPos::new(0, 0))
+                .expect("loaded chunk"),
+        );
+
+        // Second autosave while the player keeps editing: two more
+        // chunks in the same region are touched before the save runs.
+        let p2 = BlockPos::new(12, 200, 2); // still chunk (0, 0)
+        world.set_block(p2, BlockState::new(BlockId(4), 2)).unwrap();
+        assert!(world.load_chunk(&gen, ChunkPos::new(1, 0)));
+        let p3 = BlockPos::new(17, 200, 2); // chunk (1, 0)
+        world.set_block(p3, BlockState::new(BlockId(7), 3)).unwrap();
+        assert_eq!(world.dirty_chunks().len(), 2);
+        snap.world_time = 12000;
+        assert_eq!(world.save_to_session(&snap).unwrap(), 2);
+        assert!(!world.is_dirty());
+        let hash2 = chunk_fingerprint(
+            world
+                .store
+                .chunk_if_loaded(ChunkPos::new(0, 0))
+                .expect("loaded chunk"),
+        );
+        assert_ne!(hash1, hash2);
+
+        // An edit made after the last autosave has not been committed.
+        let unsaved = BlockPos::new(4, 200, 4);
+        world
+            .set_block(unsaved, BlockState::new(BlockId(35), 5))
+            .unwrap();
+        assert!(world.is_dirty());
+
+        // Reload from disk: the committed state of both autosaves
+        // survives byte-for-byte (block states + tile entities), while
+        // the post-autosave edit is absent.
+        let session2 = SaveSession::open(&world_dir).unwrap();
+        assert_eq!(session2.level().time, 12000);
+        assert_eq!(session2.player_snapshot().unwrap().world_time, 12000);
+        let mut world2 = crate::voxel::VoxelWorld::new();
+        world2.bind_save(session2);
+        assert!(world2.load_chunk(&gen, ChunkPos::new(0, 0)));
+        assert!(world2.load_chunk(&gen, ChunkPos::new(1, 0)));
+        use mc189_world::WorldAccess;
+        let c0 = world2.store.chunk_if_loaded(ChunkPos::new(0, 0)).unwrap();
+        assert_eq!(chunk_fingerprint(c0), hash2);
+        assert_eq!(c0.get(2, 200, 2), BlockState::new(BlockId(1), 1));
+        assert_eq!(c0.get(12, 200, 2), BlockState::new(BlockId(4), 2));
+        assert_eq!(c0.tile_entity(chest_pos), Some(&chest));
+        assert_eq!(c0.get(4, 200, 4), BlockState::AIR);
+        let c1 = world2.store.chunk_if_loaded(ChunkPos::new(1, 0)).unwrap();
+        assert_eq!(c1.get(17, 200, 2), BlockState::new(BlockId(7), 3));
+        assert!(!world2.is_dirty());
+        assert!(staging_leftovers(&world_dir).is_empty());
+        assert!(staging_leftovers(&world_dir.join("region")).is_empty());
+
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn corrupt_chunk_in_region_falls_back_to_generated_terrain() {
+        let root = temp_saves("corrupt-chunk");
+        let session = create_save(&root, "Corrupt Chunk", "42", true, 1_700_000_000_000).unwrap();
+        let world_dir = session.dir().to_path_buf();
+        let gen = mc189_worldgen::terrain::TerrainGenerator::new(session.seed(), false);
+        let mut world = crate::voxel::VoxelWorld::new();
+        world.bind_save(session);
+        assert!(world.load_chunk(&gen, ChunkPos::new(0, 0)));
+        assert!(world.load_chunk(&gen, ChunkPos::new(1, 0)));
+        let good = BlockState::new(BlockId(1), 3);
+        world.set_block(BlockPos::new(8, 200, 8), good).unwrap();
+        let survivor = BlockState::new(BlockId(4), 1);
+        world
+            .set_block(BlockPos::new(20, 200, 8), survivor)
+            .unwrap();
+        let snap = PlayerSnapshot::from_player(
+            &PlayerBody::new([8.5, 72.5, 8.5]),
+            &Inventory::new(),
+            1,
+            20.0,
+            1000,
+        );
+        assert_eq!(world.save_to_session(&snap).unwrap(), 2);
+
+        // Truncate the zlib payload of chunk (0, 0) inside r.0.0.mca,
+        // leaving chunk (1, 0) intact.
+        let region_path = world_dir.join("region/r.0.0.mca");
+        let mut bytes = std::fs::read(&region_path).unwrap();
+        let slot = ChunkPos::new(0, 0).region_slot();
+        let raw = u32::from_be_bytes([
+            bytes[slot * 4],
+            bytes[slot * 4 + 1],
+            bytes[slot * 4 + 2],
+            bytes[slot * 4 + 3],
+        ]);
+        let offset = (raw >> 8) as usize * 4096;
+        let length = u32::from_be_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ]) as usize;
+        let comp_byte = bytes[offset + 4];
+        assert_eq!(comp_byte, 2); // zlib
+                                  // Flip the compression byte to an unsupported value: a corrupt
+                                  // chunk record, with valid framing for the rest of the region.
+        bytes[offset + 4] = 99;
+        assert!(length > 1);
+        std::fs::write(&region_path, &bytes).unwrap();
+
+        let mut session2 = SaveSession::open(&world_dir).unwrap();
+        assert!(session2.corrupt_chunks.is_empty());
+        assert_eq!(session2.load_chunk(ChunkPos::new(0, 0)), None);
+        assert!(session2.corrupt_chunks.contains(&ChunkPos::new(0, 0)));
+        // Loading the same corrupt chunk again does not add another log entry.
+        assert_eq!(session2.load_chunk(ChunkPos::new(0, 0)), None);
+        assert_eq!(session2.corrupt_chunks.len(), 1);
+        // The untouched chunk in the same region still loads from disk.
+        assert_eq!(
+            session2
+                .load_chunk(ChunkPos::new(1, 0))
+                .unwrap()
+                .get(20, 200, 8),
+            survivor
+        );
+
+        let mut world2 = crate::voxel::VoxelWorld::new();
+        world2.bind_save(session2);
+        assert!(world2.load_chunk(&gen, ChunkPos::new(0, 0)));
+        assert_eq!(world2.block(BlockPos::new(8, 200, 8)), BlockState::AIR);
+        assert!(world2.load_chunk(&gen, ChunkPos::new(1, 0)));
+        assert_eq!(world2.block(BlockPos::new(20, 200, 8)), survivor);
+
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn truncated_chunk_payload_falls_back_to_generated_terrain() {
+        let root = temp_saves("trunc-payload");
+        let session = create_save(&root, "Trunc Payload", "42", true, 1_700_000_000_000).unwrap();
+        let world_dir = session.dir().to_path_buf();
+        let gen = mc189_worldgen::terrain::TerrainGenerator::new(session.seed(), false);
+        let mut world = crate::voxel::VoxelWorld::new();
+        world.bind_save(session);
+        assert!(world.load_chunk(&gen, ChunkPos::new(0, 0)));
+        world
+            .set_block(BlockPos::new(8, 200, 8), BlockState::new(BlockId(1), 0))
+            .unwrap();
+        let snap = PlayerSnapshot::from_player(
+            &PlayerBody::new([8.5, 72.5, 8.5]),
+            &Inventory::new(),
+            1,
+            20.0,
+            1000,
+        );
+        world.save_to_session(&snap).unwrap();
+
+        // Truncate the compressed payload by shrinking the record length
+        // (compression byte + 1 byte) so zlib decode fails.
+        let region_path = world_dir.join("region/r.0.0.mca");
+        let mut bytes = std::fs::read(&region_path).unwrap();
+        let slot = ChunkPos::new(0, 0).region_slot();
+        let raw = u32::from_be_bytes([
+            bytes[slot * 4],
+            bytes[slot * 4 + 1],
+            bytes[slot * 4 + 2],
+            bytes[slot * 4 + 3],
+        ]);
+        let offset = (raw >> 8) as usize * 4096;
+        bytes[offset..offset + 4].copy_from_slice(&2u32.to_be_bytes());
+        std::fs::write(&region_path, &bytes).unwrap();
+
+        let mut session2 = SaveSession::open(&world_dir).unwrap();
+        assert_eq!(session2.load_chunk(ChunkPos::new(0, 0)), None);
+        assert!(session2.corrupt_chunks.contains(&ChunkPos::new(0, 0)));
+
+        let mut world2 = crate::voxel::VoxelWorld::new();
+        world2.bind_save(session2);
+        assert!(world2.load_chunk(&gen, ChunkPos::new(0, 0)));
+        assert_eq!(world2.block(BlockPos::new(8, 200, 8)), BlockState::AIR);
+
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn truncated_region_and_level_dat_are_handled_without_panic() {
+        let root = temp_saves("trunc");
+        let session = create_save(&root, "Truncated", "42", false, 1_700_000_000_000).unwrap();
+        let world_dir = session.dir().to_path_buf();
+        let gen = mc189_worldgen::terrain::TerrainGenerator::new(session.seed(), false);
+
+        // Truncated .mca: whole-region read fails once, generation
+        // proceeds without panic.
+        std::fs::write(world_dir.join("region/r.0.0.mca"), vec![0u8; 100]).unwrap();
+        let mut session2 = SaveSession::open(&world_dir).unwrap();
+        assert_eq!(session2.load_chunk(ChunkPos::new(0, 0)), None);
+        assert!(session2.failed_regions.contains(&(0, 0)));
+        assert_eq!(session2.load_chunk(ChunkPos::new(1, 0)), None);
+        assert_eq!(session2.failed_regions.len(), 1);
+        let mut world2 = crate::voxel::VoxelWorld::new();
+        world2.bind_save(session2);
+        assert!(world2.load_chunk(&gen, ChunkPos::new(0, 0)));
+
+        // Corrupt level.dat: world select marks it unreadable and the
+        // play launch path refuses to open a session.
+        for bad in [&b"not nbt"[..], &[0x1f, 0x8b, 0x08, 0x00][..]] {
+            std::fs::write(world_dir.join("level.dat"), bad).unwrap();
+            let entry = SaveEntry::from_dir(&world_dir);
+            assert!(!entry.parseable);
+            assert_eq!(entry.folder, "Truncated");
+            assert!(list_saves(&root)
+                .iter()
+                .any(|e| e.folder == "Truncated" && !e.parseable));
+            let err = SaveSession::open(&world_dir).unwrap_err();
+            assert!(err.contains("level.dat"), "error: {err}");
+            let launch = crate::title::SingleplayerLaunch {
+                dir: world_dir.clone(),
+                seed: 42,
+                game_type: 0,
+            };
+            assert!(launch.open_session().is_err());
+            assert!(rename_save(&world_dir, "New Name").is_err());
+        }
+        assert!(staging_leftovers(&world_dir).is_empty());
 
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }

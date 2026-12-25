@@ -248,6 +248,133 @@ pub fn read_region_file(path: &Path) -> Result<BTreeMap<ChunkPos, Chunk>, AnvilE
     Ok(chunks)
 }
 
+/// Like [`read_region_file`], but recovers per-chunk (and per-slot)
+/// errors instead of failing the whole region file. Valid chunks are
+/// returned in the map; each unreadable slot/region error is appended
+/// to the `errors` vector as `(slot, message)`. Whole-file failures
+/// (bad size, unreadable file) still return [`Err`].
+#[allow(clippy::type_complexity)]
+pub fn read_region_file_recovering(
+    path: &Path,
+) -> Result<(BTreeMap<ChunkPos, Chunk>, Vec<(u8, String)>), AnvilError> {
+    let data = std::fs::read(path)?;
+    if data.len() < HEADER_BYTES || data.len() % SECTOR_BYTES != 0 {
+        return Err(corrupt(format!(
+            "region file {} has size {}, not a whole number of \
+             {SECTOR_BYTES}-byte sectors (at least {HEADER_BYTES})",
+            path.display(),
+            data.len()
+        )));
+    }
+    let file_sectors = (data.len() / SECTOR_BYTES) as u32;
+    let region_coords = region_coords_from_path(path);
+    let mut chunks = BTreeMap::new();
+    let mut errors: Vec<(u8, String)> = Vec::new();
+
+    for slot in 0..NUM_SLOTS {
+        let at = slot * 4;
+        let raw = u32::from_be_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
+        let offset = raw >> 8;
+        let count = raw as u8;
+        if offset == 0 && count == 0 {
+            continue; // absent slot
+        }
+        let bad_entry = || {
+            format!(
+                "invalid location entry for slot {slot}: \
+                 offset={offset}, count={count}, file_sectors={file_sectors}"
+            )
+        };
+        if offset < 2 || count == 0 || offset + count as u32 > file_sectors {
+            errors.push((slot as u8, bad_entry()));
+            continue;
+        }
+        let start = offset as usize * SECTOR_BYTES;
+        let extent_end = start + count as usize * SECTOR_BYTES;
+        let length_i32 = i32::from_be_bytes([
+            data[start],
+            data[start + 1],
+            data[start + 2],
+            data[start + 3],
+        ]);
+        if length_i32 < 1 {
+            errors.push((
+                slot as u8,
+                format!(
+                    "chunk at slot {slot} in {} has invalid record length {length_i32}",
+                    path.display()
+                ),
+            ));
+            continue;
+        }
+        let length = length_i32 as usize;
+        let record_end = match start
+            .checked_add(4)
+            .and_then(|s| s.checked_add(length))
+            .filter(|&end| end <= extent_end)
+        {
+            Some(end) => end,
+            None => {
+                errors.push((
+                    slot as u8,
+                    format!(
+                        "chunk at slot {slot} in {}: record length {length} \
+                         exceeds its {count}-sector extent",
+                        path.display()
+                    ),
+                ));
+                continue;
+            }
+        };
+        let compression = data[start + 4];
+        let payload = &data[start + 5..record_end];
+        let context = format!("chunk at slot {slot} in {}", path.display());
+        let plain = match compression {
+            COMPRESSION_ZLIB => match decompress_capped(ZlibDecoder::new(payload), &context) {
+                Ok(p) => p,
+                Err(e) => {
+                    errors.push((slot as u8, format!("{context}: {e}")));
+                    continue;
+                }
+            },
+            COMPRESSION_GZIP => match decompress_capped(GzDecoder::new(payload), &context) {
+                Ok(p) => p,
+                Err(e) => {
+                    errors.push((slot as u8, format!("{context}: {e}")));
+                    continue;
+                }
+            },
+            other => {
+                errors.push((
+                    slot as u8,
+                    format!(
+                        "{context}: unsupported compression byte {other} \
+                         (expected 1=gzip or 2=zlib)"
+                    ),
+                ));
+                continue;
+            }
+        };
+        match parse_chunk_nbt(&plain, slot, region_coords, &context) {
+            Ok(chunk) => {
+                if chunks.insert(chunk.pos, chunk).is_some() {
+                    errors.push((
+                        slot as u8,
+                        format!(
+                            "{context}: duplicate chunk position {}",
+                            format_chunk_pos(slot, region_coords)
+                        ),
+                    ));
+                }
+            }
+            Err(e) => {
+                errors.push((slot as u8, format!("{context}: {e}")));
+            }
+        }
+    }
+    Ok((chunks, errors))
+}
+
 fn format_chunk_pos(slot: usize, region_coords: Option<(i32, i32)>) -> String {
     match region_coords {
         Some((rx, rz)) => format!(

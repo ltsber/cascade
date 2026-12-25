@@ -36,6 +36,7 @@
 //! ids > 255 are not representable in `Section`'s `u8` ids), and
 //! wrong tag types for typed fields are all [`AnvilError::Corrupt`].
 
+pub mod atomic;
 pub mod reader;
 pub mod writer;
 
@@ -81,7 +82,10 @@ impl From<mc189_nbt::Error> for AnvilError {
     }
 }
 
-pub use reader::{read_level_dat, read_nbt_file_auto, read_region_file, LevelData};
+pub use atomic::write_file_atomic;
+pub use reader::{
+    read_level_dat, read_nbt_file_auto, read_region_file, read_region_file_recovering, LevelData,
+};
 pub use writer::{
     chunk_to_nbt_tag, level_data_to_nbt_tag, serialize_chunk_nbt, write_level_dat,
     write_region_file,
