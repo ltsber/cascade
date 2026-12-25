@@ -44,6 +44,7 @@ use mc189_protocol47::offline::OfflineClient;
 use mc189_protocol47::packets::{KeepAlive, SetCompression};
 use mc189_protocol47::{ConnState, PacketReader, ProtoError};
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::time::{Duration, Instant};
 
 const DEFAULT_PORT: u16 = 25565;
@@ -417,8 +418,14 @@ fn is_version_flag(arg: &str) -> bool {
     arg == "--version" || arg == "-V"
 }
 
+/// Lossy `OsString` → `String`: valid UTF-8 passes through unchanged,
+/// invalid bytes become `U+FFFD` so non-UTF8 argv never panics.
+fn arg_string(a: OsString) -> String {
+    a.to_string_lossy().into_owned()
+}
+
 fn real_main() -> i32 {
-    let args: Vec<String> = std::env::args().collect();
+    let args: Vec<String> = std::env::args_os().map(arg_string).collect();
     match startup_command(args.get(1).map(String::as_str)) {
         StartupCommand::Title => {
             if args.len() > 2 {
@@ -637,5 +644,22 @@ mod tests {
     fn usage_shows_both_alias_spellings() {
         assert!(USAGE.contains("--help, -h"));
         assert!(USAGE.contains("--version, -V"));
+    }
+
+    #[test]
+    fn arg_string_lossy_non_utf8_no_panic() {
+        // Valid UTF-8 passes through unchanged.
+        assert_eq!(arg_string(OsString::from("hello")), "hello");
+        assert_eq!(arg_string(OsString::from("--version")), "--version");
+        // Invalid bytes become U+FFFD (no panic).
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let bytes: Vec<u8> = vec![0x48, 0xC3, 0x28, 0x69]; // "H" + invalid + "i"
+            let os = std::ffi::OsStr::from_bytes(&bytes);
+            let out = arg_string(os.to_os_string());
+            assert!(out.contains('\u{FFFD}'), "expected replacement char, got {out:?}");
+            assert!(!out.contains('\0'), "no NUL bytes");
+        }
     }
 }

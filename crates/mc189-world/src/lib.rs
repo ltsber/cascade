@@ -666,8 +666,12 @@ impl Chunk {
     /// Allocate the section for `section_y` if absent, then return it.
     #[inline]
     pub fn ensure_section(&mut self, section_y: u8) -> &mut Section {
-        let slot = &mut self.sections[(section_y & 15) as usize];
-        slot.get_or_insert_with(|| Box::new(Section::new(section_y & 15)))
+        // Precondition: `section_y <= 15` (valid section index; callers
+        // compute `(pos.y >> 4) as u8` where `pos.y` is in `0..=255`).
+        // No `& 15` mask: `ensure_section(16)` must not silently alias
+        // section 0 (KD#19).
+        let slot = &mut self.sections[section_y as usize];
+        slot.get_or_insert_with(|| Box::new(Section::new(section_y)))
     }
 
     /// Local coordinates: x,z in 0..16; y in 0..256.
