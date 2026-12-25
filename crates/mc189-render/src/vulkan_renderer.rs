@@ -63,8 +63,8 @@ use crate::block_models::BlockModelSet;
 use crate::mesher::{self, MeshedChunk};
 use crate::{
     day_fog_range_for_end, sky_state, AtlasImage, Camera, Chunk, ChunkMeshHandle, ChunkPos,
-    Environment, Lightmap16, Mesh, RenderError, RenderLayer, RenderOpts, Renderer, SkyState, Vertex,
-    WorldAccess,
+    Environment, Lightmap16, Mesh, RenderError, RenderLayer, RenderOpts, Renderer, SkyState,
+    Vertex, WorldAccess,
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -575,10 +575,7 @@ fn build_sky_uniform_bytes(
         }
     };
     put(OFF_SKY_VIEW_PROJ, view_proj);
-    put(
-        OFF_SKY_CAM,
-        &[cam_pos[0], cam_pos[1], cam_pos[2], radius],
-    );
+    put(OFF_SKY_CAM, &[cam_pos[0], cam_pos[1], cam_pos[2], radius]);
     put(
         OFF_SKY_HORIZON,
         &[
@@ -603,7 +600,12 @@ fn build_sky_uniform_bytes(
     );
     put(
         OFF_SKY_SUNSET,
-        &[sky.sunset_color[0], sky.sunset_color[1], sky.sunset_color[2], 0.0],
+        &[
+            sky.sunset_color[0],
+            sky.sunset_color[1],
+            sky.sunset_color[2],
+            0.0,
+        ],
     );
     out
 }
@@ -673,14 +675,10 @@ fn crosshair_ndc_vertices(
     let mut out = [[0.0f32; 2]; 12];
     for (arm, slot) in arms.iter().zip(out.chunks_exact_mut(6)) {
         let [x0, y0, x1, y1] = *arm;
-        for (dst, (x, y)) in slot.iter_mut().zip([
-            (x0, y0),
-            (x1, y0),
-            (x1, y1),
-            (x0, y0),
-            (x1, y1),
-            (x0, y1),
-        ]) {
+        for (dst, (x, y)) in
+            slot.iter_mut()
+                .zip([(x0, y0), (x1, y0), (x1, y1), (x0, y0), (x1, y1), (x0, y1)])
+        {
             *dst = ndc(x, y);
         }
     }
@@ -1892,6 +1890,15 @@ impl VulkanRenderer {
                 self.draw_chunk_layers(pos, &[layer]);
             }
         }
+    }
+
+    pub fn set_mipmap_levels(&mut self, _levels: u8) {
+        // Vulkan backend does not currently expose block-atlas mip
+        // level switching; setting is accepted for API parity.
+    }
+
+    pub fn draw_block_highlight(&mut self, _pos: mc189_core::BlockPos) {
+        // Block highlight wireframe not yet implemented in Vulkan backend.
     }
 
     fn draw_chunk_layers(&mut self, pos: ChunkPos, layers: &[RenderLayer]) {
@@ -3401,10 +3408,7 @@ mod tests {
             assert_eq!(*got, want);
         }
         // Symmetric arms about the screen centre sum to the NDC origin.
-        let arms = [
-            [35.0, 39.0, 45.0, 41.0],
-            [39.0, 35.0, 41.0, 45.0],
-        ];
+        let arms = [[35.0, 39.0, 45.0, 41.0], [39.0, 35.0, 41.0, 45.0]];
         let v = crosshair_ndc_vertices(&arms, [80.0, 80.0], 1.0);
         let sum_x: f32 = v.iter().map(|p| p[0]).sum();
         let sum_y: f32 = v.iter().map(|p| p[1]).sum();

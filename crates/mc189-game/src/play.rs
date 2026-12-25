@@ -4154,6 +4154,7 @@ impl PlayApp {
         // long-standing insta-break/fly feel).
         let settings_path = default_settings_path();
         let (settings, persisted_gamemode) = load_settings(&settings_path);
+        renderer.set_mipmap_levels(settings.mipmap_levels);
         let saved_gamemode = saved_player
             .as_ref()
             .map(|s| sim_gamemode_from_level(s.game_type))
@@ -8045,7 +8046,22 @@ impl eframe::App for PlayApp {
                         BreakEvent::Progress(p) => {
                             // p == 0 is the unbreakable report
                             // (bedrock): no crack overlay for it.
-                            self.breaking_progress = if p > 0.0 { Some((pos, p)) } else { None };
+                            if p > 0.0 {
+                                self.breaking_progress = Some((pos, p));
+                                let state = self.world.block(pos);
+                                let light = [
+                                    self.world.store.block_light(pos),
+                                    self.world.store.sky_light(pos),
+                                ];
+                                self.particles.spawn_hit_puff(
+                                    pos,
+                                    state,
+                                    self.renderer.atlas_index(),
+                                    light,
+                                );
+                            } else {
+                                self.breaking_progress = None;
+                            }
                         }
                         BreakEvent::Completed(c) => {
                             self.breaking_progress = None;
@@ -8284,6 +8300,19 @@ impl eframe::App for PlayApp {
                     pig0,
                     animal_kind_count_suffix(&self.animals, &self.animal_ids)
                 );
+            }
+        }
+        // Block selection highlight (vanilla wireframe around the
+        // targeted block). Drawn only while captured with no active
+        // screen so the overlay does not leak into menus.
+        if self.captured {
+            if let Some(hit) = crate::voxel::raycast(
+                &self.world,
+                self.player.eye_pos(),
+                self.player.look_dir(),
+                self.gamemode.reach(),
+            ) {
+                self.renderer.draw_block_highlight(hit.pos);
             }
         }
         // Crack overlay + break particles (Translucent,

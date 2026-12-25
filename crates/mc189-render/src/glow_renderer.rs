@@ -1483,6 +1483,11 @@ pub struct GlowRenderer {
     vbo: Option<glow::Buffer>,
     ebo: Option<glow::Buffer>,
     atlas_texture: Option<glow::Texture>,
+    /// Mipmap levels for the block atlas (0 = no mipmaps, NEAREST min;
+    /// 1..=4 = generated mip chain with LINEAR_MIPMAP_LINEAR min and
+    /// TEXTURE_MAX_LEVEL clamped). Applied at `set_atlas` and when
+    /// `set_mipmap_levels` is called.
+    block_mipmap_levels: u8,
     /// Entity atlas (see `Renderer::set_entity_atlas`): bound on
     /// TEXTURE0 for `RenderLayer::Entity` draws only, per
     /// [`texture0_source`]. `None` until a valid image is set (and
@@ -2232,6 +2237,7 @@ impl GlowRenderer {
             vbo: Some(vbo),
             ebo: Some(ebo),
             atlas_texture: None,
+            block_mipmap_levels: 4,
             entity_texture: None,
             lightmap_texture: None,
             u_view_proj,
@@ -2396,6 +2402,131 @@ impl GlowRenderer {
     /// The sprite UV index currently used by `prepare_chunk`.
     pub fn atlas_index(&self) -> &AtlasIndex {
         &self.atlas_index
+    }
+
+    /// Set block-atlas mipmap policy (0 = no mipmaps/NEAREST min,
+    /// 1..=4 = mip chain with LINEAR_MIPMAP_LINEAR min and MAX_LEVEL).
+    /// Updates the live atlas texture when already uploaded.
+    pub fn set_mipmap_levels(&mut self, levels: u8) {
+        let levels = levels.min(4);
+        if self.block_mipmap_levels == levels {
+            return;
+        }
+        self.block_mipmap_levels = levels;
+        let Some(texture) = self.atlas_texture else {
+            return;
+        };
+        unsafe {
+            let gl = &*self.gl;
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            let min_filter = if levels == 0 {
+                glow::NEAREST
+            } else {
+                glow::LINEAR_MIPMAP_LINEAR
+            };
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                min_filter as i32,
+            );
+            if levels == 0 {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, 0);
+            } else {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, i32::from(levels));
+                gl.generate_mipmap(glow::TEXTURE_2D);
+            }
+            gl.bind_texture(glow::TEXTURE_2D, None);
+        }
+        self.invalidate_state_cache();
+    }
+
+    /// Draw a black wireframe selection box around `pos` (vanilla
+    /// block-highlight). Uses the existing textured shader with a 1x1
+    /// white texture so vertex color (black, alpha 0.4) comes through.
+    pub fn draw_block_highlight(&mut self, pos: mc189_core::BlockPos) {
+        let (Some(_program), Some(vao), Some(vbo), Some(ebo)) =
+            (self.program, self.vao, self.vbo, self.ebo)
+        else {
+            return;
+        };
+        let Some(white) = self.white_texture else {
+            return;
+        };
+        let e = 0.002_f32;
+        let x0 = pos.x as f32 - e;
+        let y0 = pos.y as f32 - e;
+        let z0 = pos.z as f32 - e;
+        let x1 = pos.x as f32 + 1.0 + e;
+        let y1 = pos.y as f32 + 1.0 + e;
+        let z1 = pos.z as f32 + 1.0 + e;
+        let c = [0u8, 0u8, 0u8, 102u8];
+        let uv = [0u16, 0u16];
+        let light = [15u8, 15u8];
+        let n = [0i8, 1, 0];
+        let vtx = |p: [f32; 3]| Vertex::new(p, c, uv, light, n);
+        let edges: [[Vertex; 2]; 12] = [
+            [vtx([x0, y0, z0]), vtx([x1, y0, z0])],
+            [vtx([x1, y0, z0]), vtx([x1, y0, z1])],
+            [vtx([x1, y0, z1]), vtx([x0, y0, z1])],
+            [vtx([x0, y0, z1]), vtx([x0, y0, z0])],
+            [vtx([x0, y1, z0]), vtx([x1, y1, z0])],
+            [vtx([x1, y1, z0]), vtx([x1, y1, z1])],
+            [vtx([x1, y1, z1]), vtx([x0, y1, z1])],
+            [vtx([x0, y1, z1]), vtx([x0, y1, z0])],
+            [vtx([x0, y0, z0]), vtx([x0, y1, z0])],
+            [vtx([x1, y0, z0]), vtx([x1, y1, z0])],
+            [vtx([x1, y0, z1]), vtx([x1, y1, z1])],
+            [vtx([x0, y0, z1]), vtx([x0, y1, z1])],
+        ];
+        self.scratch_vert_bytes.clear();
+        self.scratch_idx_bytes.clear();
+        let mut mesh = Mesh::empty();
+        for edge in &edges {
+            let base = mesh.vertices.len() as u32;
+            mesh.vertices.push(edge[0]);
+            mesh.vertices.push(edge[1]);
+            mesh.indices.extend_from_slice(&[base, base + 1]);
+        }
+        append_mesh_to_scratch(
+            &mut self.scratch_vert_bytes,
+            &mut self.scratch_idx_bytes,
+            &mesh,
+            0,
+        );
+        let index_count = (self.scratch_idx_bytes.len() / 4) as i32;
+        unsafe {
+            let gl = &*self.gl;
+            self.bind_program_cached();
+            gl.bind_vertex_array(Some(vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+            gl.buffer_data_u8_slice(
+                glow::ARRAY_BUFFER,
+                &self.scratch_vert_bytes,
+                glow::STREAM_DRAW,
+            );
+            gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
+            gl.buffer_data_u8_slice(
+                glow::ELEMENT_ARRAY_BUFFER,
+                &self.scratch_idx_bytes,
+                glow::STREAM_DRAW,
+            );
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(white));
+            gl.active_texture(glow::TEXTURE0);
+            gl.uniform_1_f32(self.u_alpha_test.as_ref(), 0.0);
+            gl.enable(glow::BLEND);
+            gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
+            gl.enable(glow::DEPTH_TEST);
+            gl.depth_func(glow::LEQUAL);
+            gl.depth_mask(false);
+            gl.disable(glow::CULL_FACE);
+            gl.line_width(2.0);
+            gl.draw_elements(glow::LINES, index_count, glow::UNSIGNED_INT, 0);
+            gl.line_width(1.0);
+            gl.bind_vertex_array(None);
+        }
+        self.invalidate_state_cache();
     }
 
     /// Set the real block-model set used by `prepare_chunk`
@@ -3523,13 +3654,21 @@ impl Renderer for GlowRenderer {
                 glow::TEXTURE_MAG_FILTER,
                 glow::NEAREST as i32,
             );
-            // Filter-by-texture (see `min_filter_for_source`): the
-            // block atlas is mipped here, once, and sampled mipped
-            // on every layer (no per-draw MIN_FILTER switching).
+            // Filter-by-texture (see `min_filter_for_source`): block
+            // atlas mip policy follows `block_mipmap_levels` (0 = no
+            // mip chain, NEAREST min; 1..=4 = generated mip chain with
+            // LINEAR_MIPMAP_LINEAR min and MAX_LEVEL clamped). Entity
+            // atlas stays NEAREST/no-mip.
+            let levels = self.block_mipmap_levels.min(4);
+            let min_filter = if levels == 0 {
+                glow::NEAREST
+            } else {
+                glow::LINEAR_MIPMAP_LINEAR
+            };
             gl.tex_parameter_i32(
                 glow::TEXTURE_2D,
                 glow::TEXTURE_MIN_FILTER,
-                min_filter_for_source(Texture0Source::BlockAtlas) as i32,
+                min_filter as i32,
             );
             gl.tex_parameter_i32(
                 glow::TEXTURE_2D,
@@ -3541,7 +3680,12 @@ impl Renderer for GlowRenderer {
                 glow::TEXTURE_WRAP_T,
                 glow::CLAMP_TO_EDGE as i32,
             );
-            gl.generate_mipmap(glow::TEXTURE_2D);
+            if levels == 0 {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, 0);
+            } else {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, i32::from(levels));
+                gl.generate_mipmap(glow::TEXTURE_2D);
+            }
             gl.bind_texture(glow::TEXTURE_2D, None);
             if let Some(old) = self.atlas_texture.replace(texture) {
                 gl.delete_texture(old);

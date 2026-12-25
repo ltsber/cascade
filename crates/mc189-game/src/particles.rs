@@ -492,6 +492,56 @@ impl ParticleSystem {
         [rect[0] + ox, rect[1] + oy, sw, sh]
     }
 
+    /// Small particle puff while a block is being mined (vanilla
+    /// block-hit particles). Spawns a few small fragments.
+    pub fn spawn_hit_puff(
+        &mut self,
+        pos: BlockPos,
+        state: BlockState,
+        atlas: &AtlasIndex,
+        light: [u8; 2],
+    ) -> usize {
+        if state.is_air() {
+            return 0;
+        }
+        let rect = atlas
+            .get(texture_name_for(state, FaceDir::South))
+            .or_else(|| atlas.get("missingno"))
+            .unwrap_or([0, 0, 16, 16]);
+        let before = self.particles.len();
+        let count = 2usize;
+        for _ in 0..count {
+            let subrect = self.sample_subrect(rect);
+            let particle = Particle {
+                pos: [
+                    pos.x as f32 + 0.1 + 0.8 * self.rng.next_float(),
+                    pos.y as f32 + 0.1 + 0.8 * self.rng.next_float(),
+                    pos.z as f32 + 0.1 + 0.8 * self.rng.next_float(),
+                ],
+                vel: [
+                    (self.rng.next_float() - 0.5) * 0.35,
+                    0.05 + 0.15 * self.rng.next_float(),
+                    (self.rng.next_float() - 0.5) * 0.35,
+                ],
+                age: 0.0,
+                life: 0.2 + 0.2 * self.rng.next_float(),
+                size: 0.015 + 0.02 * self.rng.next_float(),
+                angle: self.rng.next_float() * core::f32::consts::TAU,
+                angle_vel: (self.rng.next_float() - 0.5) * 4.0,
+                subrect,
+                light,
+            };
+            self.particles.push(particle);
+        }
+        let mut spawned = count;
+        if self.particles.len() > MAX_PARTICLES {
+            let excess = self.particles.len() - MAX_PARTICLES;
+            self.particles.drain(..excess);
+            spawned = count - excess.saturating_sub(before).min(count);
+        }
+        spawned
+    }
+
     /// Advance all particles by `dt` seconds: gravity, exponential
     /// drag, position/angle integration, then expiry (`age >= life`
     /// removes). Non-finite or non-positive `dt` is a no-op.

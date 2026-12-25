@@ -271,6 +271,26 @@ impl BackendRenderer {
         }
     }
 
+    /// Apply block-atlas mipmap policy (0 = off, 1..=4 = mip levels).
+    pub fn set_mipmap_levels(&mut self, levels: u8) {
+        match self {
+            BackendRenderer::Glow(gl) => gl.set_mipmap_levels(levels),
+            #[cfg(feature = "vulkan")]
+            BackendRenderer::Vulkan(vk) => vk.set_mipmap_levels(levels),
+        }
+    }
+
+    /// Draw a black wireframe selection box around `pos` (vanilla
+    /// block-highlight style). No-op when the backend does not
+    /// implement it.
+    pub fn draw_block_highlight(&mut self, pos: mc189_core::BlockPos) {
+        match self {
+            BackendRenderer::Glow(gl) => gl.draw_block_highlight(pos),
+            #[cfg(feature = "vulkan")]
+            BackendRenderer::Vulkan(vk) => vk.draw_block_highlight(pos),
+        }
+    }
+
     /// Draw several same-layer immediate meshes as one submission
     /// (Vulkan records one batched draw per flushable group).
     pub fn draw_meshes(&mut self, meshes: &[&Mesh], layer: RenderLayer) {
