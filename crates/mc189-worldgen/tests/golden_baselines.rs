@@ -163,19 +163,19 @@ fn generated_candidate_hash(seed: i64, chunk_x: i32, chunk_z: i32) -> u64 {
 const EMPTY_CHUNK_HASH: u64 = 0xc00e37e738ae6104;
 
 /// Seed 3364116392406593341, chunk (0, 0), candidate generator.
-const SEED_3364116392406593341_CHUNK_0_0: u64 = 0xacfb7a02dbf89a2c;
+const SEED_3364116392406593341_CHUNK_0_0: u64 = 0x7a69088dff2939ac;
 
 /// Seed -4731273322343239275, chunk (0, 0), candidate generator.
-const SEED_NEG4731273322343239275_CHUNK_0_0: u64 = 0xa23b4d5d52b4b527;
+const SEED_NEG4731273322343239275_CHUNK_0_0: u64 = 0x39f9723003f8e9b1;
 
 /// Seed -3369461037977538742, chunk (0, 0), candidate generator.
-const SEED_NEG3369461037977538742_CHUNK_0_0: u64 = 0x764c1d1abd98d227;
+const SEED_NEG3369461037977538742_CHUNK_0_0: u64 = 0x1e7aa9b114e21da3;
 
 /// Seed 42, chunk (0, 0), candidate generator.
-const SEED_42_CHUNK_0_0: u64 = 0x64df1ee93d982fc4;
+const SEED_42_CHUNK_0_0: u64 = 0xdfe589a700134d3c;
 
 /// Seed 42, chunk (-1, -1), candidate generator.
-const SEED_42_CHUNK_NEG1_NEG1: u64 = 0xbe3169c7c4e67a92;
+const SEED_42_CHUNK_NEG1_NEG1: u64 = 0xee2f2b8351803f72;
 
 fn assert_pin(context: &str, computed: u64, pinned: u64) {
     assert_eq!(

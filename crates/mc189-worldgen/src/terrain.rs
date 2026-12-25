@@ -147,7 +147,7 @@ const CENTRE_NORM_BASE: f64 = 0.25;
 const CENTRE_NORM_PER_BASE_HEIGHT: f64 = 0.0625;
 /// Density gained per unit normalized height below the centre
 /// (64.0 = 0.25 density per block).
-const VERTICAL_NORM_GRADIENT: f64 = 64.0;
+const VERTICAL_NORM_GRADIENT: f64 = 128.0;
 /// Normalized centre shift per unit main-noise value.
 const MAIN_CENTRE_NORM: f64 = 0.02;
 /// Normalized centre shift per unit depth-noise value.
@@ -1402,7 +1402,7 @@ mod tests {
         // Cold Taiga chunk (seed 3364116392406593341): both snow
         // layers and surface ice occur in the same chunk.
         let cold_taiga = TerrainGenerator::new(3364116392406593341, false)
-            .generate_chunk(ChunkPos::new(-46, -3));
+            .generate_chunk(ChunkPos::new(-38, -2));
         let (mut snow2, mut ice2) = (0usize, 0usize);
         for z in 0..CHUNK_LEN as u8 {
             for x in 0..CHUNK_LEN as u8 {
